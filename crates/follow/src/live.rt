@@ -18,7 +18,7 @@ use crate::body;
 use crate::chain::{Chain, Problem};
 use crate::choice::{Choice, MOST_OPEN};
 use crate::read::Recorded;
-use crate::waiting::{Next, Waiting};
+use crate::waiting::{size, Next, Waiting};
 
 /// Of how many messages that a block is final the outcome is remembered.
 const MOST_CHECKED: usize = 1024;
@@ -30,7 +30,7 @@ const REST: Duration = Duration::from_secs(4);
 const SLOW: Duration = Duration::from_secs(3);
 /// The same if a whole request takes so long, or a peer could give one block just before each `SLOW` is over.
 const LONG: Duration = Duration::from_secs(10);
-/// If as many are slow as may be open, one makes room for another peer when it gave nothing for `LONG`. That time doubles
+/// If too many are slow, one makes room for another peer when it gave nothing for `LONG`. That time doubles
 /// after a few times until a block runs, as the line of this node may be the slow one, and then a large block has to get
 /// through in the end.
 const MOST_PATIENCE: Duration = Duration::from_secs(1200);
@@ -61,11 +61,12 @@ impl Asked {
     }
 }
 
+/// The good ones come with their size.
 enum Kept {
     /// It has a place now.
-    New,
+    New(u64),
     /// It is here or has run already, or there is no place for it.
-    Not,
+    Not(u64),
     Wrong,
 }
 
@@ -226,17 +227,24 @@ impl<'a> Live<'a> {
         }
     }
 
-    /// If no other request may be opened, all are slow, and there is another peer to ask, the one that gives least ends.
-    /// It has some time for the first block and for each after it, as this node's own line may be the slow one.
+    /// If slow requests have all places but the last, which `Choice` keeps for good peers, and there is another peer to
+    /// ask, one of them ends: the slowest of those that gave nothing for some time or are open for very long. Whoever gives
+    /// the most stays for longer, as this node's own line may be the slow one.
     fn make_room(&mut self) {
-        if self.asked.len() < MOST_OPEN || self.asked.iter().any(|asked| !asked.is_slow) {
+        let now = Instant::now();
+        let slow = || (0..self.asked.len()).filter(|at| self.asked[*at].is_slow);
+        if slow().count() + 1 < MOST_OPEN {
             return;
         }
-        let now = Instant::now();
-        let order = |at: &usize| (self.asked[*at].speed(now), self.asked[*at].began);
-        let Some(at) = (0..self.asked.len()).min_by_key(order) else { return };
-        let is_over = now >= self.asked[at].moved + self.patience || now >= self.asked[at].began + self.patience * 3;
-        if !is_over || self.able(self.chain.head().number + 1).is_empty() {
+        let speed = |at: usize| self.asked[at].speed(now);
+        let best = slow().filter(|at| speed(*at) > 0).max_by_key(|at| speed(*at));
+        let is_over = |at: &usize| {
+            let asked = &self.asked[*at];
+            let patience = if best == Some(*at) { self.patience * 3 } else { self.patience };
+            now >= asked.moved + patience || now >= asked.began + patience * 3
+        };
+        let Some(at) = slow().filter(is_over).min_by_key(|at| (speed(*at), self.asked[*at].began)) else { return };
+        if self.able(self.chain.head().number + 1).is_empty() {
             return;
         }
         let asked = self.asked.remove(at);
@@ -306,11 +314,12 @@ impl<'a> Live<'a> {
         // The hash of a header says nothing of a body that came with it.
         let block = bytes().and_then(|bytes| self.chain.read(&bytes, header).ok());
         let Some(block) = block else { return Ok(Kept::Wrong) };
+        let size = size(&block);
         if is_known {
-            return Ok(Kept::Not);
+            return Ok(Kept::Not(size as u64));
         }
         let is_kept = self.waiting.add(block, certificate.as_ref(), self.chain.head().number).map_err(stop)?;
-        Ok(if is_kept { Kept::New } else { Kept::Not })
+        Ok(if is_kept { Kept::New(size as u64) } else { Kept::Not(size as u64) })
     }
 
     fn take_part(&mut self, ticket: u64, peer: Peer, part: Part) -> Result<(), Stop> {
@@ -330,14 +339,14 @@ impl<'a> Live<'a> {
             return self.expel(peer, "it gave another block than it was asked for");
         }
         let (parent, number) = (header.parent, header.number);
-        let size = bytes.len() as u64;
-        let kept = self.keep(header, || Some(bytes))?;
-        if let Kept::Wrong = kept {
-            return self.expel(peer, "it gave a wrong block");
-        }
+        let (size, is_new) = match self.keep(header, || Some(bytes))? {
+            Kept::Wrong => return self.expel(peer, "it gave a wrong block"),
+            Kept::New(size) => (size, true),
+            Kept::Not(size) => (size, false),
+        };
         if let Some(asked) = self.asked.iter_mut().find(|asked| asked.ticket == ticket) {
             asked.bytes += size;
-            asked.useful += matches!(kept, Kept::New) as u64;
+            asked.useful += is_new as u64;
         }
         // The branch that is known so far may be one that was given up.
         if matches!(request, Request::Range { .. }) && at == 0 {
