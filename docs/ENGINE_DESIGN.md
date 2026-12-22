@@ -1,9 +1,8 @@
 # The consensus engine for Profile 1
 
-Step 5 of [PROFILE1.md](PROFILE1.md). *`crates/member` has the first two of the steps at the
-end, restarts with all that they need from the record, and fetches missing blocks one by one. `trial.sh` runs it in
-simulated time, and `trial-mutants.sh` breaks its rules one by one. Not there yet: the reports of other
-members' views, for a member that lost its record or is behind, and the engine's place in a node.
+Step 5 of [PROFILE1.md](PROFILE1.md). *`crates/member` has all but the reports of other members' views, for one that lost
+its record or is behind, and it isn't in a node yet. `trial.sh` runs it in simulated time, and `trial-mutants.sh` breaks
+its rules one by one.*
 
 ## A new engine beside the old one
 
