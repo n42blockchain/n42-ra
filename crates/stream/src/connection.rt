@@ -1,0 +1,545 @@
+//! A connection from its first byte on: the two sides agree on Noise, show who they are, agree on yamux, and then on a
+//! protocol for each stream. Each side also asks the other for what identify tells.
+
+use crate::identify::{self, Info};
+use crate::identity::{Identity, PeerId};
+use crate::multistream::{Dialer, Listener};
+use crate::noise::Noise;
+use crate::yamux::{self, Limits, Session};
+use crate::Error;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+const NOISE: &str = "/noise";
+const YAMUX: &str = "/yamux/1.0.0";
+/// How much is read at once while the two sides agree on a stream's protocol.
+const PIECE: usize = 1024;
+
+/// What is the same for all connections of this node.
+pub struct Local {
+    pub identity: Arc<Identity>,
+    /// The protocols of streams that others may open, besides identify.
+    pub protocols: Vec<String>,
+    pub protocol_version: String,
+    pub agent_version: String,
+    /// Where others can reach this node, in the bytes of multiaddr.
+    pub addresses: Vec<Vec<u8>>,
+    pub limits: Limits,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Event {
+    /// The other side has shown who it is, and streams can be opened.
+    Connected(PeerId),
+    /// What the other side says of itself. It doesn't come if that makes no sense.
+    Identified(Info),
+    /// Both sides have agreed on the protocol of a stream, whoever opened it.
+    Opened { stream: u32, protocol: String, is_ours: bool },
+    /// The other side has none of the protocols for the stream that we opened.
+    Refused(u32),
+    /// A stream that had nothing to read has something. It comes again only after everything was read.
+    Readable(u32),
+    /// A stream whose window was used up can take more.
+    Writable(u32),
+    /// The other side sends no more on this stream. What came before can still be read.
+    Ended(u32),
+    /// The other side gave the stream up, with all that wasn't read.
+    Reset(u32),
+    Pong(u32),
+    /// The other side wants no more streams. 0 stands for a normal end.
+    GoneAway(u32),
+}
+
+enum Choice {
+    Dialer(Dialer),
+    Listener(Listener),
+}
+
+impl Choice {
+    fn new(is_dialer: bool, names: Vec<String>, out: &mut Vec<u8>) -> Choice {
+        if is_dialer { Choice::Dialer(Dialer::new(names, out)) } else { Choice::Listener(Listener::new(names)) }
+    }
+
+    fn read(&mut self, bytes: &mut &[u8], out: &mut Vec<u8>) -> Result<Option<usize>, Error> {
+        match self {
+            Choice::Dialer(dialer) => dialer.read(bytes, out),
+            Choice::Listener(listener) => listener.read(bytes, out),
+        }
+    }
+}
+
+enum Stage {
+    ChoosingNoise(Choice),
+    Handshake,
+    ChoosingYamux(Choice),
+    Open,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Use {
+    /// The caller has it, once both sides have agreed.
+    Caller,
+    /// On this one we ask who the other side is.
+    Question,
+    /// On this one we answer that.
+    Answer,
+}
+
+/// A stream, on top of what yamux knows of it.
+struct Talk {
+    is_ours: bool,
+    used_for: Use,
+    /// Until both sides have agreed.
+    choice: Option<Choice>,
+    names: Vec<String>,
+    /// What came in and wasn't read.
+    early: Vec<u8>,
+    /// What yamux hasn't taken yet, and whether the stream ends behind it.
+    unsent: Vec<u8>,
+    is_closing: bool,
+}
+
+pub struct Connection {
+    local: Arc<Local>,
+    is_dialer: bool,
+    ephemeral_secret: [u8; 32],
+    expected: Option<PeerId>,
+    /// The other side's address in the bytes of multiaddr, which it gets to know.
+    observed: Vec<u8>,
+    stage: Stage,
+    noise: Option<Noise>,
+    session: Option<Session>,
+    talks: BTreeMap<u32, Talk>,
+    /// Those with something in `unsent`.
+    unsent: BTreeSet<u32>,
+    /// What came in and is less than a whole frame, before and after it was decrypted.
+    sealed: Vec<u8>,
+    plain: Vec<u8>,
+    output: Vec<u8>,
+    events: Vec<Event>,
+    failure: Option<Error>,
+}
+
+impl Connection {
+    /// `ephemeral_secret` has to be 32 random bytes that nothing else uses. Without an expected peer, anyone may answer.
+    pub fn dial(
+        local: Arc<Local>,
+        ephemeral_secret: [u8; 32],
+        expected: Option<PeerId>,
+        observed: Vec<u8>,
+    ) -> Connection {
+        Connection::new(local, true, ephemeral_secret, expected, observed)
+    }
+
+    pub fn listen(local: Arc<Local>, ephemeral_secret: [u8; 32], observed: Vec<u8>) -> Connection {
+        Connection::new(local, false, ephemeral_secret, None, observed)
+    }
+
+    fn new(
+        local: Arc<Local>,
+        is_dialer: bool,
+        ephemeral_secret: [u8; 32],
+        expected: Option<PeerId>,
+        observed: Vec<u8>,
+    ) -> Connection {
+        let mut output = Vec::new();
+        let stage = Stage::ChoosingNoise(Choice::new(is_dialer, vec![NOISE.to_string()], &mut output));
+        Connection {
+            local,
+            is_dialer,
+            ephemeral_secret,
+            expected,
+            observed,
+            stage,
+            noise: None,
+            session: None,
+            talks: BTreeMap::new(),
+            unsent: BTreeSet::new(),
+            sealed: Vec::new(),
+            plain: Vec::new(),
+            output,
+            events: Vec::new(),
+            failure: None,
+        }
+    }
+
+    /// Takes all that came in. The caller then takes the events and the output, which bounds both. After an error the
+    /// connection is of no more use, but may still have something to send.
+    pub fn receive(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
+        let mut sealed = std::mem::take(&mut self.sealed);
+        sealed.extend_from_slice(bytes);
+        let mut rest = &sealed[..];
+        let mut result = Ok(true);
+        while result == Ok(true) {
+            result = self.step(&mut rest);
+        }
+        self.sealed = rest.to_vec();
+        if let Err(error) = result {
+            self.failure = Some(error);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Goes on as far as one message leads. Whether there may be more to do.
+    fn step(&mut self, sealed: &mut &[u8]) -> Result<bool, Error> {
+        if let Stage::ChoosingNoise(choice) = &mut self.stage {
+            if choice.read(sealed, &mut self.output)?.is_none() {
+                return Ok(false);
+            }
+            let (identity, secret) = (self.local.identity.clone(), self.ephemeral_secret);
+            self.noise = Some(if self.is_dialer {
+                Noise::dial(identity, secret, self.expected, &mut self.output)?
+            } else {
+                Noise::listen(identity, secret)
+            });
+            self.stage = Stage::Handshake;
+        }
+        let Some(noise) = &mut self.noise else { return Ok(false) };
+        if !noise.read(sealed, &mut self.plain, &mut self.output)? {
+            return Ok(false);
+        }
+        if let Stage::Handshake = &self.stage {
+            if noise.peer().is_none() {
+                return Ok(true);
+            }
+            let mut out = Vec::new();
+            self.stage = Stage::ChoosingYamux(Choice::new(self.is_dialer, vec![YAMUX.to_string()], &mut out));
+            noise.seal(&out, &mut self.output)?;
+            return Ok(true);
+        }
+        let mut plain = std::mem::take(&mut self.plain);
+        if let Stage::ChoosingYamux(choice) = &mut self.stage {
+            let mut out = Vec::new();
+            let mut rest = &plain[..];
+            let agreed = choice.read(&mut rest, &mut out)?;
+            noise.seal(&out, &mut self.output)?;
+            self.plain = rest.to_vec();
+            if agreed.is_none() {
+                return Ok(true);
+            }
+            let peer = noise.peer().ok_or(Error::Form)?;
+            plain = std::mem::take(&mut self.plain);
+            self.stage = Stage::Open;
+            self.session = Some(Session::new(self.is_dialer, self.local.limits));
+            self.events.push(Event::Connected(peer));
+            self.start(vec![identify::PROTOCOL.to_string()], Use::Question);
+        }
+        let Some(session) = &mut self.session else { return Ok(false) };
+        session.receive(&plain)?;
+        for event in session.take_events() {
+            self.take_event(event);
+        }
+        // The next frame can use the same memory.
+        plain.clear();
+        self.plain = plain;
+        Ok(true)
+    }
+
+    fn take_event(&mut self, event: yamux::Event) {
+        match event {
+            yamux::Event::Opened(id) => {
+                let mut names = self.local.protocols.clone();
+                names.push(identify::PROTOCOL.to_string());
+                self.add(id, false, names, Use::Caller);
+            }
+            yamux::Event::Readable(id) => self.take_data(id),
+            yamux::Event::Writable(id) => {
+                // The start of our data comes first.
+                self.flush(id);
+                if self.is_open(id) {
+                    self.events.push(Event::Writable(id));
+                }
+            }
+            yamux::Event::Ended(id) => self.take_end(id),
+            yamux::Event::Reset(id) => {
+                let Some(talk) = self.forget(id) else { return };
+                if talk.used_for != Use::Caller {
+                    return;
+                }
+                if talk.choice.is_none() {
+                    self.events.push(Event::Reset(id));
+                } else if talk.is_ours {
+                    self.events.push(Event::Refused(id));
+                }
+            }
+            yamux::Event::Pong(number) => self.events.push(Event::Pong(number)),
+            yamux::Event::GoneAway(reason) => self.events.push(Event::GoneAway(reason)),
+        }
+    }
+
+    /// Whether the caller knows this stream.
+    fn is_open(&self, id: u32) -> bool {
+        match self.talks.get(&id) {
+            Some(talk) => talk.choice.is_none() && talk.used_for == Use::Caller,
+            None => false,
+        }
+    }
+
+    fn add(&mut self, id: u32, is_ours: bool, names: Vec<String>, used_for: Use) {
+        let mut unsent = Vec::new();
+        let choice = Some(Choice::new(is_ours, names.clone(), &mut unsent));
+        let talk = Talk { is_ours, used_for, choice, names, early: Vec::new(), unsent, is_closing: false };
+        self.talks.insert(id, talk);
+        self.flush(id);
+    }
+
+    fn forget(&mut self, id: u32) -> Option<Talk> {
+        self.unsent.remove(&id);
+        self.talks.remove(&id)
+    }
+
+    fn start(&mut self, names: Vec<String>, used_for: Use) -> Option<u32> {
+        let id = self.session.as_mut()?.open()?;
+        self.add(id, true, names, used_for);
+        Some(id)
+    }
+
+    fn take_data(&mut self, id: u32) {
+        let Some(session) = &mut self.session else { return };
+        let Some(talk) = self.talks.get_mut(&id) else {
+            // We have answered on this stream, and expect no more.
+            session.reset(id);
+            return;
+        };
+        while let Some(choice) = &mut talk.choice {
+            let bytes = session.read(id, PIECE);
+            if bytes.is_empty() {
+                break;
+            }
+            talk.early.extend_from_slice(&bytes);
+            let mut rest = &talk.early[..];
+            let agreed = choice.read(&mut rest, &mut talk.unsent);
+            let rest = rest.to_vec();
+            talk.early = rest;
+            match agreed {
+                Ok(None) => {}
+                Ok(Some(at)) => {
+                    talk.choice = None;
+                    let protocol = std::mem::take(&mut talk.names).swap_remove(at);
+                    if !talk.is_ours && protocol == identify::PROTOCOL {
+                        self.answer_identify(id);
+                        return;
+                    }
+                    if talk.used_for == Use::Caller {
+                        let is_ours = talk.is_ours;
+                        self.events.push(Event::Opened { stream: id, protocol, is_ours });
+                    }
+                }
+                Err(_) => {
+                    session.reset(id);
+                    if talk.is_ours && talk.used_for == Use::Caller {
+                        self.events.push(Event::Refused(id));
+                    }
+                    self.forget(id);
+                    return;
+                }
+            }
+        }
+        if talk.choice.is_none() {
+            match talk.used_for {
+                Use::Caller if talk.early.is_empty() && session.waiting(id) == 0 => {}
+                Use::Caller => self.events.push(Event::Readable(id)),
+                Use::Question => {
+                    talk.early.extend_from_slice(&session.read(id, usize::MAX));
+                    if identify::is_too_long(talk.early.len()) {
+                        session.reset(id);
+                        self.forget(id);
+                        return;
+                    }
+                }
+                // Nothing should come here.
+                Use::Answer => {
+                    session.reset(id);
+                    self.forget(id);
+                    return;
+                }
+            }
+        }
+        self.flush(id);
+    }
+
+    fn answer_identify(&mut self, id: u32) {
+        let info = Info {
+            key: Some(self.local.identity.peer()),
+            protocol_version: self.local.protocol_version.clone(),
+            agent_version: self.local.agent_version.clone(),
+            addresses: self.local.addresses.clone(),
+            protocols: [&self.local.protocols[..], &[identify::PROTOCOL.to_string()]].concat(),
+            observed: self.observed.clone(),
+        };
+        if let Some(talk) = self.talks.get_mut(&id) {
+            talk.unsent.extend_from_slice(&info.write());
+            talk.is_closing = true;
+            talk.used_for = Use::Answer;
+        }
+        self.flush(id);
+    }
+
+    fn take_end(&mut self, id: u32) {
+        let Some(talk) = self.talks.get(&id) else { return };
+        let is_agreed = talk.choice.is_none();
+        if talk.used_for == Use::Answer {
+            // The other side has only ended its own half, and our answer goes on.
+            return;
+        }
+        if talk.used_for == Use::Caller && is_agreed {
+            self.events.push(Event::Ended(id));
+            self.forget_if_done(id);
+            return;
+        }
+        // All that came in was read. So the two sides can't agree any more, or this is the whole answer.
+        let Some(talk) = self.forget(id) else { return };
+        if let Some(session) = &mut self.session {
+            if is_agreed { session.close(id) } else { session.reset(id) }
+        }
+        if talk.used_for == Use::Caller {
+            if talk.is_ours {
+                self.events.push(Event::Refused(id));
+            }
+            return;
+        }
+        let peer = self.peer();
+        match Info::read(&talk.early) {
+            // Whoever names another key says nothing that could be trusted.
+            Ok(info) if is_agreed && (info.key.is_none() || info.key == peer) => {
+                self.events.push(Event::Identified(info));
+            }
+            _ => {}
+        }
+    }
+
+    /// Gives yamux what waits for it.
+    fn flush(&mut self, id: u32) {
+        let (Some(session), Some(talk)) = (&mut self.session, self.talks.get_mut(&id)) else { return };
+        let count = session.write(id, &talk.unsent);
+        talk.unsent.drain(..count);
+        if !talk.unsent.is_empty() {
+            self.unsent.insert(id);
+            return;
+        }
+        self.unsent.remove(&id);
+        if talk.is_closing {
+            session.close(id);
+            if talk.used_for == Use::Answer {
+                self.forget(id);
+            }
+        }
+    }
+
+    pub fn peer(&self) -> Option<PeerId> {
+        self.noise.as_ref()?.peer()
+    }
+
+    /// Opens a stream for the first of these protocols that the other side has. `Opened` or `Refused` follows, unless
+    /// the connection ends. `None` before `Connected`, or if there are too many streams.
+    pub fn open(&mut self, protocols: &[&str]) -> Option<u32> {
+        if self.failure.is_some() || protocols.is_empty() {
+            return None;
+        }
+        self.start(protocols.iter().map(|name| name.to_string()).collect(), Use::Caller)
+    }
+
+    /// Sends the start of the bytes, and returns how many that are. If it isn't all, the caller sends the output or
+    /// waits for `Writable`, and tries again.
+    pub fn write(&mut self, stream: u32, bytes: &[u8]) -> usize {
+        self.flush(stream);
+        if !self.is_open(stream) || self.unsent.contains(&stream) {
+            return 0;
+        }
+        match &mut self.session {
+            Some(session) => session.write(stream, bytes),
+            None => 0,
+        }
+    }
+
+    /// Up to `most` bytes that came in. Reading is what allows the other side to send more.
+    pub fn read(&mut self, stream: u32, most: usize) -> Vec<u8> {
+        if !self.is_open(stream) {
+            return Vec::new();
+        }
+        let (Some(session), Some(talk)) = (&mut self.session, self.talks.get_mut(&stream)) else { return Vec::new() };
+        let mut bytes = std::mem::take(&mut talk.early);
+        if bytes.len() > most {
+            talk.early = bytes.split_off(most);
+        } else if bytes.is_empty() {
+            bytes = session.read(stream, most);
+        } else {
+            bytes.extend_from_slice(&session.read(stream, most - bytes.len()));
+        }
+        self.forget_if_done(stream);
+        bytes
+    }
+
+    /// Ends our half of the stream. The other half goes on until the other side ends it too.
+    pub fn close(&mut self, stream: u32) {
+        if !self.is_open(stream) {
+            return;
+        }
+        if let Some(talk) = self.talks.get_mut(&stream) {
+            talk.is_closing = true;
+        }
+        self.flush(stream);
+        self.forget_if_done(stream);
+    }
+
+    /// Gives a stream up at once, even before both sides have agreed.
+    pub fn reset(&mut self, stream: u32) {
+        if self.forget(stream).is_some() {
+            if let Some(session) = &mut self.session {
+                session.reset(stream);
+            }
+        }
+    }
+
+    fn forget_if_done(&mut self, stream: u32) {
+        let (Some(session), Some(talk)) = (&self.session, self.talks.get(&stream)) else { return };
+        if !session.has(stream) && talk.early.is_empty() {
+            self.forget(stream);
+        }
+    }
+
+    /// Asks the other side for a sign of life. `Pong` follows.
+    pub fn ping(&mut self, number: u32) {
+        if let Some(session) = &mut self.session {
+            session.ping(number);
+        }
+    }
+
+    /// Says that this is the normal end. The caller sends the output and ends the connection.
+    pub fn go_away(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.go_away();
+        }
+    }
+
+    /// What to send. The caller takes more only after it has sent this. If the other side doesn't read, that makes it
+    /// fail with `Flood` instead of filling our memory.
+    pub fn take_output(&mut self) -> Result<Vec<u8>, Error> {
+        for id in std::mem::take(&mut self.unsent) {
+            self.flush(id);
+        }
+        if let (Some(noise), Some(session)) = (&mut self.noise, &mut self.session) {
+            if session.has_output() {
+                noise.seal(&session.take_output(), &mut self.output)?;
+            }
+        }
+        Ok(std::mem::take(&mut self.output))
+    }
+
+    /// Whether the stream still takes data or has some.
+    pub fn has(&self, stream: u32) -> bool {
+        self.talks.contains_key(&stream)
+    }
+
+    pub fn failure(&self) -> Option<Error> {
+        self.failure
+    }
+
+    pub fn take_events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.events)
+    }
+}

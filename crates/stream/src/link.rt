@@ -1,0 +1,227 @@
+//! A connection over TCP for one thread, which waits. Every wait has an end.
+
+use crate::connection::{Connection, Event, Local};
+use crate::identify::multiaddr;
+use crate::identity::PeerId;
+use std::collections::VecDeque;
+use std::io::{Error, ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::os::fd::AsRawFd;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// How much is read at once.
+const PIECE: usize = 64 << 10;
+/// While so many events wait for the caller, nothing more is read.
+const MOST_EVENTS: usize = 4096;
+
+pub struct Link {
+    socket: TcpStream,
+    connection: Connection,
+    /// What the socket hasn't taken yet, from `sent` on.
+    output: Vec<u8>,
+    sent: usize,
+    buffer: Vec<u8>,
+    events: VecDeque<Event>,
+    /// Why nothing more comes. The events before that are still given.
+    end: Option<(ErrorKind, &'static str)>,
+}
+
+/// 32 bytes from the kernel.
+pub fn random() -> std::io::Result<[u8; 32]> {
+    let mut bytes = [0u8; 32];
+    if std::os::linux::getrandom(&mut bytes, 0) != 32 {
+        return Err(Error::new(ErrorKind::Other, "the kernel gave no random bytes"));
+    }
+    Ok(bytes)
+}
+
+fn left(deadline: Instant) -> std::io::Result<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() { Err(Error::new(ErrorKind::TimedOut, "the time is over")) } else { Ok(left) }
+}
+
+impl Link {
+    /// Returns when the other side has shown who it is, or at the deadline.
+    pub fn dial(
+        address: SocketAddr,
+        local: &Arc<Local>,
+        expected: Option<PeerId>,
+        deadline: Instant,
+    ) -> std::io::Result<(Link, PeerId)> {
+        let socket = TcpStream::connect_timeout(&address, left(deadline)?)?;
+        let connection = Connection::dial(local.clone(), random()?, expected, multiaddr(&address));
+        Link::start(socket, connection, deadline)
+    }
+
+    /// The same for a caller that a `TcpListener` gave.
+    pub fn accept(socket: TcpStream, local: &Arc<Local>, deadline: Instant) -> std::io::Result<(Link, PeerId)> {
+        let address = socket.peer_addr()?;
+        let connection = Connection::listen(local.clone(), random()?, multiaddr(&address));
+        Link::start(socket, connection, deadline)
+    }
+
+    fn start(socket: TcpStream, connection: Connection, deadline: Instant) -> std::io::Result<(Link, PeerId)> {
+        socket.set_nodelay(true)?;
+        socket.set_nonblocking(true)?;
+        let mut link = Link {
+            socket,
+            connection,
+            output: Vec::new(),
+            sent: 0,
+            buffer: vec![0; PIECE],
+            events: VecDeque::new(),
+            end: None,
+        };
+        // This is the first event of all.
+        match link.next(deadline)? {
+            Some(Event::Connected(peer)) => Ok((link, peer)),
+            Some(_) => Err(Error::new(ErrorKind::InvalidData, "the connection began in the middle")),
+            None => Err(Error::new(ErrorKind::TimedOut, "the handshake took too long")),
+        }
+    }
+
+    /// The next event, or `None` at the deadline.
+    pub fn next(&mut self, deadline: Instant) -> std::io::Result<Option<Event>> {
+        loop {
+            if let Some(event) = self.events.pop_front() {
+                return Ok(Some(event));
+            }
+            if !self.step(deadline)? {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Sends and receives what goes at once, or waits until something does. Whether that was before the deadline.
+    fn step(&mut self, deadline: Instant) -> std::io::Result<bool> {
+        if let Some((kind, text)) = self.end {
+            return Err(Error::new(kind, text));
+        }
+        let has_sent = self.send_some()?;
+        let has_room = self.events.len() < MOST_EVENTS;
+        if has_room && self.receive_some()? || has_sent {
+            return Ok(true);
+        }
+        let Ok(left) = left(deadline) else { return Ok(false) };
+        const READABLE: u8 = 1;
+        const WRITABLE: u8 = 4;
+        let wanted = if has_room { READABLE } else { 0 } | if self.output.is_empty() { 0 } else { WRITABLE };
+        let mut request = [0u8; 8];
+        request[..4].copy_from_slice(&self.socket.as_raw_fd().to_le_bytes());
+        request[4] = wanted;
+        // A signal ends the wait too, and then the next turn finds nothing to do and waits again.
+        std::os::linux::poll(&mut request, 1, left.as_millis().min(1000) as u32 + 1);
+        Ok(true)
+    }
+
+    /// Whether the socket took anything.
+    fn send_some(&mut self) -> std::io::Result<bool> {
+        if self.output.is_empty() {
+            self.output = match self.connection.take_output() {
+                Ok(output) => output,
+                Err(_) => return Err(Error::new(ErrorKind::InvalidData, "there can be no more messages")),
+            };
+            self.sent = 0;
+        }
+        if self.output.is_empty() {
+            return Ok(false);
+        }
+        match self.socket.write(&self.output[self.sent..]) {
+            Ok(count) => {
+                self.sent += count;
+                if self.sent == self.output.len() {
+                    self.output = Vec::new();
+                }
+                Ok(count > 0)
+            }
+            Err(error) if is_later(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Whether anything came, be it the end.
+    fn receive_some(&mut self) -> std::io::Result<bool> {
+        let count = match self.socket.read(&mut self.buffer) {
+            Ok(count) => count,
+            Err(error) if is_later(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if count == 0 {
+            self.end = Some((ErrorKind::UnexpectedEof, "the other side ended the connection"));
+            return Ok(true);
+        }
+        if self.connection.receive(&self.buffer[..count]).is_err() {
+            self.end = Some((ErrorKind::InvalidData, "the other side broke the protocol"));
+            // It may still learn that, if there is room.
+            let _ = self.send_some();
+            let _ = self.send_some();
+        }
+        self.events.extend(self.connection.take_events());
+        Ok(true)
+    }
+
+    /// Why the other side broke the protocol, or `None` if it didn't.
+    pub fn failure(&self) -> Option<crate::Error> {
+        self.connection.failure()
+    }
+
+    /// See `Connection::open`.
+    pub fn open(&mut self, protocols: &[&str]) -> Option<u32> {
+        self.connection.open(protocols)
+    }
+
+    /// Sends all bytes on a stream, or fails at the deadline or if the stream ended. Events that come meanwhile wait
+    /// for `next`.
+    pub fn write_all(&mut self, stream: u32, bytes: &[u8], deadline: Instant) -> std::io::Result<()> {
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let count = self.connection.write(stream, rest);
+            rest = &rest[count..];
+            if !self.connection.has(stream) {
+                return Err(Error::new(ErrorKind::BrokenPipe, "the stream ended"));
+            }
+            if !self.step(deadline)? {
+                return Err(Error::new(ErrorKind::TimedOut, "the other side didn't take the data"));
+            }
+        }
+        Ok(())
+    }
+
+    /// See `Connection::read`. It doesn't wait: `Readable` says when there is something.
+    pub fn read(&mut self, stream: u32, most: usize) -> Vec<u8> {
+        self.connection.read(stream, most)
+    }
+
+    pub fn close(&mut self, stream: u32) {
+        self.connection.close(stream);
+    }
+
+    pub fn reset(&mut self, stream: u32) {
+        self.connection.reset(stream);
+    }
+
+    pub fn ping(&mut self, number: u32) {
+        self.connection.ping(number);
+    }
+
+    /// Sends what waits, says goodbye and ends the connection, at the deadline at the latest.
+    pub fn finish(mut self, deadline: Instant) -> std::io::Result<()> {
+        // What is waiting goes first, in as many turns as it needs.
+        self.connection.go_away();
+        loop {
+            while self.send_some()? {}
+            if self.output.is_empty() {
+                break;
+            }
+            if !self.step(deadline)? {
+                return Err(Error::new(ErrorKind::TimedOut, "the other side didn't take the data"));
+            }
+        }
+        self.socket.shutdown(std::net::Shutdown::Write)
+    }
+}
+
+fn is_later(error: &Error) -> bool {
+    matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
+}

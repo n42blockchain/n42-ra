@@ -1,0 +1,120 @@
+//! Sessions with another implementation of libp2p, only if the environment names one:
+//!
+//! - `STREAM_DIAL`, such as `127.0.0.1:27062/16Uiu2HA...`, is a peer to call.
+//! - `STREAM_LISTEN`, such as `127.0.0.1:27063`, is where to wait for one. The key is `identity(2)`.
+//!
+//! The peer has the protocol `/echo/1`, which reads until the other side ends and sends all of it back. It also opens
+//! some such streams itself, and ends the connection when it has seen all its answers.
+
+use super::connection::local;
+use super::Random;
+use crate::connection::Event;
+use crate::identity::PeerId;
+use crate::link::Link;
+use std::collections::BTreeMap;
+use std::net::{SocketAddr, TcpListener};
+use std::time::{Duration, Instant};
+
+/// Our own streams, all at once.
+const LENGTHS: [usize; 5] = [0, 1, 1000, 300_000, 5_000_000];
+
+fn talk(mut link: Link, peer: PeerId, deadline: Instant) {
+    let mut random = Random(7);
+    let mut asked = BTreeMap::new();
+    for length in LENGTHS {
+        let id = link.open(&["/none", "/echo/1"]).unwrap();
+        asked.insert(id, (random.bytes(length), Vec::new()));
+    }
+    let refused = link.open(&["/none"]).unwrap();
+    link.ping(77);
+    let mut theirs: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+    let (mut answered, mut served, mut is_identified, mut is_refused, mut has_pong) = (0usize, 0u32, false, false, false);
+    loop {
+        let event = match link.next(deadline) {
+            Ok(Some(event)) => event,
+            Ok(None) => panic!("the time is over: {answered} answered, {served} served"),
+            // The peer ends the connection when it has seen everything.
+            Err(error) => {
+                assert!(link.failure().is_none(), "{:?}", link.failure());
+                println!("the end: {error}");
+                break;
+            }
+        };
+        match event {
+            Event::Identified(info) => {
+                println!("{} {:?}", peer.to_text(), info);
+                assert_eq!(info.key, Some(peer));
+                assert!(info.protocols.contains(&"/echo/1".to_string()));
+                is_identified = true;
+            }
+            Event::Opened { stream, protocol, is_ours } => {
+                assert_eq!(protocol, "/echo/1");
+                if is_ours {
+                    let data = asked[&stream].0.clone();
+                    link.write_all(stream, &data, deadline).unwrap();
+                    link.close(stream);
+                } else {
+                    theirs.insert(stream, Vec::new());
+                }
+            }
+            Event::Refused(stream) => {
+                assert_eq!(stream, refused);
+                is_refused = true;
+            }
+            Event::Readable(stream) => {
+                let bytes = link.read(stream, usize::MAX);
+                match theirs.get_mut(&stream) {
+                    Some(all) => all.extend_from_slice(&bytes),
+                    None => asked.get_mut(&stream).unwrap().1.extend_from_slice(&bytes),
+                }
+            }
+            Event::Ended(stream) => match theirs.remove(&stream) {
+                Some(all) => {
+                    link.write_all(stream, &all, deadline).unwrap();
+                    link.close(stream);
+                    served += 1;
+                }
+                None => {
+                    let (data, back) = &asked[&stream];
+                    assert!(data == back, "{} {}", data.len(), back.len());
+                    answered += 1;
+                }
+            },
+            Event::Pong(number) => {
+                assert_eq!(number, 77);
+                has_pong = true;
+            }
+            Event::Reset(stream) => panic!("{stream} was reset"),
+            Event::GoneAway(reason) => println!("goodbye {reason}"),
+            _ => {}
+        }
+    }
+    assert!(is_identified && is_refused && has_pong);
+    assert_eq!((answered, served), (LENGTHS.len(), 5));
+}
+
+#[test]
+fn talks_to_a_peer_that_it_calls() {
+    let Ok(peer) = std::env::var("STREAM_DIAL") else { return };
+    let (address, name) = peer.split_once('/').unwrap();
+    let address: SocketAddr = address.parse().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(50);
+    let local = local(1, &["/echo/1"]);
+    // Another peer than the one that is there is refused.
+    assert!(Link::dial(address, &local, Some(local.identity.peer()), deadline).is_err());
+    let (link, peer) = Link::dial(address, &local, PeerId::from_text(name), deadline).unwrap();
+    assert_eq!(peer.to_text(), name);
+    talk(link, peer, deadline);
+}
+
+#[test]
+fn talks_to_a_peer_that_calls() {
+    let Ok(address) = std::env::var("STREAM_LISTEN") else { return };
+    let listener = TcpListener::bind(address.parse::<SocketAddr>().unwrap()).unwrap();
+    let local = local(2, &["/echo/1"]);
+    println!("listening as {}", local.identity.peer().to_text());
+    let (socket, _) = listener.accept().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(50);
+    let (link, peer) = Link::accept(socket, &local, deadline).unwrap();
+    talk(link, peer, deadline);
+}
