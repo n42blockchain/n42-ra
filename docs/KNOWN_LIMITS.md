@@ -30,4 +30,6 @@
   more. The other clients let theirs grow.
 - **Nothing ends a silent connection by itself.** `stream` answers pings, and its user has to send some and to count
   how many connections it has.
+- **`follow --live` begins at genesis each time.** It stores nothing, and holds the whole state in memory. It runs a
+  block only when a certificate makes it final, so it is behind by that much. It asks one peer at a time.
 - **No real power loss was tested.** Only the simulated disk has them.

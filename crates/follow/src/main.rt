@@ -3,27 +3,51 @@
 //! follow GENESIS BLOCKS [FOLDER]: runs the recorded blocks of a Profile 1 chain from genesis on, and compares all
 //! results with the blocks'. `tools/make-recorded-blocks.sh` writes BLOCKS.
 //!
+//! follow --live GENESIS PEERS [LAST [FOLDER]]: the same with blocks from the network, up to the block LAST, or without
+//! an end if that is 0 or missing. PEERS are those to call, with commas between them, such as
+//! 127.0.0.1:27060/16Uiu2HA.., where the name is who has to answer. Nobody can call this node.
+//!
 //! It ends at the first difference with status 1, and then FOLDER gets a report with the block, both results and all
-//! that the block wrote. It holds no key and joins no network.
+//! that the block wrote. It holds no key of a member, signs nothing and publishes nothing.
 
+mod body;
 mod chain;
+mod live;
 mod read;
+mod waiting;
 
 #[cfg(test)]
 mod tests;
 
 use std::fs::{create_dir_all, read_to_string, write};
 
+use std::time::{Duration, Instant};
+
+use peers::{Node, Settings, Target};
+use secp::SecretKey;
+use stream::identity::PeerId;
+use stream::link::random;
+use wire::gossip::Topic;
+
 use crate::chain::{Chain, Problem};
+use crate::live::Live;
 use crate::read::Recorded;
+
+/// How often a line tells how far it is.
+const STATUS_TIME: Duration = Duration::from_secs(30);
 
 fn main() -> u8 {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    if arguments.len() < 2 || arguments.len() > 3 {
-        eprintln!("usage: follow GENESIS BLOCKS [FOLDER]");
-        return 2;
-    }
-    match run(&arguments) {
+    let is_live = arguments.first().is_some_and(|first| first == "--live");
+    let result = match arguments.len() {
+        3..=5 if is_live => run_live(&arguments[1..]),
+        2..=3 if !is_live => run(&arguments),
+        _ => {
+            eprintln!("usage: follow GENESIS BLOCKS [FOLDER], or follow --live GENESIS PEERS [LAST [FOLDER]]");
+            return 2;
+        }
+    };
+    match result {
         Ok(()) => 0,
         Err(problem) => {
             eprintln!("stopped: {problem}");
@@ -32,8 +56,66 @@ fn main() -> u8 {
     }
 }
 
+fn open(path: &String) -> Result<String, String> {
+    read_to_string(path).map_err(|error| format!("{path}: {error}"))
+}
+
+fn target(text: &str) -> Result<Target, String> {
+    let (address, id) = match text.split_once('/') {
+        Some((address, id)) => (address, Some(PeerId::from_text(id).ok_or(format!("{id} is no name of a peer"))?)),
+        None => (text, None),
+    };
+    Ok(Target { address: address.parse().map_err(|_| format!("{address} is no address"))?, id })
+}
+
+fn run_live(arguments: &[String]) -> Result<(), String> {
+    let chain = Chain::new(&open(&arguments[0])?)?;
+    let last = match arguments.get(2) {
+        Some(text) => text.parse::<u64>().map_err(|_| format!("{text} is no number"))?,
+        None => 0,
+    };
+    let last = if last == 0 { u64::MAX } else { last };
+    // Another name each time, as nobody has to know this node again.
+    let secret = random().map_err(|error| error.to_string())?;
+    let key = SecretKey::from_bytes(&secret).ok_or("the random key is none, which never happens")?;
+    let mut settings = Settings::new(key, chain.head().hash());
+    // Those of a node that isn't a member.
+    settings.topics = vec![Topic::Block, Topic::Decisions];
+    settings.targets = arguments[1].split(',').map(target).collect::<Result<Vec<Target>, String>>()?;
+    let node = Node::start(settings).map_err(|error| error.to_string())?;
+    let mut live = Live::new(&node, chain);
+    while live.chain().head().number < last {
+        let result = live.run(last, Instant::now() + STATUS_TIME, &mut |chain| println!("{}", chain.summary()));
+        if let Err((block, problem)) = result {
+            let Some(block) = block else { return Err(problem.what) };
+            return Err(tell(arguments.get(3), &block, &problem)?);
+        }
+        println!("status: {}", live.status());
+    }
+    println!("{last} blocks with {} transactions, all as in the network", live.transactions());
+    println!("a quorum has made each of them final");
+    finish(live.chain());
+    Ok(())
+}
+
+/// Writes the report, if there is a folder for it, and says what is wrong.
+fn tell(folder: Option<&String>, block: &Recorded, problem: &Problem) -> Result<String, String> {
+    if let Some(folder) = folder {
+        let path = report(folder, block, problem)?;
+        eprintln!("the report is in {path}");
+    }
+    Ok(format!("block {}: {}", block.header.number, problem.what))
+}
+
+fn finish(chain: &Chain) {
+    println!("no block confirms the last line of results");
+    for warning in &chain.warnings {
+        println!("odd: {warning}");
+    }
+    println!("not checked: evidence, the registry of phones, the size of blocks, the clock, and what only voters check");
+}
+
 fn run(arguments: &[String]) -> Result<(), String> {
-    let open = |path: &String| read_to_string(path).map_err(|error| format!("{path}: {error}"));
     let mut chain = Chain::new(&open(&arguments[0])?)?;
     let blocks = read::blocks(&open(&arguments[1])?)?;
     if blocks.is_empty() {
@@ -42,22 +124,14 @@ fn run(arguments: &[String]) -> Result<(), String> {
     let mut transactions = 0;
     for block in &blocks {
         if let Err(problem) = chain.add(block) {
-            if let Some(folder) = arguments.get(2) {
-                let path = report(folder, block, &problem)?;
-                eprintln!("the report is in {path}");
-            }
-            return Err(format!("block {}: {}", block.header.number, problem.what));
+            return Err(tell(arguments.get(2), block, &problem)?);
         }
         transactions += block.transactions.len();
         println!("{}", chain.summary());
     }
     println!("{} blocks with {transactions} transactions, all as recorded", blocks.len());
-    println!("no recorded block confirms the last line of results");
     println!("final by a certificate: up to block {}. Those after it have only a leader's seal", chain.last_final());
-    for warning in &chain.warnings {
-        println!("odd: {warning}");
-    }
-    println!("not checked: evidence, the registry of phones, the size of blocks, the clock, and what only voters check");
+    finish(&chain);
     Ok(())
 }
 

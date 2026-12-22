@@ -1,0 +1,140 @@
+//! Blocks from the network that aren't run yet, and which of them are final.
+//!
+//! A leader can propose a block that never becomes final, and then another one takes its place. So a block runs only
+//! after a certificate for it, or for one that builds on it. A later block shows that, or a message that says it. All
+//! of these were checked with `Chain::check_alone` and `Chain::check_decide`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use profile::certificate::Certificate;
+use profile::Hash;
+
+use crate::read::Recorded;
+
+/// How far ahead of the last block that ran others are kept.
+const MOST_AHEAD: u64 = 4096;
+/// How many are kept with the same number. Each of their leaders has signed its own.
+const MOST_ALIKE: usize = 8;
+const MOST_BYTES: usize = 1 << 30;
+
+pub struct Waiting {
+    blocks: BTreeMap<Hash, Recorded>,
+    /// The same ones by number.
+    order: BTreeSet<(u64, Hash)>,
+    bytes: usize,
+    /// The view of the newest certificate, and the block that it is for.
+    last_final: Option<(u64, Hash)>,
+}
+
+#[derive(PartialEq, Eq, Debug)]
+pub enum Next {
+    /// These are final and can run, in this order.
+    Run(Vec<Hash>),
+    /// This one is final or before one that is, and isn't here.
+    Missing(Hash),
+    Nothing,
+}
+
+fn size(block: &Recorded) -> usize {
+    1000 + block.transactions.iter().map(|transaction| transaction.len() + 32).sum::<usize>()
+}
+
+impl Waiting {
+    pub fn new() -> Waiting {
+        Waiting { blocks: BTreeMap::new(), order: BTreeSet::new(), bytes: 0, last_final: None }
+    }
+
+    pub fn len(&self) -> usize {
+        self.blocks.len()
+    }
+
+    pub fn has(&self, block: &Hash) -> bool {
+        self.blocks.contains_key(block)
+    }
+
+    /// Learns from a block that hasn't run, and keeps it if it comes after `head`, the number of the last one that ran,
+    /// and fits in. For the error see `next`.
+    pub fn add(&mut self, block: Recorded, certificate: Option<&Certificate>, head: u64) -> Result<(), String> {
+        if let Some(Certificate::Of { view, block, .. }) = certificate {
+            self.learn(*view, *block);
+        }
+        let (number, hash) = (block.header.number, block.hash);
+        if number <= head && self.last_final.is_some_and(|(_, last)| last == hash) {
+            return Err(format!("another block {number} is final too"));
+        }
+        let alike = self.order.range((number, [0; 32])..=(number, [0xff; 32])).count();
+        if number <= head || number - head > MOST_AHEAD || self.has(&hash) || alike >= MOST_ALIKE {
+            return Ok(());
+        }
+        self.bytes += size(&block);
+        self.order.insert((number, hash));
+        self.blocks.insert(hash, block);
+        // The lowest ones are needed first.
+        while self.bytes > MOST_BYTES && self.blocks.len() > 1 {
+            let Some((_, last)) = self.order.last().copied() else { break };
+            self.take(&last);
+        }
+        Ok(())
+    }
+
+    /// A certificate of this view makes this block final. Returns whether it is newer than all before.
+    pub fn learn(&mut self, view: u64, block: Hash) -> bool {
+        let is_new = self.last_final.is_none_or(|(last, _)| last < view);
+        if is_new {
+            self.last_final = Some((view, block));
+        }
+        is_new
+    }
+
+    pub fn take(&mut self, hash: &Hash) -> Option<Recorded> {
+        let block = self.blocks.remove(hash)?;
+        self.order.remove(&(block.header.number, *hash));
+        self.bytes -= size(&block);
+        Some(block)
+    }
+
+    /// Forgets all that can't come after this block any more.
+    pub fn forget_until(&mut self, head: u64) {
+        while let Some((_, hash)) = self.order.first().copied().filter(|(number, _)| *number <= head) {
+            self.take(&hash);
+        }
+    }
+
+    /// What can run after the block `head`. `has_run` tells of a block whether it is that one or one before it. The
+    /// error is for two final blocks of which none builds on the other, which only traitors can bring about.
+    pub fn next(&self, head: &(u64, Hash), has_run: impl Fn(&Hash) -> bool) -> Result<Next, String> {
+        let Some((view, last)) = self.last_final else { return Ok(Next::Nothing) };
+        if has_run(&last) {
+            return Ok(Next::Nothing);
+        }
+        let (mut path, mut at, mut number) = (Vec::new(), last, None);
+        while at != head.1 {
+            let Some(block) = self.blocks.get(&at) else { return Ok(Next::Missing(at)) };
+            let own = block.header.number;
+            if number.is_some_and(|number| own + 1 != number) || (own == head.0 + 1 && block.header.parent != head.1) {
+                return Err(format!("the block of view {view} is final, and doesn't build on block {}", head.0));
+            }
+            path.push(at);
+            (at, number) = (block.header.parent, Some(own));
+        }
+        path.reverse();
+        Ok(Next::Run(path))
+    }
+
+    /// The number of the last block here that is linked to `head` by its parents. Those after it are missing.
+    pub fn linked(&self, head: &(u64, Hash)) -> u64 {
+        let (mut number, mut last) = (head.0, BTreeSet::from([head.1]));
+        loop {
+            let mut next = BTreeSet::new();
+            for (_, hash) in self.order.range((number + 1, [0; 32])..=(number + 1, [0xff; 32])) {
+                if self.blocks.get(hash).is_some_and(|block| last.contains(&block.header.parent)) {
+                    next.insert(*hash);
+                }
+            }
+            if next.is_empty() {
+                return number;
+            }
+            (number, last) = (number + 1, next);
+        }
+    }
+}

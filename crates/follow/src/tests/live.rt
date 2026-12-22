@@ -1,0 +1,350 @@
+//! The same chains over the network, from peers that are made here.
+
+use std::fs::{read_to_string, File, OpenOptions};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use peers::request::{Part, Request, UNAVAILABLE};
+use peers::{Event, Node, Settings, Target};
+use profile::certificate::{Certificate, Committee, Joined, Phase};
+use profile::header::SEAL_BYTES;
+use profile::message::Message;
+use profile::Hash;
+use wire::gossip::Topic;
+
+use super::{chain_with, genesis, key, seal};
+use crate::body;
+use crate::chain::Chain;
+use crate::live::Live;
+use crate::read::{blocks, Recorded};
+use crate::waiting::{Next, Waiting};
+
+/// All that is served here is on one port, as other crates' tests may have the ports beside it. So these tests take
+/// turns, from before their nodes start until after they end. Each may be a process of its own.
+const PORT: u16 = 27079;
+
+fn turn() -> File {
+    let file = OpenOptions::new().create(true).write(true).open("build/follow-tests.lock").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(50);
+    while file.try_lock().is_err() {
+        assert!(Instant::now() < deadline, "another test has the port");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    file
+}
+
+/// A node with blocks for others.
+fn server(key: u8, height: u64, genesis: Hash) -> Node {
+    let mut settings = settings(key, genesis);
+    settings.listen = Some(at());
+    let node = Node::start(settings).unwrap();
+    node.set_height(height);
+    node
+}
+
+fn follower(genesis: Hash) -> Node {
+    let mut settings = settings(1, genesis);
+    settings.targets = vec![Target { address: at(), id: None }];
+    Node::start(settings).unwrap()
+}
+
+fn at() -> SocketAddr {
+    format!("127.0.0.1:{PORT}").parse().unwrap()
+}
+
+fn settings(key: u8, genesis: Hash) -> Settings {
+    let mut settings = Settings::new(secp::SecretKey::from_bytes(&[key; 32]).unwrap(), genesis);
+    settings.topics = vec![Topic::Block, Topic::Decisions];
+    settings.serves_blocks = true;
+    settings
+}
+
+/// Answers for a node that has these blocks, until the end.
+fn serve(node: &Node, chain: &[Recorded], is_over: &AtomicBool) {
+    while !is_over.load(Ordering::SeqCst) {
+        let event = node.next(Instant::now() + Duration::from_millis(20));
+        let Some(Event::Asked { ticket, peer, request }) = event else { continue };
+        let part = |block: &Recorded| Part::Block(body::write(block));
+        let parts: Vec<Part> = match request {
+            Request::Range { start, count } => {
+                let wanted = |block: &&Recorded| (start..start + count).contains(&block.header.number);
+                chain.iter().filter(wanted).map(part).collect()
+            }
+            Request::Block(hash) => match chain.iter().find(|block| block.hash == hash) {
+                Some(block) => vec![part(block)],
+                None => vec![Part::Refused { code: UNAVAILABLE, reason: String::new() }],
+            },
+            Request::Status(_) => continue,
+        };
+        node.answer(peer, ticket, &parts);
+    }
+}
+
+/// Follows up to the block `last`, and gives what is said of each block, and why it stopped.
+fn follow(node: &Node, chain: Chain, last: u64) -> (Vec<String>, Option<String>) {
+    let mut lines = Vec::new();
+    let mut live = Live::new(node, chain);
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let result = live.run(last, deadline, &mut |chain| lines.push(chain.summary()));
+    assert!(result.is_err() || live.chain().head().number == last, "{}", live.status());
+    (lines, result.err().map(|(_, problem)| problem.what))
+}
+
+/// What the same blocks give without a network.
+fn alone(chain: &mut Chain, blocks: &[Recorded]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for block in blocks {
+        chain.add(block).unwrap();
+        lines.push(chain.summary());
+    }
+    lines
+}
+
+/// Each block shows a certificate for the one before it.
+fn certified(count: u64) -> Vec<Recorded> {
+    let views: Vec<u64> = (1..=count).collect();
+    let certified: Vec<(u64, u64, u64)> = (2..=count).map(|number| (number, number - 1, number - 1)).collect();
+    chain_with(8, &views, &certified)
+}
+
+fn certificate(phase: Phase, view: u64, block: Hash) -> Certificate {
+    let bytes = Committee::new(&genesis()).unwrap().signed_bytes(phase, view, &block);
+    let votes = [0usize, 1, 2].map(|member| (member, key(member).sign(&bytes)));
+    Certificate::Of { view, block, joined: Joined::new(genesis().settings.members.len(), &votes).unwrap() }
+}
+
+fn decide(phase: Phase, view: u64, block: Hash) -> Vec<u8> {
+    let message = Message::Decide { view, block, certificate: certificate(phase, view, block) };
+    message.seal_for(&Committee::new(&genesis()).unwrap())
+}
+
+#[test]
+fn bodies_are_read_as_written() {
+    let recorded = blocks(&read_to_string("testdata/recorded/contracts.txt").unwrap()).unwrap();
+    for block in &recorded {
+        assert_eq!(body::read(&body::write(block)).as_ref(), Ok(block));
+    }
+    let bytes = body::write(&recorded[1]);
+    for end in 0..bytes.len() {
+        assert!(body::read(&bytes[..end]).is_err());
+    }
+    let mut state = 1u64;
+    for _ in 0..5000 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let mut changed = bytes.clone();
+        changed[(state >> 33) as usize % bytes.len()] = (state >> 20) as u8;
+        let _ = body::read(&changed);
+        let _ = body::read(&changed[(state >> 40) as usize % bytes.len()..]);
+    }
+    // More transactions than gas for them, each only one byte.
+    let mut full = recorded[1].clone();
+    full.transactions = vec![vec![1]; (full.header.gas_limit / 21_000) as usize + 1];
+    assert!(body::read(&body::write(&full)).unwrap_err().contains("more transactions"));
+}
+
+#[test]
+fn recorded_blocks_come_from_a_peer() {
+    let genesis = read_to_string("testdata/recorded/requests-genesis.json").unwrap();
+    let recorded = blocks(&read_to_string("testdata/recorded/requests.txt").unwrap()).unwrap();
+    let chain = Chain::new(&genesis).unwrap();
+    let hash = chain.head().hash();
+    let expected = alone(&mut Chain::new(&genesis).unwrap(), &recorded[..6]);
+    let _turn = turn();
+    let (server, node) = (server(2, 7, hash), follower(hash));
+    let is_over = AtomicBool::new(false);
+    // The last block has no certificate yet, so it doesn't run.
+    let (lines, problem) = std::thread::scope(|scope| {
+        scope.spawn(|| serve(&server, &recorded, &is_over));
+        let result = follow(&node, chain, 6);
+        is_over.store(true, Ordering::SeqCst);
+        result
+    });
+    assert_eq!(problem, None);
+    assert_eq!(lines, expected);
+}
+
+/// Three blocks are there at the start, the others come by gossip, and a message makes the last one final.
+#[test]
+fn new_blocks_come_by_gossip() {
+    let blocks = certified(5);
+    let hash = genesis().header.hash();
+    let expected = alone(&mut Chain::start(genesis()).unwrap(), &blocks);
+    let _turn = turn();
+    let (server, node) = (server(2, 3, hash), follower(hash));
+    let is_over = AtomicBool::new(false);
+    let (lines, problem) = std::thread::scope(|scope| {
+        scope.spawn(|| serve(&server, &blocks[..3], &is_over));
+        scope.spawn(|| {
+            while server.mesh(Topic::Block).is_empty() || server.mesh(Topic::Decisions).is_empty() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            for block in &blocks[3..] {
+                assert!(server.publish(Topic::Block, Topic::Block.pack(&body::write(block)).unwrap()));
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            // The first round alone makes nothing final.
+            for phase in [Phase::Vote, Phase::Commit] {
+                let message = decide(phase, 5, blocks[4].hash);
+                assert!(server.publish(Topic::Decisions, Topic::Decisions.pack(&message).unwrap()));
+            }
+        });
+        let result = follow(&node, Chain::start(genesis()).unwrap(), 5);
+        is_over.store(true, Ordering::SeqCst);
+        result
+    });
+    assert_eq!(problem, None);
+    assert_eq!(lines, expected);
+}
+
+#[test]
+fn a_connection_that_ends_loses_nothing() {
+    let blocks = certified(4);
+    let hash = genesis().header.hash();
+    let expected = alone(&mut Chain::start(genesis()).unwrap(), &blocks[..3]);
+    let _turn = turn();
+    let node = follower(hash);
+    let mut live = Live::new(&node, Chain::start(genesis()).unwrap());
+    let mut lines = Vec::new();
+    // The node on this port goes away twice, and each time comes back with more.
+    for count in [2usize, 3, 4] {
+        let server = server(2, count as u64, hash);
+        let is_over = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| serve(&server, &blocks[..count], &is_over));
+            let deadline = Instant::now() + Duration::from_secs(15);
+            assert!(live.run(count as u64 - 1, deadline, &mut |chain| lines.push(chain.summary())).is_ok());
+            is_over.store(true, Ordering::SeqCst);
+        });
+    }
+    assert_eq!(lines, expected);
+    assert!(live.status().contains("2 connections ended"), "{}", live.status());
+    assert!(!live.status().contains(" 0 MiB"));
+}
+
+/// The first peer changes a block on the way. Another one that takes its place gives them as they are.
+#[test]
+fn a_peer_that_gives_wrong_blocks_is_left() {
+    let blocks = certified(5);
+    let mut wrong = blocks.clone();
+    // The header stays, so the block has the same hash.
+    wrong[2].rewards.clear();
+    let hash = genesis().header.hash();
+    let expected = alone(&mut Chain::start(genesis()).unwrap(), &blocks[..4]);
+    let _turn = turn();
+    let liar = server(3, 5, hash);
+    let node = follower(hash);
+    let is_over = AtomicBool::new(false);
+    let mut live = Live::new(&node, Chain::start(genesis()).unwrap());
+    let mut lines = Vec::new();
+    std::thread::scope(|scope| {
+        scope.spawn(|| serve(&liar, &wrong, &is_over));
+        // The two blocks before it are good, and the second one makes the first one final.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(live.run(4, deadline, &mut |chain| lines.push(chain.summary())).is_ok());
+        is_over.store(true, Ordering::SeqCst);
+    });
+    assert_eq!((lines.len(), node.peers().len()), (1, 0));
+    drop(liar);
+    let server = server(4, 5, hash);
+    is_over.store(false, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        scope.spawn(|| serve(&server, &blocks, &is_over));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        assert!(live.run(4, deadline, &mut |chain| lines.push(chain.summary())).is_ok());
+        is_over.store(true, Ordering::SeqCst);
+    });
+    assert_eq!(lines, expected);
+}
+
+/// A block that a quorum has made final and that has another result here ends it all.
+#[test]
+fn a_wrong_result_ends_it() {
+    let mut blocks = certified(4);
+    blocks[2].header.state_root[3] ^= 1;
+    seal(&mut blocks[2].header, 0);
+    blocks[2].hash = blocks[2].header.hash();
+    // The last one shows a certificate for the changed one.
+    let mut extra = b"N42H".to_vec();
+    extra.extend_from_slice(&4u64.to_le_bytes());
+    extra.extend_from_slice(&certificate(Phase::Commit, 3, blocks[2].hash).encode());
+    extra.extend_from_slice(&[0; SEAL_BYTES]);
+    blocks[3].header.extra = extra;
+    blocks[3].header.parent = blocks[2].hash;
+    seal(&mut blocks[3].header, 0);
+    blocks[3].hash = blocks[3].header.hash();
+
+    let hash = genesis().header.hash();
+    let _turn = turn();
+    let (server, node) = (server(2, 4, hash), follower(hash));
+    let is_over = AtomicBool::new(false);
+    let (lines, problem) = std::thread::scope(|scope| {
+        scope.spawn(|| serve(&server, &blocks, &is_over));
+        let result = follow(&node, Chain::start(genesis()).unwrap(), 4);
+        is_over.store(true, Ordering::SeqCst);
+        result
+    });
+    assert_eq!((lines.len(), problem), (2, Some("the results of block 2 differ: state".to_string())));
+}
+
+#[test]
+fn only_final_blocks_run() {
+    let chain = Chain::start(genesis()).unwrap();
+    let genesis = (0, chain.head().hash());
+    let good = certified(5);
+    // Another block 3 that no certificate is for, from a later view, and one behind it.
+    let other = chain_with(8, &[1, 2, 6, 7], &[]);
+    let add = |waiting: &mut Waiting, block: &Recorded, head: u64| {
+        let certificate = chain.check_alone(block).unwrap();
+        waiting.add(block.clone(), certificate.as_ref(), head)
+    };
+    let hashes: Vec<Hash> = good.iter().map(|block| block.hash).collect();
+    let next = |waiting: &Waiting, head: u64| {
+        let at = if head == 0 { genesis } else { (head, hashes[head as usize - 1]) };
+        waiting.next(&at, |block| *block == genesis.1 || hashes[..head as usize].contains(block))
+    };
+    let mut waiting = Waiting::new();
+    for block in &other {
+        add(&mut waiting, block, 0).unwrap();
+    }
+    assert_eq!((next(&waiting, 0), waiting.linked(&genesis)), (Ok(Next::Nothing), 4));
+    // Block 5 shows that block 4 is final. The ones before it are missing, one after the other.
+    for missing in [3usize, 2, 1] {
+        add(&mut waiting, &good[missing + 1], 0).unwrap();
+        assert_eq!(next(&waiting, 0), Ok(Next::Missing(hashes[missing])));
+    }
+    // Both branches have the same block 1.
+    add(&mut waiting, &good[1], 0).unwrap();
+    assert_eq!(next(&waiting, 0), Ok(Next::Run(hashes[..4].to_vec())));
+    for hash in &hashes[..4] {
+        assert!(waiting.take(hash).is_some());
+    }
+    waiting.forget_until(4);
+    assert_eq!((next(&waiting, 4), waiting.len()), (Ok(Next::Nothing), 1));
+
+    // A final block on the other branch is seen, whether its number has run or not.
+    let traitors = chain_with(8, &[1, 2, 6, 7, 8], &[(5, 4, 7)]);
+    let mut waiting = Waiting::new();
+    add(&mut waiting, &traitors[4], 3).unwrap();
+    assert_eq!(next(&waiting, 3), Ok(Next::Missing(traitors[3].hash)));
+    add(&mut waiting, &traitors[3], 3).unwrap();
+    assert!(next(&waiting, 3).unwrap_err().contains("doesn't build on block 3"));
+    assert!(add(&mut waiting, &traitors[3], 4).unwrap_err().contains("is final too"));
+}
+
+#[test]
+fn messages_that_say_final_are_checked() {
+    let chain = Chain::start(genesis()).unwrap();
+    let good = decide(Phase::Commit, 3, [5; 32]);
+    assert_eq!(chain.check_decide(&good), Ok((3, [5; 32])));
+    assert!(chain.check_decide(&decide(Phase::Vote, 3, [5; 32])).is_err());
+    for at in 0..good.len() {
+        let mut changed = good.clone();
+        changed[at] ^= 1;
+        // The signature is over all that counts.
+        if at % 16 == 0 || at < 60 {
+            assert!(chain.check_decide(&changed).is_err(), "{at}");
+        }
+        assert!(chain.check_decide(&good[..at]).is_err());
+    }
+}
