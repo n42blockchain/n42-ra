@@ -106,7 +106,7 @@ replaces a lost record has to be durable before the member votes again.
 7. The engine in a node, by [NODE_DESIGN.md](NODE_DESIGN.md). The node owes the member this:
    - the hash, the form and the maker's seal of a block are checked before `Arrived`;
    - without a record it starts with `Record::lost`, or with `Record::with_floor` if its operator gives a floor, which is 0
-     for a new chain. For that it looks up the highest view of all headers and certificates that are on the disk;
+     if its key never signed anything on this genesis block. For that it looks up the highest view of all headers and certificates that are on the disk;
    - after a start it gives all blocks that are on the disk, above the last final one, as `Stored`;
    - it limits how many messages each peer may send, and drops a peer whose certificates are forged. The member checks two
      pairings for each copy of a proposal or timeout with another forged certificate, and doesn't know who sent it.
@@ -126,6 +126,10 @@ all other members with a new nonce every two seconds (`profile::report`). Once 2
   that it knows of nothing, although it had given up a view. The standard lets it answer, which is a gap there. The price
   is that two who lost their records at once need their operators when there are four members, and that a new chain has to
   start with `Record::new`, as nobody would answer anybody after `Record::lost`.
+- Floor 0 says that the key never signed anything on this genesis block, Timeouts included. A chain whose members only
+  waited isn't new any more: with new folders and floor 0 the old timeout certificate still verifies, while its signers
+  have forgotten it. Such a chain starts again with one floor for all members, above every view that any of them reached
+  or gave up, or with a new genesis block.
 - With four members all three others have to answer. That is the standard's rule, and an operator can give the floor.
 - A report has no place for the lock of the member that sends it, which may be higher than what the certificate shows. So
   one who comes back this way may have too low a lock, and counts as faulty until it has a new one. With more than f such

@@ -36,6 +36,10 @@ Each starts only when the one before passed. ra writes a log of all that it send
 - ra would send anything that isn't in the step.
 - ra's memory passes 2 GiB, or the peer's memory or open streams grow because of ra.
 
+The chain is new, so every gov5 validator needs `--consensus.vote-floor 0` at its very first start, and never again after
+that (gov5 2b4a1183b). If the chain has to begin again with new folders, it takes a new genesis file, even if it never
+made a block: its keys have signed Timeouts.
+
 A gov5 node above its limit of peers, 5 if nobody sets it, sends those away every two minutes that aren't on its list. ra's
 peer id goes on that list for the first session. All the same, from step 4 on a disconnect is no failure: ra dials again
 after a growing pause, and counts it.
