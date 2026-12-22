@@ -1,8 +1,8 @@
 # Known limits
 
 - **No proofs.** Every build is `--unproved`, so correctness rests on tests alone until M6.
-- **Signing may leak through timing.** The source of `crypto`, `bls` and `secret.rt` of `secp` takes the same steps for every secret, but nothing checks
-  the compiled code. Use throwaway test keys only.
+- **Signing may leak through timing.** The source of `crypto`, `bls` and `secret.rt` of `secp` takes the same steps for
+  every secret, but nothing checks the compiled code. Use throwaway test keys only.
 - **Secret keys stay in memory.** Nothing wipes them after use.
 - **The last commit can vanish silently if the disk damages it.** No later record says that it was durable. `Recovered`
   reports the bytes left out. Consensus must not assume that the log holds all that the journal of votes refers to.
@@ -24,4 +24,10 @@
   on that.
 - **Profile 1's genesis files don't prove that members hold their BLS keys.** Without that one member can forge joined
   signatures. The standard's draft 2 of `blsPop` fixes it; `bls` can make and check such proofs, `profile` can't read them.
+- **`stream` knows only keys on secp256k1.** libp2p's own programs use Ed25519 unless told otherwise, and such a peer is
+  refused. All clients of the standard have secp256k1 (rule G1).
+- **`stream` has fixed windows.** A stream gets at most a window for each round trip, so 256 KiB unless `Limits` says
+  more. The other clients let theirs grow.
+- **Nothing ends a silent connection by itself.** `stream` answers pings, and its user has to send some and to count
+  how many connections it has.
 - **No real power loss was tested.** Only the simulated disk has them.

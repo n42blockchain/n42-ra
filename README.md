@@ -68,6 +68,7 @@ Each member answers on its own port, to this machine only: `GET /height`, `/bloc
 | `state` | Accounts, transfers, their pool, and the state tree of ra's own chain |
 | `net` | Links between members |
 | `wire` | Snappy, and the topics and names of messages on the network of Profile 1 |
+| `stream` | Connections as libp2p has them: Noise, yamux and identify over TCP |
 | `node` | The program: genesis, member, HTTP interface, replay and load |
 | `sim`, `storm`, `bench` | The simulator, the crash test of the store, and the benchmark |
 
