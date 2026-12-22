@@ -1,0 +1,170 @@
+//! The accounts, in a binary Merkle tree that never changes. An update gives a new tree, which shares all but one path
+//! with the old one. So each block that isn't final can have its own state, and to give up a block costs nothing.
+//!
+//! The bits of an address lead to its leaf, and a leaf stands as high as it can: where no other shares its prefix.
+//! So the shape, and with it the root, follows from the set of accounts alone, and not from the order of updates.
+
+use crypto::sha256;
+use prim::{DecodeError, Reader, Writer};
+use std::sync::Arc;
+
+/// The hash of an owner's public key.
+pub type Address = [u8; 32];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Account {
+    pub balance: u64,
+    /// The number of transfers that it has made, which is also the number that its next one must have.
+    pub nonce: u64,
+}
+
+const NOTHING: Account = Account { balance: 0, nonce: 0 };
+const EMPTY: [u8; 32] = [0; 32];
+/// An encoded account.
+const ACCOUNT_BYTES: usize = 32 + 8 + 8;
+
+enum Node {
+    Leaf { hash: [u8; 32], address: Address, account: Account },
+    Branch { hash: [u8; 32], left: Option<Arc<Node>>, right: Option<Arc<Node>> },
+}
+
+fn hash_of(node: &Option<Arc<Node>>) -> [u8; 32] {
+    match node {
+        None => EMPTY,
+        Some(node) => match &**node {
+            Node::Leaf { hash, .. } => *hash,
+            Node::Branch { hash, .. } => *hash,
+        },
+    }
+}
+
+// The first byte keeps leaves and branches apart, so that neither can pass for the other.
+
+fn leaf(address: &Address, account: Account) -> Arc<Node> {
+    let mut out = Writer::new();
+    out.u8(0);
+    out.fixed(address);
+    out.u64(account.balance);
+    out.u64(account.nonce);
+    Arc::new(Node::Leaf { hash: sha256(&out.finish()), address: *address, account })
+}
+
+fn branch(left: Option<Arc<Node>>, right: Option<Arc<Node>>) -> Arc<Node> {
+    let mut out = Writer::new();
+    out.u8(1);
+    out.fixed(&hash_of(&left));
+    out.fixed(&hash_of(&right));
+    Arc::new(Node::Branch { hash: sha256(&out.finish()), left, right })
+}
+
+/// Whether the path to this address turns right at this depth.
+fn turns_right(address: &Address, depth: usize) -> bool {
+    address[depth / 8] >> (7 - depth % 8) as u32 & 1 == 1
+}
+
+/// The tree below `node` with this account in it. The depth stays below 256, as different addresses part before that.
+fn put(node: &Option<Arc<Node>>, depth: usize, address: &Address, account: Account) -> Arc<Node> {
+    let Some(node) = node else { return leaf(address, account) };
+    match &**node {
+        Node::Leaf { address: other, .. } => {
+            if other == address {
+                return leaf(address, account);
+            }
+            // Moves the other leaf down by one, and tries again there.
+            let below = Some(node.clone());
+            let split = if turns_right(other, depth) { branch(None, below) } else { branch(below, None) };
+            put(&Some(split), depth, address, account)
+        }
+        Node::Branch { left, right, .. } => {
+            if turns_right(address, depth) {
+                branch(left.clone(), Some(put(right, depth + 1, address, account)))
+            } else {
+                branch(Some(put(left, depth + 1, address, account)), right.clone())
+            }
+        }
+    }
+}
+
+fn walk(node: &Option<Arc<Node>>, found: &mut Vec<(Address, Account)>) {
+    let Some(node) = node else { return };
+    match &**node {
+        Node::Leaf { address, account, .. } => found.push((*address, *account)),
+        Node::Branch { left, right, .. } => {
+            walk(left, found);
+            walk(right, found);
+        }
+    }
+}
+
+/// All accounts. A clone costs nothing.
+#[derive(Clone)]
+pub struct Accounts {
+    top: Option<Arc<Node>>,
+}
+
+impl Accounts {
+    pub fn new() -> Accounts {
+        Accounts { top: None }
+    }
+
+    pub fn root(&self) -> [u8; 32] {
+        hash_of(&self.top)
+    }
+
+    /// An account that was never used is empty.
+    pub fn get(&self, address: &Address) -> Account {
+        let mut node = &self.top;
+        let mut depth = 0usize;
+        while let Some(here) = node {
+            match &**here {
+                Node::Leaf { address: other, account, .. } => {
+                    return if other == address { *account } else { NOTHING };
+                }
+                Node::Branch { left, right, .. } => {
+                    node = if turns_right(address, depth) { right } else { left };
+                    depth += 1;
+                }
+            }
+        }
+        NOTHING
+    }
+
+    pub fn set(&mut self, address: &Address, account: Account) {
+        self.top = Some(put(&self.top, 0, address, account));
+    }
+
+    /// In the order of their addresses.
+    pub fn list(&self) -> Vec<(Address, Account)> {
+        let mut found = Vec::new();
+        walk(&self.top, &mut found);
+        found
+    }
+
+    pub fn encode(&self, out: &mut Writer) {
+        let accounts = self.list();
+        out.count(accounts.len());
+        for (address, account) in &accounts {
+            out.fixed(address);
+            out.u64(account.balance);
+            out.u64(account.nonce);
+        }
+    }
+
+    /// The caller compares the root with one that it trusts.
+    pub fn decode(input: &mut Reader<'_>) -> Result<Accounts, DecodeError> {
+        let count = input.count(u32::MAX as usize, ACCOUNT_BYTES)?;
+        let mut accounts = Accounts::new();
+        let mut last: Option<Address> = None;
+        for _ in 0..count {
+            let address = input.array::<32>()?;
+            if let Some(last) = &last {
+                if address <= *last {
+                    return Err(DecodeError::Invalid);
+                }
+            }
+            last = Some(address);
+            accounts.set(&address, Account { balance: input.u64()?, nonce: input.u64()? });
+        }
+        Ok(accounts)
+    }
+}

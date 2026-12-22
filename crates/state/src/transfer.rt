@@ -1,0 +1,121 @@
+//! Transfers, and the one rule by which they change accounts.
+
+use crate::tree::{Account, Accounts, Address};
+use crypto::ed25519::{PublicKey, SecretKey};
+use crypto::sha256;
+use prim::{DecodeError, Reader, Writer};
+
+/// As long as the domains of votes and links, and different from both, so that no signature fits two places.
+const DOMAIN: [u8; 16] = *b"n42-ra/send/v001";
+/// The size of an encoded transfer, which is always the same.
+pub const TRANSFER_BYTES: usize = 32 + 32 + 8 + 8 + 64;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Transfer {
+    /// The sender's public key.
+    pub from: [u8; 32],
+    pub to: Address,
+    pub amount: u64,
+    pub nonce: u64,
+    pub signature: [u8; 64],
+}
+
+/// Why a transfer can't be made.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refusal {
+    /// The signature isn't the sender's, for this chain.
+    Signature,
+    /// An amount of 0 would only take up space.
+    Amount,
+    /// It was made already, or one before it is missing.
+    Nonce,
+    Balance,
+}
+
+pub fn address_of(key: &[u8; 32]) -> Address {
+    sha256(key)
+}
+
+fn signed_bytes(chain: u64, from: &[u8; 32], to: &Address, amount: u64, nonce: u64) -> Vec<u8> {
+    let mut out = Writer::new();
+    out.fixed(&DOMAIN);
+    out.u64(chain);
+    out.fixed(from);
+    out.fixed(to);
+    out.u64(amount);
+    out.u64(nonce);
+    out.finish()
+}
+
+/// What the accounts are after a transfer whose signature is good. It never makes or loses money.
+pub fn apply(sender: Account, receiver: Account, amount: u64, nonce: u64) -> Result<(Account, Account), Refusal> {
+    if amount == 0 {
+        return Err(Refusal::Amount);
+    }
+    if nonce != sender.nonce {
+        return Err(Refusal::Nonce);
+    }
+    let next = sender.nonce.checked_add(1).ok_or(Refusal::Nonce)?;
+    let left = sender.balance.checked_sub(amount).ok_or(Refusal::Balance)?;
+    let sum = receiver.balance.checked_add(amount).ok_or(Refusal::Balance)?;
+    Ok((Account { balance: left, nonce: next }, Account { balance: sum, nonce: receiver.nonce }))
+}
+
+impl Transfer {
+    pub fn sign(chain: u64, key: &SecretKey, to: Address, amount: u64, nonce: u64) -> Transfer {
+        let from = key.public_bytes();
+        let signature = key.sign(&signed_bytes(chain, &from, &to, amount, nonce));
+        Transfer { from, to, amount, nonce, signature }
+    }
+
+    /// It takes far longer than all else, and doesn't depend on the accounts, so it can be done early and once.
+    pub fn is_signed(&self, chain: u64) -> bool {
+        match PublicKey::from_bytes(&self.from) {
+            Some(key) => {
+                let message = signed_bytes(chain, &self.from, &self.to, self.amount, self.nonce);
+                key.verify(&message, &self.signature)
+            }
+            None => false,
+        }
+    }
+
+    pub fn hash(&self) -> [u8; 32] {
+        let mut out = Writer::new();
+        self.encode(&mut out);
+        sha256(&out.finish())
+    }
+
+    /// Makes the transfer, or changes nothing. The caller has checked the signature.
+    pub fn execute(&self, accounts: &mut Accounts) -> Result<(), Refusal> {
+        let from = address_of(&self.from);
+        let sender = accounts.get(&from);
+        if from == self.to {
+            // One account is on both sides, so only its nonce changes.
+            let (left, _) = apply(sender, Account { balance: 0, nonce: 0 }, self.amount, self.nonce)?;
+            accounts.set(&from, Account { balance: sender.balance, nonce: left.nonce });
+            return Ok(());
+        }
+        let (sender, receiver) = apply(sender, accounts.get(&self.to), self.amount, self.nonce)?;
+        accounts.set(&from, sender);
+        accounts.set(&self.to, receiver);
+        Ok(())
+    }
+
+    pub fn encode(&self, out: &mut Writer) {
+        out.fixed(&self.from);
+        out.fixed(&self.to);
+        out.u64(self.amount);
+        out.u64(self.nonce);
+        out.fixed(&self.signature);
+    }
+
+    pub fn decode(input: &mut Reader<'_>) -> Result<Transfer, DecodeError> {
+        Ok(Transfer {
+            from: input.array::<32>()?,
+            to: input.array::<32>()?,
+            amount: input.u64()?,
+            nonce: input.u64()?,
+            signature: input.array::<64>()?,
+        })
+    }
+}
