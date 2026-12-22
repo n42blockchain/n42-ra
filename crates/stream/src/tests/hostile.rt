@@ -3,9 +3,13 @@
 use super::connection::local;
 use super::{identity, names};
 use crate::connection::Connection;
+use crate::link::Link;
 use crate::multistream::Dialer;
-use crate::noise::Noise;
+use crate::noise::{Channel, Handshake, Noise};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 fn hello(name: &str) -> Vec<u8> {
     let mut out = Vec::new();
@@ -65,4 +69,89 @@ fn a_number_used_twice_in_a_message_leaves_nothing() {
     }
     let left = (0..id / 2).filter(|at| hand.connection.has(at * 2 + 1)).count();
     assert!(left <= 128, "{left} streams are kept");
+}
+
+fn put(frame: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(&(frame.len() as u16).to_be_bytes());
+    out.extend_from_slice(frame);
+}
+
+/// The last message of the handshake, unsent, and the keys behind it.
+fn shake(socket: &mut TcpStream) -> (Vec<u8>, Channel) {
+    let me = identity(1);
+    socket.write_all(&hello("/noise")).unwrap();
+    socket.read_exact(&mut [0; 28]).unwrap();
+    let mut shake = Handshake::new(true, me.static_secret, [3; 32], &[]);
+    let mut out = Vec::new();
+    put(&shake.write(&[]).unwrap(), &mut out);
+    socket.write_all(&out).unwrap();
+    let mut length = [0u8; 2];
+    socket.read_exact(&mut length).unwrap();
+    let mut answer = vec![0u8; u16::from_be_bytes(length) as usize];
+    socket.read_exact(&mut answer).unwrap();
+    shake.read(&answer).unwrap();
+    let mut last = Vec::new();
+    put(&shake.write(&me.introduction).unwrap(), &mut last);
+    (last, shake.finish())
+}
+
+/// Messages that hold nothing, before the two sides agree on yamux. They are made before, and so come faster than they
+/// are read.
+#[test]
+fn a_handshake_ends_at_its_deadline() {
+    let listener = TcpListener::bind("127.0.0.1:27062").unwrap();
+    let wait = Duration::from_secs(4);
+    let stranger = std::thread::spawn(move || {
+        let start = Instant::now();
+        let mut socket = TcpStream::connect("127.0.0.1:27062").unwrap();
+        let (mut bytes, mut channel) = shake(&mut socket);
+        while start.elapsed() < wait - Duration::from_millis(500) {
+            put(&channel.seal(&[]).unwrap(), &mut bytes);
+        }
+        std::thread::sleep((wait - Duration::from_millis(100)).saturating_sub(start.elapsed()));
+        let _ = socket.write_all(&bytes);
+    });
+    let (socket, _) = listener.accept().unwrap();
+    let start = Instant::now();
+    assert!(Link::accept(socket, &local(2, &[]), start + wait).is_err());
+    let took = start.elapsed();
+    stranger.join().unwrap();
+    assert!(took < wait + Duration::from_millis(400), "{took:?}");
+}
+
+/// A peer that sends as much as it can, and never anything that matters.
+fn flood(port: u16, run: impl FnOnce(Link, Instant)) {
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    std::thread::spawn(move || {
+        let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (mut bytes, mut channel) = shake(&mut socket);
+        put(&channel.seal(&hello("/yamux/1.0.0")).unwrap(), &mut bytes);
+        // More room for a stream that doesn't exist.
+        let nothing = frame(1, 0, 0, 0, &[]).repeat(5000);
+        for _ in 0..300 {
+            put(&channel.seal(&nothing).unwrap(), &mut bytes);
+        }
+        let _ = socket.write_all(&bytes);
+        std::thread::sleep(Duration::from_secs(1));
+    });
+    let (socket, _) = listener.accept().unwrap();
+    let (link, _) = Link::accept(socket, &local(2, &[]), Instant::now() + Duration::from_secs(30)).unwrap();
+    let start = Instant::now();
+    run(link, start + Duration::from_millis(100));
+    let took = start.elapsed();
+    assert!(took < Duration::from_millis(600), "{took:?} for 100 ms");
+}
+
+#[test]
+fn waiting_ends_at_its_deadline() {
+    flood(27063, |mut link, deadline| {
+        while link.next(deadline).unwrap().is_some() {}
+    });
+    flood(27064, |mut link, deadline| {
+        let stream = link.open(&["/never"]).unwrap();
+        assert!(link.write_all(stream, b"x", deadline).is_err());
+    });
+    flood(27065, |link, deadline| {
+        let _ = link.finish(deadline);
+    });
 }
