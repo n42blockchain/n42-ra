@@ -22,6 +22,7 @@ and `tools/make-bls-testdata.sh` the others, except those that name another sour
 | `execute-revm.txt` | Transactions that the independent review of the EVM chose, with what revm 43 made of them. The review's program isn't here | Our own |
 | `execute-random.txt` | Random blocks that only move ether, with what N42-gov5 at 1259da274 made of them. A test program that isn't here made it | Our own |
 | `execute-*.txt`, `genesis/{logs,edges,jumps,plain,requests}.json` | The vectors V2, V3, V4, V5, V10, V10b, FUSED_OPS and P1_NO_0302 of N42's shared standard, by `tools/make-execute-testdata.sh` | As the next line |
+| `recorded/` | Blocks of throwaway chains of n42-rs from its RPC interface, by `tools/make-recorded-blocks.sh`, and their genesis files | MIT or Apache-2.0 |
 | `gossip.txt` | The vector V9 of N42's shared standard, by `tools/make-wire-testdata.sh` | As `profile-*.txt` |
 | `snappy/` | A part of Newton's Opticks, and what the C++ version of Snappy made of it, from golang/snappy v1.0.0, by the same tool. `plain.sz` has the frames that this module's `NewBufferedWriter` makes of the text | The text is in the public domain, and the module under a BSD license |
 | `profile-views.txt` | The vectors V7, AM33, AM36, AM46 and AM48 of N42's shared standard, from n42-rs at 1025d576e, by `tools/make-views-testdata.sh` | MIT or Apache-2.0. V7 and AM33 come from N42-gov5, as in the next line |
