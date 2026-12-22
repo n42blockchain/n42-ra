@@ -1,0 +1,380 @@
+//! Arithmetic against known results, and random transactions against what revm did with them.
+
+use std::collections::BTreeMap;
+use std::fs::read_to_string;
+
+use crypto::keccak256;
+
+use crate::gas::{End, Exhausted, Gas};
+use crate::machine::address_of;
+use crate::run::{run, Block, Transaction};
+use crate::state::{Account, Source};
+use crate::word::Word;
+use crate::{Address, Hash};
+
+fn hex(text: &str) -> Vec<u8> {
+    if text == "-" {
+        return Vec::new();
+    }
+    let digit = |digit: u8| if digit <= b'9' { digit - b'0' } else { digit - b'a' + 10 };
+    // Numbers come without leading zeros.
+    let text = if text.len() % 2 == 1 { format!("0{text}") } else { text.to_string() };
+    let digits = text.as_bytes();
+    let mut bytes = Vec::new();
+    for at in 0..digits.len() / 2 {
+        bytes.push(digit(digits[2 * at]) << 4 | digit(digits[2 * at + 1]));
+    }
+    bytes
+}
+
+fn address(text: &str) -> Address {
+    let mut address = [0u8; 20];
+    address.copy_from_slice(&hex(text));
+    address
+}
+
+fn word(text: &str) -> Word {
+    Word::from_bytes(&hex(text))
+}
+
+fn small(text: &str) -> u64 {
+    word(text).to_u64().unwrap()
+}
+
+/// A generator of numbers, many of them at the edge of something.
+struct Mix(u64);
+
+impl Mix {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn word(&mut self) -> Word {
+        let mut limbs = [0u64; 4];
+        for limb in &mut limbs {
+            *limb = match self.next() % 5 {
+                0 => 0,
+                1 => u64::MAX,
+                2 => 1 << (self.next() % 64),
+                3 => self.next() % 4,
+                _ => self.next(),
+            };
+        }
+        Word(limbs)
+    }
+}
+
+#[test]
+fn division_is_the_reverse_of_multiplication() {
+    let mut mix = Mix(7);
+    for _ in 0..20_000 {
+        let (a, b, c) = (mix.word(), mix.word(), mix.word());
+        let (quotient, rest) = a.divide(b);
+        if b.is_zero() {
+            assert!(quotient.is_zero() && rest.is_zero());
+            assert!(a.add_modulo(c, b).is_zero() && a.multiply_modulo(c, b).is_zero());
+            continue;
+        }
+        assert!(rest.is_below(b));
+        assert_eq!(quotient.multiply(b).add(rest), a);
+        // These hold for all numbers, and take the long way through 512 bits.
+        assert_eq!(a.multiply_modulo(c, b), rest.multiply_modulo(c.divide(b).1, b));
+        assert_eq!(a.multiply_modulo(b, b), Word::ZERO);
+        let twice = a.add_modulo(a, b);
+        assert_eq!(twice, a.multiply_modulo(Word::from_u64(2), b));
+        assert_eq!(a.add_modulo(b.subtract(rest), b), Word::ZERO);
+        assert_eq!(a.signed_quotient(b).multiply(b).add(a.signed_rest(b)), a);
+    }
+}
+
+#[test]
+fn shifts_and_powers_agree() {
+    let mut mix = Mix(11);
+    for _ in 0..5_000 {
+        let a = mix.word();
+        let by = Word::from_u64(mix.next() % 300);
+        let factor = Word::from_u64(2).power(by);
+        assert_eq!(a.left_by(by), a.multiply(factor));
+        assert_eq!(a.right_by(by), a.divide(factor).0);
+        let is_negative = a.is_below_signed(Word::ZERO);
+        let filled = if is_negative { a.right_by(by).or(Word::ZERO.not().right_by(by).not()) } else { a.right_by(by) };
+        assert_eq!(a.right_signed_by(by), filled);
+        let at = mix.next() % 40;
+        let away = Word::from_u64(248u64.saturating_sub(8 * at));
+        let extended = if at < 31 { a.left_by(away).right_signed_by(away) } else { a };
+        assert_eq!(a.extend_sign(Word::from_u64(at)), extended);
+    }
+    assert_eq!(Word::from_u64(3).power(Word::from_u64(5)), Word::from_u64(243));
+    assert_eq!(Word::ZERO.power(Word::ZERO), Word::ONE);
+    let least = Word::ONE.left_by(Word::from_u64(255));
+    let minus_one = Word::ZERO.subtract(Word::ONE);
+    assert_eq!((least.signed_quotient(minus_one), least.signed_rest(minus_one)), (least, Word::ZERO));
+}
+
+#[test]
+fn gas_for_state_goes_back_where_it_came_from() {
+    let mut gas = Gas::new(1_000, 300);
+    gas.pay_state(500).unwrap();
+    assert_eq!(gas, Gas { left: 800, reservoir: 0, state: 500, spilled: 200, refund: 0 });
+    gas.give_back(300);
+    assert_eq!(gas, Gas { left: 1_000, reservoir: 100, state: 200, spilled: 0, refund: 0 });
+    assert_eq!(gas.pay_state(1_101), Err(Exhausted));
+
+    // A failed call returns all of it, and one that halts nothing else.
+    for (end, left) in [(End::Good, 540), (End::Revert, 690), (End::Halt, 200)] {
+        let mut outer = Gas::new(200, 50);
+        let mut inner = Gas::new(500, 50);
+        inner.pay(10).unwrap();
+        inner.pay_state(200).unwrap();
+        outer.merge(inner, end);
+        let is_good = end == End::Good;
+        assert_eq!(outer.left, left, "{end:?}");
+        assert_eq!((outer.reservoir, outer.state), if is_good { (0, 200) } else { (50, 0) });
+    }
+}
+
+#[test]
+fn created_addresses_are_ethereums() {
+    // The examples that go-ethereum tests with.
+    let creator = address("970e8128ab834e8eac17ab8e3812f010678cf791");
+    assert_eq!(address_of(&creator, 0), address("333c3310824b7c685133f2bedb2ca4b8b4df633d"));
+    assert_eq!(address_of(&creator, 1), address("8bda78331c916a08481428e4b07c96d3e916d165"));
+    assert_eq!(address_of(&creator, 2), address("c9ddedf451bc62ce88bf9292afb13df35b670699"));
+}
+
+#[derive(Default)]
+struct World {
+    accounts: BTreeMap<Address, (u64, Word, Vec<u8>)>,
+    slots: BTreeMap<(Address, Hash), Word>,
+}
+
+impl Source for World {
+    fn account(&self, address: &Address) -> Account {
+        match self.accounts.get(address) {
+            Some((nonce, balance, code)) => Account { nonce: *nonce, balance: *balance, code_hash: keccak256(code) },
+            None => Account { nonce: 0, balance: Word::ZERO, code_hash: keccak256(&[]) },
+        }
+    }
+
+    fn code(&self, hash: &Hash) -> Vec<u8> {
+        for (_, _, code) in self.accounts.values() {
+            if keccak256(code) == *hash {
+                return code.clone();
+            }
+        }
+        panic!("nobody has this code");
+    }
+
+    fn slot(&self, address: &Address, slot: &Hash) -> Word {
+        self.slots.get(&(*address, *slot)).copied().unwrap_or(Word::ZERO)
+    }
+
+    /// What revm gives without a chain.
+    fn block_hash(&self, number: u64) -> Hash {
+        keccak256(number.to_string().as_bytes())
+    }
+}
+
+/// Reads "ADDRESS NONCE BALANCE CODE [SLOT=VALUE ...]".
+fn read_account(world: &mut World, words: &[&str]) {
+    let at = address(words[0]);
+    world.accounts.insert(at, (small(words[1]), word(words[2]), hex(words[3])));
+    for slot in &words[4..] {
+        let (key, value) = slot.split_once('=').unwrap();
+        world.slots.insert((at, word(key).to_bytes()), word(value));
+    }
+}
+
+struct Expected {
+    end: String,
+    /// All gas, that for new state, the refund, the floor, and what is paid.
+    gas: [u64; 5],
+    output: Vec<u8>,
+}
+
+/// One case of the file: see the program that wrote it, in testdata/README.md. Returns whether ra can run it.
+fn check(lines: &[Vec<&str>]) -> bool {
+    let mut world = World::default();
+    let mut block = None;
+    let mut transaction = None;
+    let mut expected = None;
+    let mut logs = Vec::new();
+    let mut after = World::default();
+    let mut gone = Vec::new();
+    for words in lines {
+        match words[0] {
+            "block" => {
+                let mut random = [0u8; 32];
+                random.copy_from_slice(&hex(words[6]));
+                block = Some(Block {
+                    chain: 1144,
+                    number: small(words[1]),
+                    time: small(words[2]),
+                    maker: address(words[3]),
+                    gas_limit: small(words[4]),
+                    base_fee: word(words[5]),
+                    random,
+                    slot: small(words[7]),
+                });
+            }
+            "account" => read_account(&mut world, &words[1..]),
+            "tx" => transaction = Some(read_transaction(&words[1..])),
+            // The checks before a transaction runs aren't this module's.
+            "refused" => return true,
+            "result" => {
+                let mut gas = [0u64; 5];
+                for at in 0..5usize {
+                    gas[at] = small(words[2 + at]);
+                }
+                expected = Some(Expected { end: words[1].to_string(), gas, output: hex(words[7]) });
+            }
+            "log" => logs.push((address(words[1]), hex(&words[2].replace(',', "")), hex(words[3]))),
+            "after" if words[2] == "gone" => gone.push(address(words[1])),
+            "after" => read_account(&mut after, &words[1..]),
+            _ => panic!("{words:?}"),
+        }
+    }
+    let (block, mut transaction, expected) = (block.unwrap(), transaction.unwrap(), expected.unwrap());
+    let [all, state, refund, floor, paid] = expected.gas;
+    transaction.tip = transaction.price.subtract(block.base_fee);
+    assert_eq!(transaction.floor, floor);
+
+    let Ok(done) = run(&world, &block, &transaction) else { return false };
+    let end = match expected.end.as_str() {
+        "good" => End::Good,
+        "revert" => End::Revert,
+        _ => End::Halt,
+    };
+    assert_eq!((done.end, done.paid, done.state), (end, paid, state), "{} {:?}", expected.end, expected.gas);
+    assert_eq!(done.regular, (all - state).max(floor));
+    assert_eq!(paid, (all - refund).max(floor));
+    assert_eq!(done.output, expected.output);
+    assert_eq!(done.changes.logs.len(), logs.len());
+    for (log, (address, topics, data)) in done.changes.logs.iter().zip(&logs) {
+        assert!(log.address == *address && log.topics.concat() == *topics && log.data == *data);
+    }
+
+    // Both ways: all that revm has changed, and nothing else.
+    let codes: BTreeMap<Hash, Vec<u8>> = done.changes.codes.into_iter().collect();
+    let mut changed: BTreeMap<Address, Account> = done.changes.accounts.into_iter().collect();
+    for at in gone {
+        let account = changed.remove(&at).unwrap_or_else(|| world.account(&at));
+        assert!(account.is_empty(&keccak256(&[])));
+    }
+    for (at, (nonce, balance, code)) in &after.accounts {
+        let account = changed.remove(at).unwrap_or_else(|| world.account(at));
+        assert_eq!((account.nonce, account.balance), (*nonce, *balance), "{at:?}");
+        assert_eq!(account.code_hash, keccak256(code));
+        if account.code_hash != world.account(at).code_hash && !code.is_empty() {
+            assert_eq!(&codes[&account.code_hash], code);
+        }
+    }
+    assert!(changed.is_empty());
+    let mut slots = BTreeMap::new();
+    for (at, key, value) in done.changes.slots {
+        slots.insert((at, key), value);
+    }
+    assert!(slots == after.slots);
+    true
+}
+
+fn read_transaction(words: &[&str]) -> Transaction {
+    let sender = address(words[0]);
+    let to = if words[1] == "create" { None } else { Some(address(words[1])) };
+    let value = word(words[6]);
+    let data = hex(words[7]);
+    let mut access = Vec::new();
+    for entry in &words[8..] {
+        let (at, keys) = entry.split_once(':').unwrap();
+        let mut slots = Vec::new();
+        for key in keys.split(',') {
+            if !key.is_empty() {
+                slots.push(word(key).to_bytes());
+            }
+        }
+        access.push((address(at), slots));
+    }
+    // As in `execute`, which can't be used here.
+    let base = match to {
+        None => 24_000,
+        Some(to) if to == sender => 12_000,
+        Some(_) if value.is_zero() => 15_000,
+        Some(_) => 21_000,
+    };
+    let mut slots = 0u64;
+    for (_, keys) in &access {
+        slots += keys.len() as u64;
+    }
+    let accounts = access.len() as u64;
+    let mut due = base + accounts * (2_900 + 1_280) + slots * (2_000 + 2_048);
+    for &byte in &data {
+        due += if byte == 0 { 4 } else { 16 };
+    }
+    if to.is_none() {
+        due += 2 * (data.len() as u64).div_ceil(32);
+    }
+    let floor = base + 64 * (data.len() as u64 + 20 * accounts + 32 * slots);
+    // The block's base fee is 7 in all cases, and every fee is at least that.
+    let (fee, tip) = (small(words[4]), small(words[5]));
+    let price = Word::from_u64(fee.min(7 + tip));
+    let (nonce, gas) = (small(words[2]), small(words[3]));
+    let authorizations = Vec::new();
+    Transaction { sender, nonce, to, value, data, access, authorizations, gas, due, floor, price, tip: Word::ZERO }
+}
+
+const PARTS: usize = 6;
+
+/// Every sixth case of the file, from `part` on.
+fn compare(part: usize) {
+    let text = read_to_string("testdata/evm-random.txt").unwrap();
+    let mut cases = 0usize;
+    let mut skipped = 0usize;
+    let mut case: Vec<Vec<&str>> = Vec::new();
+    for line in text.lines().chain(["case end"]) {
+        let words: Vec<&str> = line.split(' ').collect();
+        if words[0] != "case" {
+            case.push(words);
+            continue;
+        }
+        if !case.is_empty() && cases % PARTS == part {
+            println!("before case {}", words[1]);
+            skipped += !check(&case) as usize;
+        }
+        cases += !case.is_empty() as usize;
+        case.clear();
+    }
+    assert!(cases >= 300 && skipped * PARTS * 5 < cases, "{skipped} skipped of {cases}");
+}
+
+#[test]
+fn random_transactions_end_as_in_revm_0() {
+    compare(0);
+}
+
+#[test]
+fn random_transactions_end_as_in_revm_1() {
+    compare(1);
+}
+
+#[test]
+fn random_transactions_end_as_in_revm_2() {
+    compare(2);
+}
+
+#[test]
+fn random_transactions_end_as_in_revm_3() {
+    compare(3);
+}
+
+#[test]
+fn random_transactions_end_as_in_revm_4() {
+    compare(4);
+}
+
+#[test]
+fn random_transactions_end_as_in_revm_5() {
+    compare(5);
+}
