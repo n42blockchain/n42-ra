@@ -46,6 +46,29 @@ it. Both take a while, so each vote is examined again when it is cast, against t
 4. The lock is durable before the second vote, and the block before the lock (AM35).
 5. `commit`: only a certificate of the second round, and only for what extends the last commit. Otherwise the member stops.
 
+## Faults that other clients had
+
+All of these were found on 2026-12-22 by tests and audits of the three clients. Each gets a test here.
+
+1. A commit certificate for a block whose ancestors are unknown is *undecided*. The lock in memory may rise, since that
+   only refuses more. The durable lock and the last commit wait until the block is shown to extend the last commit. A
+   proven conflict stops the member, and the stop is durable: it is still stopped after a restart.
+2. A leader gives its own block no second vote before `Run` accepted it, and none ever if `Run` refused it.
+3. One block for each view leaves a member. Its view and hash are recorded after the last choice between candidates and
+   before anything of the block is sent, and never changed.
+4. Limits on memory never drop the locked block, the last commit, or a block that is still being proposed again.
+5. Waiting blocks are kept by hash and not by height, so that a wrong sibling can't hide the right parent.
+6. The results of the newest block, which the next header needs, are durable or computed again. While they are unknown,
+   they are unknown, and never taken as empty. `Check` has three answers for that: good, bad, and not yet.
+7. A block whose parent's results aren't known here is *not yet*, never bad. A block that failed to run for a reason of
+   this machine is tried again, with a growing delay.
+8. A start without a record of votes, without the certificate of its anchor, or with a lock on genesis although the chain
+   is past it, is refused, or the member abstains until it has a floor (AM43). It never guesses a floor.
+
+The lock has a consequence of its own here: if a certificate raised it only in memory, a crash lowers it again. That is
+safe, since only a lock that a second vote promised has to survive. But a lock that replaces a lost journal has to be
+durable before the member votes again.
+
 ## What is easy to get wrong
 
 - A certificate for the member's own view, carried by a message for a later one, doesn't move a member that still owes
@@ -64,6 +87,8 @@ it. Both take a while, so each vote is examined again when it is cast, against t
    tenure 1 and 8, epochs, committees of 4 and 7. After each step it checks that no two members commit different blocks,
    that no member's votes go back, that no lock is above its member's view, and that a second vote has a durable block.
    On a good network a new block has to come within a bound.
+   One run is meant to fail: members 2 to 6 start from an old anchor while 0 and 1, which committed more, are away long
+   enough. Without the rule for the order of starts there must be a fork, or else the simulator can't see one.
 3. Mutants of every rule above. The simulator or a table must catch each.
 4. The hidden lock of AM38: one member holds a lock that nobody else saw. Two views after the network heals, there must
    be a new block.
