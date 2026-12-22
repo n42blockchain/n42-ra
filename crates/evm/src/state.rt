@@ -1,0 +1,369 @@
+//! What a transaction reads and changes. Every change can be taken back, down to a mark.
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use crypto::keccak256;
+
+use crate::word::Word;
+use crate::{Address, Hash, Log};
+
+/// The state before the transaction.
+pub trait Source {
+    /// An account that doesn't exist is an empty one.
+    fn account(&self, address: &Address) -> Account;
+    fn code(&self, hash: &Hash) -> Vec<u8>;
+    fn slot(&self, address: &Address, slot: &Hash) -> Word;
+    /// Of one of the last 256 blocks.
+    fn block_hash(&self, number: u64) -> Hash;
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Account {
+    pub nonce: u64,
+    pub balance: Word,
+    pub code_hash: Hash,
+}
+
+impl Account {
+    pub fn is_empty(&self, no_code: &Hash) -> bool {
+        self.nonce == 0 && self.balance.is_zero() && self.code_hash == *no_code
+    }
+}
+
+/// A code, and where a jump may go.
+pub struct Code {
+    pub bytes: Vec<u8>,
+    targets: Vec<u64>,
+}
+
+impl Code {
+    pub fn new(bytes: Vec<u8>) -> Code {
+        let mut targets = vec![0u64; bytes.len().div_ceil(64)];
+        let mut at = 0usize;
+        while at < bytes.len() {
+            match bytes[at] {
+                0x5b => targets[at / 64] |= 1 << (at % 64),
+                // The bytes after a push belong to it.
+                push @ 0x60..=0x7f => at += push as usize - 0x5f,
+                _ => {}
+            }
+            at += 1;
+        }
+        Code { bytes, targets }
+    }
+
+    pub fn is_target(&self, at: u64) -> bool {
+        at < self.bytes.len() as u64 && self.targets[(at / 64) as usize] >> (at % 64) & 1 == 1
+    }
+
+    /// EIP-7702: the account whose code runs in place of this one.
+    pub fn delegate(&self) -> Option<Address> {
+        if self.bytes.len() != 23 || self.bytes[..3] != [0xef, 0x01, 0x00] {
+            return None;
+        }
+        let mut address = [0u8; 20];
+        address.copy_from_slice(&self.bytes[3..]);
+        Some(address)
+    }
+}
+
+pub fn delegation(to: &Address) -> Vec<u8> {
+    let mut code = vec![0xef, 0x01, 0x00];
+    code.extend_from_slice(to);
+    code
+}
+
+#[derive(Clone)]
+struct Known {
+    account: Account,
+    is_warm: bool,
+    /// Created and destroyed in this transaction (EIP-6780).
+    is_new: bool,
+    is_destroyed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Slot {
+    /// Before the transaction.
+    first: Word,
+    value: Word,
+    is_warm: bool,
+}
+
+enum Change {
+    Account(Address, Known),
+    Slot((Address, Hash), Slot),
+    Passing((Address, Hash), Word),
+}
+
+#[derive(Clone, Copy)]
+pub struct Mark {
+    changes: usize,
+    logs: usize,
+}
+
+pub struct State<'a, S: Source> {
+    pub source: &'a S,
+    accounts: BTreeMap<Address, Known>,
+    slots: BTreeMap<(Address, Hash), Slot>,
+    /// EIP-1153: these last for the transaction only.
+    passing: BTreeMap<(Address, Hash), Word>,
+    codes: BTreeMap<Hash, Rc<Code>>,
+    changes: Vec<Change>,
+    pub logs: Vec<Log>,
+    pub no_code: Hash,
+}
+
+/// What a store found: the values before the transaction and before the store.
+pub struct Stored {
+    pub first: Word,
+    pub old: Word,
+    pub was_cold: bool,
+}
+
+impl<'a, S: Source> State<'a, S> {
+    pub fn new(source: &'a S) -> State<'a, S> {
+        State {
+            source,
+            accounts: BTreeMap::new(),
+            slots: BTreeMap::new(),
+            passing: BTreeMap::new(),
+            codes: BTreeMap::new(),
+            changes: Vec::new(),
+            logs: Vec::new(),
+            no_code: keccak256(&[]),
+        }
+    }
+
+    pub fn mark(&self) -> Mark {
+        Mark { changes: self.changes.len(), logs: self.logs.len() }
+    }
+
+    pub fn undo(&mut self, mark: Mark) {
+        self.logs.truncate(mark.logs);
+        while self.changes.len() > mark.changes {
+            match self.changes.pop() {
+                Some(Change::Account(address, known)) => {
+                    self.accounts.insert(address, known);
+                }
+                Some(Change::Slot(place, slot)) => {
+                    self.slots.insert(place, slot);
+                }
+                Some(Change::Passing(place, value)) => {
+                    self.passing.insert(place, value);
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn known(&mut self, address: &Address) -> Known {
+        if let Some(known) = self.accounts.get(address) {
+            return known.clone();
+        }
+        let account = self.source.account(address);
+        let known = Known { account, is_warm: false, is_new: false, is_destroyed: false };
+        self.accounts.insert(*address, known.clone());
+        known
+    }
+
+    fn change(&mut self, address: &Address, before: Known, after: Known) {
+        self.changes.push(Change::Account(*address, before));
+        self.accounts.insert(*address, after);
+    }
+
+    pub fn account(&mut self, address: &Address) -> Account {
+        self.known(address).account
+    }
+
+    pub fn is_empty(&mut self, address: &Address) -> bool {
+        let account = self.account(address);
+        account.is_empty(&self.no_code)
+    }
+
+    /// Returns whether the account was cold.
+    pub fn warm(&mut self, address: &Address) -> bool {
+        let known = self.known(address);
+        if known.is_warm {
+            return false;
+        }
+        let mut after = known.clone();
+        after.is_warm = true;
+        self.change(address, known, after);
+        true
+    }
+
+    pub fn set_balance(&mut self, address: &Address, balance: Word) {
+        let known = self.known(address);
+        let mut after = known.clone();
+        after.account.balance = balance;
+        self.change(address, known, after);
+    }
+
+    /// Returns `false` if there is no higher one.
+    pub fn raise_nonce(&mut self, address: &Address) -> bool {
+        let known = self.known(address);
+        let mut after = known.clone();
+        after.account.nonce = match known.account.nonce.checked_add(1) {
+            Some(nonce) => nonce,
+            None => return false,
+        };
+        self.change(address, known, after);
+        true
+    }
+
+    /// Returns `false`, with nothing changed, if the first account has too little.
+    pub fn transfer(&mut self, from: &Address, to: &Address, value: Word) -> bool {
+        let (rest, is_short) = self.account(from).balance.subtract_borrowing(value);
+        if is_short {
+            return false;
+        }
+        if from == to || value.is_zero() {
+            return true;
+        }
+        let (sum, is_too_much) = self.account(to).balance.add_carrying(value);
+        if is_too_much {
+            return false;
+        }
+        self.set_balance(from, rest);
+        self.set_balance(to, sum);
+        self.logs.push(Log::of_transfer(from, to, value));
+        true
+    }
+
+    /// Begins a contract. Returns `false`, with nothing changed, if its address is taken.
+    pub fn begin(&mut self, address: &Address) -> bool {
+        let known = self.known(address);
+        if known.account.nonce != 0 || known.account.code_hash != self.no_code {
+            return false;
+        }
+        let mut after = known.clone();
+        after.account.nonce = 1;
+        after.is_new = true;
+        self.change(address, known, after);
+        true
+    }
+
+    pub fn code(&mut self, hash: &Hash) -> Rc<Code> {
+        if let Some(code) = self.codes.get(hash) {
+            return code.clone();
+        }
+        let bytes = if *hash == self.no_code { Vec::new() } else { self.source.code(hash) };
+        let code = Rc::new(Code::new(bytes));
+        self.codes.insert(*hash, code.clone());
+        code
+    }
+
+    pub fn code_of(&mut self, address: &Address) -> Rc<Code> {
+        let hash = self.account(address).code_hash;
+        self.code(&hash)
+    }
+
+    pub fn set_code(&mut self, address: &Address, code: Vec<u8>) {
+        let hash = keccak256(&code);
+        if !self.codes.contains_key(&hash) {
+            self.codes.insert(hash, Rc::new(Code::new(code)));
+        }
+        let known = self.known(address);
+        let mut after = known.clone();
+        after.account.code_hash = hash;
+        self.change(address, known, after);
+    }
+
+    /// EIP-6780 and EIP-8246: moves all ether, and destroys the account if this transaction created it. Ether that
+    /// stays or comes later isn't lost.
+    pub fn destroy(&mut self, address: &Address, heir: &Address) {
+        let balance = self.account(address).balance;
+        // All ether together stays far below 2^256, so this can't fail.
+        self.transfer(address, heir, balance);
+        let known = self.known(address);
+        if known.is_new && !known.is_destroyed {
+            let mut after = known.clone();
+            after.is_destroyed = true;
+            self.change(address, known, after);
+        }
+    }
+
+    fn slot(&mut self, place: &(Address, Hash)) -> Slot {
+        if let Some(slot) = self.slots.get(place) {
+            return *slot;
+        }
+        let first = self.source.slot(&place.0, &place.1);
+        let slot = Slot { first, value: first, is_warm: false };
+        self.slots.insert(*place, slot);
+        slot
+    }
+
+    /// Returns whether the slot was cold.
+    pub fn warm_slot(&mut self, address: &Address, key: &Hash) -> bool {
+        let place = (*address, *key);
+        let slot = self.slot(&place);
+        if !slot.is_warm {
+            self.changes.push(Change::Slot(place, slot));
+            self.slots.insert(place, Slot { is_warm: true, ..slot });
+        }
+        !slot.is_warm
+    }
+
+    pub fn load(&mut self, address: &Address, key: &Hash) -> Word {
+        self.slot(&(*address, *key)).value
+    }
+
+    pub fn store(&mut self, address: &Address, key: &Hash, value: Word) -> Stored {
+        let place = (*address, *key);
+        let slot = self.slot(&place);
+        self.changes.push(Change::Slot(place, slot));
+        self.slots.insert(place, Slot { value, is_warm: true, ..slot });
+        Stored { first: slot.first, old: slot.value, was_cold: !slot.is_warm }
+    }
+
+    pub fn load_passing(&self, address: &Address, key: &Hash) -> Word {
+        self.passing.get(&(*address, *key)).copied().unwrap_or(Word::ZERO)
+    }
+
+    pub fn store_passing(&mut self, address: &Address, key: &Hash, value: Word) {
+        let place = (*address, *key);
+        let old = self.load_passing(address, key);
+        self.changes.push(Change::Passing(place, old));
+        self.passing.insert(place, value);
+    }
+
+    /// Ends the transaction. Gives the accounts and slots that differ from the source, and the codes that are new.
+    pub fn finish(mut self) -> Changes {
+        let mut result = Changes { accounts: Vec::new(), slots: Vec::new(), codes: Vec::new(), logs: self.logs };
+        let mut destroyed: BTreeMap<Address, ()> = BTreeMap::new();
+        for (address, known) in self.accounts {
+            let mut account = known.account;
+            if known.is_destroyed {
+                account.nonce = 0;
+                account.code_hash = self.no_code;
+                destroyed.insert(address, ());
+            }
+            let old = self.source.account(&address);
+            if account != old {
+                if account.code_hash != old.code_hash && account.code_hash != self.no_code {
+                    if let Some(code) = self.codes.remove(&account.code_hash) {
+                        result.codes.push((account.code_hash, code.bytes.clone()));
+                    }
+                }
+                result.accounts.push((address, account));
+            }
+        }
+        for ((address, key), slot) in self.slots {
+            let value = if destroyed.contains_key(&address) { Word::ZERO } else { slot.value };
+            if value != slot.first {
+                result.slots.push((address, key, value));
+            }
+        }
+        result
+    }
+}
+
+pub struct Changes {
+    /// Also those that have become empty.
+    pub accounts: Vec<(Address, Account)>,
+    pub slots: Vec<(Address, Hash, Word)>,
+    pub codes: Vec<(Hash, Vec<u8>)>,
+    pub logs: Vec<Log>,
+}
