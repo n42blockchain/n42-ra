@@ -1,7 +1,7 @@
 //! Follows a chain that other nodes give over the network. It holds no key but one for its connections, votes for
 //! nothing and publishes nothing of its own. All blocks are checked as recorded ones are, and run once they are final.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use crypto::keccak256;
@@ -16,6 +16,7 @@ use wire::gossip::{unpack_start, Topic};
 
 use crate::body;
 use crate::chain::{Chain, Problem};
+use crate::choice::{Choice, MOST_OPEN};
 use crate::read::Recorded;
 use crate::waiting::{Next, Waiting};
 
@@ -29,14 +30,10 @@ const REST: Duration = Duration::from_secs(4);
 const SLOW: Duration = Duration::from_secs(3);
 /// The same if a whole request takes so long, or a peer could give one block just before each `SLOW` is over.
 const LONG: Duration = Duration::from_secs(10);
-/// How many requests may be open then.
-const MOST_OPEN: usize = 4;
-/// If all of them are slow, the oldest one makes room for another peer after `LONG`. That time doubles until a block runs
-/// again, as the line of this node may be the slow one, and then a large block has to get through in the end.
+/// If as many are slow as may be open, one makes room for another peer when it gave nothing for `LONG`. That time doubles
+/// after a few times until a block runs, as the line of this node may be the slow one, and then a large block has to get
+/// through in the end.
 const MOST_PATIENCE: Duration = Duration::from_secs(1200);
-const MOST_FAULTS: u32 = 8;
-/// For how many names faults are kept.
-const MOST_NAMES: usize = 1024;
 /// If no block ran for so long though peers have more, the blocks here may be of a branch that was given up.
 const STANDSTILL: Duration = Duration::from_secs(10);
 
@@ -45,14 +42,23 @@ struct Asked {
     ticket: u64,
     peer: Peer,
     request: Request,
-    /// How many blocks came, and how many of them are of use.
+    /// How many blocks came, how many bytes of good ones, and how many are of use.
     count: u64,
+    bytes: u64,
     useful: u64,
     /// When it began. The time in which this node was busy doesn't count here and in `moved`.
     began: Instant,
     /// When it began, or the last block came.
     moved: Instant,
     is_slow: bool,
+}
+
+impl Asked {
+    /// In bytes per second.
+    fn speed(&self, now: Instant) -> u64 {
+        let time = now.checked_duration_since(self.began).unwrap_or(Duration::ZERO);
+        self.bytes * 1000 / (time.as_millis() as u64).max(1)
+    }
 }
 
 enum Kept {
@@ -71,12 +77,11 @@ pub struct Live<'a> {
     heights: BTreeMap<Peer, u64>,
     names: BTreeMap<Peer, PeerId>,
     rests: BTreeMap<Peer, Instant>,
-    /// How often each was slow or of no use lately. Those with the fewest are asked first.
-    faults: BTreeMap<PeerId, u32>,
-    /// The ticket with which each was asked last.
-    turns: BTreeMap<Peer, u64>,
+    choice: Choice,
     asked: Vec<Asked>,
     patience: Duration,
+    /// How many requests made room since a block ran.
+    cancelled: usize,
     /// The blocks that are linked to the head turned out to be of another branch, so the next request begins anew.
     is_lost: bool,
     /// Where the last range began. If the next one would begin there too, it didn't help.
@@ -108,10 +113,10 @@ impl<'a> Live<'a> {
             heights: BTreeMap::new(),
             names: BTreeMap::new(),
             rests: BTreeMap::new(),
-            faults: BTreeMap::new(),
-            turns: BTreeMap::new(),
+            choice: Choice::new(),
             asked: Vec::new(),
             patience: LONG,
+            cancelled: 0,
             is_lost: false,
             last_start: None,
             moved: Instant::now(),
@@ -166,13 +171,13 @@ impl<'a> Live<'a> {
             }
             Event::Went { peer, .. } => {
                 self.ended += 1;
-                if self.asked.iter().any(|asked| asked.peer == peer) {
-                    self.blame(peer, 1);
+                if let Some(at) = self.asked.iter().position(|asked| asked.peer == peer) {
+                    let asked = self.asked.remove(at);
+                    self.note(&Asked { is_slow: true, ..asked });
                 }
                 self.forget(peer);
                 self.names.remove(&peer);
                 self.rests.remove(&peer);
-                self.turns.remove(&peer);
             }
             Event::Check { topic: Topic::Block, id, data } => {
                 let verdict = self.judge(&data)?;
@@ -187,6 +192,7 @@ impl<'a> Live<'a> {
             Event::Done { ticket, peer, result } => self.take_end(ticket, peer, result.is_ok()),
             Event::Came { peer, id, .. } => {
                 self.names.insert(peer, id);
+                self.choice.came(id, &self.names.values().copied().collect());
             }
             Event::Asked { .. } => {}
         }
@@ -197,13 +203,8 @@ impl<'a> Live<'a> {
         let Some(at) = self.asked.iter().position(|asked| asked.ticket == ticket) else { return };
         let asked = self.asked.remove(at);
         self.last_start = if let Request::Range { start, .. } = asked.request { Some(start) } else { None };
-        if !is_good || asked.count == 0 {
-            self.blame(peer, 1);
-        } else if !asked.is_slow {
-            if let Some(faults) = self.names.get(&peer).and_then(|id| self.faults.get_mut(id)) {
-                *faults = faults.saturating_sub(1);
-            }
-        }
+        let asked = Asked { is_slow: asked.is_slow || !is_good, ..asked };
+        self.note(&asked);
         // Others may have given the same meanwhile.
         if asked.count == 0 || (asked.useful == 0 && self.asked.is_empty()) {
             self.rests.insert(peer, Instant::now() + REST);
@@ -211,43 +212,40 @@ impl<'a> Live<'a> {
         }
     }
 
-    fn blame(&mut self, peer: Peer, by: u32) {
-        let Some(id) = self.names.get(&peer) else { return };
-        if self.faults.len() >= MOST_NAMES {
-            let here: BTreeSet<PeerId> = self.names.values().copied().collect();
-            self.faults.retain(|id, _| here.contains(id));
+    /// Says how the request went, or how it goes if it is still open.
+    fn note(&mut self, asked: &Asked) {
+        if let Some(id) = self.names.get(&asked.peer) {
+            self.choice.did(id, asked.speed(Instant::now()), asked.is_slow);
         }
-        let faults = self.faults.entry(*id).or_insert(0);
-        *faults = (*faults + by).min(MOST_FAULTS);
     }
 
     fn find_slow(&mut self) {
         let now = Instant::now();
-        let mut slow = Vec::new();
-        let is_late = |asked: &Asked| now >= asked.moved + SLOW || now >= asked.began + LONG;
-        for asked in self.asked.iter_mut().filter(|asked| !asked.is_slow && is_late(asked)) {
-            asked.is_slow = true;
-            slow.push(asked.peer);
-        }
-        for peer in slow {
-            self.blame(peer, 2);
+        for asked in &mut self.asked {
+            asked.is_slow = asked.is_slow || now >= asked.moved + SLOW || now >= asked.began + LONG;
         }
     }
 
-    /// Gives up the oldest request if no other one may be opened, all are slow, and there is another peer to ask.
+    /// If no other request may be opened, all are slow, and there is another peer to ask, the one that gives least ends.
+    /// It has some time for the first block and for each after it, as this node's own line may be the slow one.
     fn make_room(&mut self) {
         if self.asked.len() < MOST_OPEN || self.asked.iter().any(|asked| !asked.is_slow) {
             return;
         }
-        let Some(at) = (0..self.asked.len()).min_by_key(|at| self.asked[*at].began) else { return };
         let now = Instant::now();
-        if now < self.asked[at].began + self.patience || self.best(self.chain.head().number + 1).is_none() {
+        let order = |at: &usize| (self.asked[*at].speed(now), self.asked[*at].began);
+        let Some(at) = (0..self.asked.len()).min_by_key(order) else { return };
+        let is_over = now >= self.asked[at].moved + self.patience || now >= self.asked[at].began + self.patience * 3;
+        if !is_over || self.able(self.chain.head().number + 1).is_empty() {
             return;
         }
         let asked = self.asked.remove(at);
         self.node.cancel(asked.peer, asked.ticket);
-        self.rests.insert(asked.peer, now + REST);
-        self.patience = (self.patience * 2).min(MOST_PATIENCE);
+        self.note(&asked);
+        self.cancelled += 1;
+        if self.cancelled % MOST_OPEN == 0 {
+            self.patience = (self.patience * 2).min(MOST_PATIENCE);
+        }
     }
 
     /// Nothing more is expected of this peer.
@@ -332,14 +330,14 @@ impl<'a> Live<'a> {
             return self.expel(peer, "it gave another block than it was asked for");
         }
         let (parent, number) = (header.parent, header.number);
-        match self.keep(header, || Some(bytes))? {
-            Kept::Wrong => return self.expel(peer, "it gave a wrong block"),
-            Kept::New => {
-                if let Some(asked) = self.asked.iter_mut().find(|asked| asked.ticket == ticket) {
-                    asked.useful += 1;
-                }
-            }
-            Kept::Not => {}
+        let size = bytes.len() as u64;
+        let kept = self.keep(header, || Some(bytes))?;
+        if let Kept::Wrong = kept {
+            return self.expel(peer, "it gave a wrong block");
+        }
+        if let Some(asked) = self.asked.iter_mut().find(|asked| asked.ticket == ticket) {
+            asked.bytes += size;
+            asked.useful += matches!(kept, Kept::New) as u64;
         }
         // The branch that is known so far may be one that was given up.
         if matches!(request, Request::Range { .. }) && at == 0 {
@@ -350,7 +348,9 @@ impl<'a> Live<'a> {
 
     fn expel(&mut self, peer: Peer, why: &str) -> Result<(), Stop> {
         self.node.expel(peer, why);
-        self.blame(peer, MOST_FAULTS);
+        if let Some(id) = self.names.get(&peer) {
+            self.choice.did(id, 0, true);
+        }
         self.forget(peer);
         Ok(())
     }
@@ -373,7 +373,7 @@ impl<'a> Live<'a> {
             }
             self.transactions += block.transactions.len();
             self.moved = Instant::now();
-            self.patience = LONG;
+            (self.patience, self.cancelled) = (LONG, 0);
             self.is_lost = false;
             self.node.set_height(block.header.number);
             self.waiting.forget_until(block.header.number);
@@ -385,7 +385,6 @@ impl<'a> Live<'a> {
     /// Asks one peer for what comes next: for the blocks behind those that are here, or for a certain one.
     fn ask(&mut self, missing: Option<Hash>) {
         let now = Instant::now();
-        self.rests.retain(|_, until| *until > now);
         let head = self.head();
         if now >= self.moved + STANDSTILL && self.heights.values().any(|height| *height > head.0 + 1) {
             (self.is_lost, self.moved) = (true, now);
@@ -403,8 +402,11 @@ impl<'a> Live<'a> {
         };
         match self.node.ask(peer, request) {
             Some(ticket) => {
-                self.turns.insert(peer, ticket);
-                self.asked.push(Asked { ticket, peer, request, count: 0, useful: 0, began: now, moved: now, is_slow: false });
+                if let Some(id) = self.names.get(&peer) {
+                    self.choice.asked(id);
+                }
+                let (count, bytes, useful) = (0, 0, 0);
+                self.asked.push(Asked { ticket, peer, request, count, bytes, useful, began: now, moved: now, is_slow: false });
             }
             None => {
                 self.heights.remove(&peer);
@@ -412,16 +414,20 @@ impl<'a> Live<'a> {
         }
     }
 
-    /// Of those who say that they have this block, the one with the fewest faults, and of these the one that wasn't
-    /// asked for the longest time. How much more it says to have gives it no preference.
-    fn best(&self, start: u64) -> Option<(Peer, u64)> {
+    /// Those who say that they have this block, and aren't asked for anything.
+    fn able(&self, start: u64) -> Vec<(Peer, PeerId)> {
+        let now = Instant::now();
         let is_free = |peer: &Peer| {
-            !self.rests.contains_key(peer) && self.asked.iter().all(|asked| asked.peer != *peer)
+            self.rests.get(peer).is_none_or(|until| *until <= now) && self.asked.iter().all(|asked| asked.peer != *peer)
         };
-        let faults = |peer: &Peer| self.names.get(peer).and_then(|id| self.faults.get(id)).copied().unwrap_or(0);
         let able = self.heights.iter().filter(|(peer, height)| **height >= start && is_free(peer));
-        let best = able.min_by_key(|(peer, _)| (faults(peer), self.turns.get(peer).copied().unwrap_or(0)));
-        best.map(|(peer, height)| (*peer, *height))
+        able.filter_map(|(peer, _)| Some((*peer, *self.names.get(peer)?))).collect()
+    }
+
+    /// One of these, and its height. How much more it says to have gives it no preference.
+    fn best(&self, start: u64) -> Option<(Peer, u64)> {
+        let peer = self.choice.next(&self.able(start), self.asked.len())?;
+        Some((peer, *self.heights.get(&peer)?))
     }
 
     /// A line about how far it is, who is there, and how much memory the program has.
