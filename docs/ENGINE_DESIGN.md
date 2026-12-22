@@ -103,7 +103,11 @@ replaces a lost record has to be durable before the member votes again.
 4. Missing blocks: by hash, and ranges. *Done.*
 5. Liars, mutants, and an independent review. *Done.* What the review found is below.
 6. Reports of other members' views, for one that lost its record (AM43, V14-1). *Done, but for asking over the network.*
-7. The engine in a node, with the network, the execution and the disk.
+7. The engine in a node, with the network, the execution and the disk. The node owes the member this:
+   - the hash, the form and the maker's seal of a block are checked before `Arrived`;
+   - after a start it gives all blocks that are on the disk, above the last final one, as `Stored`;
+   - it limits how many messages each peer may send, and drops a peer whose certificates are forged. The member checks two
+     pairings for each copy of a proposal or timeout with another forged certificate, and doesn't know who sent it.
 
 ## A member that lost its record
 
@@ -133,11 +137,17 @@ None of it was a fork or a second vote. Most of it could stop a chain for good, 
   certified block. `Check` now means that the block is stored too. The standard asks for that only before the second vote
   (AM35), so this is a gap there as well.
 - A commit reached the record only with the next vote, and a stop whose write failed never did.
+- The room for spare blocks was too small for a long range, whose first blocks fell out, so that a member far behind asked
+  for the same range forever. A range is now looked at as a whole.
+- After a restart a member no longer knew for which blocks it had voted. Their maker could push them out with many others,
+  and then be the only one to have a certified block. A stored block now stays until it can't become final any more.
+- A crash could lose a commit in the view of the lock, and a range didn't move the view.
 - Blocks with false numbers stayed forever, a forged certificate could get into a new view that this member signed, and a
   member could ask to be woken in the past.
 
 The simulator missed them, since its liars kept talking when the network was good again, gave everyone the blocks that were
-missing, and never changed what an honest member had sent. They do all of that now.
+missing, and never changed what an honest member had sent. They also never sent more blocks than there is room for, and
+nobody was away for hundreds of blocks. All of that happens now.
 
 A follower without a key needs none of this but `Decide`, blocks and ranges from the network. It comes with step 4 of
 PROFILE1.md, and can be ready before the engine.
