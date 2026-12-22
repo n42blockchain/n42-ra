@@ -1,0 +1,196 @@
+use super::{array, hex, identity, Random};
+use crate::identity::{Identity, PeerId};
+use crate::noise::{introduction, Channel, Handshake, Noise};
+use crate::Error;
+use secp::{der, SecretKey};
+use std::sync::{Arc, OnceLock};
+
+/// The vectors of cacophony and snow, which have a prologue and a payload in each message.
+#[test]
+fn handshakes_are_as_published() {
+    let mut count = 0u32;
+    for line in std::fs::read_to_string("testdata/noise.txt").unwrap().lines() {
+        let mut words = Vec::new();
+        for word in line.split(' ') {
+            words.push(hex(word));
+        }
+        let mut dialer = Handshake::new(true, array(&words[1]), array(&words[2]), &words[0]);
+        let mut listener = Handshake::new(false, array(&words[3]), array(&words[4]), &words[0]);
+        let mut channels: Option<(Channel, Channel)> = None;
+        for (at, message) in words[6..].chunks(2).enumerate() {
+            let (payload, expected) = (&message[0], &message[1]);
+            match &mut channels {
+                Some((of_dialer, of_listener)) => {
+                    let (from, to) = if at % 2 == 0 { (of_dialer, of_listener) } else { (of_listener, of_dialer) };
+                    assert_eq!(from.seal(payload).unwrap(), *expected);
+                    assert_eq!(to.open(expected).unwrap(), *payload);
+                }
+                None => {
+                    let (from, to) =
+                        if at % 2 == 0 { (&mut dialer, &mut listener) } else { (&mut listener, &mut dialer) };
+                    assert!(from.is_our_turn() && !to.is_our_turn());
+                    assert_eq!(from.write(payload).unwrap(), *expected);
+                    assert_eq!(to.read(expected).unwrap(), *payload);
+                    if dialer.is_done() {
+                        assert_eq!(dialer.hash(), listener.hash());
+                        assert!(words[5].is_empty() || dialer.hash().to_vec() == words[5]);
+                        channels = Some((dialer.finish(), listener.finish()));
+                    }
+                }
+            }
+        }
+        assert!(channels.is_some());
+        count += 1;
+    }
+    assert_eq!(count, 2);
+}
+
+/// Two sides and all three messages, of which `change` may change one.
+fn shake(
+    listener: Arc<Identity>,
+    expected: Option<PeerId>,
+    change: &mut dyn FnMut(usize, &mut Vec<u8>),
+) -> Result<(Noise, Noise), Error> {
+    let mut first = Vec::new();
+    static DIALER: OnceLock<Arc<Identity>> = OnceLock::new();
+    let dialer = DIALER.get_or_init(|| Arc::new(identity(1))).clone();
+    let mut dialer = Noise::dial(dialer, [3; 32], expected, &mut first)?;
+    let mut listener = Noise::listen(listener, [4; 32]);
+    let mut plain = Vec::new();
+    change(0, &mut first);
+    let mut second = Vec::new();
+    let mut rest = &first[..];
+    if !listener.read(&mut rest, &mut plain, &mut second)? {
+        return Err(Error::Form);
+    }
+    change(1, &mut second);
+    let mut third = Vec::new();
+    let mut rest = &second[..];
+    if !dialer.read(&mut rest, &mut plain, &mut third)? {
+        return Err(Error::Form);
+    }
+    change(2, &mut third);
+    let mut rest = &third[..];
+    if !listener.read(&mut rest, &mut plain, &mut Vec::new())? {
+        return Err(Error::Form);
+    }
+    assert!(plain.is_empty());
+    Ok((dialer, listener))
+}
+
+#[test]
+fn each_side_learns_who_the_other_is() {
+    for expected in [None, Some(identity(2).peer())] {
+        let (mut dialer, mut listener) = shake(Arc::new(identity(2)), expected, &mut |_, _| {}).unwrap();
+        assert_eq!(dialer.peer(), Some(identity(2).peer()));
+        assert_eq!(listener.peer(), Some(identity(1).peer()));
+        // More than fits in one frame.
+        let text = Random(5).bytes(200_000);
+        let mut sealed = Vec::new();
+        dialer.seal(&text, &mut sealed).unwrap();
+        assert_eq!(sealed.len(), text.len() + 4 * 18);
+        let (mut rest, mut plain) = (&sealed[..], Vec::new());
+        while listener.read(&mut rest, &mut plain, &mut Vec::new()).unwrap() {}
+        assert!(rest.is_empty() && plain == text);
+        let mut sealed = Vec::new();
+        listener.seal(b"answer", &mut sealed).unwrap();
+        let mut plain = Vec::new();
+        assert_eq!(dialer.read(&mut &sealed[..], &mut plain, &mut Vec::new()), Ok(true));
+        assert_eq!(plain, b"answer");
+    }
+}
+
+#[test]
+fn nobody_can_change_a_handshake() {
+    let two = Arc::new(identity(2));
+    let mut lengths = [0usize; 3];
+    assert!(shake(two.clone(), None, &mut |step, bytes| lengths[step] = bytes.len()).is_ok());
+    assert_eq!(lengths[0], 34);
+    for step in 0..3usize {
+        for at in 0..lengths[step] {
+            // The length of the frame, and then each of its bytes.
+            let result = shake(two.clone(), None, &mut |now, bytes| {
+                if now == step {
+                    bytes[at] ^= 1;
+                }
+            });
+            assert!(result.is_err(), "{step} {at}");
+            let result = shake(two.clone(), None, &mut |now, bytes| {
+                if now == step {
+                    // A frame that is whole, but too short.
+                    bytes.truncate(at.max(2));
+                    let length = bytes.len() as u16 - 2;
+                    bytes[..2].copy_from_slice(&length.to_be_bytes());
+                }
+            });
+            assert!(result.is_err(), "{step} {at}");
+        }
+    }
+    // A payload before anybody has shown who it is.
+    let result = shake(two.clone(), None, &mut |step, bytes| {
+        if step == 0 {
+            bytes.push(0);
+            bytes[1] += 1;
+        }
+    });
+    assert!(result.is_err());
+    // Points of low order, with which the secret would be 0.
+    for low in [0u8, 1] {
+        let result = shake(two.clone(), None, &mut |step, bytes| {
+            if step == 0 {
+                bytes[2..].fill(0);
+                bytes[2] = low;
+            }
+        });
+        assert_eq!(result.err(), Some(Error::Sealed));
+    }
+}
+
+#[test]
+fn only_the_holder_of_a_key_gets_through() {
+    let shake = |listener: Identity, expected: Option<PeerId>| shake(Arc::new(listener), expected, &mut |_, _| {}).err();
+    assert_eq!(shake(identity(2), Some(identity(3).peer())), Some(Error::Identity));
+    // The names of others, or signatures for other things.
+    let key = SecretKey::from_bytes(&[2; 32]).unwrap();
+    let signature = der::write(&key.sign(&crypto::sha256(b"something else")));
+    let with = |introduction: Vec<u8>| {
+        let mut identity = identity(2);
+        identity.introduction = introduction;
+        identity
+    };
+    assert_eq!(shake(with(introduction(identity(2).peer(), &signature)), None), Some(Error::Identity));
+    let own = identity(2).introduction;
+    let signature = own[own.len() - der::write(&key.sign(&[0; 32])).len()..].to_vec();
+    assert_eq!(shake(with(introduction(identity(3).peer(), &signature)), None), Some(Error::Identity));
+    assert_eq!(shake(with(introduction(identity(2).peer(), &[])), None), Some(Error::Identity));
+    assert_eq!(shake(with(Vec::new()), None), Some(Error::Identity));
+    assert_eq!(shake(with(vec![0xff; 40]), None), Some(Error::Form));
+    // A key of Ed25519.
+    let mut other = own;
+    other[3] = 1;
+    assert_eq!(shake(with(other), None), Some(Error::Identity));
+}
+
+#[test]
+fn frames_come_once_and_in_order() {
+    let open = |order: &[usize]| {
+        let (mut dialer, mut listener) = shake(Arc::new(identity(2)), None, &mut |_, _| {}).unwrap();
+        let mut frames = Vec::new();
+        for text in [b"one", b"two", b"six"] {
+            let mut frame = Vec::new();
+            dialer.seal(text, &mut frame).unwrap();
+            frames.push(frame);
+        }
+        for &at in order {
+            listener.read(&mut &frames[at][..], &mut Vec::new(), &mut Vec::new())?;
+        }
+        Ok(())
+    };
+    assert_eq!(open(&[0, 1, 2]), Ok(()));
+    assert_eq!(open(&[1]), Err(Error::Sealed));
+    assert_eq!(open(&[0, 0]), Err(Error::Sealed));
+    assert_eq!(open(&[0, 2]), Err(Error::Sealed));
+    // Frames without room for a tag.
+    let (_, mut listener) = shake(Arc::new(identity(2)), None, &mut |_, _| {}).unwrap();
+    assert_eq!(listener.read(&mut &[0u8, 0][..], &mut Vec::new(), &mut Vec::new()), Err(Error::Sealed));
+}

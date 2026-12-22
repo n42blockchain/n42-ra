@@ -1,0 +1,323 @@
+//! Noise_XX_25519_ChaChaPoly_SHA256, from revision 34 of the Noise specification, with the frames and the payload of
+//! libp2p's noise specification.
+
+use crate::identity::{Identity, PeerId};
+use crate::protobuf::{put_bytes, Fields, Value};
+use crate::Error;
+use crypto::chacha::{open, seal, TAG};
+use crypto::{hmac_sha256, sha256, x25519};
+use std::sync::Arc;
+
+const NAME: [u8; 32] = *b"Noise_XX_25519_ChaChaPoly_SHA256";
+/// The longest message, as its length has two bytes.
+const LONGEST: usize = 65535;
+/// The most that fits in one.
+const MOST_PLAIN: usize = LONGEST - TAG;
+
+/// One direction. Each message has a number of its own, so none can be left out or come twice.
+struct Cipher {
+    key: [u8; 32],
+    count: u64,
+}
+
+impl Cipher {
+    /// The number of the next message. The last number is never used, as the specification says.
+    fn nonce(&mut self) -> Result<[u8; 12], Error> {
+        if self.count == u64::MAX {
+            return Err(Error::Sealed);
+        }
+        let mut nonce = [0u8; 12];
+        nonce[4..].copy_from_slice(&self.count.to_le_bytes());
+        self.count += 1;
+        Ok(nonce)
+    }
+
+    fn seal(&mut self, added: &[u8], plain: &[u8]) -> Result<Vec<u8>, Error> {
+        let nonce = self.nonce()?;
+        Ok(seal(&self.key, &nonce, added, plain))
+    }
+
+    fn open(&mut self, added: &[u8], sealed: &[u8]) -> Result<Vec<u8>, Error> {
+        let nonce = self.nonce()?;
+        open(&self.key, &nonce, added, sealed).ok_or(Error::Sealed)
+    }
+}
+
+/// What both sides know after each step of the handshake.
+struct Shared {
+    chain: [u8; 32],
+    hash: [u8; 32],
+    cipher: Option<Cipher>,
+}
+
+impl Shared {
+    fn mix_hash(&mut self, bytes: &[u8]) {
+        self.hash = sha256(&[&self.hash[..], bytes].concat());
+    }
+
+    fn mix_key(&mut self, secret: &[u8; 32]) {
+        let (chain, key) = two_keys(&self.chain, secret);
+        self.chain = chain;
+        self.cipher = Some(Cipher { key, count: 0 });
+    }
+
+    fn seal(&mut self, plain: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+        let bytes = match &mut self.cipher {
+            Some(cipher) => cipher.seal(&self.hash, plain)?,
+            None => plain.to_vec(),
+        };
+        self.mix_hash(&bytes);
+        out.extend_from_slice(&bytes);
+        Ok(())
+    }
+
+    fn open(&mut self, bytes: &[u8]) -> Result<Vec<u8>, Error> {
+        let plain = match &mut self.cipher {
+            Some(cipher) => cipher.open(&self.hash, bytes)?,
+            None => bytes.to_vec(),
+        };
+        self.mix_hash(bytes);
+        Ok(plain)
+    }
+}
+
+/// HKDF with two results.
+fn two_keys(chain: &[u8; 32], secret: &[u8]) -> ([u8; 32], [u8; 32]) {
+    let key = hmac_sha256(chain, &[secret]);
+    let first = hmac_sha256(&key, &[&[1]]);
+    let second = hmac_sha256(&key, &[&first, &[2]]);
+    (first, second)
+}
+
+/// The three messages: `e`, then `e, ee, s, es`, then `s, se`. Each carries a payload.
+pub(crate) struct Handshake {
+    shared: Shared,
+    is_dialer: bool,
+    static_secret: [u8; 32],
+    ephemeral_secret: [u8; 32],
+    their_static: [u8; 32],
+    their_ephemeral: [u8; 32],
+    /// How many messages there were.
+    step: u32,
+}
+
+impl Handshake {
+    pub fn new(is_dialer: bool, static_secret: [u8; 32], ephemeral_secret: [u8; 32], prologue: &[u8]) -> Handshake {
+        let mut shared = Shared { chain: NAME, hash: NAME, cipher: None };
+        shared.mix_hash(prologue);
+        Handshake {
+            shared,
+            is_dialer,
+            static_secret,
+            ephemeral_secret,
+            their_static: [0; 32],
+            their_ephemeral: [0; 32],
+            step: 0,
+        }
+    }
+
+    pub fn is_our_turn(&self) -> bool {
+        (self.step % 2 == 0) == self.is_dialer
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.step == 3
+    }
+
+    fn mix(&mut self, secret: [u8; 32], public: [u8; 32]) -> Result<(), Error> {
+        let shared = x25519::shared(&secret, &public).ok_or(Error::Sealed)?;
+        self.shared.mix_key(&shared);
+        Ok(())
+    }
+
+    pub fn write(&mut self, payload: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        if self.step < 2 {
+            let public = x25519::public(&self.ephemeral_secret);
+            self.shared.mix_hash(&public);
+            out.extend_from_slice(&public);
+        }
+        if self.step == 1 {
+            self.mix(self.ephemeral_secret, self.their_ephemeral)?;
+        }
+        if self.step > 0 {
+            self.shared.seal(&x25519::public(&self.static_secret), &mut out)?;
+            self.mix(self.static_secret, self.their_ephemeral)?;
+        }
+        self.shared.seal(payload, &mut out)?;
+        self.step += 1;
+        Ok(out)
+    }
+
+    /// The payload.
+    pub fn read(&mut self, message: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut rest = message;
+        let mut take = |count: usize| {
+            if rest.len() < count {
+                return Err(Error::Form);
+            }
+            let (first, others) = rest.split_at(count);
+            rest = others;
+            Ok(first)
+        };
+        if self.step < 2 {
+            self.their_ephemeral.copy_from_slice(take(32)?);
+            self.shared.mix_hash(&self.their_ephemeral);
+        }
+        if self.step == 1 {
+            self.mix(self.ephemeral_secret, self.their_ephemeral)?;
+        }
+        if self.step > 0 {
+            let key = self.shared.open(take(32 + TAG)?)?;
+            self.their_static.copy_from_slice(&key);
+            self.mix(self.ephemeral_secret, self.their_static)?;
+        }
+        let payload = self.shared.open(rest)?;
+        self.step += 1;
+        Ok(payload)
+    }
+
+    #[cfg(test)]
+    pub fn hash(&self) -> [u8; 32] {
+        self.shared.hash
+    }
+
+    /// The ciphers for sending and receiving.
+    pub fn finish(&self) -> Channel {
+        let (first, second) = two_keys(&self.shared.chain, &[]);
+        let (send, receive) = if self.is_dialer { (first, second) } else { (second, first) };
+        Channel { send: Cipher { key: send, count: 0 }, receive: Cipher { key: receive, count: 0 } }
+    }
+}
+
+pub(crate) struct Channel {
+    send: Cipher,
+    receive: Cipher,
+}
+
+impl Channel {
+    pub fn seal(&mut self, plain: &[u8]) -> Result<Vec<u8>, Error> {
+        self.send.seal(&[], plain)
+    }
+
+    pub fn open(&mut self, sealed: &[u8]) -> Result<Vec<u8>, Error> {
+        self.receive.open(&[], sealed)
+    }
+}
+
+/// The payload in which a side says who it is.
+pub(crate) fn introduction(peer: PeerId, signature: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    put_bytes(1, &peer.key_message(), &mut payload);
+    put_bytes(2, signature, &mut payload);
+    payload
+}
+
+/// Who the payload is from, if that peer signed the key of Noise. Extensions are ignored: nothing here needs them.
+fn check(payload: &[u8], static_key: &[u8; 32]) -> Result<PeerId, Error> {
+    let (mut key, mut signature) = (&[][..], &[][..]);
+    let mut fields = Fields::new(payload);
+    while let Some(field) = fields.next()? {
+        match field {
+            (1, Value::Bytes(bytes)) => key = bytes,
+            (2, Value::Bytes(bytes)) => signature = bytes,
+            _ => {}
+        }
+    }
+    let peer = PeerId::from_key_message(key).ok_or(Error::Identity)?;
+    if peer.has_signed(static_key, signature) { Ok(peer) } else { Err(Error::Identity) }
+}
+
+/// Takes the next frame off the start: a length of two bytes, and so many.
+fn take_frame<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let [high, low, rest @ ..] = *bytes else { return None };
+    let length = (*high as usize) << 8 | *low as usize;
+    if rest.len() < length {
+        return None;
+    }
+    let (frame, rest) = rest.split_at(length);
+    *bytes = rest;
+    Some(frame)
+}
+
+fn put_frame(frame: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(&(frame.len() as u16).to_be_bytes());
+    out.extend_from_slice(frame);
+}
+
+/// Noise on a connection, from the first message on. The caller keeps the bytes of a frame that isn't whole yet, which
+/// are less than 65,537.
+pub struct Noise {
+    identity: Arc<Identity>,
+    handshake: Handshake,
+    /// Whom the dialer wants to reach.
+    expected: Option<PeerId>,
+    peer: Option<PeerId>,
+    channel: Option<Channel>,
+}
+
+impl Noise {
+    /// `ephemeral_secret` has to be 32 random bytes that nothing else uses, not even another connection.
+    pub fn dial(
+        identity: Arc<Identity>,
+        ephemeral_secret: [u8; 32],
+        expected: Option<PeerId>,
+        out: &mut Vec<u8>,
+    ) -> Result<Noise, Error> {
+        let mut noise = Noise::new(identity, true, ephemeral_secret, expected);
+        put_frame(&noise.handshake.write(&[])?, out);
+        Ok(noise)
+    }
+
+    pub fn listen(identity: Arc<Identity>, ephemeral_secret: [u8; 32]) -> Noise {
+        Noise::new(identity, false, ephemeral_secret, None)
+    }
+
+    fn new(identity: Arc<Identity>, is_dialer: bool, ephemeral: [u8; 32], expected: Option<PeerId>) -> Noise {
+        let handshake = Handshake::new(is_dialer, identity.static_secret, ephemeral, &[]);
+        Noise { identity, handshake, expected, peer: None, channel: None }
+    }
+
+    /// The other side, once it has shown who it is. Only then may anything be sent.
+    pub fn peer(&self) -> Option<PeerId> {
+        if self.channel.is_some() { self.peer } else { None }
+    }
+
+    /// Takes a frame off the start, and adds what it held to `plain`. Whether there was one.
+    pub fn read(&mut self, bytes: &mut &[u8], plain: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<bool, Error> {
+        let Some(frame) = take_frame(bytes) else { return Ok(false) };
+        if let Some(channel) = &mut self.channel {
+            plain.extend_from_slice(&channel.open(frame)?);
+            return Ok(true);
+        }
+        let payload = self.handshake.read(frame)?;
+        if self.handshake.step == 1 {
+            // Nobody has shown who it is yet, so there is nothing to say here.
+            if !payload.is_empty() {
+                return Err(Error::Form);
+            }
+        } else {
+            let peer = check(&payload, &self.handshake.their_static)?;
+            if self.expected.is_some_and(|expected| expected != peer) {
+                return Err(Error::Identity);
+            }
+            self.peer = Some(peer);
+        }
+        if !self.handshake.is_done() {
+            put_frame(&self.handshake.write(&self.identity.introduction)?, out);
+        }
+        if self.handshake.is_done() {
+            self.channel = Some(self.handshake.finish());
+        }
+        Ok(true)
+    }
+
+    /// Encrypts bytes in as many frames as they need. Only after the handshake.
+    pub fn seal(&mut self, plain: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+        let channel = self.channel.as_mut().ok_or(Error::Form)?;
+        for part in plain.chunks(MOST_PLAIN) {
+            put_frame(&channel.seal(part)?, out);
+        }
+        Ok(())
+    }
+}

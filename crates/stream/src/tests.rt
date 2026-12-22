@@ -1,0 +1,205 @@
+//! The vectors are in testdata/, whose README says where each file is from. Tests run in the repository's root.
+
+mod noise;
+
+use crate::identity::{Identity, PeerId};
+use crate::multistream::{Dialer, Listener};
+use crate::protobuf::{put_bytes, put_number, Fields, Value};
+use crate::{varint, Error};
+use secp::SecretKey;
+
+fn hex(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if text != "-" {
+        for at in 0..text.len() / 2 {
+            bytes.push(u8::from_str_radix(&text[at * 2..at * 2 + 2], 16).unwrap());
+        }
+    }
+    bytes
+}
+
+fn array(bytes: &[u8]) -> [u8; 32] {
+    let mut array = [0u8; 32];
+    array.copy_from_slice(bytes);
+    array
+}
+
+/// Numbers that look random, and are the same in each run.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+        let mixed = (self.0 ^ self.0 >> 32).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        mixed ^ mixed >> 29
+    }
+
+    fn below(&mut self, limit: usize) -> usize {
+        (self.next() % limit as u64) as usize
+    }
+
+    fn bytes(&mut self, count: usize) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(count);
+        for _ in 0..count {
+            bytes.push(self.next() as u8);
+        }
+        bytes
+    }
+}
+
+fn identity(number: u8) -> Identity {
+    Identity::new(&SecretKey::from_bytes(&[number; 32]).unwrap(), [number ^ 0x55; 32])
+}
+
+fn names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| name.to_string()).collect()
+}
+
+#[test]
+fn numbers_have_their_form() {
+    for (number, bytes) in [(0u64, "00"), (1, "01"), (127, "7f"), (128, "8001"), (300, "ac02"), (16384, "808001")] {
+        let mut out = Vec::new();
+        varint::put(number, &mut out);
+        assert_eq!(out, hex(bytes));
+    }
+    for number in [0u64, 0x7f, 0x80, u32::MAX as u64, u64::MAX / 2, u64::MAX] {
+        let mut out = Vec::new();
+        varint::put(number, &mut out);
+        assert_eq!(varint::read(&out), Ok(Some((number, out.len()))));
+        for length in 0..out.len() {
+            assert_eq!(varint::read(&out[..length]), Ok(None));
+        }
+    }
+    // More than 64 bits.
+    assert_eq!(varint::read(&hex("ffffffffffffffffff02")), Err(Error::Form));
+    assert_eq!(varint::read(&[0x80; 10]), Err(Error::Form));
+    // A length that no memory has.
+    assert_eq!(varint::read_message(&hex("ffffffffffffffffff01"), 100), Err(Error::TooLong));
+    assert_eq!(varint::read_message(&[101], 100), Err(Error::TooLong));
+    assert_eq!(varint::read_message(&[100], 100), Ok(None));
+}
+
+#[test]
+fn fields_come_in_their_order() {
+    let mut message = Vec::new();
+    put_number(1, 300, &mut message);
+    put_bytes(2, b"ab", &mut message);
+    message.extend_from_slice(&hex("1d01020304"));
+    message.extend_from_slice(&hex("210102030405060708"));
+    let mut fields = Fields::new(&message);
+    assert_eq!(fields.next(), Ok(Some((1, Value::Number(300)))));
+    assert_eq!(fields.next(), Ok(Some((2, Value::Bytes(b"ab")))));
+    assert_eq!(fields.next(), Ok(Some((3, Value::Fixed))));
+    assert_eq!(fields.next(), Ok(Some((4, Value::Fixed))));
+    assert_eq!(fields.next(), Ok(None));
+    for bad in ["08", "0a02ff", "0affffffffffffffffff01", "1d010203", "2101", "0b", "0c", "0e", "0f"] {
+        assert_eq!(Fields::new(&hex(bad)).next(), Err(Error::Form), "{bad}");
+    }
+}
+
+/// The key is the example of libp2p's specification of peer ids, and the names are from the crate libp2p-identity.
+#[test]
+fn peers_have_their_names() {
+    let key = array(&hex("53dadf1d5a164d6b4acdb15e24aa4c5b1d3461bdbd42abedb0a4404d56ced8fb"));
+    let peer = identity_of(&key).peer();
+    assert_eq!(
+        peer.key_message(),
+        hex("08021221037777e994e452c21604f91de093ce415f5432f701dd8cd1a7a6fea0e630bfca99")
+    );
+    for line in std::fs::read_to_string("testdata/peers.txt").unwrap().lines() {
+        let (key, name) = line.split_once(' ').unwrap();
+        let peer = identity_of(&array(&hex(key))).peer();
+        assert_eq!(peer.to_text(), name);
+        assert_eq!(PeerId::from_text(name), Some(peer));
+        assert_eq!(PeerId::from_bytes(&peer.to_bytes()), Some(peer));
+        assert_eq!(PeerId::from_key_message(&peer.key_message()), Some(peer));
+    }
+    // An Ed25519 key, a wrong digit, nothing, and too much.
+    for bad in ["12D3KooWEyoppNCUx8Yx66oV9fJnriXwCcXwDDUA2kj6vnc6iDEp", "16Uiu2HA0", "", "1", &"z".repeat(1000)] {
+        assert_eq!(PeerId::from_text(bad), None);
+    }
+    let whole = peer.key_message();
+    for length in 0..whole.len() {
+        assert_eq!(PeerId::from_key_message(&whole[..length]), None);
+    }
+    assert_eq!(PeerId::from_key_message(&[&whole[..], &[0]].concat()), None);
+}
+
+fn identity_of(key: &[u8; 32]) -> Identity {
+    Identity::new(&SecretKey::from_bytes(key).unwrap(), [7; 32])
+}
+
+#[test]
+fn both_sides_agree_on_a_protocol() {
+    let agree = |ours: &[&str], theirs: &[&str]| {
+        let (mut to, mut from) = (Vec::new(), Vec::new());
+        let mut dialer = Dialer::new(names(ours), &mut to);
+        let mut listener = Listener::new(names(theirs));
+        // One byte at a time, which every message must stand.
+        let (mut at_listener, mut at_dialer) = (Vec::new(), Vec::new());
+        let (mut heard, mut chosen) = (None, None);
+        for _ in 0..2000 {
+            if !to.is_empty() && heard.is_none() {
+                at_listener.push(to.remove(0));
+                let mut rest = &at_listener[..];
+                heard = listener.read(&mut rest, &mut from).unwrap();
+                at_listener = rest.to_vec();
+            }
+            if !from.is_empty() && chosen.is_none() {
+                at_dialer.push(from.remove(0));
+                let mut rest = &at_dialer[..];
+                match dialer.read(&mut rest, &mut to) {
+                    Ok(answer) => chosen = answer,
+                    Err(error) => return Err(error),
+                }
+                at_dialer = rest.to_vec();
+            }
+        }
+        Ok((chosen.unwrap(), heard.unwrap()))
+    };
+    assert_eq!(agree(&["/a"], &["/a"]), Ok((0, 0)));
+    assert_eq!(agree(&["/a", "/b", "/c"], &["/x", "/c"]), Ok((2, 1)));
+    assert_eq!(agree(&["/a", "/b"], &["/ab", "/"]), Err(Error::NoProtocol));
+}
+
+#[test]
+fn choosing_has_the_bytes_of_the_specification() {
+    let header = b"\x13/multistream/1.0.0\n";
+    let mut out = Vec::new();
+    let mut dialer = Dialer::new(names(&["/noise"]), &mut out);
+    assert_eq!(out, [&header[..], b"\x07/noise\n"].concat());
+    // What comes behind the answer belongs to the protocol.
+    let answer = [&out[..], b"\x07/noise\n"].concat();
+    let mut rest = &answer[..];
+    assert_eq!(dialer.read(&mut rest, &mut Vec::new()), Ok(Some(0)));
+    assert_eq!(rest, b"\x07/noise\n");
+
+    let mut listener = Listener::new(names(&["/noise"]));
+    let (mut out, asked) = (Vec::new(), [&header[..], b"\x05/tls\n\x03ls\n\x07/noise\nmore"].concat());
+    let mut rest = &asked[..];
+    assert_eq!(listener.read(&mut rest, &mut out), Ok(Some(0)));
+    assert_eq!((rest, out), (&b"more"[..], [&header[..], b"\x03na\n\x03na\n\x07/noise\n"].concat()));
+}
+
+#[test]
+fn choosing_ends_for_odd_messages() {
+    let read = |bytes: &[u8]| Listener::new(names(&["/noise"])).read(&mut &bytes[..], &mut Vec::new());
+    assert_eq!(read(b"\x07/noise\n"), Err(Error::Form));
+    assert_eq!(read(b"\x01x"), Err(Error::Form));
+    assert_eq!(read(b"\x00"), Err(Error::Form));
+    assert_eq!(read(b"GET / HTTP/1.1\r\n\r\n"), Ok(None));
+    assert_eq!(read(&[0xff; 20]), Err(Error::Form));
+    // 1025 bytes are said to follow, which is known at once.
+    assert_eq!(read(&[0x81, 0x08]), Err(Error::TooLong));
+    let mut asked = b"\x13/multistream/1.0.0\n".to_vec();
+    for _ in 0..63 {
+        asked.extend_from_slice(b"\x02x\n");
+    }
+    assert_eq!(read(&asked), Ok(None));
+    asked.extend_from_slice(b"\x02x\n");
+    assert_eq!(read(&asked), Err(Error::NoProtocol));
+
+    let read = |bytes: &[u8]| Dialer::new(names(&["/noise"]), &mut Vec::new()).read(&mut &bytes[..], &mut Vec::new());
+    assert_eq!(read(b"\x13/multistream/1.0.0\n\x05/tls\n"), Err(Error::Form));
+    assert_eq!(read(b"\x13/multistream/1.0.0\n\x03na\n"), Err(Error::NoProtocol));
+}
