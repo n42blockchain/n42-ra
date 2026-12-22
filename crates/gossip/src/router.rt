@@ -36,6 +36,10 @@ const SEEN_TIME: Time = 385_000;
 const MOST_HAVES: u32 = 10;
 const MOST_ASKED: usize = 5000;
 const FOLLOW_UP: Time = 3000;
+/// Others that offered the message too are asked sooner, as they keep it for a few beats only.
+const NEXT_TRY: Time = 1000;
+/// How many of them are remembered.
+const MOST_OFFERS: usize = 8;
 /// From this length on, others hear at once that they needn't send it too.
 const LARGE: usize = 1024;
 const MOST_UNWANTED: usize = 1000;
@@ -126,6 +130,17 @@ struct Known {
     /// In this beat: how often it said what it has, and how many of those this side asked for.
     haves: u32,
     asked: usize,
+    /// How many messages it was asked for and hasn't sent, for as long as it has time to.
+    owes: usize,
+}
+
+/// A message that others have.
+struct Wanted {
+    /// Who was asked for it, and when.
+    asked: Vec<(Peer, Time)>,
+    /// Who else offered it.
+    others: VecDeque<Peer>,
+    next_try: Time,
 }
 
 struct Pending {
@@ -167,11 +182,34 @@ pub struct Router {
     cached_bytes: usize,
     /// The names of the messages of each of the last beats, the newest first.
     history: VecDeque<Vec<Id>>,
-    /// What was asked for, and until when nobody else is.
-    wanted: BTreeMap<Id, Time>,
+    /// What was asked for.
+    wanted: BTreeMap<Id, Wanted>,
     next_beat: Time,
     beats: u64,
     random: u64,
+}
+
+impl Known {
+    /// Counts one more message that it is asked for, if there may be more.
+    fn may_be_asked(&mut self) -> bool {
+        if self.asked >= MOST_ASKED || self.owes >= MOST_ASKED {
+            return false;
+        }
+        self.asked += 1;
+        self.owes += 1;
+        true
+    }
+}
+
+impl Wanted {
+    fn new() -> Wanted {
+        Wanted { asked: Vec::new(), others: VecDeque::new(), next_try: 0 }
+    }
+
+    fn ask(&mut self, peer: Peer, now: Time) {
+        self.asked.push((peer, now));
+        self.next_try = now + NEXT_TRY;
+    }
 }
 
 impl Router {
@@ -214,6 +252,16 @@ impl Router {
         self.meshes[place(topic)].iter().copied().collect()
     }
 
+    #[cfg(test)]
+    pub fn wanted_count(&self) -> usize {
+        self.wanted.len()
+    }
+
+    #[cfg(test)]
+    pub fn has_seen(&self, id: &Id) -> bool {
+        self.seen.contains_key(id)
+    }
+
     pub fn next_beat(&self) -> Time {
         self.next_beat
     }
@@ -227,6 +275,7 @@ impl Router {
             unwanted: BTreeMap::new(),
             haves: 0,
             asked: 0,
+            owes: 0,
         };
         self.peers.insert(peer, known);
         let mut hello = Rpc::default();
@@ -240,6 +289,15 @@ impl Router {
 
     pub fn remove_peer(&mut self, peer: Peer) {
         self.peers.remove(&peer);
+        for wanted in self.wanted.values_mut() {
+            wanted.others.retain(|other| *other != peer);
+            let count = wanted.asked.len();
+            wanted.asked.retain(|(other, _)| *other != peer);
+            if wanted.asked.len() < count {
+                // The next one is asked in the next beat.
+                wanted.next_try = 0;
+            }
+        }
         for mesh in &mut self.meshes {
             mesh.remove(&peer);
         }
@@ -363,15 +421,61 @@ impl Router {
             return;
         }
         for id in ids {
-            if known.asked >= MOST_ASKED {
-                return;
-            }
-            if self.seen.contains_key(id) || self.wanted.get(id).is_some_and(|until| now < *until) {
+            if self.seen.contains_key(id) {
                 continue;
             }
-            known.asked += 1;
-            self.wanted.insert(*id, now + FOLLOW_UP);
+            if let Some(wanted) = self.wanted.get_mut(id) {
+                if wanted.asked.iter().any(|(other, _)| *other == peer) || wanted.others.contains(&peer) {
+                    continue;
+                }
+                if now < wanted.next_try {
+                    if wanted.others.len() < MOST_OFFERS {
+                        wanted.others.push_back(peer);
+                    }
+                    continue;
+                }
+            }
+            if !known.may_be_asked() {
+                return;
+            }
+            let wanted = self.wanted.entry(*id).or_insert_with(Wanted::new);
+            wanted.ask(peer, now);
             answer.want.push(*id);
+        }
+    }
+
+    fn owes_less(&mut self, peer: Peer) {
+        if let Some(known) = self.peers.get_mut(&peer) {
+            known.owes = known.owes.saturating_sub(1);
+        }
+    }
+
+    /// Asks the next peer for each message that hasn't come. Whoever didn't keep its word has a fault, but only one in
+    /// each beat, as it may have lost many messages at once.
+    fn ask_others(&mut self, now: Time, news: &mut BTreeMap<Peer, Rpc>) {
+        let mut wanted = std::mem::take(&mut self.wanted);
+        let mut broken = BTreeSet::new();
+        wanted.retain(|id, wanted| {
+            wanted.asked.retain(|(peer, since)| {
+                let is_late = since + FOLLOW_UP <= now;
+                if is_late {
+                    broken.insert(*peer);
+                    self.owes_less(*peer);
+                }
+                !is_late
+            });
+            while now >= wanted.next_try {
+                let Some(peer) = wanted.others.pop_front() else { break };
+                if self.peers.get_mut(&peer).is_some_and(|known| known.may_be_asked()) {
+                    wanted.ask(peer, now);
+                    news.entry(peer).or_default().want.push(*id);
+                }
+            }
+            !wanted.asked.is_empty() || !wanted.others.is_empty()
+        });
+        self.wanted = wanted;
+        for peer in broken {
+            self.blame(peer, 1);
         }
     }
 
@@ -405,7 +509,11 @@ impl Router {
             return;
         }
         let id = message_id(&self.genesis, &message.topic, &message.data);
-        self.wanted.remove(&id);
+        if let Some(wanted) = self.wanted.remove(&id) {
+            for (other, _) in wanted.asked {
+                self.owes_less(other);
+            }
+        }
         if let Some(pending) = self.pending.get_mut(&id) {
             if !pending.from.contains(&peer) {
                 pending.from.push(peer);
@@ -566,10 +674,10 @@ impl Router {
             self.take_pending(&id);
             self.seen.remove(&id);
         }
-        self.wanted.retain(|_, until| *until > now);
         self.waits.retain(|_, until| *until > now);
 
         let mut news: BTreeMap<Peer, Rpc> = BTreeMap::new();
+        self.ask_others(now, &mut news);
         for at in 0..TOPICS.len() {
             if self.mine[at] {
                 self.tend(now, at, &mut news);
@@ -578,6 +686,9 @@ impl Router {
         }
         for (peer, rpc) in news {
             send(peer, rpc, out);
+        }
+        for peer in self.peers.keys().copied().collect::<Vec<Peer>>() {
+            self.drop_if_bad(peer, out);
         }
         self.history.push_front(Vec::new());
         while self.history.len() > HISTORY {
