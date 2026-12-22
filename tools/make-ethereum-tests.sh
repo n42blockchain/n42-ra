@@ -1,5 +1,5 @@
 #!/bin/bash
-# make-ethereum-tests.sh FIXTURES OUT: flattens Ethereum's state tests for Amsterdam into 16 files, OUT/0.txt to 15.txt.
+# make-ethereum-tests.sh FIXTURES OUT: flattens Ethereum's state tests for Amsterdam into 48 files, OUT/0.txt to 47.txt.
 # FIXTURES is the unpacked fixtures.tar.gz of a release of github.com/ethereum/execution-specs, such as tests@v21.0.3.
 # They are too long for this repository. `ETHEREUM_TESTS=OUT ./build.sh test execute` runs them.
 #
@@ -23,6 +23,9 @@ to_entries[] | .key as $name | .value as $test | $test.post.Amsterdam // [] | to
   ($post.state | accounts("after"))
 JQ
 flatten() { find "$fixtures/state_tests/for_amsterdam" -name '*.json' | LC_ALL=C sort | awk -v n="$1" 'NR % 16 == n' | tr '\n' '\0' |
-  xargs -0 jq -r -f "$out/flatten.jq" > "$out/$1.txt"; }
+  xargs -0 jq -r -f "$out/flatten.jq" > "$out/$1.part"; }
 for part in {0..15}; do flatten "$part" & done
 for part in {0..15}; do wait -n; done
+# One test after the other goes to the next file, as the slow ones stand together.
+cat "$out"/{0..15}.part | awk -v out="$out" '/^test /{n++} {print > (out "/" n % 48 ".txt")}'
+rm "$out"/{0..15}.part "$out/flatten.jq"
