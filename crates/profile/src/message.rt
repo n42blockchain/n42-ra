@@ -5,12 +5,21 @@
 
 use prim::{DecodeError, Reader, Writer};
 
-use crate::certificate::{sized, Certificate, Committee, Phase, TimeoutCertificate, LONGEST_CERTIFICATE};
+use crate::certificate::{sized, Certificate, Committee, Joined, Phase, Relayed, TimeoutCertificate, LONGEST_CERTIFICATE, NO_VIEW};
 use crate::Hash;
 
 const MARK: &[u8] = b"N42H2V4";
-/// The longest message, with its envelope.
-pub const LONGEST: usize = 64 * 1024;
+/// The most bytes of a message without its envelope, kind and length. The standard allows 64 KiB for all of it, but gov5
+/// and n42-rs stop here, and no message for up to 4096 members gets this long.
+pub const LONGEST: usize = 8 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OpenError {
+    /// For another chain, or for a change of members. The sender may be in good order, so this is no reason to punish it.
+    OtherChain,
+    /// Its form is wrong, or a field is out of range.
+    Malformed,
+}
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Vote {
@@ -19,7 +28,7 @@ pub struct Vote {
     pub voter: u32,
     pub signature: [u8; 96],
     /// How the voter got into its view, for a leader that is behind.
-    pub timeout: Option<TimeoutCertificate>,
+    pub timeout: Option<Relayed>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -45,7 +54,7 @@ pub enum Message {
         highest: Certificate,
         sender: u32,
         signature: [u8; 96],
-        timeout: Option<TimeoutCertificate>,
+        timeout: Option<Relayed>,
     },
     NewView { view: u64, timeout: TimeoutCertificate, leader: u32, signature: [u8; 96] },
     /// The certificate of the second round, by which the block is final.
@@ -54,7 +63,8 @@ pub enum Message {
 
 impl Message {
     /// Whether the member whom the message names has signed it. The two messages with nothing but a certificate have no
-    /// signature of their own, and give `None`. This checks no certificate, and not who leads the view.
+    /// signature of their own, and give `None`. This checks no certificate, not whether one fits its message, which
+    /// `is_in_range` does, and not who leads the view.
     pub fn is_signed(&self, committee: &Committee) -> Option<bool> {
         let (member, phase, view, block, signature) = match self {
             Message::Proposal { view, block, proposer, signature, .. } => {
@@ -67,6 +77,49 @@ impl Message {
             Message::Prepared { .. } | Message::Decide { .. } => return None,
         };
         Some(committee.has_signed(*member as usize, phase, *view, block, signature))
+    }
+
+    /// Checks what needs neither a signature nor any state (AM36): the views, that a certificate is about what the
+    /// message says, the signer's number, and the width of the lists of signers. `open` does this too.
+    pub fn is_in_range(&self, committee: &Committee) -> bool {
+        let fits = |joined: &Joined| joined.members() == committee.len();
+        let is_good = |certificate: &Certificate| match certificate {
+            Certificate::Start => true,
+            Certificate::Of { view, joined, .. } => *view != NO_VIEW && fits(joined),
+        };
+        let is_about = |certificate: &Certificate, of: u64, what: &Hash| {
+            matches!(certificate, Certificate::Of { view, block, .. } if *view == of && block == what) && is_good(certificate)
+        };
+        let is_relayed = |timeout: &Option<Relayed>| match timeout {
+            Some(timeout) => !timeout.views().contains(&NO_VIEW),
+            None => true,
+        };
+        let is_member = |member: u32| (member as usize) < committee.len();
+        match self {
+            Message::Proposal { view, justify, proposer, prepared, .. } => {
+                let prepared = match prepared {
+                    Some(certificate) => is_good(certificate),
+                    None => true,
+                };
+                *view != NO_VIEW && justify.view() < *view && is_good(justify) && is_member(*proposer) && prepared
+            }
+            Message::Vote(vote) | Message::Commit(vote) => {
+                vote.view != NO_VIEW && is_member(vote.voter) && is_relayed(&vote.timeout)
+            }
+            Message::Prepared { view, block, certificate } | Message::Decide { view, block, certificate } => {
+                is_about(certificate, *view, block)
+            }
+            Message::Timeout { view, highest, sender, timeout, .. } => {
+                *view != NO_VIEW && is_good(highest) && is_member(*sender) && is_relayed(timeout)
+            }
+            Message::NewView { view, timeout, leader, .. } => {
+                *view != NO_VIEW
+                    && timeout.view.checked_add(1) == Some(*view)
+                    && fits(&timeout.joined)
+                    && is_good(&timeout.highest)
+                    && is_member(*leader)
+            }
+        }
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -179,16 +232,22 @@ impl Message {
         bytes.finish()
     }
 
-    /// The reverse. Refuses the messages of any other chain.
-    pub fn open(bytes: &[u8], committee: &Committee) -> Result<Message, DecodeError> {
+    /// The reverse, with the checks of `is_in_range`. The signatures are still to be checked.
+    pub fn open(bytes: &[u8], committee: &Committee) -> Result<Message, OpenError> {
         let head = envelope(committee).finish();
+        if bytes.len() < head.len() || !bytes.starts_with(MARK) {
+            return Err(OpenError::Malformed);
+        }
         if !bytes.starts_with(&head) {
-            return Err(DecodeError::Invalid);
+            return Err(OpenError::OtherChain);
         }
         let mut bytes = Reader::new(&bytes[head.len()..]);
-        let message = Message::decode(bytes.bytes(LONGEST)?)?;
-        bytes.finish()?;
-        Ok(message)
+        // The message's own kind and length come on top.
+        let message = bytes.bytes(LONGEST + 5).and_then(Message::decode);
+        match (message, bytes.finish()) {
+            (Ok(message), Ok(())) if message.is_in_range(committee) => Ok(message),
+            _ => Err(OpenError::Malformed),
+        }
     }
 }
 
@@ -230,16 +289,16 @@ fn read_certificate(bytes: &mut Reader<'_>) -> Result<Certificate, DecodeError> 
     Certificate::decode(bytes.bytes(LONGEST_CERTIFICATE)?)
 }
 
-fn write_timeout(timeout: &Option<TimeoutCertificate>, bytes: &mut Writer) {
-    bytes.bytes(&match timeout {
+fn write_timeout(timeout: &Option<Relayed>, bytes: &mut Writer) {
+    bytes.bytes(match timeout {
         Some(timeout) => timeout.encode(),
-        None => Vec::new(),
+        None => &[],
     });
 }
 
-fn read_timeout(bytes: &mut Reader<'_>) -> Result<Option<TimeoutCertificate>, DecodeError> {
+fn read_timeout(bytes: &mut Reader<'_>) -> Result<Option<Relayed>, DecodeError> {
     match bytes.bytes(LONGEST)? {
         [] => Ok(None),
-        timeout => Ok(Some(TimeoutCertificate::decode(timeout)?)),
+        timeout => Ok(Some(Relayed::decode(timeout)?)),
     }
 }

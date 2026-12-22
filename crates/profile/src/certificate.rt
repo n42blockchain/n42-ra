@@ -7,8 +7,10 @@ use crate::genesis::Genesis;
 use crate::{Address, Hash};
 
 const MARK: &[u8] = b"N42H2V4";
-/// More than the genesis file may name, so that no list of signers is large.
-const MOST_MEMBERS: usize = u16::MAX as usize;
+/// The other clients refuse longer lists of signers.
+const MOST_MEMBERS: usize = 4096;
+/// AM34: nobody may sign this view, as no other could follow it. Certificates for it aren't valid.
+pub const NO_VIEW: u64 = u64::MAX;
 
 /// The kinds of signatures. None is valid as another kind.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -90,7 +92,7 @@ impl Committee {
     }
 
     fn quorum_has_signed(&self, joined: &Joined, phase: Phase, view: u64, block: &Hash) -> bool {
-        if joined.members != self.len() {
+        if joined.members != self.len() || view == NO_VIEW {
             return false;
         }
         let mut keys = Vec::new();
@@ -130,6 +132,11 @@ impl Joined {
         Some(Joined { signature: bls::join(&signatures)?, members, signers })
     }
 
+    /// How many members the committee has whose signers this lists.
+    pub fn members(&self) -> usize {
+        self.members
+    }
+
     pub fn has(&self, member: usize) -> bool {
         member < self.members && self.signers[member / 8] >> (member % 8) & 1 == 1
     }
@@ -143,15 +150,20 @@ impl Joined {
 
     fn read(bytes: &mut Reader<'_>) -> Result<Joined, DecodeError> {
         let signature = sized::<96>(bytes)?;
-        let mut signers = Reader::new(bytes.bytes(2 + MOST_MEMBERS.div_ceil(8))?);
-        let members = signers.u16()? as usize;
-        let bits = signers.take(members.div_ceil(8))?.to_vec();
-        signers.finish()?;
-        if members == 0 || (members % 8 != 0 && bits[members / 8] >> (members % 8) != 0) {
-            return Err(DecodeError::Invalid);
-        }
-        Ok(Joined { signature, members, signers: bits })
+        let (members, signers) = read_signers(bytes.bytes(2 + MOST_MEMBERS.div_ceil(8))?)?;
+        Ok(Joined { signature, members, signers })
     }
+}
+
+fn read_signers(bytes: &[u8]) -> Result<(usize, Vec<u8>), DecodeError> {
+    let mut bytes = Reader::new(bytes);
+    let members = bytes.u16()? as usize;
+    let bits = bytes.take(members.div_ceil(8))?.to_vec();
+    bytes.finish()?;
+    if members == 0 || members > MOST_MEMBERS || (members % 8 != 0 && bits[members / 8] >> (members % 8) != 0) {
+        return Err(DecodeError::Invalid);
+    }
+    Ok((members, bits))
 }
 
 /// Bytes after their length, where only one length is right.
@@ -171,16 +183,15 @@ pub const LONGEST_CERTIFICATE: usize = 8 + 36 + 100 + 4 + 2 + MOST_MEMBERS.div_c
 /// A quorum's votes for a block, of the first round or of the second. It doesn't say which, so its users have to know.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Certificate {
-    /// Stands for genesis before there is a real one, in view 0. Clients fill its signature in differently, and nobody
-    /// checks it, so those bytes are kept as they came.
-    Start(Vec<u8>),
+    /// Stands for genesis before there is a real one: view 0, a hash of zeros, no signature and no signers.
+    Start,
     Of { view: u64, block: Hash, joined: Joined },
 }
 
 impl Certificate {
     pub fn view(&self) -> u64 {
         match self {
-            Certificate::Start(_) => 0,
+            Certificate::Start => 0,
             Certificate::Of { view, .. } => *view,
         }
     }
@@ -188,14 +199,21 @@ impl Certificate {
     /// Whether a quorum has signed this in that phase. Never true for the start.
     pub fn is_valid(&self, phase: Phase, committee: &Committee) -> bool {
         match self {
-            Certificate::Start(_) => false,
+            Certificate::Start => false,
             Certificate::Of { view, block, joined } => committee.quorum_has_signed(joined, phase, *view, block),
         }
     }
 
     pub fn encode(&self) -> Vec<u8> {
         match self {
-            Certificate::Start(bytes) => bytes.clone(),
+            Certificate::Start => {
+                let mut bytes = Writer::new();
+                bytes.u64(0);
+                bytes.bytes(&[0; 32]);
+                bytes.bytes(&[]);
+                bytes.bytes(&[]);
+                bytes.finish()
+            }
             Certificate::Of { view, block, joined } => {
                 let mut bytes = Writer::new();
                 bytes.u64(*view);
@@ -211,10 +229,7 @@ impl Certificate {
         let view = bytes.u64()?;
         let block = sized::<32>(&mut bytes)?;
         if view == 0 {
-            bytes.bytes(256)?;
-            bytes.bytes(2)?;
-            bytes.finish()?;
-            return if block == [0; 32] { Ok(Certificate::Start(encoded.to_vec())) } else { Err(DecodeError::Invalid) };
+            return if encoded == Certificate::Start.encode() { Ok(Certificate::Start) } else { Err(DecodeError::Invalid) };
         }
         let joined = Joined::read(&mut bytes)?;
         bytes.finish()?;
@@ -253,4 +268,58 @@ impl TimeoutCertificate {
         bytes.finish()?;
         Ok(TimeoutCertificate { view, joined, highest })
     }
+}
+
+/// A timeout certificate that came along with a message whose signature doesn't cover it. Whoever relays the message can
+/// replace it, so a bad one must not count against the sender: only its form and its views are checked.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Relayed {
+    bytes: Vec<u8>,
+    view: u64,
+    highest_view: u64,
+}
+
+impl Relayed {
+    pub fn new(certificate: &TimeoutCertificate) -> Relayed {
+        let (view, highest_view) = (certificate.view, certificate.highest.view());
+        Relayed { bytes: certificate.encode(), view, highest_view }
+    }
+
+    pub fn views(&self) -> [u64; 2] {
+        [self.view, self.highest_view]
+    }
+
+    /// `None` if it can't be a valid one. Otherwise its signatures are still to be checked.
+    pub fn certificate(&self) -> Option<TimeoutCertificate> {
+        TimeoutCertificate::decode(&self.bytes).ok()
+    }
+
+    pub fn encode(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn decode(encoded: &[u8]) -> Result<Relayed, DecodeError> {
+        let mut bytes = Reader::new(encoded);
+        let view = bytes.u64()?;
+        read_loosely(&mut bytes)?;
+        let mut highest = Reader::new(bytes.bytes(LONGEST_CERTIFICATE + 256)?);
+        bytes.finish()?;
+        let highest_view = highest.u64()?;
+        sized::<32>(&mut highest)?;
+        read_loosely(&mut highest)?;
+        highest.finish()?;
+        Ok(Relayed { bytes: encoded.to_vec(), view, highest_view })
+    }
+}
+
+/// A signature of up to 256 bytes and signers, or neither, as the other clients let them pass.
+fn read_loosely(bytes: &mut Reader<'_>) -> Result<(), DecodeError> {
+    bytes.bytes(256)?;
+    match bytes.bytes(2 + MOST_MEMBERS.div_ceil(8))? {
+        [] => {}
+        signers => {
+            read_signers(signers)?;
+        }
+    }
+    Ok(())
 }

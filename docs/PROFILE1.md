@@ -35,10 +35,10 @@ The standard's amendments on timers, locks and restarts must be compared with th
 Each ends with the vectors named, the mutants or attacks that belong to it, and an independent review.
 
 1. **Formats.** Keccak-256, BLAKE3, RLP, 256-bit integers, the genesis file, headers, the state tree. Vectors V1, V3
-   (roots), V8, AM39. *Written in `crates/profile`; not yet used by the node, not yet reviewed.*
+   (roots), V8, AM39. *Written in `crates/profile` and reviewed; not yet used by the node.*
 2. **BLS12-381.** Fields, both groups, pairing, hashing to the curve, aggregation, subgroup checks. Then seals,
    certificates and all signed messages. V1 (the 8 refusals that need signatures), V6.
-   *Written in `crates/bls` and in `certificate.rt` and `message.rt` of `crates/profile`; not yet reviewed. Everything
+   *Written in `crates/bls` and in `certificate.rt` and `message.rt` of `crates/profile`, and reviewed with step 1. Everything
    equals gov5 in V1 and V6, all refused headers of V1 are refused except the two that need the clock or the body, and
    640 random cases have the verdicts of blst. Signatures verify at about 460 per second on one core. The verdicts of V6
    that depend on what a member did before belong to step 5.*
@@ -61,9 +61,16 @@ preview, and `--unproved` builds carry no guarantee.
 Messages without their last field: the older clients leave out an empty timeout certificate, and n42-rs still reads such
 messages. The published ones all have the field.
 
+Messages with a change of members (`changesHash`) other than zero, which this profile doesn't have. The others decode
+such messages. ra also refuses certificates in a message that name another view or block than the message itself.
+
 A genesis file with escapes or bytes outside ASCII in a string, with an unknown field in `alloc` or at the top level,
 with a nonce, difficulty, `mixHash` or `coinbase` other than 0, or with settings written as text where the published
-files have numbers. Refusing is safe: such a member doesn't start, and never starts on another chain.
+files have numbers. Validators with the address 0, which gov5 refuses too, or with a key that isn't one, as in n42-rs.
+Refusing is safe: such a member doesn't start, and never starts on another chain.
+
+ra is more lenient in one place: it reads a storage slot or value with an odd number of digits, such as `"0x1"`, which
+gov5 and n42-rs refuse. AM39 has such a slot as an example, so the clients should settle this.
 
 ## A risk in the standard
 
