@@ -7,7 +7,7 @@ A plan. Nothing of it runs before the coordinator says so.
 - A throwaway chain made for this, with its own chain id, genesis and keys, on this machine only. Never a node of a run
   in progress, and never chain 94.
 - ra has no consensus key. It signs nothing, sends no consensus message, block or transaction, and forwards nothing in
-  steps 1 to 4. The only key that it has is a new one for its libp2p identity.
+  steps 1 to 5: `follow` has `forwards` of `peers` off. The only key that it has is a new one for its libp2p identity.
 - gov5 first, since the custom chain is defined by it, then n42-rs, then n42-26, before ra sees a mixed fleet. Steps 1 to 3
   need one node without a key on a copy of a finished chain. From step 4 on it is a small fleet that makes blocks, and ra
   dials exactly one of it.
@@ -27,7 +27,7 @@ Each starts only when the one before passed. ra writes a log of all that it send
 | 3 | One block by hash, a hash that nobody has, then a range of ten blocks from height 1. | The bytes hash to the block's hash, the miss has its code, and ra executes the ten blocks to the recorded roots. |
 | 4 | Subscribe to blocks and decisions, as every node without a key does, and here to `consensus` too, from a member and only to decode it. Only receive, for ten minutes. | Every message decodes and has the id of G3, every certificate verifies, and the peer doesn't penalise ra for its silence. |
 | 5 | Follow: ra gets the whole chain by ranges, then new blocks by gossip, for an hour. Then it is stopped, and started again ten minutes later. | From here on ra subscribes to blocks and decisions only. Each block becomes final only with its certificate, all roots are the same as the peer's at each height, and ra reaches the head again after the break. |
-| 6 | The same in a mixed throwaway fleet of the three clients with tenure 8. In a gossip mesh a member has to forward, so ra now forwards blocks and decisions that it has verified, and still makes nothing itself. It isn't in the mesh of `consensus`, so no vote depends on it. | As in 5, and the fleet's views, rounds and timeouts are as they are without ra. |
+| 6 | The same in a mixed throwaway fleet of the three clients with tenure 8. In a gossip mesh a member has to forward, so ra now forwards blocks and decisions that it has verified (`follow` can't yet), and still makes nothing itself. It isn't in the mesh of `consensus`, so no vote depends on it. | As in 5, and the fleet's views, rounds and timeouts are as they are without ra. |
 
 ## It stops at once if
 

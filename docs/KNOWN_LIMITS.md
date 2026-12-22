@@ -30,9 +30,10 @@
   smaller default is 256 KiB. The other clients let theirs grow.
 - **`stream` ends no silent connection by itself.** `peers` does, after 40 s, but only quick tests exist: none waits for
   that time.
-- **`peers` has one lock for its router.** A long message is hashed and copied under it, and all connections wait for
-  that. A vote can't overtake a block that is already on its way on the same stream either.
+- **`peers` has one lock for its router.** RPCs are read and hashed, and long messages framed, outside of it. A vote
+  still can't overtake a block that is already on its way on the same stream.
 - **`follow --live` begins at genesis each time.** It stores nothing, and holds the whole state in memory. It runs a
-  block only when a certificate makes it final, so it is behind by that much. It asks one peer at a time.
+  block only when a certificate makes it final, so it is behind by that much. It asks a second peer
+  when the first one is slow.
   It gets no further if 1 GiB of blocks follow each other of which none shows a certificate.
 - **No real power loss was tested.** Only the simulated disk has them.
