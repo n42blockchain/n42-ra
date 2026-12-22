@@ -1,0 +1,189 @@
+//! Runs one member: a single thread takes each event, and carries out all actions of it in order before the next.
+//!
+//! Every failure of a disk ends the process. Nothing is tried again, since a sync that failed once can't be trusted.
+
+use crate::chain::Chain;
+use crate::genesis::{self, to_hex};
+use consensus::block::{Block, Hash};
+use consensus::certificate::{Committee, Note, Signature, Verifier};
+use consensus::engine::{Action, Config, Engine, Event, Recovered};
+use consensus::message::{Message, MAX_MESSAGE_BYTES};
+use crypto::ed25519::{PublicKey, SecretKey};
+use net::link::Identity;
+use net::Network;
+use std::collections::VecDeque;
+use std::io::Write;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use store::disk::Folder;
+use store::journal::{JournalError, VoteKind};
+use store::signer::{vote_message, Signer};
+
+struct Keys {
+    chain: u64,
+    keys: Vec<PublicKey>,
+}
+
+impl Verifier for Keys {
+    fn verify(&self, member: usize, kind: VoteKind, view: u64, block: &Hash, signature: &Signature) -> bool {
+        match self.keys.get(member) {
+            Some(key) => key.verify(&vote_message(self.chain, kind, view, block), signature),
+            None => false,
+        }
+    }
+}
+
+fn say(line: &str) {
+    let mut out = std::io::stdout();
+    let _ = out.write_all(format!("{line}\n").as_bytes());
+    let _ = out.flush();
+}
+
+/// The blocks of this version are empty.
+fn is_valid(block: &Block) -> bool {
+    block.payload.is_empty()
+}
+
+struct Member {
+    chain: Chain<Folder>,
+    signer: Signer<Folder>,
+    network: Network,
+    members: usize,
+    me: usize,
+    /// Answers to the engine's own requests, which come before anything new.
+    answers: VecDeque<Event>,
+}
+
+pub fn run(folder: &str, me: usize) -> Result<(), String> {
+    let genesis = genesis::read(folder)?;
+    let members = genesis.keys.len();
+    if me >= members {
+        return Err(format!("the network has {members} members"));
+    }
+    let seed = genesis::read_seed(folder, me)?;
+    let key = SecretKey::from_seed(&seed);
+    if key.public_bytes() != genesis.keys[me].to_bytes() {
+        return Err("the key isn't this member's".to_string());
+    }
+
+    // The journal comes first. Its folder's lock keeps a second process with this key out.
+    let path = format!("{folder}/{me}/votes");
+    let votes = Folder::open(&path).map_err(|error| format!("{path}: {error:?}"))?;
+    let signer = Signer::open(votes, key, genesis.chain, 1).map_err(|error| format!("{path}: {error:?}"))?;
+    let view = signer.journal().latest_view();
+    let note = if view == 0 {
+        None
+    } else {
+        Some(Note::decode(signer.journal().note()).map_err(|error| format!("{path}: the note: {error:?}"))?)
+    };
+
+    let path = format!("{folder}/{me}/chain");
+    let disk = Folder::open(&path).map_err(|error| format!("{path}: {error:?}"))?;
+    let (chain, found) =
+        Chain::open(disk, Block::genesis(genesis.chain)).map_err(|error| format!("{path}: {error:?}"))?;
+    say(&format!("start member {me} height {} view {view} pending {} cut {}", found.committed.height, found.pending.len(), found.cut));
+    if found.is_suspicious {
+        say("warning: the log's end was damaged. Unless the machine crashed, check the disk.");
+    }
+
+    let config = Config {
+        chain: genesis.chain,
+        me,
+        committee: Committee { members },
+        delay: genesis.delay,
+        interval: genesis.interval,
+        longest_view: 60 * genesis.delay + 10 * genesis.interval,
+    };
+    let identity = Identity {
+        network: genesis.network,
+        me,
+        key: SecretKey::from_seed(&seed),
+        members: genesis.keys.clone(),
+        max_frame_bytes: MAX_MESSAGE_BYTES,
+    };
+    let recovered = Recovered { committed: found.committed, pending: found.pending, note, view };
+    let mut engine = Engine::new(config, Keys { chain: genesis.chain, keys: genesis.keys }, recovered);
+    let network =
+        Network::start(identity, &genesis.addresses).map_err(|error| format!("{}: {error}", genesis.addresses[me]))?;
+
+    let mut member = Member { chain, signer, network, members, me, answers: VecDeque::new() };
+    member.answers.push_back(Event::Start);
+    let started = Instant::now();
+    loop {
+        let event = member.next_event(&engine, started);
+        for action in engine.step(started.elapsed().as_millis() as u64, event) {
+            member.perform(action)?;
+        }
+    }
+}
+
+impl Member {
+    fn next_event(&mut self, engine: &Engine<Keys>, started: Instant) -> Event {
+        if let Some(event) = self.answers.pop_front() {
+            return event;
+        }
+        let now = started.elapsed().as_millis() as u64;
+        let wait = Duration::from_millis(engine.next_deadline().saturating_sub(now));
+        match self.network.receive(wait) {
+            Some((from, bytes)) => match Message::decode(&bytes) {
+                Ok(message) => Event::Received { from, message },
+                Err(error) => {
+                    say(&format!("warning: member {from} sent a message that doesn't decode: {error:?}"));
+                    Event::Tick
+                }
+            },
+            None => Event::Tick,
+        }
+    }
+
+    fn perform(&mut self, action: Action) -> Result<(), String> {
+        match action {
+            Action::Send { to, message } => self.network.send(to, Arc::new(message.encode())),
+            Action::Broadcast { message } => {
+                let bytes = Arc::new(message.encode());
+                for to in 0..self.members {
+                    if to != self.me {
+                        self.network.send(to, bytes.clone());
+                    }
+                }
+            }
+            Action::Build { view, parent } => {
+                self.answers.push_back(Event::Built { view, parent, payload: Vec::new() });
+            }
+            Action::Check { block } => {
+                if is_valid(&block) {
+                    self.chain.store(&block).map_err(|error| format!("chain: {error:?}"))?;
+                    self.answers.push_back(Event::Checked { block: block.hash() });
+                }
+            }
+            Action::Store { block } => self.chain.store(&block).map_err(|error| format!("chain: {error:?}"))?,
+            Action::Sign { kind, view, block, note } => match self.signer.vote(kind, view, block, &note.encode()) {
+                Ok(signature) => self.answers.push_back(Event::Signed { kind, view, block, signature }),
+                // It voted before it was started again.
+                Err(JournalError::Refused) => {}
+                Err(error) => return Err(format!("votes: {error:?}")),
+            },
+            Action::Commit { blocks, proof } => {
+                for block in &blocks {
+                    say(&format!("commit {} {} view {}", block.height, to_hex(&block.hash()), block.view));
+                }
+                self.chain.commit(proof.block, proof).map_err(|error| format!("chain: {error:?}"))?;
+            }
+            Action::Serve { to, block } => {
+                let blocks = self.chain.answer(&block).map_err(|error| format!("chain: {error:?}"))?;
+                if !blocks.is_empty() {
+                    self.network.send(to, Arc::new(Message::Blocks { blocks }.encode()));
+                }
+            }
+            Action::Accuse { member, kind, view, first, second } => say(&format!(
+                "evidence: member {member} signed twice as {kind:?} in view {view}: {} {} and {} {}",
+                to_hex(&first.0),
+                to_hex(&first.1),
+                to_hex(&second.0),
+                to_hex(&second.1)
+            )),
+            Action::Halt { reason } => return Err(format!("HALT: {reason}")),
+        }
+        Ok(())
+    }
+}

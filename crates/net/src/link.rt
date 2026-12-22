@@ -1,0 +1,217 @@
+//! One link: the proof of who dials, and then frames of a length and that many bytes.
+
+use crate::inbox::Inbox;
+use crate::outbox::Outbox;
+use crypto::ed25519::{PublicKey, SecretKey};
+use prim::Writer;
+use std::io::{Error, ErrorKind, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const GREETING: [u8; 8] = *b"n42link1";
+/// As long as the domain of votes, and different, so that no proof is ever a vote.
+const DOMAIN: [u8; 16] = *b"n42-ra/link/v001";
+const HANDSHAKE_TIME: Duration = Duration::from_secs(5);
+const WRITE_TIME: Duration = Duration::from_secs(5);
+const LONGEST_PAUSE: Duration = Duration::from_millis(1000);
+/// How many callers may be in the middle of their proof at once.
+const MAX_STRANGERS: usize = 32;
+
+pub struct Identity {
+    /// The hash of the genesis file, so that members of different networks don't meet.
+    pub network: [u8; 32],
+    pub me: usize,
+    pub key: SecretKey,
+    pub members: Vec<PublicKey>,
+    pub max_frame_bytes: usize,
+}
+
+/// What the dialer signs: the network, both ends, and the number that the listener chose for this link.
+fn proof(network: &[u8; 32], dialer: usize, listener: usize, challenge: &[u8; 32]) -> Vec<u8> {
+    let mut out = Writer::new();
+    out.fixed(&DOMAIN);
+    out.fixed(network);
+    out.u8(dialer as u8);
+    out.u8(listener as u8);
+    out.fixed(challenge);
+    out.finish()
+}
+
+pub fn write_frame(stream: &mut TcpStream, bytes: &[u8]) -> std::io::Result<()> {
+    stream.write_all(&(bytes.len() as u32).to_le_bytes())?;
+    stream.write_all(bytes)
+}
+
+pub fn read_frame(stream: &mut TcpStream, limit: usize) -> std::io::Result<Vec<u8>> {
+    let mut length = [0u8; 4];
+    stream.read_exact(&mut length)?;
+    let length = u32::from_le_bytes(length) as usize;
+    if length > limit {
+        return Err(Error::new(ErrorKind::InvalidData, "a frame is too long"));
+    }
+    let mut bytes = vec![0u8; length];
+    stream.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+// The dialer's side.
+
+fn connect(address: SocketAddr, to: usize, identity: &Identity) -> std::io::Result<TcpStream> {
+    let mut stream = TcpStream::connect_timeout(&address, HANDSHAKE_TIME)?;
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(HANDSHAKE_TIME))?;
+    stream.set_write_timeout(Some(WRITE_TIME))?;
+    let mut greeting = [0u8; 8];
+    stream.read_exact(&mut greeting)?;
+    if greeting != GREETING {
+        return Err(Error::new(ErrorKind::InvalidData, "that isn't a member"));
+    }
+    let mut challenge = [0u8; 32];
+    stream.read_exact(&mut challenge)?;
+    let signature = identity.key.sign(&proof(&identity.network, identity.me, to, &challenge));
+    let mut answer = vec![identity.me as u8];
+    answer.extend_from_slice(&signature);
+    stream.write_all(&answer)?;
+    Ok(stream)
+}
+
+/// The listener never sends after its challenge. So anything to read means that the link has ended, and a message on it
+/// would be lost without an error.
+fn is_open(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let mut byte = [0u8; 1];
+    let is_quiet = match stream.peek(&mut byte) {
+        Ok(_) => false,
+        Err(error) => error.kind() == ErrorKind::WouldBlock,
+    };
+    is_quiet && stream.set_nonblocking(false).is_ok()
+}
+
+/// Sends what is in the outbox, for ever. A message is tried on two links at most.
+pub fn dial(address: SocketAddr, to: usize, identity: Arc<Identity>, outbox: Arc<Outbox>) {
+    let mut link: Option<TcpStream> = None;
+    let mut pause = Duration::from_millis(50);
+    loop {
+        let message = outbox.pop();
+        for _ in 0..2 {
+            if let Some(stream) = &link {
+                if !is_open(stream) {
+                    link = None;
+                }
+            }
+            if link.is_none() {
+                match connect(address, to, &identity) {
+                    Ok(stream) => {
+                        link = Some(stream);
+                        pause = Duration::from_millis(50);
+                    }
+                    Err(_) => {
+                        // The outbox drops what gets too old in the meantime.
+                        std::thread::sleep(pause);
+                        pause = std::cmp::min(pause * 2, LONGEST_PAUSE);
+                        continue;
+                    }
+                }
+            }
+            if let Some(stream) = &mut link {
+                if write_frame(stream, &message).is_ok() {
+                    break;
+                }
+            }
+            link = None;
+        }
+    }
+}
+
+// The listener's side.
+
+pub fn listen(listener: TcpListener, identity: Arc<Identity>, inbox: Arc<Inbox>) {
+    let strangers = Arc::new(AtomicUsize::new(0));
+    let mut links: Vec<Option<TcpStream>> = Vec::new();
+    for _ in 0..identity.members.len() {
+        links.push(None);
+    }
+    let links = Arc::new(Mutex::new(links));
+    loop {
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(_) => {
+                // Such as too many open files, which may pass.
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+        if strangers.fetch_add(1, Ordering::SeqCst) >= MAX_STRANGERS {
+            strangers.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        }
+        let (identity, inbox, links, count) = (identity.clone(), inbox.clone(), links.clone(), strangers.clone());
+        std::thread::spawn(move || {
+            let mut stream = stream;
+            let caller = identify(&mut stream, &identity);
+            count.fetch_sub(1, Ordering::SeqCst);
+            if let Ok(member) = caller {
+                serve(stream, member, &identity, &inbox, &links);
+            }
+        });
+    }
+}
+
+/// Finds out who calls.
+fn identify(stream: &mut TcpStream, identity: &Identity) -> std::io::Result<usize> {
+    stream.set_nodelay(true)?;
+    // The caller gets this time for each read, and there are at most as many as it has bytes to send.
+    stream.set_read_timeout(Some(HANDSHAKE_TIME))?;
+    stream.set_write_timeout(Some(HANDSHAKE_TIME))?;
+    let mut challenge = [0u8; 32];
+    if std::os::linux::getrandom(&mut challenge, 0) != 32 {
+        return Err(Error::new(ErrorKind::Other, "the kernel gave no random bytes"));
+    }
+    stream.write_all(&GREETING)?;
+    stream.write_all(&challenge)?;
+    let mut answer = [0u8; 65];
+    stream.read_exact(&mut answer)?;
+    let member = answer[0] as usize;
+    let mut signature = [0u8; 64];
+    signature.copy_from_slice(&answer[1..]);
+    let refused = || Error::new(ErrorKind::PermissionDenied, "the caller isn't a member");
+    if member == identity.me {
+        return Err(refused());
+    }
+    let key = identity.members.get(member).ok_or_else(refused)?;
+    if !key.verify(&proof(&identity.network, member, identity.me, &challenge), &signature) {
+        return Err(refused());
+    }
+    stream.set_read_timeout(None)?;
+    Ok(member)
+}
+
+fn serve(
+    stream: TcpStream,
+    member: usize,
+    identity: &Identity,
+    inbox: &Inbox,
+    links: &Mutex<Vec<Option<TcpStream>>>,
+) {
+    let mut stream = stream;
+    let Ok(copy) = stream.try_clone() else { return };
+    let link = {
+        // Under this lock, the link that is kept here is also the one that the inbox takes.
+        let mut links = links.lock().unwrap();
+        if let Some(old) = links[member].take() {
+            let _ = old.shutdown(Shutdown::Both);
+        }
+        links[member] = Some(copy);
+        inbox.replace_link(member)
+    };
+    while let Ok(message) = read_frame(&mut stream, identity.max_frame_bytes) {
+        if !inbox.push(member, link, message) {
+            break;
+        }
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+}

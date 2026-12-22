@@ -1,0 +1,147 @@
+//! The file that all members of a network share, and the folders of each.
+//!
+//! FOLDER/genesis has the chain's parameters and members. FOLDER/N/key is member N's secret, FOLDER/N/votes its journal
+//! of votes, and FOLDER/N/chain its blocks.
+
+use crypto::ed25519::{PublicKey, SecretKey};
+use crypto::sha256;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::net::SocketAddr;
+use std::os::unix::fs::OpenOptionsExt;
+use store::disk::Folder;
+use store::signer::Signer;
+
+const CHAIN: u64 = 4242;
+const MAX_MEMBERS: usize = 31;
+
+pub struct Genesis {
+    pub chain: u64,
+    /// The time between blocks, and how long a message may take, in milliseconds.
+    pub interval: u64,
+    pub delay: u64,
+    pub keys: Vec<PublicKey>,
+    pub addresses: Vec<SocketAddr>,
+    /// The hash of the whole file.
+    pub network: [u8; 32],
+}
+
+pub fn to_hex(bytes: &[u8]) -> String {
+    let mut text = String::new();
+    for byte in bytes {
+        text += &format!("{byte:02x}");
+    }
+    text
+}
+
+fn from_hex(text: &str) -> Option<[u8; 32]> {
+    let digits = text.as_bytes();
+    if digits.len() != 64 {
+        return None;
+    }
+    let mut bytes = [0u8; 32];
+    for at in 0..64usize {
+        let digit = match digits[at] {
+            it @ b'0'..=b'9' => it - b'0',
+            it @ b'a'..=b'f' => it - b'a' + 10,
+            _ => return None,
+        };
+        bytes[at / 2] = bytes[at / 2] << 4 | digit;
+    }
+    Some(bytes)
+}
+
+/// Writes a file that wasn't there, and makes it durable. Its folder's names are the caller's to sync.
+fn write_new(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    let mut file = options.open(path).map_err(|error| format!("{path}: {error}"))?;
+    file.write_all(bytes).map_err(|error| format!("{path}: {error}"))?;
+    file.sync_all().map_err(|error| format!("{path}: {error}"))
+}
+
+fn sync_folder(path: &str) -> Result<(), String> {
+    let folder = std::fs::File::open(path).map_err(|error| format!("{path}: {error}"))?;
+    folder.sync_all().map_err(|error| format!("{path}: {error}"))
+}
+
+fn create_folder(path: &str) -> Result<(), String> {
+    Folder::create(path).map_err(|error| format!("{path}: {error:?}"))
+}
+
+/// Everything is new here. A folder that exists is refused, as its keys may have voted.
+pub fn init(folder: &str, members: usize, port: u16) -> Result<(), String> {
+    if members == 0 || members > MAX_MEMBERS || port as usize + members > 65536 {
+        return Err(format!("a network has 1 to {MAX_MEMBERS} members, with a port each"));
+    }
+    create_folder(folder)?;
+    let mut text = format!("chain {CHAIN}\ninterval 1000\ndelay 200\n");
+    for member in 0..members {
+        let mut seed = [0u8; 32];
+        if std::os::linux::getrandom(&mut seed, 0) != 32 {
+            return Err("the kernel gave no random bytes".to_string());
+        }
+        let own = format!("{folder}/{member}");
+        create_folder(&own)?;
+        create_folder(&format!("{own}/chain"))?;
+        create_folder(&format!("{own}/votes"))?;
+        write_new(&format!("{own}/key"), to_hex(&seed).as_bytes())?;
+        sync_folder(&own)?;
+
+        // Only this makes a journal. A member that finds none refuses to run, since its key may have voted.
+        let key = SecretKey::from_seed(&seed);
+        text += &format!("member {} 127.0.0.1:{}\n", to_hex(&key.public_bytes()), port as usize + member);
+        let votes = Folder::open(&format!("{own}/votes")).map_err(|error| format!("{own}/votes: {error:?}"))?;
+        Signer::create(votes, key, CHAIN, 1).map_err(|error| format!("{own}/votes: {error:?}"))?;
+    }
+    write_new(&format!("{folder}/genesis"), text.as_bytes())?;
+    sync_folder(folder)?;
+    println!("made a network of {members} in {folder}");
+    Ok(())
+}
+
+pub fn read(folder: &str) -> Result<Genesis, String> {
+    let path = format!("{folder}/genesis");
+    let text = std::fs::read_to_string(&path).map_err(|error| format!("{path}: {error}"))?;
+    let mut genesis = Genesis {
+        chain: 0,
+        interval: 0,
+        delay: 0,
+        keys: Vec::new(),
+        addresses: Vec::new(),
+        network: sha256(text.as_bytes()),
+    };
+    for line in text.lines() {
+        let words: Vec<&str> = line.split(' ').collect();
+        let wrong = || format!("{path}: this line is wrong: {line}");
+        match words.as_slice() {
+            ["chain", number] => genesis.chain = number.parse::<u64>().map_err(|_| wrong())?,
+            ["interval", number] => genesis.interval = number.parse::<u64>().map_err(|_| wrong())?,
+            ["delay", number] => genesis.delay = number.parse::<u64>().map_err(|_| wrong())?,
+            ["member", key, address] => {
+                let key = from_hex(key).ok_or_else(wrong)?;
+                genesis.keys.push(PublicKey::from_bytes(&key).ok_or_else(wrong)?);
+                genesis.addresses.push(address.parse::<SocketAddr>().map_err(|_| wrong())?);
+            }
+            _ => return Err(wrong()),
+        }
+    }
+    for at in 0..genesis.keys.len() {
+        for before in 0..at {
+            if genesis.keys[at].to_bytes() == genesis.keys[before].to_bytes() {
+                return Err(format!("{path}: two members have the same key"));
+            }
+        }
+    }
+    let members = genesis.keys.len();
+    if genesis.chain == 0 || genesis.delay == 0 || members == 0 || members > MAX_MEMBERS {
+        return Err(format!("{path}: it needs a chain, a delay, and 1 to {MAX_MEMBERS} members"));
+    }
+    Ok(genesis)
+}
+
+pub fn read_seed(folder: &str, member: usize) -> Result<[u8; 32], String> {
+    let path = format!("{folder}/{member}/key");
+    let text = std::fs::read_to_string(&path).map_err(|error| format!("{path}: {error}"))?;
+    from_hex(text.trim()).ok_or_else(|| format!("{path}: it isn't a key"))
+}
