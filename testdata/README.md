@@ -18,6 +18,7 @@ and `tools/make-bls-testdata.sh` the others, except those that name another sour
 | `p256.txt` | `assets/eip-7951/test-vectors.json` of Ethereum's EIPs, which are from Project Wycheproof, by `tools/make-secp-testdata.sh` | CC0 for the EIPs, and Wycheproof's Apache-2.0 license |
 | `secp256k1.txt` | Random, changed and extreme signatures, with the keys that libsecp256k1 (the crate secp256k1 0.33.1) recovers. A small Rust program made it, which isn't here | None |
 | `evm-random.txt` | 300 random transactions and what revm 43.0.3 (MIT) did with each. Its lines are described above `check` in `crates/evm/src/tests.rt`. A longer file of the same kind can be named in `EVM_CASES` | Our own |
+| `execute-revm.txt` | Transactions that the independent review of the EVM chose, with what revm 43 made of them. The review's program isn't here | Our own |
 | `execute-random.txt` | Random blocks that only move ether, with what N42-gov5 at 1259da274 made of them. A test program that isn't here made it | Our own |
 | `execute-*.txt`, `genesis/{logs,edges,jumps,plain,requests}.json` | The vectors V2, V3, V4, V5, V10, V10b, FUSED_OPS and P1_NO_0302 of N42's shared standard, by `tools/make-execute-testdata.sh` | As the next line |
 | `profile-*.txt`, `genesis/` | The vectors V1, V3, V6, V8 and AM39 of N42's shared standard, and `lib/qmdb/testdata/cross_client_v1.json`, from N42-gov5 at 1259da274 | Of the same project, whose repository is under GPL-3.0. These are data, and no code of it is here |
