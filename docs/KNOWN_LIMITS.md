@@ -34,4 +34,5 @@
   that. A vote can't overtake a block that is already on its way on the same stream either.
 - **`follow --live` begins at genesis each time.** It stores nothing, and holds the whole state in memory. It runs a
   block only when a certificate makes it final, so it is behind by that much. It asks one peer at a time.
+  A dishonest member could sign long branches that hold a follower up which is more than 4096 blocks behind.
 - **No real power loss was tested.** Only the simulated disk has them.
