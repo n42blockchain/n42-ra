@@ -1,7 +1,6 @@
 # The consensus engine for Profile 1
 
-Step 5 of [PROFILE1.md](PROFILE1.md). *`crates/member` has all but the reports of other members' views, for one that lost
-its record or is behind, and it isn't in a node yet. `trial.sh` runs it in simulated time, and `trial-mutants.sh` breaks
+Step 5 of [PROFILE1.md](PROFILE1.md). *`crates/member` has all of it, but it isn't in a node yet. `trial.sh` runs it in simulated time, and `trial-mutants.sh` breaks
 its rules one by one.*
 
 ## A new engine beside the old one
@@ -103,8 +102,23 @@ replaces a lost record has to be durable before the member votes again.
 3. Restarts and failed writes. *Done, but for a member without a record, which needs the reports of others.*
 4. Missing blocks: by hash, and ranges. *Done.*
 5. Liars, mutants, and an independent review. *Done.* What the review found is below.
-6. Reports of other members' views, for one that lost its record and for one that is behind (AM43, V14-1).
+6. Reports of other members' views, for one that lost its record (AM43, V14-1). *Done, but for asking over the network.*
 7. The engine in a node, with the network, the execution and the disk.
+
+## A member that lost its record
+
+`Record::lost` votes and proposes nothing, and says so to nobody. It gives up views, which is always safe. The node asks
+all other members with a new nonce every two seconds (`profile::report`). Once 2f + 1 of them have answered the same nonce,
+`Collection` gives the floor, and the member votes in later views only. The certificates in the reports count at once.
+
+- A member reports the certificate that leads furthest, which with tenure 8 isn't always that of the latest view.
+- One that has signed in a view to which none of its certificates leads gives no report. That happens after it joined
+  others that gave up. The standard has a certificate for that too, of f + 1 timeouts. ra checks it in the reports of
+  others, but makes none itself, so that it is silent more often than it has to be.
+- With four members all three others have to answer. That is the standard's rule, and an operator can give the floor.
+- A report has no place for the lock of the member that sends it, which may be higher than what the certificate shows. So
+  one who comes back this way may have too low a lock, and counts as faulty until it has a new one. With more than f such
+  members and liars together there is a fork, and `trial.sh` checks that it finds one. The next standard will add a field.
 
 ## What the review and the simulator found
 

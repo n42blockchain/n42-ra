@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use profile::certificate::{Certificate, Phase, Relayed, TimeoutCertificate};
 use profile::message::{Message, Vote};
+use profile::report::Proof;
 use profile::views::{Entry, Schedule, Timers};
 use profile::Hash;
 
@@ -88,6 +89,10 @@ pub enum Event {
     Ran { block: Hash, verdict: Verdict },
     /// The last block of a range is final by this certificate. Its blocks have arrived before.
     Proven { certificate: Certificate },
+    /// Another member's report was checked by `read_report`. Its proof counts like any other certificate.
+    Reported { proof: Proof },
+    /// In no later view may this member have signed before it lost its record.
+    Floor { view: u64 },
     /// The answer to `Action::Record`. A write that failed has none.
     Recorded { ticket: u64 },
 }
@@ -447,6 +452,14 @@ impl<K: Keys> Member<K> {
                     self.finalize(&certificate, &mut out);
                 }
             }
+            Event::Reported { proof } => self.take_report(proof, &mut out),
+            Event::Floor { view } => {
+                let floor = self.record.marks.floor.max(view);
+                self.record.marks.floor = floor;
+                self.saved.marks.floor = floor;
+                self.record.abstains = false;
+                self.write(&mut out);
+            }
             Event::Built { view, block } => self.built(view, block, &mut out),
             Event::Checked { block, verdict } => {
                 if let Some(block) = self.blocks.get_mut(&block) {
@@ -712,10 +725,10 @@ impl<K: Keys> Member<K> {
         } else {
             self.config.timers.deadline(parent, now, self.record.timeouts)
         };
-        if self.is_leader() && self.saved.may_propose(view) {
+        if self.is_leader() && !self.record.abstains && self.saved.may_propose(view) {
             self.propose_at = Some(self.config.timers.proposal_time(parent, now));
         }
-        if is_start && self.saved.view > 0 {
+        if is_start && (self.saved.view > 0 || self.record.abstains) {
             // It doesn't know where the others are, and they don't know that it is here (AM42).
             self.give_up(now, false, out);
         }
@@ -876,7 +889,7 @@ impl<K: Keys> Member<K> {
             return;
         }
         let marks = &self.record.marks;
-        let owes = had_one && marks.may_commit(self.view, self.view);
+        let owes = had_one && marks.may_commit(self.view, self.view) && !self.record.abstains;
         let collects = self.is_leader() && self.prepared && self.last_commit() < self.view;
         // Its own timeout has to be out before.
         let has_given_up = marks.timed_out >= self.view;
@@ -940,6 +953,38 @@ impl<K: Keys> Member<K> {
         let Some(certificate) = timeout.certificate() else { return };
         if self.keys.is_timeout(&certificate) {
             self.take_timeout(certificate, out);
+        }
+    }
+
+    // Reports.
+
+    /// What this member can tell one that lost its record (V14-1): its view, and the certificate that leads furthest. `None`
+    /// if none leads to where it has signed, as after it joined others that gave up. Then its word would be worth nothing.
+    pub fn report(&self) -> Option<(u64, Proof)> {
+        let mut best = match self.lock_phase {
+            Phase::Commit => Proof::Commit(self.lock.clone()),
+            _ => Proof::Vote(self.lock.clone()),
+        };
+        let mut leads_to = best.leads_to(&self.config.schedule)?;
+        if let Some(timeout) = &self.timeout {
+            let after = self.config.schedule.after_timeout(timeout.view)?;
+            if after > leads_to || (after == leads_to && timeout.view > self.lock.view()) {
+                best = Proof::Timeout(timeout.clone());
+                leads_to = after;
+            }
+        }
+        let marks = &self.record.marks;
+        let signed = marks.voted.max(marks.committed).max(marks.timed_out);
+        if self.halted.is_some() || leads_to < signed { None } else { Some((self.view.min(leads_to), best)) }
+    }
+
+    fn take_report(&mut self, proof: Proof, out: &mut Vec<Action>) {
+        match proof {
+            Proof::Vote(certificate) => self.adopt(&certificate, Phase::Vote, certificate.view(), out),
+            Proof::Commit(certificate) => self.adopt(&certificate, Phase::Commit, certificate.view(), out),
+            Proof::Timeout(certificate) => self.take_timeout(certificate, out),
+            // Nobody enters a view on it (AM44, item 4).
+            Proof::Join { .. } => {}
         }
     }
 
@@ -1404,7 +1449,8 @@ impl<K: Keys> Member<K> {
     }
 
     fn vote_first(&mut self, now: Time, out: &mut Vec<Action>) {
-        if self.entering.is_some() || !self.record.marks.may_vote(self.view, self.view) || !self.may_vote_for() {
+        let may_vote = self.record.marks.may_vote(self.view, self.view) && !self.record.abstains;
+        if self.entering.is_some() || !may_vote || !self.may_vote_for() {
             return;
         }
         let Some(proposal) = &self.proposal else { return };
@@ -1424,7 +1470,8 @@ impl<K: Keys> Member<K> {
     /// The lock is of this view, and its block ran here and is durable (A13, AM35). The record has the lock too.
     fn vote_second(&mut self, out: &mut Vec<Action>) {
         let view = self.view;
-        if self.entering.is_some() || self.lock.view() != view || !self.record.marks.may_commit(view, view) {
+        let may_commit = self.record.marks.may_commit(view, view) && !self.record.abstains;
+        if self.entering.is_some() || self.lock.view() != view || !may_commit {
             return;
         }
         let block = self.block_of(&self.lock);

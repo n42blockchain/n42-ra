@@ -86,6 +86,10 @@ start lock-only-by-rank 's/ || self\.extends_lock(block\.link\.hash);$/;/'
 start any-number 's/^            let is_right = child\.link\.parent != link\.hash.*$/            let is_right = true;/'
 start no-late-evidence 's/^const KEPT_VIEWS: u64 = 3;$/const KEPT_VIEWS: u64 = 0;/'
 start margin-for-the-leader 's/self\.config\.timers\.proposal_time(parent, now)/self.config.timers.anchor(parent, now)/'
+start votes-without-a-floor 's/self\.view) \&\& !self\.record\.abstains;$/self.view);/;s/may_commit(view, view) \&\& !self\.record\.abstains;$/may_commit(view, view);/'
+start proposes-without-a-floor 's/ \&\& !self\.record\.abstains \&\& self\.saved/ \&\& self.saved/'
+start reports-by-view 's/^            if after > leads_to || .*{$/            if timeout.view > self.lock.view() {/'
+start reports-too-little 's/^        if self\.halted\.is_some() || leads_to < signed /        if self.halted.is_some() /'
 start start-on-any-chain 's/^        if !is_halted \&\& (.*$/        if false {/'
 for job in "${jobs[@]}"; do wait "$job" || bad=1; done
 [ $bad = 0 ] || { echo "MUTANTS FAILED: something was missed" >&2; exit 1; }
