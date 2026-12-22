@@ -44,8 +44,9 @@ Each ends with the vectors named, the mutants or attacks that belong to it, and 
    that depend on what a member did before belong to step 5.*
 3. **Execution.** secp256k1, transactions, the EVM with its precompiles, receipts, rewards, the committee's evidence.
    V2, V3 (from transactions), V4, V5, V10, V11, and the published Ethereum tests. This is the largest step; its design
-   is in [EVM_DESIGN.md](EVM_DESIGN.md). *`crates/secp` and `crates/execute` run blocks that only move ether, with the
-   verdicts of V4 and the roots of V3 and V10 up to the first contract. Not yet reviewed.*
+   is in [EVM_DESIGN.md](EVM_DESIGN.md). *`crates/secp`,
+   `crates/evm` and `crates/execute` run all of it but blobs. Recorded chains of the other clients give the same results,
+   and so do the published Ethereum tests, but for those with blobs.*
 4. **Network.** libp2p and its parts, GossipSub with the standard's parameters, SSZ, Snappy, range sync. V9, and a
    session with a running gov5 on this machine. *`crates/wire` has Snappy, the topics, and the names of messages.
    `crates/stream` has all below GossipSub: multistream-select, Noise, yamux and identify. It has talked to rust-libp2p

@@ -5,7 +5,8 @@ whose programs can be proved correct down to the machine code.
 
 > [!WARNING]
 > This is research. It isn't audited, nothing in it is proved yet, and the language is a research preview itself.
-> Never use it with real keys or real value. See [the known limits](docs/KNOWN_LIMITS.md).
+> It is not for real networks, and not for a member with a real key. Never use it with real value. See
+> [the known limits](docs/KNOWN_LIMITS.md).
 
 It uses no library but Rattle's own: cryptography, storage, consensus and networking are all in this repository.
 
@@ -14,9 +15,12 @@ It uses no library but Rattle's own: cryptography, storage, consensus and networ
 - **A chain of its own works.** 4 to 31 members agree on blocks with HotStuff-2, move money between accounts, survive
   kills and restarts, and catch up when they fall behind. Its formats are ra's own.
 - **Joining the other N42 clients is under way.** gov5 (Go), n42-rs and n42-26 (Rust) share a standard, Profile 1. ra
-  reads its genesis files, headers and state tree, and signs with BLS12-381, with the same bytes as the vectors that
-  gov5 publishes. The node doesn't use any of that yet. Transactions with the EVM and the network protocols come next.
-  [PROFILE1.md](docs/PROFILE1.md) has the steps.
+  reads its genesis files and headers, signs with BLS12-381, and runs its blocks with an EVM of its own. `follow` has run
+  recorded chains of the other clients, the longest with 973 blocks and 12,853 transactions, and got every result that
+  they have. It can also follow a chain over the network, which no other client has tried with it yet.
+- **ra doesn't vote there.** The consensus engine for Profile 1 is written and runs in a simulator, but no program
+  connects it to a network. [PROFILE1.md](docs/PROFILE1.md) has the steps, and
+  [NODE_DESIGN.md](docs/NODE_DESIGN.md) the plan for the node.
 
 ## Building
 
@@ -65,6 +69,7 @@ Each member answers on its own port, to this machine only: `GET /height`, `/bloc
 | `follow` | A program that runs the blocks of a Profile 1 chain, recorded ones or those of the network, and compares every result |
 | `store` | The log with its snapshots, and the journal of votes |
 | `consensus` | HotStuff-2 as a state machine without input or output, and catching up |
+| `member` | The consensus engine for Profile 1, also as a state machine |
 | `state` | Accounts, transfers, their pool, and the state tree of ra's own chain |
 | `net` | Links between members |
 | `wire` | Snappy, and the topics and names of messages on the network of Profile 1 |
@@ -72,7 +77,7 @@ Each member answers on its own port, to this machine only: `GET /height`, `/bloc
 | `gossip` | GossipSub as the network of Profile 1 has it, as a state machine without input or output |
 | `peers` | A node among many peers: connections, gossip, and requests for blocks |
 | `node` | The program: genesis, member, HTTP interface, replay and load |
-| `sim`, `storm`, `bench` | The simulator, the crash test of the store, and the benchmark |
+| `sim`, `trial`, `storm`, `bench` | The simulators of both engines, the crash test of the store, and the benchmark |
 
 ## How it is checked
 
