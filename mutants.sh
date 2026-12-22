@@ -38,7 +38,7 @@ mutant() {
   hunt "$1" "$there/build/release/sim" "$4" "$5"
 }
 
-engine=consensus/src/engine.rt certificate=consensus/src/certificate.rt journal=store/src/journal.rt
+engine=consensus/src/engine.rt certificate=consensus/src/certificate.rt journal=store/src/journal.rt range=consensus/src/range.rt
 jobs=() bad=0
 mutant no-lock-rule $engine 's/justify\.view >= self\.lock\.view && //' forks-only FORK & jobs+=($!)
 mutant no-lock-in-note $engine 's/Some(note) => (note\.lock, /Some(note) => (Certificate::genesis(genesis), /' '' '.*forgot its lock' & jobs+=($!)
@@ -54,6 +54,10 @@ mutant no-lock-check-at-the-vote $engine 's/ || !may_vote {$/ {/' '' '.*' & jobs
 mutant no-vote-signatures $engine 's/if !self\.verifier\.verify(from, kind, view, &block, &signature) {/if false {/' '' '.*' & jobs+=($!)
 mutant no-hash-of-blocks $engine 's/ || is_full || block\.hash() != wanted {/ || is_full {/' '' '.*' & jobs+=($!)
 mutant one-source-of-blocks $engine '/Message::Want { block: fetch\.block }/{n;s/.*//}' '' '.*' & jobs+=($!)
+mutant range-without-valid-proof $engine '/is_linked(&range/{n;s/&& .*;/;/}' '' '.*' & jobs+=($!)
+mutant range-of-another-block $range 's/ && range\.proof\.block == last$//' '' '.*' & jobs+=($!)
+mutant range-with-a-gap $range 's/if header\.parent != last || header\.height != next {/if false {/' '' '.*' & jobs+=($!)
+mutant one-source-of-ranges $engine 's/^            sync\.peer = (sync\.peer + 1) % members;$/            let _ = members;/' '' '.*' & jobs+=($!)
 mutant no-longer-timers $engine 's/let doubled = .*/let doubled = first;/' '' '.*' & jobs+=($!)
 hunt early-votes build/release/sim early-votes '.*' & jobs+=($!)
 hunt lost-journals build/release/sim lost-journals '.*' & jobs+=($!)

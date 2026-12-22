@@ -8,6 +8,7 @@ use crate::keys::sign;
 use consensus::block::{Block, Hash};
 use consensus::certificate::{Certificate, Committee, Note, Signature, NO_BLOCK};
 use consensus::message::Message;
+use consensus::range::Range;
 use std::collections::BTreeMap;
 use store::faulty::Random;
 use store::journal::VoteKind;
@@ -23,6 +24,9 @@ pub struct Traitors {
     /// First-phase certificates, by view. A view can have only one.
     certificates: BTreeMap<u64, Certificate>,
     commit: Option<Certificate>,
+    /// Real double certificates, by view. The traitors serve ranges with them, or almost.
+    commits: BTreeMap<u64, Certificate>,
+    pub ranges: u64,
     timeout: Option<Certificate>,
     /// The height of each block that they have seen.
     blocks: BTreeMap<Hash, Block>,
@@ -53,6 +57,8 @@ impl Traitors {
             members,
             certificates,
             commit: None,
+            commits: BTreeMap::new(),
+            ranges: 0,
             timeout: None,
             blocks,
             votes: BTreeMap::new(),
@@ -88,6 +94,7 @@ impl Traitors {
     fn learn(&mut self, known: &Note) {
         self.certificates.insert(known.lock.view, known.lock.clone());
         if let Some(certificate) = &known.commit {
+            self.commits.insert(certificate.view, certificate.clone());
             if self.commit.as_ref().map(|mine| mine.view).unwrap_or(0) < certificate.view {
                 self.commit = Some(certificate.clone());
             }
@@ -100,7 +107,7 @@ impl Traitors {
     }
 
     /// Something that an honest member sent to a traitor.
-    pub fn receive(&mut self, to: usize, message: Message, random: &mut Random, out: &mut Vec<Sent>) {
+    pub fn receive(&mut self, from: usize, to: usize, message: Message, random: &mut Random, out: &mut Vec<Sent>) {
         match message {
             Message::Propose { block, justify, known, .. } => {
                 self.learn(&known);
@@ -155,11 +162,76 @@ impl Traitors {
                     self.blocks.insert(block.hash(), block);
                 }
             }
+            Message::WantRange { from: height } => {
+                if self.serves && random.below(4) != 0 {
+                    if let Some(range) = self.make_range(height, random) {
+                        self.ranges += 1;
+                        out.push((to, from, Message::Range { range }));
+                    }
+                }
+            }
+            Message::Range { .. } => {}
         }
         self.attack(random, out);
         if random.below(8) == 0 {
             self.forge(random, out);
         }
+    }
+
+    /// Final blocks from this height on: right but old and few, or wrong in one place.
+    fn make_range(&self, from: u64, random: &mut Random) -> Option<Range> {
+        let skip = random.below(3) as usize;
+        for proof in self.commits.values().rev().skip(skip) {
+            let mut path: Vec<Block> = Vec::new();
+            let mut hash = proof.block;
+            while let Some(block) = self.blocks.get(&hash) {
+                if block.height < from {
+                    break;
+                }
+                hash = block.parent;
+                path.push(block.clone());
+            }
+            path.reverse();
+            if path.is_empty() || path[0].height != from {
+                continue;
+            }
+            let count = 1 + random.below(std::cmp::min(path.len(), 40) as u64) as usize;
+            let mut headers = Vec::new();
+            for block in &path[count..] {
+                headers.push(block.header());
+            }
+            headers.truncate(consensus::range::MAX_RANGE_HEADERS);
+            path.truncate(count);
+            let mut range = Range { blocks: path, headers, proof: proof.clone() };
+            let last = range.blocks.len() - 1;
+            match random.below(7) {
+                0 => {
+                    range.blocks.remove(random.below(last as u64 + 1) as usize);
+                }
+                1 => range.blocks[last].payload = vec![0xfe],
+                2 => {
+                    range.headers.pop();
+                }
+                3 => {
+                    // A chain of its own from the first block on, with votes for it that aren't enough.
+                    range.blocks.truncate(1);
+                    range.blocks[0].payload = vec![0xfe];
+                    range.headers.clear();
+                    let hash = range.blocks[0].hash();
+                    range.proof = self.forged(VoteKind::SecondPhase, proof.view, hash, random);
+                }
+                4 => {
+                    // Its own chain, with a real proof of another block.
+                    range.blocks.truncate(1);
+                    range.blocks[0].payload = vec![0xfe];
+                    range.headers.clear();
+                }
+                // A real one, so that the member comes on with it, but only a little.
+                _ => {}
+            }
+            return Some(range);
+        }
+        None
     }
 
     /// A certificate that no quorum gave, in one of the ways that a careless check would let through.

@@ -9,13 +9,16 @@
 use crate::block::{Block, Hash};
 use crate::certificate::{Certificate, Committee, Note, Signature, Verifier, MAX_MEMBERS, NO_BLOCK};
 use crate::message::{Message, MAX_BLOCKS};
+use crate::range::{is_linked, Range, MAX_RANGE_BLOCKS};
 use std::collections::BTreeMap;
 use store::journal::VoteKind;
 
 /// Milliseconds since any fixed moment.
 pub type Time = u64;
 
-/// How many blocks that aren't committed a member keeps. One that is further behind can't catch up yet.
+/// How many answers a member may have at once, before it has to keep to one in half a delay.
+const BURST: u64 = 4;
+/// How many blocks that aren't committed a member keeps.
 const MAX_PENDING_BLOCKS: usize = 8192;
 /// And how many bytes of payload they may have.
 const MAX_PENDING_BYTES: usize = 512 << 20;
@@ -33,6 +36,8 @@ pub struct Config {
     pub interval: Time,
     /// The longest that a view may last, however many failed before it.
     pub longest_view: Time,
+    /// A member that is further behind than this many blocks fetches final ones from the bottom up.
+    pub narrow_gap: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -67,6 +72,8 @@ pub enum Action {
     Commit { blocks: Vec<Block>, proof: Certificate },
     /// Answer with this block and its ancestors, if they are here, up to `MAX_BLOCKS` and `MAX_MESSAGE_BYTES`.
     Serve { to: usize, block: Hash },
+    /// Answer with a range of final blocks from this height on, if they are here.
+    ServeRange { to: usize, from: u64 },
     /// This member signed two different things. The signatures prove it.
     Accuse { member: usize, kind: VoteKind, view: u64, first: (Hash, Signature), second: (Hash, Signature) },
     /// Two commits contradict each other. More than t members are faulty, or there is a bug. The node has to stop.
@@ -114,6 +121,17 @@ struct Fetch {
     /// Whom to ask next, if there is no answer by then.
     next: usize,
     deadline: Time,
+}
+
+/// The way of a member that is far behind. Each range is final by itself, so a crash loses only the last one.
+struct Sync {
+    /// The height that was certified when it began.
+    goal: u64,
+    peer: usize,
+    asked: Time,
+    deadline: Time,
+    /// Whether the peer owes an answer. Otherwise the deadline is when it may be asked again.
+    is_waiting: bool,
 }
 
 /// The latest vote of each kind from one member. That is enough, since an honest one only goes forward.
@@ -167,6 +185,7 @@ pub struct Engine<V> {
     /// The commit that the fetch for `Purpose::Commit` leads to. Newer ones may come faster than their blocks, so this
     /// one is made first.
     catching_up: Option<Certificate>,
+    sync: Option<Sync>,
     /// When each member may ask for blocks again, since an answer costs much more than a question.
     serve_from: Vec<Time>,
     /// The same for certificates that a member in an earlier view gets.
@@ -221,6 +240,7 @@ impl<V: Verifier> Engine<V> {
             ballots: vec![Ballot { latest: [None, None, None, None] }; config.committee.members],
             fetches: [None, None],
             catching_up: None,
+            sync: None,
             serve_from: vec![0; members],
             help_from: vec![0; members],
             accused: 0,
@@ -252,6 +272,9 @@ impl<V: Verifier> Engine<V> {
             if let Some(fetch) = fetch {
                 next = std::cmp::min(next, fetch.deadline);
             }
+        }
+        if let Some(sync) = &self.sync {
+            next = std::cmp::min(next, sync.deadline);
         }
         next
     }
@@ -388,6 +411,13 @@ impl<V: Verifier> Engine<V> {
                 self.ask(now, purpose, out);
             }
         }
+        let is_late = match &self.sync {
+            Some(sync) => now >= sync.deadline,
+            None => false,
+        };
+        if is_late {
+            self.ask_range(now, false, out);
+        }
     }
 
     /// Figure 2, step 2. It is repeated until the view ends, since messages can be lost.
@@ -460,13 +490,29 @@ impl<V: Verifier> Engine<V> {
                 }
             }
             Message::Want { block } => {
-                if now >= self.serve_from[from] {
-                    self.serve_from[from] = now.saturating_add(self.config.delay / 2);
+                if self.may_ask(now, from) {
                     out.push(Action::Serve { to: from, block });
                 }
             }
             Message::Blocks { blocks } => self.receive_blocks(now, blocks, out),
+            Message::WantRange { from: height } => {
+                if self.may_ask(now, from) {
+                    out.push(Action::ServeRange { to: from, from: height });
+                }
+            }
+            Message::Range { range } => self.receive_range(now, from, range, out),
         }
+    }
+
+    /// Lets each member have one answer in half a delay, and a few at once.
+    fn may_ask(&mut self, now: Time, from: usize) -> bool {
+        let pause = std::cmp::max(self.config.delay / 2, 1);
+        let next = std::cmp::max(self.serve_from[from], now);
+        if next - now >= BURST * pause {
+            return false;
+        }
+        self.serve_from[from] = next.saturating_add(pause);
+        true
     }
 
     /// Someone in an earlier view missed the certificate that ended it. What is in the later view can't help there.
@@ -803,7 +849,7 @@ impl<V: Verifier> Engine<V> {
         let mut hash = proof.block;
         while hash != self.committed {
             let Some(block) = self.blocks.get(&hash) else {
-                if self.fetches[Purpose::Commit as usize].is_none() {
+                if self.fetches[Purpose::Commit as usize].is_none() && self.sync.is_none() {
                     self.catching_up = Some(proof);
                     self.want(now, Purpose::Commit, hash, out);
                 }
@@ -828,10 +874,14 @@ impl<V: Verifier> Engine<V> {
             self.committed_height = last.height;
             self.committed_view = last.view;
             out.push(Action::Commit { blocks: chain, proof });
-            let height = self.committed_height;
-            self.blocks.retain(|_, block| block.height > height);
-            self.count_bytes();
+            self.forget_committed();
         }
+    }
+
+    fn forget_committed(&mut self) {
+        let height = self.committed_height;
+        self.blocks.retain(|_, block| block.height > height);
+        self.count_bytes();
     }
 
     fn keep(&mut self, hash: Hash, block: Block) {
@@ -850,7 +900,7 @@ impl<V: Verifier> Engine<V> {
 
     /// Drops blocks that no certificate here leads to, if there are many. Views that fail leave them behind.
     fn prune_blocks(&mut self) {
-        if self.blocks.len() < PRUNE_FROM || self.fetches[Purpose::Commit as usize].is_some() {
+        if self.blocks.len() < PRUNE_FROM || self.sync.is_some() || self.fetches[Purpose::Commit as usize].is_some() {
             return;
         }
         let mut starts = Vec::new();
@@ -888,7 +938,7 @@ impl<V: Verifier> Engine<V> {
     /// Asks for a block. While the member catches up it goes on with that, from where it is: a newer block at the top
     /// can wait, and a view can't use its proposal before.
     fn want(&mut self, now: Time, purpose: Purpose, block: Hash, out: &mut Vec<Action>) {
-        if self.fetches[Purpose::Commit as usize].is_some() {
+        if self.fetches[Purpose::Commit as usize].is_some() || self.sync.is_some() {
             return;
         }
         if let Some(fetch) = &self.fetches[purpose as usize] {
@@ -942,6 +992,16 @@ impl<V: Verifier> Engine<V> {
         }
         match self.ancestry(&top) {
             Ancestry::Missing(next) => {
+                // Only a block says its height, and a certificate doesn't.
+                let height = self.blocks.get(&top).map(|block| block.height).unwrap_or(0);
+                if purpose == Purpose::Commit && height > self.committed_height.saturating_add(self.config.narrow_gap) {
+                    self.fetches = [None, None];
+                    self.catching_up = None;
+                    let peer = self.config.committee.leader(self.view);
+                    self.sync = Some(Sync { goal: height, peer, asked: 0, deadline: 0, is_waiting: false });
+                    self.ask_range(now, true, out);
+                    return;
+                }
                 let mut is_new = false;
                 if let Some(fetch) = &mut self.fetches[purpose as usize] {
                     is_new = fetch.block != next;
@@ -962,6 +1022,73 @@ impl<V: Verifier> Engine<V> {
                 self.commit(now, out);
                 self.consider_proposal(now, out);
             }
+        }
+    }
+
+    // Ranges of final blocks.
+
+    /// Asks for the blocks after the last commit. A peer that still owes an answer is passed over.
+    fn ask_range(&mut self, now: Time, is_first: bool, out: &mut Vec<Action>) {
+        let members = self.config.committee.members;
+        let from = self.committed_height.saturating_add(1);
+        let Some(sync) = &mut self.sync else { return };
+        if sync.is_waiting && !is_first {
+            sync.peer = (sync.peer + 1) % members;
+        }
+        if sync.peer == self.config.me {
+            sync.peer = (sync.peer + 1) % members;
+        }
+        sync.asked = now;
+        sync.is_waiting = true;
+        // A range can be long, so it gets more time than other messages.
+        sync.deadline = now.saturating_add(self.config.delay.saturating_mul(10));
+        out.push(Action::Send { to: sync.peer, message: Message::WantRange { from } });
+    }
+
+    /// Commits a range, after its links and its proof are checked. The peer is trusted in nothing.
+    fn receive_range(&mut self, now: Time, from: usize, range: Range, out: &mut Vec<Action>) {
+        let Some(sync) = &self.sync else { return };
+        if sync.peer != from || !sync.is_waiting {
+            return;
+        }
+        let (asked, goal) = (sync.asked, sync.goal);
+        let is_good = range.proof.view > self.committed_view
+            && is_linked(&range, &self.committed, self.committed_height)
+            && self.is_valid(&range.proof, VoteKind::SecondPhase);
+        if !is_good {
+            self.ask_range(now, false, out);
+            return;
+        }
+        let Range { blocks, proof, .. } = range;
+        // A short range is all that this peer has, or all that it wants to give.
+        let is_short = blocks.len() < MAX_RANGE_BLOCKS;
+        if let Some(last) = blocks.last() {
+            self.committed = last.hash();
+            self.committed_height = last.height;
+            self.committed_view = last.view;
+        }
+        out.push(Action::Commit { blocks, proof });
+        self.forget_committed();
+
+        let known = self.commit.as_ref().map(|certificate| certificate.view).unwrap_or(0);
+        if self.committed_height.saturating_add(self.config.narrow_gap) >= goal || self.committed_view >= known {
+            // The rest is short, or there is a new goal.
+            self.sync = None;
+            self.commit(now, out);
+            self.consider_proposal(now, out);
+            return;
+        }
+        let members = self.config.committee.members;
+        let pause = std::cmp::max(self.config.delay / 2, 1);
+        if let Some(sync) = &mut self.sync {
+            if is_short {
+                sync.peer = (sync.peer + 1) % members;
+            }
+            sync.is_waiting = false;
+            sync.deadline = if is_short { now } else { std::cmp::max(now, asked.saturating_add(pause)) };
+        }
+        if is_short {
+            self.ask_range(now, false, out);
         }
     }
 }

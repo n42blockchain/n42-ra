@@ -2,6 +2,7 @@ use crate::block::{Block, Hash};
 use crate::certificate::{Certificate, Committee, Note, Signature, Verifier, NO_BLOCK};
 use crate::engine::{Action, Config, Engine, Event, Recovered};
 use crate::message::Message;
+use crate::range::{is_linked, Range};
 use store::journal::VoteKind;
 
 const COMMITTEE: Committee = Committee { members: 4 };
@@ -41,7 +42,7 @@ fn plain_note() -> Note {
 }
 
 fn engine(me: usize) -> Engine<Plain> {
-    let config = Config { chain: 1, me, committee: COMMITTEE, delay: 100, interval: 10, longest_view: 6400 };
+    let config = Config { chain: 1, me, committee: COMMITTEE, delay: 100, interval: 10, longest_view: 6400, narrow_gap: 64 };
     let recovered = Recovered { committed: genesis(), pending: Vec::new(), note: None, view: 0 };
     let mut engine = Engine::new(config, Plain, recovered);
     engine.step(0, Event::Start);
@@ -132,6 +133,10 @@ fn messages_have_one_encoding() {
         Message::Vote { kind: VoteKind::SecondPhase, view: 5, block: [5; 32], signature: [8; 64], known: known.clone() },
         Message::Known { view: 5, known: plain_note() },
         Message::Want { block: [9; 32] },
+        Message::WantRange { from: 7 },
+        Message::Range {
+            range: Range { blocks: vec![block.clone()], headers: vec![block.header(); 2], proof: known.lock.clone() },
+        },
         Message::Blocks { blocks: vec![block.clone(), block] },
     ];
     for message in &messages {
@@ -285,10 +290,10 @@ fn a_member_far_behind_catches_up_while_views_go_on() {
         blocks.push(Block { view: height, height, parent, payload: vec![height as u8] });
     }
     let mut engine = engine(3);
-    let mut newest = 200usize;
+    let mut newest = 60usize;
     let mut now = 1u64;
     let mut asked: Vec<Hash> = Vec::new();
-    while engine.committed_height() < 200 {
+    while engine.committed_height() < 60 {
         now += 10;
         assert!(newest < 399, "it never catches up");
         let hash = blocks[newest].hash();
@@ -323,7 +328,8 @@ fn a_member_that_asks_too_often_gets_no_answer() {
     for now in 100..200u64 {
         answers += receive(&mut engine, now, 0, Message::Want { block: [1; 32] }).len() as u32;
     }
-    assert_eq!(answers, 2);
+    // A few at once, and then one in half a delay.
+    assert!(answers >= 4 && answers <= 6);
 }
 
 /// A certificate proves that its view began, even if the proof of the end of the view before is lost.
@@ -336,4 +342,102 @@ fn a_lock_from_a_later_view_leads_there_and_never_falls() {
     let known = Note { lock: certify(VoteKind::FirstPhase, 8, [8; 32]), commit: None, timeout: None };
     receive(&mut engine, 2, 0, Message::Known { view: 9, known });
     assert_eq!(engine.lock_view(), 9);
+}
+
+/// Blocks 0 to `count`, one for each view.
+fn build(count: u64) -> Vec<Block> {
+    let mut blocks = vec![genesis()];
+    for height in 1..count + 1 {
+        let parent = blocks[blocks.len() - 1].hash();
+        blocks.push(Block { view: height, height, parent, payload: vec![height as u8] });
+    }
+    blocks
+}
+
+/// Blocks `from` to `to`, with a proof of block `proven`.
+fn range(blocks: &[Block], from: usize, to: usize, proven: usize) -> Range {
+    let mut headers = Vec::new();
+    for block in &blocks[to + 1..proven + 1] {
+        headers.push(block.header());
+    }
+    let proof = certify(VoteKind::SecondPhase, proven as u64, blocks[proven].hash());
+    Range { blocks: blocks[from..to + 1].to_vec(), headers, proof }
+}
+
+#[test]
+fn a_range_has_to_be_whole() {
+    let blocks = build(20);
+    let parent = blocks[4].hash();
+    assert!(is_linked(&range(&blocks, 5, 9, 9), &parent, 4));
+    assert!(is_linked(&range(&blocks, 5, 9, 14), &parent, 4));
+    assert!(!is_linked(&range(&blocks, 5, 9, 9), &blocks[3].hash(), 4));
+    assert!(!is_linked(&range(&blocks, 5, 9, 9), &parent, 3));
+    let mut gap = range(&blocks, 5, 9, 14);
+    gap.blocks.remove(2);
+    assert!(!is_linked(&gap, &parent, 4));
+    let mut gap = range(&blocks, 5, 9, 14);
+    gap.headers.remove(0);
+    assert!(!is_linked(&gap, &parent, 4));
+    let mut changed = range(&blocks, 5, 9, 14);
+    changed.blocks[4].payload.push(1);
+    assert!(!is_linked(&changed, &parent, 4));
+    let mut other = range(&blocks, 5, 9, 14);
+    other.proof.block = blocks[13].hash();
+    assert!(!is_linked(&other, &parent, 4));
+    let mut empty = range(&blocks, 5, 9, 9);
+    empty.blocks.clear();
+    empty.proof.block = parent;
+    assert!(!is_linked(&empty, &parent, 4));
+}
+
+/// 12,000 blocks behind. Every third peer stalls, and every third sends a range with a forged proof.
+#[test]
+fn a_member_comes_back_from_any_distance() {
+    let blocks = build(12_000);
+    let top = blocks.len() - 1;
+    let mut engine = engine(3);
+    let known = Note {
+        lock: certify(VoteKind::FirstPhase, top as u64, blocks[top].hash()),
+        commit: Some(certify(VoteKind::SecondPhase, top as u64, blocks[top].hash())),
+        timeout: None,
+    };
+    let mut now = 1u64;
+    let mut todo = receive(&mut engine, now, 0, Message::Known { view: top as u64 + 1, known });
+    let mut asked = 0u32;
+    while engine.committed_height() < top as u64 {
+        assert!(now < 100_000, "it takes too long");
+        let mut next = Vec::new();
+        for action in todo {
+            match action {
+                Action::Send { to, message: Message::WantRange { from } } => {
+                    asked += 1;
+                    let from = from as usize;
+                    let last = std::cmp::min(from + 1023, top);
+                    let mut answer = range(&blocks, from, last, std::cmp::min(last + 5, top));
+                    if to == 1 {
+                        answer.proof.votes[0].1[63] ^= 1;
+                    }
+                    if to != 2 {
+                        now += 1;
+                        next.extend(receive(&mut engine, now, to, Message::Range { range: answer }));
+                    }
+                }
+                Action::Send { to, message: Message::Want { block } } => {
+                    let at = blocks.iter().position(|it| it.hash() == block).unwrap();
+                    let mut answer = Vec::new();
+                    for height in (1..at + 1).rev().take(32) {
+                        answer.push(blocks[height].clone());
+                    }
+                    next.extend(receive(&mut engine, now, to, Message::Blocks { blocks: answer }));
+                }
+                _ => {}
+            }
+        }
+        if next.is_empty() {
+            now = std::cmp::max(now, engine.next_deadline());
+            next = engine.step(now, Event::Tick);
+        }
+        todo = next;
+    }
+    assert!(asked < 40);
 }

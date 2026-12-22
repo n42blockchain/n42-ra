@@ -7,6 +7,7 @@ use consensus::block::{Block, Hash};
 use consensus::certificate::{Certificate, Committee, Note};
 use consensus::engine::{Action, Config, Engine, Event, Recovered, Time};
 use consensus::message::{Message, MAX_BLOCKS};
+use consensus::range::{Range, MAX_RANGE_HEADERS};
 use std::collections::BTreeMap;
 use store::disk::DiskError;
 use store::faulty::{FaultyDisk, Random};
@@ -55,6 +56,8 @@ pub struct Totals {
     pub equivocations: u64,
     /// Certificates of the first and the second phase that traitors showed to some members only.
     pub withheld: [u64; 2],
+    /// Ranges of final blocks that anyone served, and those of traitors.
+    pub ranges: [u64; 2],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,6 +79,8 @@ struct Seat {
     /// Durable blocks, and the committed ones in order. The store's own tests show that it keeps them.
     blocks: BTreeMap<Hash, Block>,
     chain: Vec<Block>,
+    /// Double certificates, by the height of their block.
+    proofs: BTreeMap<u64, Certificate>,
     timer: Time,
 }
 
@@ -126,6 +131,8 @@ struct World {
     timeouts: u64,
     restarts: u64,
     accusations: u64,
+    ranges: u64,
+    narrow_gap: u64,
 }
 
 pub fn run(seed: u64, members: usize, fault: Fault, total: &mut Totals) -> Result<(), String> {
@@ -166,6 +173,7 @@ pub fn run(seed: u64, members: usize, fault: Fault, total: &mut Totals) -> Resul
                 life: 0,
                 blocks: BTreeMap::new(),
                 chain: vec![genesis.clone()],
+                proofs: BTreeMap::new(),
                 timer: Time::MAX,
             });
         }
@@ -191,6 +199,8 @@ pub fn run(seed: u64, members: usize, fault: Fault, total: &mut Totals) -> Resul
     let late_crashes = random.below(3);
     let loss = random.below(4) * 8;
     let crashes = random.below(3);
+    // Ranges are for wide gaps, and those are rare. With a low limit they get attacked more often.
+    let narrow_gap = if random.below(2) == 0 { 2 } else { 64 };
     let mut world = World {
         now: 0,
         sequence: 0,
@@ -222,6 +232,8 @@ pub fn run(seed: u64, members: usize, fault: Fault, total: &mut Totals) -> Resul
         timeouts: 0,
         restarts: 0,
         accusations: 0,
+        ranges: 0,
+        narrow_gap,
     };
     let result = world.live();
 
@@ -234,12 +246,14 @@ pub fn run(seed: u64, members: usize, fault: Fault, total: &mut Totals) -> Resul
     total.restarts += world.restarts;
     total.timeouts += world.timeouts;
     total.accusations += world.accusations;
+    total.ranges[0] += world.ranges;
     total.slowest = std::cmp::max(total.slowest, world.slowest);
     total.widest = std::cmp::max(total.widest, world.widest);
     if let Some(traitors) = &world.traitors {
         total.attacks += traitors.attacks;
         total.forgeries += traitors.forgeries;
         total.equivocations += traitors.equivocations;
+        total.ranges[1] += traitors.ranges;
         total.withheld[0] += traitors.withheld[0];
         total.withheld[1] += traitors.withheld[1];
     }
@@ -257,8 +271,12 @@ impl World {
         self.schedule(DELAY, Item::Partition);
 
         // One that was away long has hundreds of blocks to fetch.
-        let bad_views = if self.absent.is_some() { 300 + self.random.below(300) } else { 20 + self.random.below(100) };
-        let bad_time = 20 * LONGEST_VIEW + self.random.below(100 * LONGEST_VIEW);
+        // Now and then it has thousands.
+        let (bad_views, bad_time) = match self.absent {
+            None => (20 + self.random.below(100), 20 * LONGEST_VIEW + self.random.below(100 * LONGEST_VIEW)),
+            Some(_) if self.random.below(100) == 0 => (20_000, 2000 * LONGEST_VIEW),
+            Some(_) => (300 + self.random.below(300), 20 * LONGEST_VIEW + self.random.below(100 * LONGEST_VIEW)),
+        };
         while self.highest_view() < bad_views && self.now < bad_time {
             self.next()?;
         }
@@ -416,6 +434,7 @@ impl World {
             delay: DELAY,
             interval: 50,
             longest_view: LONGEST_VIEW,
+            narrow_gap: self.narrow_gap,
         };
         let recovered = Recovered { committed, pending, note, view: journal.latest_view() };
         seat.engine = Some(Engine::new(config, Keys, recovered));
@@ -511,9 +530,11 @@ impl World {
             Action::Commit { blocks, proof } => self.commit(at, blocks, proof),
             Action::Serve { to, block } => {
                 let mut blocks = Vec::new();
+                // An answer has fewer blocks if they are large.
+                let limit = if self.narrow_gap < 64 { 1 + self.random.below(2) as usize } else { MAX_BLOCKS };
                 let mut hash = block;
                 while let Some(block) = self.seats[at].blocks.get(&hash) {
-                    if blocks.len() == MAX_BLOCKS {
+                    if blocks.len() == limit {
                         break;
                     }
                     hash = block.parent;
@@ -521,6 +542,12 @@ impl World {
                 }
                 if !blocks.is_empty() {
                     self.send(at, member, to, Message::Blocks { blocks });
+                }
+            }
+            Action::ServeRange { to, from } => {
+                if let Some(range) = self.make_range(at, from) {
+                    self.ranges += 1;
+                    self.send(at, member, to, Message::Range { range });
                 }
             }
             Action::Accuse { member: accused, kind, view, first, second } => {
@@ -543,6 +570,29 @@ impl World {
                 }
             }
         }
+    }
+
+    /// Final blocks from this height on, with the first proof at or after their end.
+    fn make_range(&mut self, at: usize, from: u64) -> Option<Range> {
+        // Different limits give ranges that end where no proof is.
+        let limit = if self.random.below(2) == 0 { 1024 } else { 1 + self.random.below(50) as usize };
+        let seat = &self.seats[at];
+        let from = from as usize;
+        if from == 0 || from >= seat.chain.len() {
+            return None;
+        }
+        let end = std::cmp::min(from + limit, seat.chain.len());
+        for (height, proof) in seat.proofs.iter() {
+            let height = *height as usize;
+            if height + 1 >= end && height < seat.chain.len() && height + 1 - end <= MAX_RANGE_HEADERS {
+                let mut headers = Vec::new();
+                for block in &seat.chain[end..height + 1] {
+                    headers.push(block.header());
+                }
+                return Some(Range { blocks: seat.chain[from..end].to_vec(), headers, proof: proof.clone() });
+            }
+        }
+        None
     }
 
     /// Whether enough honest members really gave these votes. It uses what they signed and not the engine's own check.
@@ -675,6 +725,9 @@ impl World {
                 _ => {}
             }
             self.history.insert(block.height, hash);
+            if proof.block == hash {
+                self.seats[at].proofs.insert(block.height, proof.clone());
+            }
             if self.is_good && self.quickening.is_none() && block.view > self.good_from {
                 self.quickening = Some(self.highest_view().saturating_sub(self.good_from));
             }
@@ -703,7 +756,7 @@ impl World {
         }
         if let Some(mut traitors) = self.traitors.take() {
             let mut sent = Vec::new();
-            traitors.receive(to, message, &mut self.random, &mut sent);
+            traitors.receive(from, to, message, &mut self.random, &mut sent);
             self.traitors = Some(traitors);
             for (from, to, message) in sent {
                 // Traitors reach everyone, whatever the partition.
