@@ -1,8 +1,9 @@
 //! The contracts that are part of the protocol.
 
-use crypto::{keccak256, sha256};
+use crypto::{blake2_compress, keccak256, ripemd160, sha256};
 
 use crate::gas::words;
+use crate::power::power;
 use crate::word::Word;
 use crate::{Address, NotSupported};
 
@@ -26,13 +27,21 @@ pub fn address(number: u16) -> Address {
 
 pub const NUMBERS: [u16; 18] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 0x100];
 
-/// The price and the output. `None` if the gas isn't enough.
+/// The price and the output. `None` if the gas isn't enough or the input isn't allowed: then all gas is lost.
 pub fn run(number: u16, input: &[u8], gas: u64) -> Result<Option<(u64, Vec<u8>)>, NotSupported> {
     let length = words(input.len() as u64);
     let price = match number {
         1 => 3_000,
         2 => 60 + 12 * length,
+        3 => 600 + 120 * length,
         4 => 15 + 3 * length,
+        5 => match Powers::read(input) {
+            Some(powers) => powers.price(),
+            None => return Ok(None),
+        },
+        // One for each round.
+        9 if input.len() == 213 && input[212] <= 1 => word(input) as u64,
+        9 => return Ok(None),
         0x100 => 6_900,
         _ => return Err(NotSupported("a precompile")),
     };
@@ -42,7 +51,10 @@ pub fn run(number: u16, input: &[u8], gas: u64) -> Result<Option<(u64, Vec<u8>)>
     let output = match number {
         1 => recover(input).unwrap_or_default(),
         2 => sha256(input).to_vec(),
+        3 => [&[0u8; 12][..], &ripemd160(input)].concat(),
         4 => input.to_vec(),
+        5 => Powers::read(input).map_or(Vec::new(), |powers| powers.run()),
+        9 => compress(input),
         _ => if is_signed_on_p256(input) { Word::ONE.to_bytes().to_vec() } else { Vec::new() },
     };
     Ok(Some((price, output)))
@@ -73,4 +85,77 @@ fn recover(input: &[u8]) -> Option<Vec<u8>> {
 fn is_signed_on_p256(input: &[u8]) -> bool {
     input.len() == 160
         && secp::is_signed_on_p256(&part(input, 0), &part(input, 1), &part(input, 2), &part(input, 3), &part(input, 4))
+}
+
+/// The first four bytes.
+fn word(input: &[u8]) -> u32 {
+    u32::from_be_bytes([input[0], input[1], input[2], input[3]])
+}
+
+/// EIP-152: the rounds, the state, a block of the message, the length so far, and whether this is the last block.
+fn compress(input: &[u8]) -> Vec<u8> {
+    let long = |at: usize| {
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&input[4 + 8 * at..12 + 8 * at]);
+        u64::from_le_bytes(bytes)
+    };
+    let mut state = [0u64; 8];
+    for at in 0..8usize {
+        state[at] = long(at);
+    }
+    let mut message = [0u64; 16];
+    for at in 0..16usize {
+        message[at] = long(8 + at);
+    }
+    blake2_compress(word(input), &mut state, &message, [long(24), long(25)], input[212] == 1);
+    let mut output = Vec::new();
+    for word in state {
+        output.extend_from_slice(&word.to_le_bytes());
+    }
+    output
+}
+
+/// EIP-198: the lengths of a base, an exponent and a modulus, and then these.
+struct Powers<'a> {
+    lengths: [usize; 3],
+    input: &'a [u8],
+}
+
+impl Powers<'_> {
+    /// EIP-7823: none of the three may be longer than 1024 bytes.
+    fn read(input: &[u8]) -> Option<Powers<'_>> {
+        let mut lengths = [0usize; 3];
+        for at in 0..3usize {
+            lengths[at] = Word::from_bytes(&part(input, at)).to_u64().filter(|length| *length <= 1024)? as usize;
+        }
+        Some(Powers { lengths, input: &input[input.len().min(96)..] })
+    }
+
+    /// Bytes of the three numbers, which have zeros after the input's end.
+    fn bytes(&self, from: usize, length: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8; length];
+        for at in 0..length {
+            bytes[at] = self.input.get(from + at).copied().unwrap_or(0);
+        }
+        bytes
+    }
+
+    /// EIP-7883.
+    fn price(&self) -> u64 {
+        let [base, exponent, modulus] = self.lengths;
+        let longest = base.max(modulus) as u64;
+        let each = if longest <= 32 { 16 } else { 2 * longest.div_ceil(8).pow(2) };
+        let first = Word::from_bytes(&self.bytes(base, exponent.min(32))).bits() as u64;
+        let more = 16 * exponent.saturating_sub(32) as u64;
+        (each * (more + first.saturating_sub(1)).max(1)).max(500)
+    }
+
+    fn run(&self) -> Vec<u8> {
+        let [base, exponent, modulus] = self.lengths;
+        power(
+            &self.bytes(0, base),
+            &self.bytes(base, exponent),
+            &self.bytes(base + exponent, modulus),
+        )
+    }
 }
