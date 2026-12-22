@@ -47,7 +47,7 @@ Each ends with the vectors named, the mutants or attacks that belong to it, and 
    is in [EVM_DESIGN.md](EVM_DESIGN.md). *`crates/secp` and `crates/execute` run blocks that only move ether, with the
    verdicts of V4 and the roots of V3 and V10 up to the first contract. Not yet reviewed.*
 4. **Network.** libp2p and its parts, GossipSub with the standard's parameters, SSZ, Snappy, range sync. V9, and a
-   session with a running gov5 on this machine.
+   session with a running gov5 on this machine. *`crates/wire` has Snappy, the topics, and the names of messages.*
 5. **Consensus rules of the profile.** Tenure, timers, view synchronisation, restarts. V7, AM33 to AM50, and the
    simulator with the new rules.
 6. **Phones.** The registry and the service for them, which each member must run.

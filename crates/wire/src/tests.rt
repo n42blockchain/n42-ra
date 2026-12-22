@@ -1,0 +1,213 @@
+//! Snappy against files of its Go version and the cases of its description, and the vector V9 of the shared standard.
+
+use std::fs::{read, read_to_string};
+
+use crate::gossip::{message_id, Topic, LONGEST, TOPICS};
+use crate::snappy::{compress, crc32c, expand, frame, longest, unframe, SnappyError};
+
+fn hex(text: &str) -> Vec<u8> {
+    let digit = |digit: u8| if digit <= b'9' { digit - b'0' } else { digit - b'a' + 10 };
+    let mut bytes = Vec::new();
+    if text != "-" {
+        for pair in text.as_bytes().chunks(2) {
+            bytes.push(digit(pair[0]) << 4 | digit(pair[1]));
+        }
+    }
+    bytes
+}
+
+fn next(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+/// Data of many kinds: random, all the same, and with parts that come again after a while.
+fn samples() -> Vec<Vec<u8>> {
+    let mut state = 77u64;
+    let mut samples = vec![Vec::new(), vec![7], vec![0; 3], vec![0; 200_000]];
+    for length in [4usize, 5, 59, 60, 61, 255, 256, 257, 65_535, 65_536, 65_537, 150_000] {
+        let mut random = Vec::new();
+        let mut mixed: Vec<u8> = Vec::new();
+        while random.len() < length {
+            random.push(next(&mut state) as u8);
+        }
+        while mixed.len() < length {
+            let some = next(&mut state) as usize;
+            if some % 3 == 0 || mixed.is_empty() {
+                mixed.push((some >> 8) as u8);
+            } else {
+                let from = (some >> 8) % mixed.len();
+                let count = ((some >> 40) % 100 + 1).min(mixed.len() - from);
+                mixed.extend_from_within(from..from + count);
+            }
+        }
+        mixed.truncate(length);
+        samples.push(random);
+        samples.push(mixed);
+    }
+    samples
+}
+
+#[test]
+fn reads_what_the_go_version_wrote() {
+    let (plain, short) = (read("testdata/snappy/plain.txt").unwrap(), read("testdata/snappy/plain.snappy").unwrap());
+    assert!(expand(&short, plain.len()) == Ok(plain.clone()));
+    assert!(expand(&short, plain.len() - 1) == Err(SnappyError::TooLong));
+    // Ours is about as short.
+    let own = compress(&plain);
+    assert!(own.len() < short.len() * 11 / 10, "{} and {}", own.len(), short.len());
+    for end in 0..short.len() {
+        assert!(expand(&short[..end], plain.len()).is_err());
+    }
+}
+
+#[test]
+fn everything_comes_back() {
+    for sample in samples() {
+        let short = compress(&sample);
+        assert!(short.len() <= longest(sample.len()));
+        assert!(expand(&short, sample.len()) == Ok(sample.clone()));
+        let framed = frame(&sample);
+        assert!(unframe(&framed, sample.len()) == Ok(Some((sample.clone(), framed.len()))));
+        // What follows belongs to somebody else.
+        let more = [&framed[..], &[1, 2, 3]].concat();
+        assert!(unframe(&more, sample.len()) == Ok(Some((sample.clone(), framed.len()))));
+    }
+    assert!(compress(&vec![0; 200_000]).len() < 10_000);
+}
+
+/// Each kind of element, and how it can be wrong.
+#[test]
+fn elements_are_as_described() {
+    let read = |bytes: &[u8]| expand(bytes, 100_000);
+    let good: [(&[u8], &[u8]); 10] = [
+        (&[0], &[]),
+        // A length may take more bytes than it needs.
+        (&[0x80, 0], &[]),
+        (&[3, 2 << 2, 1, 2, 3], &[1, 2, 3]),
+        (&[3, 60 << 2, 2, 1, 2, 3], &[1, 2, 3]),
+        (&[3, 61 << 2, 2, 0, 1, 2, 3], &[1, 2, 3]),
+        (&[3, 62 << 2, 2, 0, 0, 1, 2, 3], &[1, 2, 3]),
+        (&[3, 63 << 2, 2, 0, 0, 0, 1, 2, 3], &[1, 2, 3]),
+        // Copies with 1, 2 and 4 bytes of offset. They repeat what they wrote themselves.
+        (&[7, 1 << 2, 8, 9, 1 | 1 << 2, 2], &[8, 9, 8, 9, 8, 9, 8]),
+        (&[4, 1 << 2, 8, 9, 2 | 1 << 2, 1, 0], &[8, 9, 9, 9]),
+        (&[4, 1 << 2, 8, 9, 3 | 1 << 2, 2, 0, 0, 0], &[8, 9, 8, 9]),
+    ];
+    for (bytes, expected) in good {
+        assert_eq!(read(bytes), Ok(expected.to_vec()), "{bytes:?}");
+    }
+    let bad: [(&[u8], SnappyError); 14] = [
+        (&[], SnappyError::Length),
+        (&[0x80], SnappyError::Length),
+        (&[0x80, 0x80, 0x80, 0x80, 0x80, 0], SnappyError::Length),
+        (&[0xff, 0xff, 0xff, 0xff, 0x1f], SnappyError::TooLong),
+        (&[1], SnappyError::Length),
+        (&[0, 0, 1], SnappyError::Length),
+        (&[1, 1 << 2, 1, 2], SnappyError::Length),
+        (&[3, 1 << 2, 1, 2], SnappyError::Length),
+        (&[3, 63 << 2, 0xff, 0xff, 0xff, 0xff, 1], SnappyError::Length),
+        (&[5, 0, 1, 1, 0], SnappyError::Offset),
+        (&[5, 0, 1, 1, 2], SnappyError::Offset),
+        (&[4, 1, 1], SnappyError::Offset),
+        (&[4, 0, 1, 1, 1], SnappyError::Length),
+        (&[5, 0, 1, 2 | 3 << 2, 1], SnappyError::Length),
+    ];
+    for (bytes, expected) in bad {
+        assert_eq!(read(bytes), Err(expected), "{bytes:?}");
+    }
+}
+
+#[test]
+fn damaged_data_does_no_harm() {
+    let mut state = 5u64;
+    let plain = read("testdata/snappy/plain.txt").unwrap();
+    let (short, framed) = (compress(&plain[..3000]), frame(&plain[..3000]));
+    for _ in 0..20_000 {
+        let mut one = short.clone();
+        let mut other = framed.clone();
+        for _ in 0..next(&mut state) % 3 + 1 {
+            let at = next(&mut state) as usize;
+            one[at % short.len()] = next(&mut state) as u8;
+            other[at % framed.len()] = next(&mut state) as u8;
+        }
+        if let Ok(result) = expand(&one, 5000) {
+            assert!(result.len() <= 5000);
+        }
+        // The check sum finds it, unless the same bytes came out.
+        if let Ok(Some((result, _))) = unframe(&other, 3000) {
+            assert!(result == plain[..3000]);
+        }
+    }
+}
+
+#[test]
+fn frames_are_as_described() {
+    assert_eq!(crc32c(b"123456789"), 0xe306_9283);
+    let start = b"\xff\x06\x00\x00sNaPpY";
+    assert_eq!(frame(&[]), start);
+    let framed = frame(&[1, 2, 3]);
+    assert_eq!(framed[..14], [&start[..], &[1, 7, 0, 0]].concat()[..]);
+    for end in 0..framed.len() {
+        assert_eq!(unframe(&framed[..end], 3), Ok(None));
+    }
+    let with = |frames: &[&[u8]], length: usize| unframe(&[&start[..], &frames.concat()].concat(), length);
+    let data = &framed[10..];
+    let result = |used: usize| Ok(Some((vec![1, 2, 3], used)));
+    // Padding, frames that may be passed over, and another start.
+    assert_eq!(with(&[&[0xfe, 2, 0, 0, 9, 9], &[0x80, 0, 0, 0], start, data], 3), result(10 + 6 + 4 + 10 + 11));
+    // Two frames make one result, which may not be longer than wanted.
+    assert_eq!(with(&[data, data], 6), Ok(Some((vec![1, 2, 3, 1, 2, 3], 32))));
+    assert_eq!(with(&[data, data], 5), Err(SnappyError::TooLong));
+    assert_eq!(with(&[&[2, 0, 0, 0]], 3), Err(SnappyError::Frame));
+    assert_eq!(with(&[&[1, 5, 0, 1]], 100_000), Err(SnappyError::TooLong));
+    assert_eq!(with(&[&[1, 3, 0, 0, 1, 2, 3]], 3), Err(SnappyError::Length));
+    assert_eq!(unframe(data, 3), Err(SnappyError::Frame));
+    assert_eq!(unframe(b"\xff\x06\x00\x00sNaPpy", 3), Err(SnappyError::Frame));
+    let mut other = data.to_vec();
+    other[4] ^= 1;
+    assert_eq!(with(&[&other], 3), Err(SnappyError::Sum));
+}
+
+#[test]
+fn topics_and_names_are_those_of_gov5() {
+    let text = read_to_string("testdata/gossip.txt").unwrap();
+    let mut genesis = [0u8; 32];
+    let (mut topics, mut ids) = (Vec::new(), 0);
+    for line in text.lines() {
+        let words: Vec<&str> = line.split(' ').collect();
+        match words[0] {
+            "genesis" => genesis.copy_from_slice(&hex(words[1])),
+            "topic" => topics.push(words[1].to_string()),
+            "id" => {
+                assert_eq!(message_id(&genesis, words[1], &hex(words[2]))[..], hex(words[3])[..]);
+                ids += 1;
+            }
+            _ => {
+                assert_eq!(words[1], LONGEST.to_string());
+                assert_eq!(words[2], longest(LONGEST).to_string());
+            }
+        }
+    }
+    assert_eq!(ids, 4);
+    let mut own = Vec::new();
+    for topic in TOPICS {
+        own.push(topic.name(&genesis));
+    }
+    assert_eq!(own, topics);
+}
+
+#[test]
+fn messages_have_their_limits() {
+    let vote = vec![1; 64 << 10];
+    assert_eq!(Topic::Consensus.unpack(&Topic::Consensus.pack(&vote).unwrap()), Ok(vote.clone()));
+    let long = [&vote[..], &[1]].concat();
+    assert_eq!((Topic::Consensus.pack(&long), Topic::Decisions.pack(&long)), (None, None));
+    let packed = Topic::Block.pack(&long).unwrap();
+    assert_eq!(Topic::Consensus.unpack(&packed), Err(SnappyError::TooLong));
+    assert_eq!(Topic::Block.unpack(&packed), Ok(long));
+    // Refused before anything is read.
+    assert_eq!(Topic::Consensus.unpack(&vec![0; longest(64 << 10) + 1]), Err(SnappyError::TooLong));
+}

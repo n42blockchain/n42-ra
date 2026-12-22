@@ -66,6 +66,7 @@ Each member answers on its own port, to this machine only: `GET /height`, `/bloc
 | `consensus` | HotStuff-2 as a state machine without input or output, and catching up |
 | `state` | Accounts, transfers, their pool, and the state tree of ra's own chain |
 | `net` | Links between members |
+| `wire` | Snappy, and the topics and names of messages on the network of Profile 1 |
 | `node` | The program: genesis, member, HTTP interface, replay and load |
 | `sim`, `storm`, `bench` | The simulator, the crash test of the store, and the benchmark |
 
