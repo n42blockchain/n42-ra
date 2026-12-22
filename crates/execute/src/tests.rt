@@ -1,0 +1,420 @@
+//! Tests against the vectors that gov5 publishes, and for what this module must not do.
+
+use std::collections::BTreeMap;
+use std::fs::read_to_string;
+
+use profile::account::{account_key, slot_key, Account};
+use profile::genesis::Genesis;
+use profile::number::{hex_digit, U256};
+use profile::Address;
+
+use crate::block::{execute, Block, Invalid, Outcome, Refusal};
+use crate::gas;
+use crate::receipt::{bloom, receipts_root, rewards_root, transfer_log, Log, Receipt};
+use crate::transaction::{Transaction, TransactionError};
+use crate::world::{no_account, World};
+
+const CHAIN: u64 = 1144;
+/// Of all transactions of the vectors.
+const SENDER: &str = "bbe8de86315808f7d16c5ae2650a17bbb22355f7";
+
+fn hex(text: &str) -> Vec<u8> {
+    if text == "-" {
+        return Vec::new();
+    }
+    let digits = text.as_bytes();
+    assert!(digits.len() % 2 == 0);
+    let mut bytes = Vec::new();
+    for at in 0..digits.len() / 2 {
+        bytes.push(hex_digit(digits[2 * at]).unwrap() << 4 | hex_digit(digits[2 * at + 1]).unwrap());
+    }
+    bytes
+}
+
+fn array<const N: usize>(text: &str) -> [u8; N] {
+    let mut array = [0u8; N];
+    array.copy_from_slice(&hex(text));
+    array
+}
+
+fn lines(file: &str) -> Vec<Vec<String>> {
+    let mut lines = Vec::new();
+    for line in read_to_string(file).unwrap().lines() {
+        let mut words = Vec::new();
+        for word in line.split(' ') {
+            words.push(word.to_string());
+        }
+        lines.push(words);
+    }
+    lines
+}
+
+fn genesis(name: &str) -> Genesis {
+    Genesis::read_unbound(&read_to_string(&format!("testdata/genesis/{name}.json")).unwrap()).unwrap()
+}
+
+fn number(value: u64) -> U256 {
+    U256::from_u64(value)
+}
+
+/// A block of the vectors, with the receipts that are known: status and gas.
+struct Case {
+    chain: String,
+    name: String,
+    head: Vec<String>,
+    transactions: Vec<Vec<u8>>,
+    receipts: Vec<(String, String)>,
+}
+
+fn cases() -> Vec<Case> {
+    let mut cases: Vec<Case> = Vec::new();
+    for line in lines("testdata/execute-blocks.txt") {
+        if line[0] == "block" {
+            let (chain, name) = (line[1].clone(), line[2].clone());
+            cases.push(Case { chain, name, head: line[3..].to_vec(), transactions: Vec::new(), receipts: Vec::new() });
+        } else {
+            let case = cases.last_mut().unwrap();
+            case.transactions.push(hex(&line[1]));
+            case.receipts.push((line[2].clone(), line[3].clone()));
+        }
+    }
+    cases
+}
+
+fn run(world: &mut World, case: &Case, genesis: &Genesis) -> Result<Outcome, Refusal> {
+    let maker: Address = array(&case.head[3]);
+    let settings = &genesis.settings;
+    let rewards = [(maker, settings.reward), (settings.faucet, settings.reward)];
+    execute(world, &Block {
+        chain: settings.chain,
+        number: case.head[0].parse().unwrap(),
+        time: case.head[1].parse().unwrap(),
+        parent: array(&case.head[2]),
+        maker,
+        gas_limit: case.head[4].parse().unwrap(),
+        base_fee: U256::from_decimal(&case.head[5]).unwrap(),
+        evidence_root: array(&case.head[6]),
+        transactions: &case.transactions,
+        rewards: &rewards,
+    })
+}
+
+/// The write sets of the chain "state", by the key's hash. The blocks count from 0.
+fn write_sets() -> Vec<Vec<Vec<String>>> {
+    let mut sets: Vec<Vec<Vec<String>>> = Vec::new();
+    for line in lines("testdata/profile-state.txt") {
+        match line[0].as_str() {
+            "genesis" => {}
+            "block" => sets.push(Vec::new()),
+            _ => sets.last_mut().unwrap().push(line),
+        }
+    }
+    sets
+}
+
+#[test]
+fn blocks_of_gov5_give_its_roots_and_write_sets() {
+    let genesis = genesis("state");
+    let mut world = World::new(&genesis);
+    let sets = write_sets();
+    let (mut done, mut skipped) = (0, 0);
+    for (case, set) in cases().iter().filter(|case| case.chain == "state").zip(&sets) {
+        match run(&mut world, case, &genesis) {
+            Ok(outcome) => {
+                assert_eq!(outcome.state_root, array(&case.head[7]), "{}", case.name);
+                let mut expected = BTreeMap::new();
+                for line in set {
+                    expected.insert(hex(&line[1]), if line[2] == "-" { None } else { Some(hex(&line[2])) });
+                }
+                let mut changes = BTreeMap::new();
+                for change in outcome.changes {
+                    changes.insert(change.key.to_vec(), change.value);
+                }
+                assert_eq!(changes, expected, "{}", case.name);
+                done += 1;
+            }
+            // The blocks with contracts. Their published changes lead to the next ones.
+            Err(refusal) => {
+                assert!(matches!(refusal, Refusal::NotSupported("a creation" | "a call of a contract")), "{refusal:?}");
+                for line in set {
+                    let address = array(&line[3]);
+                    if line[0] == "slot" {
+                        let value = if line[2] == "-" { U256::ZERO } else { U256::from_bytes(&hex(&line[2])).unwrap() };
+                        world.set_slot(address, array(&line[4]), value);
+                    } else {
+                        let (nonce, balance) = (line[4].parse().unwrap(), U256::from_hex(&line[5]).unwrap());
+                        world.set_account(address, Account { nonce, balance, code_hash: array(&line[6]) });
+                    }
+                }
+                assert_eq!(world.finish().0, array(&case.head[7]), "{}", case.name);
+                skipped += 1;
+            }
+        }
+    }
+    assert_eq!((done, skipped), (4, 3));
+}
+
+#[test]
+fn transfers_leave_the_logs_and_receipts_of_gov5() {
+    let genesis = genesis("logs");
+    let mut world = World::new(&genesis);
+    let mut done = 0;
+    for case in cases().iter().filter(|case| case.chain == "logs") {
+        let outcome = match run(&mut world, case, &genesis) {
+            Ok(outcome) => outcome,
+            Err(refusal) => {
+                // From here on the chain has contracts.
+                assert_eq!((case.name.as_str(), refusal), ("4-create-tx-endowment", Refusal::NotSupported("a creation")));
+                break;
+            }
+        };
+        assert_eq!(outcome.state_root, array(&case.head[7]), "{}", case.name);
+        assert_eq!(outcome.receipts_root, array(&case.head[8]), "{}", case.name);
+        for (receipt, (status, gas)) in outcome.receipts.iter().zip(&case.receipts) {
+            assert_eq!((receipt.is_good as u64).to_string(), *status);
+            assert_eq!(receipt.gas_used.to_string(), *gas);
+        }
+        done += 1;
+    }
+    assert_eq!(done, 3);
+}
+
+#[test]
+fn transactions_have_the_verdicts_of_gov5() {
+    let genesis = genesis("state");
+    let sender: Address = array(SENDER);
+    let (mut valid, mut invalid) = (0, 0);
+    for line in &lines("testdata/execute-validity.txt") {
+        let verdict = Transaction::read(&hex(&line[2]), CHAIN).and_then(|transaction| {
+            transaction.check(number(1_000_000_000), genesis.settings.gas_limit)?;
+            Ok(transaction)
+        });
+        match &verdict {
+            Ok(transaction) => assert_eq!(transaction.sender, sender, "{}", line[0]),
+            Err(error) => {
+                let expected = match line[0].as_str() {
+                    "type-4-empty-auth-list" | "type-4-create" => TransactionError::Authorizations,
+                    "gas-at-cap" | "gas-over-cap" => TransactionError::TooMuchGas,
+                    "initcode-over-cap" => TransactionError::CodeTooLong,
+                    _ => TransactionError::Type,
+                };
+                assert_eq!(*error, expected, "{}", line[0]);
+            }
+        }
+        assert_eq!(if verdict.is_ok() { "valid" } else { "invalid" }, line[1], "{}", line[0]);
+        if verdict.is_ok() { valid += 1 } else { invalid += 1 }
+    }
+    assert_eq!((valid, invalid), (6, 11));
+}
+
+#[test]
+fn receipts_and_rewards_have_the_roots_of_gov5() {
+    let mut receipts = Vec::new();
+    let (mut roots, mut rewards, mut blooms) = (0, 0, 0);
+    for line in &lines("testdata/execute-roots.txt") {
+        match line[0].as_str() {
+            "receipt" => {
+                let mut logs = Vec::new();
+                for log in line[4].split(',').filter(|log| *log != "-") {
+                    let parts: Vec<&str> = log.split(':').collect();
+                    let mut topics = Vec::new();
+                    for topic in parts[1].split('/').filter(|topic| !topic.is_empty()) {
+                        topics.push(array(topic));
+                    }
+                    logs.push(Log { address: array(parts[0]), topics, data: hex(parts[2]) });
+                }
+                let receipt = Receipt { is_good: line[1] == "1", gas_used: line[2].parse().unwrap(), logs };
+                assert_eq!(receipt.encode(), hex(&line[3]));
+                receipts.push(receipt);
+            }
+            "root" => {
+                let mut chosen = Vec::new();
+                for index in line[1].split(',').filter(|index| *index != "-") {
+                    chosen.push(receipts[index.parse::<usize>().unwrap()].clone());
+                }
+                assert_eq!(receipts_root(&chosen), array(&line[2]));
+                roots += 1;
+            }
+            "bloom" => {
+                let transfer = Transaction::read(&hex(&line[1]), CHAIN).unwrap();
+                let to = transfer.to.unwrap();
+                // The recipient 0xcc is new.
+                let state = if to[19] == 0xcc { gas::NEW_ACCOUNT } else { 0 };
+                let log = transfer_log(&transfer.sender, &to, transfer.value);
+                let receipt = Receipt { is_good: true, gas_used: 21_000 + state, logs: vec![log] };
+                assert_eq!(receipts_root(&[receipt.clone()]), array(&line[3]));
+                assert_eq!(bloom(&[receipt]), array(&line[2]));
+                blooms += 1;
+            }
+            _ => {
+                let mut paid = Vec::new();
+                for reward in line[1].split(',').filter(|reward| *reward != "-") {
+                    let (address, amount) = reward.split_once(':').unwrap();
+                    paid.push((array(address), U256::from_decimal(amount).unwrap()));
+                }
+                assert_eq!(rewards_root(&paid), array(&line[2]));
+                rewards += 1;
+            }
+        }
+    }
+    assert_eq!((receipts.len(), roots, rewards, blooms), (3, 4, 6, 2));
+}
+
+/// The first published transfer, and a world where the sender has this much.
+fn first_transfer(balance: u64) -> (Genesis, World, Case) {
+    let genesis = genesis("state");
+    let mut world = World::new(&genesis);
+    let mut case = cases().remove(0);
+    case.transactions = cases().remove(1).transactions;
+    let mut sender = world.account(&array(SENDER));
+    sender.balance = number(balance);
+    world.set_account(array(SENDER), sender);
+    world.finish();
+    (genesis, world, case)
+}
+
+#[test]
+fn a_sender_needs_the_whole_price_of_its_gas() {
+    let ether = 1_000_000_000_000_000_000u64;
+    let transfer = Transaction::read(&cases()[1].transactions[0], CHAIN).unwrap();
+    let most = ether + transfer.gas * transfer.fee.to_u64().unwrap();
+    let (genesis, mut world, case) = first_transfer(most - 1);
+    let refusal = run(&mut world, &case, &genesis).unwrap_err();
+    assert_eq!(refusal, Refusal::Transaction(0, Invalid::Balance));
+    let (genesis, mut world, case) = first_transfer(most);
+    assert!(run(&mut world, &case, &genesis).unwrap().receipts[0].is_good);
+}
+
+#[test]
+fn a_refused_block_leaves_no_trace() {
+    let genesis = genesis("state");
+    let (mut world, mut other) = (World::new(&genesis), World::new(&genesis));
+    let cases = cases();
+    // The transfer twice: the second has a used nonce.
+    let mut twice = cases[1].transactions.clone();
+    twice.push(twice[0].clone());
+    let bad = Case { chain: String::new(), name: String::new(), head: cases[0].head.clone(), transactions: twice, receipts: Vec::new() };
+    assert_eq!(run(&mut world, &bad, &genesis), Err(Refusal::Transaction(1, Invalid::Nonce)));
+    assert_eq!(run(&mut world, &cases[0], &genesis), run(&mut other, &cases[0], &genesis));
+    assert_eq!(run(&mut world, &cases[1], &genesis), run(&mut other, &cases[1], &genesis));
+}
+
+#[test]
+fn a_queue_with_requests_stops_the_follower() {
+    for address in ["00000961ef480eb55e80d19ad83579a64c007002", "0000bbddc7ce488642fb579f8b00f3a590007251"] {
+        for slot in 0..4u64 {
+            let genesis = genesis("state");
+            let mut world = World::new(&genesis);
+            world.set_slot(array(address), number(slot).to_bytes(), number(1));
+            world.finish();
+            let refusal = run(&mut world, &cases()[0], &genesis).unwrap_err();
+            assert_eq!(refusal, Refusal::NotSupported("requests in a queue"));
+        }
+    }
+}
+
+#[test]
+fn other_code_in_the_four_contracts_stops_the_follower() {
+    let genesis = genesis("state");
+    for address in [
+        "00000961ef480eb55e80d19ad83579a64c007002", "0000bbddc7ce488642fb579f8b00f3a590007251",
+        "0000f90827f1c53a10cb7a02335b175320002935", "000f3df6d732807ef1319fb7b8bb8522d0beac02",
+    ] {
+        let mut world = World::new(&genesis);
+        let mut account = world.account(&array(address));
+        account.code_hash[0] ^= 1;
+        world.set_account(array(address), account);
+        world.finish();
+        assert!(matches!(run(&mut world, &cases()[0], &genesis), Err(Refusal::NotSupported(_))));
+    }
+}
+
+#[test]
+fn a_changed_transaction_never_panics_or_keeps_its_sender_and_hash() {
+    let bytes = cases()[1].transactions[0].clone();
+    let good = Transaction::read(&bytes, CHAIN).unwrap();
+    for at in 0..bytes.len() {
+        assert!(Transaction::read(&bytes[..at], CHAIN).is_err());
+        let mut changed = bytes.clone();
+        changed[at] ^= 1 << (at % 8);
+        if let Ok(other) = Transaction::read(&changed, CHAIN) {
+            assert!(other.sender != good.sender && other.hash != good.hash);
+        }
+    }
+    assert_eq!(Transaction::read(&bytes, CHAIN + 1), Err(TransactionError::Chain));
+}
+
+#[test]
+fn accounts_and_slots_change_the_tree_only_where_they_differ() {
+    let genesis = genesis("state");
+    let mut world = World::new(&genesis);
+    let root = world.finish().0;
+    assert_eq!(root, genesis.header.state_root);
+    let (address, slot) = ([9u8; 20], [1u8; 32]);
+    // Set and set back.
+    world.set_slot(address, slot, number(5));
+    world.set_slot(address, slot, U256::ZERO);
+    let account = Account { nonce: 0, balance: number(1), ..world.account(&address) };
+    let empty = world.account(&address);
+    world.set_account(address, account.clone());
+    world.set_account(address, empty);
+    let (same, changes) = world.finish();
+    assert!(same == root && changes.is_empty());
+    // A slot alone also writes its account again.
+    world.set_account(address, account);
+    world.finish();
+    world.set_slot(address, slot, number(5));
+    let mut keys = Vec::new();
+    for change in world.finish().1 {
+        keys.push(change.key);
+    }
+    assert_eq!(keys, [slot_key(&address, &slot), account_key(&address)]);
+}
+
+#[test]
+fn data_costs_at_least_64_gas_for_each_byte() {
+    let mut transfer = Transaction::read(&cases()[1].transactions[0], CHAIN).unwrap();
+    assert_eq!((gas::due_at_start(&transfer), gas::floor(&transfer)), (21_000, 21_000));
+    transfer.data = vec![0, 1, 2];
+    assert_eq!((gas::due_at_start(&transfer), gas::floor(&transfer)), (21_036, 21_192));
+    transfer.access = vec![([1; 20], vec![[2; 32]; 2])];
+    let listed = 2_900 + 20 * 64 + 2 * (2_000 + 32 * 64);
+    assert_eq!((gas::due_at_start(&transfer), gas::floor(&transfer)), (21_036 + listed, 21_192 + 84 * 64));
+    transfer.to = Some(transfer.sender);
+    transfer.data = Vec::new();
+    transfer.access = Vec::new();
+    assert_eq!(gas::due_at_start(&transfer), 12_000);
+    transfer.to = None;
+    transfer.data = vec![1; 33];
+    assert_eq!(gas::due_at_start(&transfer), 24_000 + 33 * 16 + 4);
+}
+
+#[test]
+fn a_transfer_that_cannot_pay_for_a_new_account_takes_all_its_gas() {
+    // The third transaction of V2: 1 wei to the faucet, with nonce 2 and 21,000 gas.
+    let raw = "02f86c82047802843b9aca0084773594008252089442e9819036f61bf665d5f727e8c03121f12f586e0180c080a0129ca19748e8c762b\
+               3541d7ee22958f0d3e8704879ff15f2834670dc606cc08ba059236a4eff2df6c47b34dd26d2f6832727d0883d3d780fec0f3a94f94d155add";
+    let genesis = genesis("state");
+    let faucet = genesis.settings.faucet;
+    let mut case = cases().remove(0);
+    case.transactions = vec![hex(raw)];
+    for exists in [true, false] {
+        let mut world = World::new(&genesis);
+        let mut sender = world.account(&array(SENDER));
+        sender.nonce = 2;
+        let before = sender.balance;
+        world.set_account(array(SENDER), sender);
+        if !exists {
+            world.set_account(faucet, no_account());
+        }
+        world.finish();
+        let outcome = run(&mut world, &case, &genesis).unwrap();
+        let receipt = &outcome.receipts[0];
+        assert_eq!((receipt.is_good, receipt.gas_used, receipt.logs.len()), (exists, 21_000, exists as usize));
+        assert_eq!(outcome.gas_used, 21_000);
+        // The price is 2 gwei. The value only moves if the recipient exists.
+        let sender = world.account(&array(SENDER));
+        let cost = 21_000 * 2_000_000_000 + exists as u64;
+        assert_eq!((sender.nonce, sender.balance), (3, before.subtract(number(cost)).unwrap()));
+    }
+}

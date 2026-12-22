@@ -1,0 +1,309 @@
+//! Ethereum's transactions of the types 0, 1, 2 and 4, and what of their validity needs no state. Other types aren't
+//! valid in this profile.
+
+use crypto::keccak256;
+use profile::number::U256;
+use profile::rlp::{Reader, RlpError, Writer};
+use profile::{Address, Hash};
+
+use crate::gas;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TransactionError {
+    Rlp(RlpError),
+    Type,
+    /// The recipient is neither empty nor an address.
+    Recipient,
+    /// The signature is for another chain, or its v isn't one.
+    Chain,
+    /// Out of range, with a high s, or of no key.
+    Signature,
+    /// The limit is below the gas that is due before anything runs, or below the floor for the data.
+    TooLittleGas,
+    TooMuchGas,
+    /// The most that it pays is below the block's base fee, or below its own tip.
+    Fee,
+    CodeTooLong,
+    /// The largest nonce, which can't be followed by another.
+    Nonce,
+    /// Type 4 without a recipient or without an authorization.
+    Authorizations,
+}
+
+impl From<RlpError> for TransactionError {
+    fn from(error: RlpError) -> TransactionError {
+        TransactionError::Rlp(error)
+    }
+}
+
+/// The permission of an account to run the code of another one. Its signature may be wrong, and then it has no effect.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Authorization {
+    pub chain: U256,
+    pub address: Address,
+    pub nonce: u64,
+    pub parity: u8,
+    pub r: U256,
+    pub s: U256,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Transaction {
+    pub kind: u8,
+    pub hash: Hash,
+    pub sender: Address,
+    pub nonce: u64,
+    /// The most for the maker, and the most in all, per unit of gas. Types 0 and 1 have one price for both.
+    pub tip: U256,
+    pub fee: U256,
+    pub gas: u64,
+    /// `None` creates a contract.
+    pub to: Option<Address>,
+    pub value: U256,
+    pub data: Vec<u8>,
+    pub access: Vec<(Address, Vec<Hash>)>,
+    pub authorizations: Vec<Authorization>,
+}
+
+impl Transaction {
+    /// Reads the bytes as a block has them, and recovers the sender.
+    pub fn read(bytes: &[u8], chain: u64) -> Result<Transaction, TransactionError> {
+        let first = *bytes.first().ok_or(TransactionError::Rlp(RlpError::Truncated))?;
+        if first >= 0xc0 {
+            return Transaction::read_legacy(bytes, chain);
+        }
+        if ![1, 2, 4].contains(&first) {
+            return Err(TransactionError::Type);
+        }
+        let mut whole = Reader::new(&bytes[1..]);
+        let mut fields = whole.list()?;
+        whole.finish()?;
+        if fields.u256()? != U256::from_u64(chain) {
+            return Err(TransactionError::Chain);
+        }
+        let nonce = fields.u64()?;
+        let tip = fields.u256()?;
+        let fee = if first == 1 { tip } else { fields.u256()? };
+        let gas = fields.u64()?;
+        let to = read_recipient(&mut fields)?;
+        let value = fields.u256()?;
+        let data = fields.string()?.to_vec();
+        let access = read_access(fields.list()?)?;
+        let authorizations = if first == 4 { read_authorizations(fields.list()?)? } else { Vec::new() };
+        let parity = fields.u64()?;
+        let (r, s) = (fields.u256()?, fields.u256()?);
+        fields.finish()?;
+        if parity > 1 {
+            return Err(TransactionError::Signature);
+        }
+
+        let mut transaction = Transaction {
+            kind: first,
+            hash: keccak256(bytes),
+            sender: [0; 20],
+            nonce,
+            tip,
+            fee,
+            gas,
+            to,
+            value,
+            data,
+            access,
+            authorizations,
+        };
+        let mut signed = vec![first];
+        let mut list = Writer::new();
+        list.list(transaction.typed_fields(chain));
+        signed.extend_from_slice(&list.finish());
+        transaction.sender = sender(&keccak256(&signed), r, s, parity == 1)?;
+        Ok(transaction)
+    }
+
+    fn read_legacy(bytes: &[u8], chain: u64) -> Result<Transaction, TransactionError> {
+        let mut whole = Reader::new(bytes);
+        let mut fields = whole.list()?;
+        whole.finish()?;
+        let (nonce, price, gas) = (fields.u64()?, fields.u256()?, fields.u64()?);
+        let to = read_recipient(&mut fields)?;
+        let (value, data) = (fields.u256()?, fields.string()?.to_vec());
+        let (v, r, s) = (fields.u256()?, fields.u256()?, fields.u256()?);
+        fields.finish()?;
+
+        let mut list = Writer::new();
+        list.u64(nonce);
+        list.u256(price);
+        list.u64(gas);
+        write_recipient(&to, &mut list);
+        list.u256(value);
+        list.string(&data);
+        // v is 27 or 28 for any chain, or 35 or 36 above twice the chain's number, which the signature then covers.
+        let old = U256::from_u64(27);
+        let new = U256::from_u64(chain).multiply(2).and_then(|twice| twice.add(U256::from_u64(35)));
+        let is_odd = |least: U256| match v.subtract(least).and_then(|rest| rest.to_u64()) {
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            _ => None,
+        };
+        let is_odd = if let Some(is_odd) = is_odd(old) {
+            is_odd
+        } else {
+            list.u64(chain);
+            list.u64(0);
+            list.u64(0);
+            new.and_then(is_odd).ok_or(TransactionError::Chain)?
+        };
+        let mut signed = Writer::new();
+        signed.list(list);
+        Ok(Transaction {
+            kind: 0,
+            hash: keccak256(bytes),
+            sender: sender(&keccak256(&signed.finish()), r, s, is_odd)?,
+            nonce,
+            tip: price,
+            fee: price,
+            gas,
+            to,
+            value,
+            data,
+            access: Vec::new(),
+            authorizations: Vec::new(),
+        })
+    }
+
+    /// What the signature of the types 1, 2 and 4 covers.
+    fn typed_fields(&self, chain: u64) -> Writer {
+        let mut list = Writer::new();
+        list.u64(chain);
+        list.u64(self.nonce);
+        list.u256(self.tip);
+        if self.kind != 1 {
+            list.u256(self.fee);
+        }
+        list.u64(self.gas);
+        write_recipient(&self.to, &mut list);
+        list.u256(self.value);
+        list.string(&self.data);
+        let mut access = Writer::new();
+        for (address, slots) in &self.access {
+            let mut keys = Writer::new();
+            for slot in slots {
+                keys.string(slot);
+            }
+            let mut entry = Writer::new();
+            entry.string(address);
+            entry.list(keys);
+            access.list(entry);
+        }
+        list.list(access);
+        if self.kind == 4 {
+            let mut authorizations = Writer::new();
+            for one in &self.authorizations {
+                let mut entry = Writer::new();
+                entry.u256(one.chain);
+                entry.string(&one.address);
+                entry.u64(one.nonce);
+                entry.u64(one.parity as u64);
+                entry.u256(one.r);
+                entry.u256(one.s);
+                authorizations.list(entry);
+            }
+            list.list(authorizations);
+        }
+        list
+    }
+
+    /// Checks what needs no state. `gas_limit` is the block's.
+    pub fn check(&self, base_fee: U256, gas_limit: u64) -> Result<(), TransactionError> {
+        if self.kind == 4 && (self.to.is_none() || self.authorizations.is_empty()) {
+            return Err(TransactionError::Authorizations);
+        }
+        if self.gas > gas_limit || self.gas > gas::MOST {
+            return Err(TransactionError::TooMuchGas);
+        }
+        if self.fee.subtract(base_fee).is_none() || self.fee.subtract(self.tip).is_none() {
+            return Err(TransactionError::Fee);
+        }
+        if self.to.is_none() && self.data.len() > gas::LONGEST_INITIAL_CODE {
+            return Err(TransactionError::CodeTooLong);
+        }
+        if self.nonce == u64::MAX {
+            return Err(TransactionError::Nonce);
+        }
+        let due = gas::due_at_start(self).max(gas::floor(self));
+        // Only the part up to `MOST_REGULAR` pays for anything but new state.
+        if due > self.gas.min(gas::MOST_REGULAR) {
+            return Err(TransactionError::TooLittleGas);
+        }
+        Ok(())
+    }
+
+    /// What it pays per unit of gas, and what of that the maker gets. The fee has to be at least `base_fee`.
+    pub fn price(&self, base_fee: U256) -> Option<(U256, U256)> {
+        let most = self.fee.subtract(base_fee)?;
+        let tip = if self.tip.subtract(most).is_some() { most } else { self.tip };
+        Some((base_fee.add(tip)?, tip))
+    }
+}
+
+fn sender(hash: &Hash, r: U256, s: U256, is_odd: bool) -> Result<Address, TransactionError> {
+    let s = s.to_bytes();
+    if !secp::is_low(&s) {
+        return Err(TransactionError::Signature);
+    }
+    let key = secp::recover(hash, &r.to_bytes(), &s, is_odd).ok_or(TransactionError::Signature)?;
+    let mut address = [0u8; 20];
+    address.copy_from_slice(&keccak256(&key)[12..]);
+    Ok(address)
+}
+
+fn read_recipient(fields: &mut Reader<'_>) -> Result<Option<Address>, TransactionError> {
+    let bytes = fields.string()?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    if bytes.len() != 20 {
+        return Err(TransactionError::Recipient);
+    }
+    let mut address = [0u8; 20];
+    address.copy_from_slice(bytes);
+    Ok(Some(address))
+}
+
+fn write_recipient(to: &Option<Address>, list: &mut Writer) {
+    match to {
+        Some(address) => list.string(address),
+        None => list.string(&[]),
+    }
+}
+
+fn read_access(mut entries: Reader<'_>) -> Result<Vec<(Address, Vec<Hash>)>, TransactionError> {
+    let mut access = Vec::new();
+    while !entries.is_at_end() {
+        let mut entry = entries.list()?;
+        let address = entry.array::<20>()?;
+        let mut keys = entry.list()?;
+        entry.finish()?;
+        let mut slots = Vec::new();
+        while !keys.is_at_end() {
+            slots.push(keys.array::<32>()?);
+        }
+        access.push((address, slots));
+    }
+    Ok(access)
+}
+
+fn read_authorizations(mut entries: Reader<'_>) -> Result<Vec<Authorization>, TransactionError> {
+    let mut authorizations = Vec::new();
+    while !entries.is_at_end() {
+        let mut entry = entries.list()?;
+        let (chain, address, nonce) = (entry.u256()?, entry.array::<20>()?, entry.u64()?);
+        let parity = entry.u64()?;
+        if parity > 255 {
+            return Err(TransactionError::Rlp(RlpError::Size));
+        }
+        let (r, s) = (entry.u256()?, entry.u256()?);
+        entry.finish()?;
+        authorizations.push(Authorization { chain, address, nonce, parity: parity as u8, r, s });
+    }
+    Ok(authorizations)
+}

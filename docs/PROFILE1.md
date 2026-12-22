@@ -43,7 +43,9 @@ Each ends with the vectors named, the mutants or attacks that belong to it, and 
    640 random cases have the verdicts of blst. Signatures verify at about 460 per second on one core. The verdicts of V6
    that depend on what a member did before belong to step 5.*
 3. **Execution.** secp256k1, transactions, the EVM with its precompiles, receipts, rewards, the committee's evidence.
-   V2, V3 (from transactions), V4, V5, V10, V11, and the published Ethereum tests. This is the largest step.
+   V2, V3 (from transactions), V4, V5, V10, V11, and the published Ethereum tests. This is the largest step; its design
+   is in [EVM_DESIGN.md](EVM_DESIGN.md). *`crates/secp` and `crates/execute` run blocks that only move ether, with the
+   verdicts of V4 and the roots of V3 and V10 up to the first contract. Not yet reviewed.*
 4. **Network.** libp2p and its parts, GossipSub with the standard's parameters, SSZ, Snappy, range sync. V9, and a
    session with a running gov5 on this machine.
 5. **Consensus rules of the profile.** Tenure, timers, view synchronisation, restarts. V7, AM33 to AM50, and the
