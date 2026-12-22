@@ -40,6 +40,9 @@ pub enum Fault {
     /// Of seven members, five start again from an old commit, while the two that know more are away. There has to be a
     /// fork, as nothing in the protocol can prevent one.
     OldStart,
+    /// Of seven members, three lose their records after a commit that the other two honest ones missed, and come back
+    /// with a safe floor but an old lock. There has to be a fork: only f members may be faulty or without their lock.
+    LostLocks,
     /// No record is ever written, and members crash often. Only forks count here, and not the votes that lead to them.
     ForksOnly,
 }
@@ -54,6 +57,10 @@ pub struct Totals {
     pub fetched: u64,
     pub traitor_acts: u64,
     pub accusations: u64,
+    pub lost_locks: u64,
+    pub refusals: u64,
+    pub ranges: u64,
+    pub undecided: u64,
     /// In milliseconds, from a good network to a new block at each honest member.
     pub slowest: u64,
 }
@@ -68,6 +75,10 @@ struct Seat {
     /// What a crash leaves.
     record: Record,
     written: u64,
+    /// An earlier record, for a member that loses its latest.
+    old_record: Record,
+    /// It said that it stops for good.
+    has_stopped: bool,
     durable: BTreeSet<Hash>,
     /// All blocks that came here, durable or not.
     held: BTreeSet<Hash>,
@@ -97,6 +108,13 @@ pub struct World {
     traitors: Traitors,
     links: BTreeMap<Hash, Link>,
     bad: BTreeSet<Hash>,
+    /// Good blocks that are bad for this one member, as if its execution had a fault.
+    refuser: Option<usize>,
+    refused: BTreeSet<Hash>,
+    /// A member that will lose its record at its next crash. With the liars and the refuser there are at most f of these.
+    loser: Option<usize>,
+    /// The certificates of the commits.
+    proofs: BTreeMap<Hash, Certificate>,
     sides: Vec<bool>,
     is_good: bool,
     loss: u64,
@@ -119,11 +137,23 @@ pub fn run(seed: u64, members: usize, fault: Fault, total: &mut Totals) -> Resul
     let timers = Timers { genesis_time: 1000, interval: 8000, base: 12_000, most: 60_000, members: members as u64 };
     let config = Config { me: 0, genesis: GENESIS.hash, schedule, timers };
     let mut liars = Vec::new();
-    if fault != Fault::OldStart {
-        for _ in 0..random.below((members as u64 - 1) / 3 + 1) {
+    let most = (members as u64 - 1) / 3;
+    if fault != Fault::OldStart && fault != Fault::LostLocks {
+        for _ in 0..random.below(most + 1) {
             let seat = random.below(members as u64) as usize;
             if !liars.contains(&seat) {
                 liars.push(seat);
+            }
+        }
+    }
+    // Whoever is neither a liar nor any of the first members may have one of the other faults.
+    let (mut refuser, mut loser, mut late) = (None, None, None);
+    if fault == Fault::None {
+        let mut spare = most as usize - liars.len();
+        for (seat, which) in (0..members).filter(|seat| !liars.contains(seat)).zip([&mut refuser, &mut loser, &mut late]) {
+            if spare > 0 && random.one_in(2) {
+                *which = Some(seat);
+                spare -= 1;
             }
         }
     }
@@ -134,6 +164,8 @@ pub fn run(seed: u64, members: usize, fault: Fault, total: &mut Totals) -> Resul
             life: 0,
             record: Record::new(),
             written: 0,
+            old_record: Record::new(),
+            has_stopped: false,
             durable: BTreeSet::new(),
             held: BTreeSet::new(),
             timer: Time::MAX,
@@ -151,19 +183,23 @@ pub fn run(seed: u64, members: usize, fault: Fault, total: &mut Totals) -> Resul
         traitors: Traitors::new(members, liars, schedule),
         links: BTreeMap::new(),
         bad: BTreeSet::new(),
+        refuser,
+        refused: BTreeSet::new(),
+        loser,
+        proofs: BTreeMap::new(),
         sides: vec![true; members],
-        is_good: fault == Fault::OldStart,
+        is_good: matches!(fault, Fault::OldStart | Fault::LostLocks),
         loss: random.below(30),
         crashes: if fault == Fault::ForksOnly { 30 } else { random.below(4) },
         random,
         fault,
-        only_forks: matches!(fault, Fault::ForksOnly | Fault::OldStart),
+        only_forks: matches!(fault, Fault::ForksOnly | Fault::OldStart | Fault::LostLocks),
         chain: BTreeMap::new(),
         published: BTreeMap::new(),
         problem: None,
     };
     world.links.insert(GENESIS.hash, GENESIS);
-    let result = world.live(total);
+    let result = world.live(late, total);
     match result {
         Ok(()) => Ok(()),
         Err(problem) => Err(format!("{problem}\n{}", world.describe())),
@@ -175,18 +211,21 @@ impl World {
         !self.traitors.has(seat)
     }
 
-    fn live(&mut self, total: &mut Totals) -> Result<(), String> {
+    fn live(&mut self, late: Option<usize>, total: &mut Totals) -> Result<(), String> {
         for seat in 0..self.members {
-            if self.is_honest(seat) {
+            if self.is_honest(seat) && late != Some(seat) {
                 self.start(seat, total);
             }
         }
         if self.fault == Fault::OldStart {
             self.start_from_old(total)?;
         }
+        if self.fault == Fault::LostLocks {
+            self.lose_locks(total)?;
+        }
         self.later(0, 3000, Item::Attack);
         self.later(0, 1, Item::Partition);
-        let trouble = 100_000 + self.random.below(500_000);
+        let trouble = 100_000 + self.random.below(900_000);
         self.pass(self.now + trouble, false, total)?;
 
         // From here on all messages arrive soon, and nobody crashes. Each honest member has to get a new block.
@@ -201,8 +240,13 @@ impl World {
         let goal = self.chain.len() as u64 + 2;
         for _ in 0..60 {
             self.pass(self.now + 60_000, true, total)?;
-            let lowest = (0..self.members).filter(|seat| self.is_honest(*seat)).map(|seat| self.seats[seat].height).min();
+            let lowest = (0..self.members).filter(|seat| self.is_honest(*seat) && !self.seats[*seat].has_stopped).map(|seat| self.seats[seat].height).min();
             if lowest.unwrap_or(0) >= goal {
+                let is_final = self.chain.values().any(|block| self.refused.contains(block));
+                if self.seats.iter().any(|seat| seat.has_stopped) && !is_final {
+                    // The others may be about to hear of it.
+                    continue;
+                }
                 total.slowest = total.slowest.max(self.now - from);
                 total.blocks += self.chain.len() as u64;
                 for seat in &self.seats {
@@ -211,7 +255,7 @@ impl World {
                 return Ok(());
             }
         }
-        Err(format!("no new block for everyone in an hour, the goal was {goal}"))
+        Err(format!("no new block for everyone in an hour, or a member stopped for no commit; the goal was {goal}"))
     }
 
     fn start_from_old(&mut self, total: &mut Totals) -> Result<(), String> {
@@ -235,6 +279,31 @@ impl World {
         Err("five members with an old commit made no other block".to_string())
     }
 
+    /// Members 0 to 4 commit while 5 and 6 are cut off. Then 2, 3 and 4 lose their locks, and meet 5 and 6 without 0 and 1.
+    fn lose_locks(&mut self, total: &mut Totals) -> Result<(), String> {
+        self.pass(self.now + 100_000, true, total)?;
+        let mut old = Vec::new();
+        for seat in 2..5 {
+            old.push(self.seats[seat].record.clone());
+        }
+        for seat in 5..7 {
+            self.sides[seat] = false;
+        }
+        self.pass(self.now + 400_000, true, total)?;
+        let highest = self.seats.iter().map(|seat| seat.record.view).max().unwrap_or(0);
+        for seat in 0..5 {
+            self.stop(seat);
+        }
+        self.sides = vec![true; self.members];
+        for (seat, mut record) in (2..5usize).zip(old) {
+            record.marks.floor = highest + 20;
+            self.seats[seat].record = record;
+            self.start(seat, total);
+        }
+        self.pass(self.now + 10_000_000, true, total)?;
+        Err("three members without their locks made no other block".to_string())
+    }
+
     /// Runs until then.
     fn pass(&mut self, until: Time, is_quiet: bool, total: &mut Totals) -> Result<(), String> {
         while let Some((&(at, _), _)) = self.queue.first_key_value() {
@@ -253,6 +322,10 @@ impl World {
                     if self.seats[seat].life == life {
                         if ticket > self.seats[seat].written {
                             self.seats[seat].written = ticket;
+                            self.check_record(seat, &record);
+                            if self.random.one_in(20) {
+                                self.seats[seat].old_record = record.clone();
+                            }
                             self.seats[seat].record = record;
                         }
                         if is_told {
@@ -308,6 +381,17 @@ impl World {
         }
     }
 
+    /// Whatever the disk names has to be on it, and be of the one history if it is final.
+    fn check_record(&mut self, seat: usize, record: &Record) {
+        for (certificate, is_final) in [(&record.lock, false), (&record.committed, true)] {
+            let Certificate::Of { block, .. } = certificate else { continue };
+            let is_known = self.chain.get(&self.links[block].number) == Some(block);
+            if !self.only_forks && (!self.seats[seat].durable.contains(block) || (is_final && !is_known)) {
+                self.fail(format!("the disk of member {seat} names a block that it doesn't have: {record:?}"));
+            }
+        }
+    }
+
     fn start(&mut self, seat: usize, total: &mut Totals) {
         let record = self.seats[seat].record.clone();
         let head = match &record.committed {
@@ -317,7 +401,8 @@ impl World {
         let mut config = self.config;
         config.me = seat;
         let keys = Plain { me: seat, members: self.members };
-        let member = match Member::new(config, keys, record, head) {
+        let has_results = head == GENESIS || !self.random.one_in(3);
+        let member = match Member::new(config, keys, record, head, has_results) {
             Ok(member) => member,
             Err(refused) => {
                 self.fail(format!("member {seat} can't start: {refused:?}"));
@@ -364,10 +449,20 @@ impl World {
         }
         for action in actions {
             // A crash can come between any two of them.
-            if !self.is_good && self.crashes > 0 && self.random.one_in(if self.only_forks { 200 } else { 2000 }) {
+            if !self.is_good && self.crashes > 0 && self.random.one_in(if self.only_forks || self.loser == Some(seat) { 200 } else { 2000 }) {
                 self.crashes -= 1;
                 total.restarts += 1;
                 self.stop(seat);
+                if self.loser == Some(seat) && !self.seats[seat].has_stopped {
+                    // Its floor is above all that it signed, but its lock may be too low.
+                    self.loser = None;
+                    total.lost_locks += 1;
+                    let highest = self.seats[seat].signed.iter().max().copied().unwrap_or(0).max(self.seats[seat].record.view);
+                    let mut record = self.seats[seat].old_record.clone();
+                    record.marks.floor = highest + 1 + self.random.below(20);
+                    self.seats[seat].record = record;
+                    self.seats[seat].signed = [0, 0, 0];
+                }
                 let after = self.random.below(60_000);
                 self.later(seat, after, Item::Restart);
                 return;
@@ -420,6 +515,9 @@ impl World {
                     }
                 }
                 self.seats[seat].held.insert(block);
+                if self.refuser.is_some() && self.random.one_in(20) {
+                    self.refused.insert(block);
+                }
                 for to in 0..self.members {
                     if to != seat && self.can_reach(seat, to) {
                         let after = self.random.below(800);
@@ -428,7 +526,7 @@ impl World {
                 }
             }
             Action::Check { block } => {
-                let verdict = self.verdict(&block);
+                let verdict = self.verdict(seat, &block);
                 answer(self, 100, Event::Checked { block, verdict });
             }
             Action::Run { block } => {
@@ -436,7 +534,7 @@ impl World {
                 if parent != GENESIS.hash && !self.seats[seat].durable.contains(&parent) {
                     self.fail(format!("member {seat} runs a block before its parent"));
                 }
-                let verdict = self.verdict(&block);
+                let verdict = self.verdict(seat, &block);
                 answer(self, 1000, Event::Ran { block, verdict });
             }
             Action::Record { ticket, record } => {
@@ -468,8 +566,31 @@ impl World {
                     answer(self, 600, Event::Arrived { block: link });
                 }
             }
+            Action::Undecided { .. } => total.undecided += 1,
+            Action::Forget { blocks } => {
+                for block in blocks {
+                    if self.chain.values().any(|hash| *hash == block) {
+                        self.fail(format!("member {seat} drops a final block"));
+                    }
+                }
+            }
+            Action::FetchRange { from } => {
+                let peer = self.random.below(self.members as u64) as usize;
+                let is_there = self.is_honest(peer) && self.seats[peer].member.is_some() && self.can_reach(seat, peer);
+                let last = self.seats[peer].height.min(from + self.random.below(30));
+                let proof = (from..=last).rev().find_map(|number| self.proofs.get(self.chain.get(&number)?).cloned());
+                if let (true, Some(Certificate::Of { block, .. }), Some(certificate)) = (is_there, &proof, proof.clone()) {
+                    total.ranges += 1;
+                    for number in from..=self.links[block].number {
+                        let block = self.links[&self.chain[&number]];
+                        self.later(seat, 300, Item::Event { life, event: Event::Arrived { block } });
+                    }
+                    self.later(seat, 300, Item::Event { life, event: Event::Proven { certificate } });
+                }
+            }
             Action::Commit { blocks, proof } => {
                 if let Certificate::Of { view, block, joined } = &proof {
+                    self.proofs.insert(*block, proof.clone());
                     if !crate::keys::is_valid(self.members, joined, Phase::Commit, *view, block) {
                         self.fail(format!("member {seat} commits without a quorum"));
                     }
@@ -491,15 +612,20 @@ impl World {
             }
             // A fork stops members too. Which of the two shows first doesn't matter.
             Action::Halt { reason } if self.only_forks => self.fail(format!("FORK: member {seat} stopped: {reason:?}")),
+            Action::Halt { .. } if self.refuser == Some(seat) => {
+                // Nothing may be signed after it. That the block became final is checked at the end.
+                self.seats[seat].has_stopped = true;
+                total.refusals += 1;
+            }
             Action::Halt { reason } => self.fail(format!("member {seat} stopped: {reason:?}")),
         }
     }
 
     /// Another machine's trouble comes now and then on the bad network.
-    fn verdict(&mut self, block: &Hash) -> Verdict {
+    fn verdict(&mut self, seat: usize, block: &Hash) -> Verdict {
         if self.random.one_in(if self.is_good { 50 } else { 10 }) {
             Verdict::NotYet
-        } else if self.bad.contains(block) {
+        } else if self.bad.contains(block) || (self.refuser == Some(seat) && self.refused.contains(block)) {
             Verdict::Bad
         } else {
             Verdict::Good
@@ -508,6 +634,9 @@ impl World {
 
     /// Everything that an honest member signs has to be on its disk, and to go forward only.
     fn check_message(&mut self, seat: usize, message: &Message, total: &mut Totals) {
+        if self.seats[seat].has_stopped {
+            self.fail(format!("member {seat} says something after it stopped: {message:?}"));
+        }
         let mut problem = None;
         let disk = &self.seats[seat];
         let marks = &disk.record.marks;
@@ -521,7 +650,8 @@ impl World {
             }
             Message::Commit(vote) => {
                 let is_locked = disk.record.lock.view() >= vote.view;
-                let is_durable = disk.durable.contains(&vote.block);
+                let is_refused = self.refuser == Some(seat) && self.refused.contains(&vote.block);
+                let is_durable = disk.durable.contains(&vote.block) && !is_refused;
                 let is_new = vote.view >= voted && vote.view > committed.max(timed_out);
                 if marks.committed < vote.view || !is_locked || !is_durable || !is_new {
                     problem = Some(format!("commits in view {} after {:?} with {marks:?} on the disk, locked: {is_locked}, durable: {is_durable}", vote.view, disk.signed));
@@ -530,7 +660,7 @@ impl World {
             }
             Message::Timeout { view, .. } => {
                 total.timeouts += 1;
-                if marks.timed_out < *view || *view < voted.max(committed).max(timed_out) {
+                if marks.timed_out < *view || (*view < voted.max(committed).max(timed_out) && *view > marks.floor) {
                     problem = Some(format!("gives up view {view} after {:?} with {marks:?} on the disk", disk.signed));
                 }
                 self.seats[seat].signed[2] = *view;

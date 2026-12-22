@@ -1,6 +1,6 @@
 #!/bin/bash
 # trial.sh [WORLDS]: runs that many committees of 4, 7 and 10 members of Profile 1 in simulated time, and looks for forks
-# and for anything that is signed too early. Then it runs three worlds that break a rule, which must be noticed. It needs
+# and for anything that is signed too early. Then it runs four worlds that break a rule, which must be noticed. It needs
 # `./build.sh release`.
 set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
@@ -31,5 +31,6 @@ notices() {
 }
 notices early-records 7 'on the disk\|recorded'
 notices old-start 7 FORK
+notices lost-locks 7 FORK
 notices forks-only 4 FORK
 echo "no fork"

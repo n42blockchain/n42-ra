@@ -25,6 +25,13 @@ const RETRY: Time = 100;
 const LONGEST_RETRY: Time = 10_000;
 /// How long a block has to come by itself before it is fetched.
 const GRACE: Time = 500;
+/// How many refused blocks the record keeps.
+const MOST_REFUSED: usize = 16;
+/// How many blocks of one maker are kept that nothing needs. More of them push out only their own.
+const MOST_SPARE: usize = 64;
+/// How far a commit may be ahead for its ancestors to be fetched one by one, from the top. Otherwise ranges of final
+/// blocks come from the bottom, so that few have to be kept at once.
+const NARROW_GAP: u64 = 32;
 /// What is signed in place of a block for timeouts and new views.
 const NO_BLOCK: Hash = [0; 32];
 /// How many messages may wait while the member enters a view.
@@ -77,6 +84,8 @@ pub enum Event {
     Checked { block: Hash, verdict: Verdict },
     /// The answer to `Action::Run`. A good block, its results and its ancestors are durable.
     Ran { block: Hash, verdict: Verdict },
+    /// The last block of a range is final by this certificate. Its blocks have arrived before.
+    Proven { certificate: Certificate },
     /// The answer to `Action::Record`. A write that failed has none.
     Recorded { ticket: u64 },
 }
@@ -93,11 +102,19 @@ pub enum Action {
     /// Whether the header is right for the results of the parent, which are here, its time isn't too late, and its
     /// transactions can run (AM19).
     Check { block: Hash },
-    /// Execute the block, whose parent's results are here, and store both durably.
+    /// Execute the block, whose parent's results are here, and store both durably. A block that `Check` would refuse is
+    /// bad here too. For the last final block after a start, this means to make its results again.
     Run { block: Hash },
     Record { ticket: u64, record: Record },
     /// Get this block from the others, who may have it even if it isn't final. It comes again while it is missing.
     Fetch { block: Hash },
+    /// Get final blocks from this height on, as many as one answer has, and a certificate of a commit for the last of
+    /// them. It comes again while they are missing.
+    FetchRange { from: u64 },
+    /// A quorum committed a block of which it isn't known here whether it extends the last commit. For the operator.
+    Undecided { proof: Certificate },
+    /// These blocks aren't needed any more, and aren't final.
+    Forget { blocks: Vec<Hash> },
     /// These blocks are final, each the parent of the next.
     Commit { blocks: Vec<Hash>, proof: Certificate },
     /// This member signed two different things. The signatures prove it.
@@ -218,11 +235,18 @@ pub struct Member<K> {
     /// The last final block.
     committed: Link,
     proof: Certificate,
+    /// The one that the member started from.
+    first: Hash,
     /// The certificate of a commit whose block isn't known to extend the last one yet.
     undecided: Option<Certificate>,
     blocks: BTreeMap<Hash, Block>,
     /// What is missing: how often it was asked for, and when to do so next.
     missing: BTreeMap<Hash, (u32, Time)>,
+    /// The same for a range.
+    range: Option<(u32, Time)>,
+    /// The view of the last certificate that was reported as undecided.
+    reported: u64,
+    dropped: Vec<Hash>,
 
     /// The first valid proposal of this view.
     proposal: Option<Proposal>,
@@ -246,8 +270,9 @@ pub enum Refused {
 }
 
 impl<K: Keys> Member<K> {
-    /// `head` is the last final block, whose results are here. `Event::Start` has to come next.
-    pub fn new(config: Config, keys: K, record: Record, head: Link) -> Result<Member<K>, Refused> {
+    /// `head` is the last final block that is durable here. If its results aren't, `has_results` has to be false: then it
+    /// runs again before anything that depends on them. `Event::Start` has to come next.
+    pub fn new(config: Config, keys: K, record: Record, head: Link, has_results: bool) -> Result<Member<K>, Refused> {
         // Which certificate it is doesn't matter to a member that stopped, so nothing else is refused then.
         let is_halted = record.halted.is_some();
         let members = keys.members();
@@ -275,7 +300,7 @@ impl<K: Keys> Member<K> {
         let mut blocks = BTreeMap::new();
         let mut block = Block::new(head);
         block.checked = Progress::Good;
-        block.ran = Progress::Good;
+        block.ran = if has_results { Progress::Good } else { Progress::New };
         block.is_final = true;
         blocks.insert(head.hash, block);
         Ok(Member {
@@ -286,7 +311,7 @@ impl<K: Keys> Member<K> {
             later: BTreeMap::new(),
             deadline: Time::MAX,
             held: None,
-            timeout: None,
+            timeout: record.timeout.clone().filter(|timeout| keys.is_timeout(timeout)),
             lock_phase: if keys.is_valid(&record.lock, Phase::Commit) { Phase::Commit } else { Phase::Vote },
             lock: record.lock.clone(),
             proof: record.committed.clone(),
@@ -297,9 +322,13 @@ impl<K: Keys> Member<K> {
             after: Vec::new(),
             record_again: Time::MAX,
             committed: head,
+            first: head.hash,
             undecided: None,
             blocks,
             missing: BTreeMap::new(),
+            range: None,
+            reported: 0,
+            dropped: Vec::new(),
             proposal: None,
             propose_at: None,
             building: false,
@@ -332,6 +361,9 @@ impl<K: Keys> Member<K> {
                 next = next.min(at);
             }
         }
+        if let Some((_, at)) = self.range {
+            next = next.min(at);
+        }
         for (_, at) in self.missing.values() {
             next = next.min(*at);
         }
@@ -358,6 +390,11 @@ impl<K: Keys> Member<K> {
             Event::Tick => {}
             Event::Received { message } => self.receive(now, message, &mut out),
             Event::Arrived { block } => self.arrived(block),
+            Event::Proven { certificate } => {
+                if self.keys.is_valid(&certificate, Phase::Commit) {
+                    self.finalize(&certificate, &mut out);
+                }
+            }
             Event::Built { view, block } => self.built(view, block, &mut out),
             Event::Checked { block, verdict } => {
                 if let Some(block) = self.blocks.get_mut(&block) {
@@ -367,6 +404,14 @@ impl<K: Keys> Member<K> {
             Event::Ran { block, verdict } => {
                 if let Some(block) = self.blocks.get_mut(&block) {
                     block.ran = block.progress(now, verdict);
+                    let hash = block.link.hash;
+                    if block.ran == Progress::Bad && !self.record.refused.contains(&hash) {
+                        self.record.refused.push(hash);
+                        if self.record.refused.len() > MOST_REFUSED {
+                            self.record.refused.remove(0);
+                        }
+                        self.write(&mut out);
+                    }
                 }
             }
             Event::Recorded { ticket } => self.recorded(now, ticket, &mut out),
@@ -391,6 +436,9 @@ impl<K: Keys> Member<K> {
             return;
         }
         self.fetch(now, out);
+        if !self.dropped.is_empty() {
+            out.push(Action::Forget { blocks: std::mem::take(&mut self.dropped) });
+        }
         if now >= self.record_again {
             self.write(out);
         }
@@ -559,6 +607,7 @@ impl<K: Keys> Member<K> {
         }
         let view = next.view;
         self.record.view = self.record.view.max(view);
+        self.record.timeout = self.timeout.clone();
         if is_progress {
             self.record.timeouts = 0;
         }
@@ -1002,9 +1051,63 @@ impl<K: Keys> Member<K> {
     // Blocks.
 
     fn arrived(&mut self, link: Link) {
-        if link.number > self.committed.number && !self.blocks.contains_key(&link.hash) {
-            self.blocks.insert(link.hash, Block::new(link));
+        if link.number <= self.committed.number || self.blocks.contains_key(&link.hash) {
+            return;
         }
+        let mut block = Block::new(link);
+        if self.record.refused.contains(&link.hash) {
+            block.ran = Progress::Bad;
+        }
+        self.blocks.insert(link.hash, block);
+
+        // Anyone can seal any number of blocks for the views that they lead.
+        let maker = self.leader(link.view);
+        if self.blocks.values().filter(|block| self.leader(block.link.view) == maker).count() <= MOST_SPARE {
+            return;
+        }
+        let needed = self.needed();
+        let mut spare = Vec::new();
+        for (hash, block) in &self.blocks {
+            if self.leader(block.link.view) == maker && !block.is_final && !needed.contains(hash) {
+                spare.push((block.link.view, *hash));
+            }
+        }
+        spare.sort();
+        while spare.len() > MOST_SPARE {
+            let (_, hash) = spare.remove(0);
+            self.blocks.remove(&hash);
+            self.dropped.push(hash);
+        }
+    }
+
+    /// The blocks that something here leads to, and their ancestors down to the last commit.
+    fn needed(&self) -> Vec<Hash> {
+        let mut goals = vec![self.block_of(&self.lock), self.block_of(&self.record.lock)];
+        if let Some(proof) = &self.undecided {
+            goals.push(self.block_of(proof));
+        }
+        if let Some(proposal) = &self.proposal {
+            goals.push(proposal.block);
+        }
+        if let Some((_, block)) = self.record.sealed {
+            goals.push(block);
+        }
+        for message in self.later.values().chain(self.waiting.iter()) {
+            if let Message::Proposal { block, .. } = message {
+                goals.push(*block);
+            }
+        }
+        let mut needed = Vec::new();
+        for mut hash in goals {
+            while let Some(block) = self.blocks.get(&hash) {
+                if needed.contains(&hash) {
+                    break;
+                }
+                needed.push(hash);
+                hash = block.link.parent;
+            }
+        }
+        needed
     }
 
     fn has_run(&self, hash: &Hash) -> bool {
@@ -1048,6 +1151,21 @@ impl<K: Keys> Member<K> {
                 missing.push(hash);
             }
         }
+        let is_far = match self.undecided.as_ref().and_then(|proof| self.blocks.get(&self.block_of(proof))) {
+            Some(block) => block.link.number > self.committed.number.saturating_add(NARROW_GAP),
+            None => false,
+        };
+        if is_far {
+            missing.clear();
+            let next = self.range.unwrap_or((0, now));
+            if now >= next.1 {
+                let wait = RETRY.saturating_mul(16u64 << next.0.min(20)).min(LONGEST_RETRY);
+                self.range = Some((next.0 + 1, now + wait));
+                out.push(Action::FetchRange { from: self.committed.number + 1 });
+            }
+        } else {
+            self.range = None;
+        }
         self.missing.retain(|hash, _| missing.contains(hash));
         for hash in missing {
             // The parent of a block that had to be fetched won't come by itself either.
@@ -1081,7 +1199,8 @@ impl<K: Keys> Member<K> {
                     }
                     break;
                 }
-                if self.has_run(&block.link.parent) {
+                // The last final block of a start stands on what the disk has.
+                if self.has_run(&block.link.parent) || (block.is_final && hash == self.first) {
                     if is_due(block.ran, now) {
                         out.push(Action::Run { block: hash });
                         if let Some(block) = self.blocks.get_mut(&hash) {
@@ -1186,40 +1305,64 @@ impl<K: Keys> Member<K> {
     // Commits.
 
     fn settle(&mut self, out: &mut Vec<Action>) {
-        let Some(proof) = &self.undecided else { return };
+        let Some(proof) = self.undecided.clone() else { return };
+        if self.finalize(&proof, out) {
+            self.undecided = None;
+        } else if self.halted.is_none() && proof.view() > self.reported {
+            self.reported = proof.view();
+            out.push(Action::Undecided { proof });
+        }
+    }
+
+    /// Makes a block final by a certificate that was verified, and its ancestors with it. False if it isn't known whether
+    /// it extends the last commit, or if the member stopped.
+    fn finalize(&mut self, proof: &Certificate, out: &mut Vec<Action>) -> bool {
         let goal = self.block_of(proof);
+        // A quorum found good what is invalid here, or that something can be built on it.
+        let mut hash = goal;
+        while let Some(block) = self.blocks.get(&hash) {
+            if block.ran == Progress::Bad {
+                self.halt(Halt::Refused, out);
+                return false;
+            }
+            hash = block.link.parent;
+        }
+        if proof.view() <= self.proof.view() {
+            return true;
+        }
         match self.ancestry(&goal) {
-            Ancestry::Missing => return,
+            Ancestry::Missing => return false,
             Ancestry::Conflict => {
                 self.halt(Halt::Conflict, out);
-                return;
+                return false;
             }
             Ancestry::Whole => {}
         }
         let mut path = Vec::new();
         let mut hash = goal;
         while hash != self.committed.hash {
-            let Some(block) = self.blocks.get_mut(&hash) else { return };
+            let Some(block) = self.blocks.get_mut(&hash) else { return false };
             block.is_final = true;
             path.push(hash);
             hash = block.link.parent;
         }
-        let Some(proof) = self.undecided.take() else { return };
         self.proof = proof.clone();
         if let Some(block) = self.blocks.get_mut(&goal) {
             block.proof = Some(proof.clone());
         }
         // The same block may be committed again in a later view.
         if path.is_empty() {
-            return;
+            return true;
         }
         path.reverse();
         if let Some(block) = self.blocks.get(&goal) {
             self.committed = block.link;
         }
-        out.push(Action::Commit { blocks: path, proof });
+        self.range = None;
+        out.push(Action::Commit { blocks: path, proof: proof.clone() });
         self.update_record();
         self.drop_blocks();
+        true
     }
 
     /// Drops what can't matter any more: all that the commit ruled out, and the final blocks that ran, except for the
@@ -1232,8 +1375,13 @@ impl<K: Keys> Member<K> {
                 lowest = lowest.min(block.link.number.saturating_sub(1));
             }
         }
-        self.blocks.retain(|_, block| {
-            if block.is_final { block.link.number >= lowest } else { block.link.number > number }
+        let dropped = &mut self.dropped;
+        self.blocks.retain(|hash, block| {
+            if !block.is_final && block.link.number <= number {
+                dropped.push(*hash);
+                return false;
+            }
+            !block.is_final || block.link.number >= lowest
         });
     }
 
