@@ -1,11 +1,12 @@
-//! What one node asks another on a stream of its own: its status, a block by its hash, and blocks by their numbers.
+//! What one node asks another on a stream of its own: its status, a block by its hash, blocks by their numbers, and a
+//! report of its view.
 //!
 //! The formats are those of the other clients (chapter 3 of the standard and AM30, and `h2-net` of n42-rs):
 //!
 //! - Whoever asks sends the request and ends its half of the stream. A hash goes as it is, all others as a chunk.
 //! - A chunk is the length of the SSZ or RLP, and then that in Snappy's frames.
-//! - An answer begins with a code. 0 is good, and with any other a reason follows as a chunk. A status is one chunk,
-//!   and a block is the first 4 bytes of the genesis hash and a chunk. Several blocks follow each other, each with its
+//! - An answer begins with a code. 0 is good, and with any other a reason follows as a chunk. A status or a
+//!   report is one chunk, and a block is the first 4 bytes of the genesis hash and a chunk. Several blocks follow each other, each with its
 //!   code, until the stream ends.
 //! - In the SSZ, 32 bytes are four numbers, so each group of 8 bytes is turned around.
 
@@ -16,6 +17,9 @@ use wire::snappy::{frame, Frames};
 pub const STATUS: &str = "/rpc/status/1/ssz_snappy";
 pub const BLOCK: &str = "/rpc/block_by_hash/1/ssz_snappy";
 pub const RANGE: &str = "/rpc/bodies_by_range/1/ssz_snappy";
+
+/// V14-1. Whoever has no report just ends the stream.
+pub const REPORT: &str = "/rpc/view_report/1/ssz_snappy";
 
 /// The most blocks that one request may name.
 pub const MOST_BLOCKS: u64 = 1024;
@@ -32,6 +36,9 @@ const LONGEST_REQUEST: usize = 512;
 
 const STATUS_LENGTH: usize = 72;
 const RANGE_LENGTH: usize = 52;
+const NONCE_LENGTH: usize = 32;
+/// That of 4096 members.
+const LONGEST_REPORT: usize = 16_636;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Status {
@@ -47,6 +54,8 @@ pub enum Request {
     Block([u8; 32]),
     /// Blocks that follow each other, up to `MOST_BLOCKS`. The other side may give fewer.
     Range { start: u64, count: u64 },
+    /// Which view a member is in, signed together with this nonce.
+    Report([u8; 32]),
 }
 
 /// A piece of an answer.
@@ -55,6 +64,8 @@ pub enum Part {
     Status(Status),
     /// The RLP of a block. Nothing in it was checked.
     Block(Vec<u8>),
+    /// Nothing in it was checked but its length.
+    Report(Vec<u8>),
     Refused { code: u8, reason: String },
 }
 
@@ -110,6 +121,7 @@ impl Request {
             Request::Status(_) => STATUS,
             Request::Block(_) => BLOCK,
             Request::Range { .. } => RANGE,
+            Request::Report(_) => REPORT,
         }
     }
 
@@ -117,6 +129,7 @@ impl Request {
         match self {
             Request::Status(status) => chunk(&status.encode()),
             Request::Block(hash) => hash.to_vec(),
+            Request::Report(nonce) => chunk(nonce),
             Request::Range { start, count } => {
                 let mut ssz = vec![20, 0, 0, 0];
                 ssz.extend_from_slice(&count.to_le_bytes());
@@ -139,7 +152,11 @@ impl Request {
         if bytes.len() > LONGEST_REQUEST {
             return Err(Error::TooLong);
         }
-        let wanted = if protocol == STATUS { STATUS_LENGTH } else { RANGE_LENGTH };
+        let wanted = match protocol {
+            STATUS => STATUS_LENGTH,
+            REPORT => NONCE_LENGTH,
+            _ => RANGE_LENGTH,
+        };
         let Some((length, start)) = varint::read(bytes)? else { return Ok(None) };
         if length != wanted as u64 {
             return Err(Error::Form);
@@ -152,6 +169,11 @@ impl Request {
         let ssz = frames.finish();
         if protocol == STATUS {
             return Ok(Some(Request::Status(Status::decode(&ssz)?)));
+        }
+        if protocol == REPORT {
+            let mut nonce = [0u8; 32];
+            nonce.copy_from_slice(&ssz);
+            return Ok(Some(Request::Report(nonce)));
         }
         let (count, step, start) = (number(&ssz[4..12]), number(&ssz[12..20]), narrow(&ssz[20..])?);
         if ssz[..4] != [20, 0, 0, 0] || count == 0 || count > MOST_BLOCKS || step != 1 {
@@ -172,6 +194,7 @@ impl Part {
     pub fn encode(&self, genesis: &[u8; 32]) -> Vec<u8> {
         match self {
             Part::Status(status) => [&[0], &chunk(&status.encode())[..]].concat(),
+            Part::Report(report) => [&[0], &chunk(report)[..]].concat(),
             Part::Block(block) => [&[0], &genesis[..4], &chunk(block)[..]].concat(),
             Part::Refused { code, reason } => [&[*code], &chunk(reason.as_bytes())[..]].concat(),
         }
@@ -187,11 +210,18 @@ enum Stage {
     Done,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Status,
+    Block,
+    Range,
+    Report,
+}
+
 /// Reads an answer as it comes in.
 pub struct Answer {
     genesis: [u8; 32],
-    is_status: bool,
-    is_range: bool,
+    kind: Kind,
     /// How many parts may still come.
     left: u64,
     stage: Stage,
@@ -201,10 +231,13 @@ pub struct Answer {
 
 impl Answer {
     pub fn new(request: &Request, genesis: [u8; 32]) -> Answer {
-        let left = if let Request::Range { count, .. } = request { *count } else { 1 };
-        let is_status = matches!(request, Request::Status(_));
-        let is_range = matches!(request, Request::Range { .. });
-        Answer { genesis, is_status, is_range, left, stage: Stage::Code, waiting: Vec::new() }
+        let (kind, left) = match request {
+            Request::Status(_) => (Kind::Status, 1),
+            Request::Block(_) => (Kind::Block, 1),
+            Request::Range { count, .. } => (Kind::Range, *count),
+            Request::Report(_) => (Kind::Report, 1),
+        };
+        Answer { genesis, kind, left, stage: Stage::Code, waiting: Vec::new() }
     }
 
     /// Whether nothing more is expected. What comes nevertheless isn't looked at.
@@ -227,7 +260,7 @@ impl Answer {
         match &mut self.stage {
             Stage::Code => {
                 let Some(code) = bytes.first() else { return Ok(false) };
-                let has_chain = *code == 0 && !self.is_status;
+                let has_chain = *code == 0 && matches!(self.kind, Kind::Block | Kind::Range);
                 self.stage = if has_chain { Stage::Chain } else { Stage::Length { code: *code } };
                 *rest = &bytes[1..];
             }
@@ -241,7 +274,11 @@ impl Answer {
             }
             Stage::Length { code } => {
                 let Some((length, size)) = varint::read(bytes)? else { return Ok(false) };
-                let longest = if *code == 0 && !self.is_status { LONGEST } else { LONGEST_SMALL };
+                let longest = match self.kind {
+                    Kind::Block | Kind::Range if *code == 0 => LONGEST,
+                    Kind::Report if *code == 0 => LONGEST_REPORT,
+                    _ => LONGEST_SMALL,
+                };
                 if length > longest as u64 {
                     return Err(Error::TooLong);
                 }
@@ -264,7 +301,8 @@ impl Answer {
                     self.stage = Stage::Done;
                 }
                 parts.push(match code {
-                    0 if self.is_status => Part::Status(Status::decode(&data)?),
+                    0 if self.kind == Kind::Status => Part::Status(Status::decode(&data)?),
+                    0 if self.kind == Kind::Report => Part::Report(data),
                     0 => Part::Block(data),
                     _ => Part::Refused { code, reason: readable(&data) },
                 });
@@ -282,8 +320,8 @@ impl Answer {
     pub fn end(&mut self) -> Result<Option<Part>, Error> {
         match std::mem::replace(&mut self.stage, Stage::Done) {
             Stage::Done => Ok(None),
-            // Fewer blocks than wanted, or none.
-            Stage::Code if self.is_range && self.waiting.is_empty() => Ok(None),
+            // Fewer blocks than wanted, or none, or no report.
+            Stage::Code if matches!(self.kind, Kind::Range | Kind::Report) && self.waiting.is_empty() => Ok(None),
             Stage::Length { code } | Stage::Chunk { code, .. } if code != 0 => {
                 Ok(Some(Part::Refused { code, reason: String::new() }))
             }
