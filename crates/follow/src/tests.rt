@@ -1,0 +1,179 @@
+//! A chain made here, with keys only for these tests, and ways to damage it.
+
+use std::fs::read_to_string;
+
+use bls::SecretKey;
+use execute::block::{execute, Block};
+use execute::receipt::rewards_root;
+use execute::world::World;
+use profile::genesis::Genesis;
+use profile::header::{Header, SEAL_BYTES};
+use profile::number::U256;
+use profile::trie::list_root;
+
+use crate::chain::{Chain, Results};
+use crate::read::{blocks, hex, text, Recorded};
+
+fn key(member: usize) -> SecretKey {
+    let mut bytes = [0u8; 32];
+    bytes[31] = member as u8 + 1;
+    SecretKey::from_bytes(&bytes).unwrap()
+}
+
+/// The accounts of the vectors, with members whose keys are known here.
+fn genesis() -> Genesis {
+    let mut genesis = Genesis::read_unbound(&read_to_string("testdata/genesis/state.json").unwrap()).unwrap();
+    for (at, member) in genesis.settings.members.iter_mut().enumerate() {
+        member.key = key(at).public_key().to_bytes();
+    }
+    genesis.header.extra = genesis.settings.digest().to_vec();
+    genesis
+}
+
+fn seal(header: &mut Header, member: usize) {
+    let length = header.extra.len();
+    let seal = key(member).sign(&header.seal_hash().unwrap());
+    header.extra[length - SEAL_BYTES..].copy_from_slice(&seal);
+}
+
+/// Three blocks, the second with the transfer of the vectors.
+fn chain() -> Vec<Recorded> {
+    let genesis = genesis();
+    let settings = &genesis.settings;
+    let mut transfer = Vec::new();
+    for line in read_to_string("testdata/execute-blocks.txt").unwrap().lines() {
+        if transfer.is_empty() && line.starts_with("raw ") {
+            transfer = hex(line.split(' ').nth(1).unwrap()).unwrap();
+        }
+    }
+    let mut world = World::new(&genesis);
+    let mut parent = genesis.header.clone();
+    let mut results = Results::in_header(&parent);
+    let mut chain = Vec::new();
+    for number in 1..4u64 {
+        let member = (number / settings.leader_tenure) as usize % settings.members.len();
+        let maker = settings.members[member].address;
+        let transactions = if number == 2 { vec![transfer.clone()] } else { Vec::new() };
+        let rewards = vec![(maker, settings.reward), (settings.faucet, settings.reward)];
+        let mut extra = b"N42H".to_vec();
+        extra.extend_from_slice(&number.to_le_bytes());
+        extra.extend_from_slice(&[0; SEAL_BYTES]);
+        let mut header = Header {
+            parent: parent.hash(),
+            maker,
+            state_root: results.state_root,
+            transactions_root: list_root(&transactions),
+            receipts_root: results.receipts_root,
+            bloom: results.bloom,
+            number,
+            gas_used: results.gas_used,
+            time: parent.time + settings.interval_ms.div_ceil(1000),
+            extra,
+            base_fee: parent.next_base_fee().unwrap(),
+            rewards_root: rewards_root(&rewards),
+            requests_hash: results.requests_hash,
+            ..parent
+        };
+        seal(&mut header, member);
+        let outcome = execute(&mut world, &Block {
+            chain: settings.chain,
+            parent: header.parent,
+            number,
+            time: header.time,
+            maker,
+            gas_limit: header.gas_limit,
+            base_fee: header.base_fee,
+            evidence_root: header.evidence_root,
+            random: [0; 32],
+            transactions: &transactions,
+            rewards: &rewards,
+        });
+        results = Results::of(&outcome.unwrap());
+        parent = header.clone();
+        chain.push(Recorded { hash: header.hash(), header, transactions, rewards });
+    }
+    chain
+}
+
+/// Follows the chain until something is wrong with a block, and says which one and what.
+fn follow(blocks: &[Recorded]) -> Result<(), (u64, String, String)> {
+    let mut chain = Chain::start(genesis()).unwrap();
+    for block in blocks {
+        chain.add(block).map_err(|problem| (block.header.number, problem.what, problem.details))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_good_chain_is_followed() {
+    assert_eq!(follow(&chain()), Ok(()));
+}
+
+/// A difference shows in the next block, and the report has what the block before it did.
+#[test]
+fn another_result_is_reported_with_its_block() {
+    let damage: [(&str, fn(&mut Header)); 5] = [
+        ("state", |header| header.state_root[3] ^= 1),
+        ("receipts", |header| header.receipts_root[3] ^= 1),
+        ("requests", |header| header.requests_hash[3] ^= 1),
+        ("bloom", |header| header.bloom[3] ^= 1),
+        ("gas", |header| header.gas_used += 1),
+    ];
+    let good = chain();
+    for (name, change) in damage {
+        let mut blocks = good.clone();
+        change(&mut blocks[2].header);
+        let member = (3 / genesis().settings.leader_tenure) as usize % 4;
+        seal(&mut blocks[2].header, member);
+        blocks[2].hash = blocks[2].header.hash();
+        let (number, what, details) = follow(&blocks).unwrap_err();
+        assert_eq!((number, what), (3, format!("the results of block 2 differ: {name}")));
+        assert!(details.contains(&format!("transaction {}\n", text(&good[1].transactions[0]))));
+        assert!(details.contains("good true, gas so far ") && details.contains("before: wrote "));
+        assert!(details.starts_with(&format!("{name}: own ")));
+    }
+}
+
+#[test]
+fn damaged_blocks_are_refused() {
+    let good = chain();
+    let check = |change: fn(&mut Recorded), is_sealed: bool, expected: &str| {
+        let mut blocks = good.clone();
+        change(&mut blocks[1]);
+        if is_sealed {
+            seal(&mut blocks[1].header, (2 / genesis().settings.leader_tenure) as usize % 4);
+            blocks[1].hash = blocks[1].header.hash();
+        }
+        let (number, what, _) = follow(&blocks).unwrap_err();
+        assert!(number == blocks[1].header.number && what.contains(expected), "{what}");
+    };
+    check(|block| block.hash[0] ^= 1, false, "its hash is");
+    check(|block| block.header.time += 1000, false, "its hash is");
+    check(|block| block.header.number = 3, true, "Number");
+    check(|block| block.transactions.clear(), false, "transactions have another root");
+    check(|block| block.rewards.clear(), false, "its rewards are");
+    check(|block| block.rewards[1].1 = U256::from_u64(1), false, "its rewards are");
+    check(|block| block.header.rewards_root[0] ^= 1, true, "rewards have another root");
+    check(|block| {
+        let last = block.header.extra.len() - 1;
+        block.header.extra[last] ^= 1;
+        block.hash = block.header.hash();
+    }, false, "Seal");
+    // A transaction that isn't one, with the right root.
+    check(|block| {
+        block.transactions.push(vec![1, 2, 3]);
+        block.header.transactions_root = list_root(&block.transactions);
+    }, true, "it can't run");
+}
+
+#[test]
+fn bad_lines_are_named() {
+    for (line, expected) in [
+        ("tx 00", "line 1: there is no block yet"),
+        ("block 00", "line 1: a block with 1 fields"),
+    ] {
+        assert_eq!(blocks(line), Err(expected.to_string()));
+    }
+    assert_eq!(hex("abc"), Ok(vec![0x0a, 0xbc]));
+    assert!(hex("0x").is_err());
+}
