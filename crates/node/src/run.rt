@@ -4,7 +4,7 @@
 
 use crate::chain::Chain;
 use crate::genesis::{self, to_hex};
-use crate::ledger::{Divergence, Ledger, LedgerError};
+use crate::ledger::{Divergence, Ledger, LedgerError, Made};
 use crate::rpc::{self, Desk, Question, Status};
 use consensus::block::{Block, Hash};
 use consensus::certificate::{Committee, Note, Signature, Verifier};
@@ -72,9 +72,15 @@ const MAX_PASSED: usize = 1024;
 const BLOCK_TRANSFERS: usize = 4096;
 /// How many batches from other members may wait for their signatures to be checked.
 const MAX_BATCHES: usize = 64;
+/// A snapshot comes after this many blocks or transfers. It takes some 18 s to execute so many transfers at a start.
 const SNAPSHOT_EVERY: u64 = 10_000;
+const SNAPSHOT_TRANSFERS: usize = 1_000_000;
 /// A member stops while there is still this much room, so that no write fails half way.
 const LEAST_ROOM: u64 = 1 << 30;
+
+fn is_snapshot_due(blocks: &[Block], transfers: usize) -> bool {
+    transfers >= SNAPSHOT_TRANSFERS || blocks.iter().any(|block| block.height % SNAPSHOT_EVERY == 0)
+}
 
 /// The bytes that this user may still write on the disk of this folder.
 fn room(path: &str) -> Option<u64> {
@@ -186,8 +192,9 @@ struct Member {
     /// New transfers from clients, which the others haven't got yet.
     unsent: Vec<Transfer>,
     unsent_since: Instant,
-    /// The accounts after the last block that this member made, until it is checked.
-    made: Option<(Vec<u8>, Accounts)>,
+    made: Option<Made>,
+    /// How many transfers became final since the last snapshot.
+    since_snapshot: usize,
     /// This member's folder.
     own: String,
     members: usize,
@@ -235,7 +242,7 @@ pub fn run(folder: &str, me: usize, rpc_port: Option<u16>) -> Result<(), Stop> {
     let (chain, found) =
         Chain::open(disk, Block::genesis(&genesis.network)).map_err(|error| format!("{path}: {error:?}"))?;
     let (ledger, executed) = Ledger::open(&genesis, &chain, found.snapshot).map_err(|error| stop(&own, error))?;
-    say(&format!("start member {me} height {} view {view} pending {} cut {} executed {executed}", found.committed.height, found.pending.len(), found.cut));
+    say(&format!("start member {me} height {} view {view} pending {} cut {} executed {}", found.committed.height, found.pending.len(), found.cut, executed.blocks));
     if found.is_suspicious {
         say("warning: the log's end was damaged. Unless the machine crashed, check the disk.");
     }
@@ -276,6 +283,7 @@ pub fn run(folder: &str, me: usize, rpc_port: Option<u16>) -> Result<(), Stop> {
         unsent: Vec::new(),
         unsent_since: Instant::now(),
         made: None,
+        since_snapshot: executed.transfers,
         own,
         members,
         me,
@@ -314,6 +322,8 @@ impl Member {
                 Question::Block(height, sender) => {
                     let block = self.chain.at(height).map_err(|error| format!("chain: {error:?}"))?;
                     let _ = sender.send(block);
+                    // It can be large, and consensus has its turn first.
+                    break;
                 }
                 Question::Account(address, sender) => {
                     let _ = sender.send(self.ledger.accounts().get(&address));
@@ -336,7 +346,7 @@ impl Member {
                 }
             }
         }
-        // There may be more.
+        // There may be more. If not, this wakes it once for nothing.
         self.network.waker().wake();
         Ok(())
     }
@@ -412,24 +422,23 @@ impl Member {
                 }
             }
             Action::Build { view, parent } => {
+                self.made = None;
                 let before = self.ledger.after(&self.chain, &parent).map_err(|error| stop(&self.own, error))?;
                 // Without the parent's accounts there is no block, and the view ends by its timer.
                 if let Some(before) = before {
                     let (body, after) = Body::build(&before, self.pool.choose(&before, BLOCK_TRANSFERS));
                     let payload = body.encode();
-                    self.made = Some((payload.clone(), after));
+                    self.made = Some(Made { view, parent, payload: payload.clone(), after });
                     self.answers.push_back(Event::Built { view, parent, payload });
                 }
             }
             Action::Check { block } => {
-                let is_valid = match self.made.take() {
-                    // Its own block needs no second look, as the pool has only good signatures.
-                    Some((payload, after)) if payload == block.payload => {
-                        self.ledger.insert(&block, after);
-                        true
-                    }
-                    _ => self.ledger.is_valid(&self.chain, &block).map_err(|error| stop(&self.own, error))?,
+                let is_own = match &self.made {
+                    Some(made) => self.ledger.take_own(made, &block),
+                    None => false,
                 };
+                let is_valid =
+                    is_own || self.ledger.is_valid(&self.chain, &block).map_err(|error| stop(&self.own, error))?;
                 if is_valid {
                     self.chain.store(&block).map_err(|error| format!("chain: {error:?}"))?;
                     self.answers.push_back(Event::Checked { block: block.hash() });
@@ -448,13 +457,16 @@ impl Member {
                 self.ledger.commit(&blocks).map_err(|error| stop(&self.own, error))?;
                 self.chain.commit(&blocks, proof).map_err(|error| format!("chain: {error:?}"))?;
                 self.pool.settle(&self.ledger.accounts());
-                let mut is_due = false;
                 for block in &blocks {
-                    let root = Body::decode(&block.payload).map(|body| to_hex(&body.root)).unwrap_or(String::new());
+                    let mut root = String::new();
+                    if let Ok(body) = Body::decode(&block.payload) {
+                        root = to_hex(&body.root);
+                        self.since_snapshot += body.transfers.len();
+                    }
                     say(&format!("commit {} {} root {root} view {}", block.height, to_hex(&block.hash()), block.view));
-                    is_due = is_due || block.height % SNAPSHOT_EVERY == 0;
                 }
-                if is_due {
+                if is_snapshot_due(&blocks, self.since_snapshot) {
+                    self.since_snapshot = 0;
                     match self.chain.snapshot(&self.ledger.snapshot()) {
                         Ok(()) => {}
                         // It only makes the next start faster, so the member can do without.
@@ -498,6 +510,17 @@ impl Member {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Full blocks take long to execute again, so they bring a snapshot sooner.
+    #[test]
+    fn a_start_never_has_much_to_execute() {
+        let mut block = Block::genesis(&[1]);
+        block.height = SNAPSHOT_EVERY - 1;
+        assert!(!is_snapshot_due(&[block.clone()], SNAPSHOT_TRANSFERS - 1));
+        assert!(is_snapshot_due(&[block.clone()], SNAPSHOT_TRANSFERS));
+        let next = Block { height: SNAPSHOT_EVERY, ..block.clone() };
+        assert!(is_snapshot_due(&[block, next], 0));
+    }
 
     #[test]
     fn a_member_stops_before_its_disk_is_full() {

@@ -3,10 +3,10 @@
 //! The log may lose its end, or all of it. The journal of votes is what keeps a member safe, and the others have the
 //! blocks.
 
-use consensus::block::{Block, Hash};
+use consensus::block::{Block, Hash, Header};
 use consensus::certificate::Certificate;
 use consensus::message::MAX_BLOCKS;
-use consensus::range::{Range, MAX_RANGE_BLOCKS, MAX_RANGE_BYTES, MAX_RANGE_HEADERS};
+use consensus::range::{Range, MAX_RANGE_BLOCKS, MAX_RANGE_BYTES, MAX_RANGE_LENGTH};
 use prim::{DecodeError, Reader, Writer};
 use std::collections::BTreeMap;
 use store::disk::Disk;
@@ -14,7 +14,7 @@ use store::log::{Log, LogError};
 
 const SEGMENT_BYTES: u64 = 64 << 20;
 /// How many bytes of blocks one answer may have, beside its first block.
-const MAX_ANSWER_BYTES: usize = 4 << 20;
+const MAX_ANSWER_BYTES: usize = 2 << 20;
 
 enum Record {
     Block(Block),
@@ -55,9 +55,25 @@ pub struct Chain<D> {
     /// The record and the height of each block.
     index: BTreeMap<Hash, (u64, u64)>,
     /// The final block of each height, with genesis at 0.
-    finals: Vec<Hash>,
+    finals: Vec<Final>,
     /// The records of commits whose proof is for a block of this height.
     proofs: BTreeMap<u64, u64>,
+    /// The same by the block, for those that aren't final here yet.
+    later: BTreeMap<Hash, u64>,
+}
+
+/// What a header needs beside its height and the block before. So headers come without the payloads.
+#[derive(Clone, Copy)]
+struct Final {
+    hash: Hash,
+    view: u64,
+    payload: Hash,
+}
+
+impl Final {
+    fn new(header: &Header) -> Final {
+        Final { hash: header.hash(), view: header.view, payload: header.payload }
+    }
 }
 
 /// What a member that starts gets from its log.
@@ -77,32 +93,33 @@ fn damaged(number: u64) -> LogError {
 impl<D: Disk> Chain<D> {
     pub fn open(disk: D, genesis: Block) -> Result<(Chain<D>, Found), LogError> {
         let (log, recovered) = Log::open(disk, SEGMENT_BYTES)?;
-        let finals = vec![genesis.hash()];
-        let mut chain = Chain { log, index: BTreeMap::new(), finals, proofs: BTreeMap::new() };
+        let finals = vec![Final::new(&genesis.header())];
+        let mut chain = Chain { log, index: BTreeMap::new(), finals, proofs: BTreeMap::new(), later: BTreeMap::new() };
         let mut last_commit: Option<Hash> = None;
-        let mut parents: BTreeMap<Hash, Hash> = BTreeMap::new();
+        let mut headers: BTreeMap<Hash, Header> = BTreeMap::new();
         for number in chain.log.first()..chain.log.last() + 1 {
             match Record::decode(&chain.log.read(number)?).map_err(|_| damaged(number))? {
                 Record::Block(block) => {
-                    let hash = block.hash();
+                    let header = block.header();
+                    let hash = header.hash();
                     chain.index.insert(hash, (number, block.height));
-                    parents.insert(hash, block.parent);
+                    headers.insert(hash, header);
                 }
                 Record::Commit { block, proof } => {
                     // The blocks since the last commit are its ancestors.
                     let mut path = Vec::new();
                     let mut hash = block;
-                    while hash != chain.finals[chain.finals.len() - 1] {
-                        path.push(hash);
-                        hash = match parents.get(&hash) {
-                            Some(parent) => *parent,
+                    while hash != chain.finals[chain.finals.len() - 1].hash {
+                        let header = match headers.get(&hash) {
+                            Some(header) => *header,
                             None => return Err(LogError::Corrupt(format!("commit {number} has no whole chain"))),
                         };
+                        path.push(header);
+                        hash = header.parent;
                     }
-                    path.reverse();
-                    chain.finals.extend_from_slice(&path);
-                    if proof.block == block {
-                        chain.proofs.insert(chain.finals.len() as u64 - 1, number);
+                    chain.later.insert(proof.block, number);
+                    for header in path.iter().rev() {
+                        chain.push_final(header);
                     }
                     last_commit = Some(block);
                 }
@@ -132,6 +149,14 @@ impl<D: Disk> Chain<D> {
         Ok((chain, Found { committed, snapshot, pending, cut: recovered.cut, is_suspicious: recovered.is_suspicious }))
     }
 
+    fn push_final(&mut self, header: &Header) {
+        let block = Final::new(header);
+        if let Some(number) = self.later.remove(&block.hash) {
+            self.proofs.insert(self.finals.len() as u64, number);
+        }
+        self.finals.push(block);
+    }
+
     /// The height of the last final block.
     pub fn height(&self) -> u64 {
         self.finals.len() as u64 - 1
@@ -140,13 +165,13 @@ impl<D: Disk> Chain<D> {
     /// The final block of this height. Block 0 isn't in the log.
     pub fn at(&self, height: u64) -> Result<Option<Block>, LogError> {
         match self.finals.get(height as usize) {
-            Some(hash) => self.read(hash),
+            Some(block) => self.read(&block.hash),
             None => Ok(None),
         }
     }
 
     pub fn hash_at(&self, height: u64) -> Option<Hash> {
-        self.finals.get(height as usize).copied()
+        self.finals.get(height as usize).map(|block| block.hash)
     }
 
     /// Keeps these accounts, so that the next start needn't execute every block.
@@ -177,21 +202,24 @@ impl<D: Disk> Chain<D> {
     /// Makes blocks final, each the parent of the next. The proof is for the last of them or for a later one.
     /// It doesn't wait for the disk. If the record is lost, the certificates lead to the same commit again.
     pub fn commit(&mut self, blocks: &[Block], proof: Certificate) -> Result<(), LogError> {
+        let Some(last) = blocks.last().map(|block| block.hash()) else { return Ok(()) };
         let mut is_new = false;
+        let mut headers = Vec::new();
         for block in blocks {
-            let hash = block.hash();
+            let header = block.header();
+            let hash = header.hash();
             if !self.index.contains_key(&hash) {
                 let number = self.log.append(&Record::Block(block.clone()).encode())?;
                 self.index.insert(hash, (number, block.height));
                 is_new = true;
             }
-            self.finals.push(hash);
+            headers.push(header);
         }
-        let Some(last) = self.finals.last().copied() else { return Ok(()) };
-        let is_own = proof.block == last;
+        let proven = proof.block;
         let number = self.log.append(&Record::Commit { block: last, proof }.encode())?;
-        if is_own {
-            self.proofs.insert(self.finals.len() as u64 - 1, number);
+        self.later.insert(proven, number);
+        for header in &headers {
+            self.push_final(header);
         }
         if is_new {
             // A whole range at once, so that a crash loses at most one.
@@ -209,7 +237,7 @@ impl<D: Disk> Chain<D> {
         let mut bytes = 0usize;
         let mut next = from as usize;
         while next < self.finals.len() && blocks.len() < MAX_RANGE_BLOCKS {
-            let Some(block) = self.read(&self.finals[next])? else { break };
+            let Some(block) = self.read(&self.finals[next].hash)? else { break };
             bytes += block.payload.len();
             if !blocks.is_empty() && bytes > MAX_RANGE_BYTES {
                 break;
@@ -217,14 +245,22 @@ impl<D: Disk> Chain<D> {
             blocks.push(block);
             next += 1;
         }
-        let Some((&height, &number)) = self.proofs.range(next as u64 - 1..).next() else { return Ok(None) };
-        if height as usize + 1 - next > MAX_RANGE_HEADERS {
-            return Ok(None);
+        let limit = from + MAX_RANGE_LENGTH as u64;
+        let mut found = self.proofs.range(next as u64 - 1..limit).next();
+        if found.is_none() {
+            // Then it ends at an earlier proof. If this member got the next proof with a range that began after `from`,
+            // there is one, as each proof is within the limit of the range that it came with.
+            found = self.proofs.range(from..next as u64).next_back();
+        }
+        let Some((&height, &number)) = found else { return Ok(None) };
+        if height as usize + 1 < next {
+            next = height as usize + 1;
+            blocks.truncate(next - from as usize);
         }
         let mut headers = Vec::new();
         for at in next..height as usize + 1 {
-            let Some(block) = self.read(&self.finals[at])? else { return Ok(None) };
-            headers.push(block.header());
+            let Final { view, payload, .. } = self.finals[at];
+            headers.push(Header { view, height: at as u64, parent: self.finals[at - 1].hash, payload });
         }
         match Record::decode(&self.log.read(number)?).map_err(|_| damaged(number))? {
             Record::Commit { proof, .. } => Ok(Some(Range { blocks, headers, proof })),
@@ -267,6 +303,34 @@ mod tests {
         blocks
     }
 
+    /// It got its blocks from a peer that always proved them with the farthest block allowed.
+    #[test]
+    fn a_member_that_caught_up_serves_every_height() {
+        let disk = FaultyDisk::new(1);
+        let blocks = build(20_000);
+        let top = blocks.len() - 1;
+        let (mut chain, _) = Chain::open(disk.clone(), blocks[0].clone()).unwrap();
+        let mut from = 1usize;
+        while from <= top {
+            let last = std::cmp::min(from + 1023, top);
+            // A near one is followed by the longest way without any, which is too long from block 2 on.
+            let proven = if from == 1 { last } else { std::cmp::min(from + MAX_RANGE_LENGTH - 1, top) };
+            let (view, block) = (proven as u64, blocks[proven].hash());
+            let proof = Certificate { kind: VoteKind::SecondPhase, view, block, votes: Vec::new() };
+            chain.commit(&blocks[from..last + 1], proof).unwrap();
+            from = last + 1;
+            // The next proof may be for a block that isn't final here yet.
+            assert_eq!(chain.range(2).unwrap().unwrap().blocks.len(), 1023);
+        }
+        let (again, _) = Chain::open(disk, blocks[0].clone()).unwrap();
+        for chain in [&chain, &again] {
+            for from in (1..top + 1).step_by(341).chain([2usize, 1024, 1025, 8192, 8193, top]) {
+                let range = chain.range(from as u64).unwrap().unwrap();
+                assert!(is_linked(&range, &blocks[from - 1].hash(), from as u64 - 1));
+            }
+        }
+    }
+
     #[test]
     fn a_chain_comes_back_after_a_crash() {
         let disk = FaultyDisk::new(1);
@@ -287,8 +351,11 @@ mod tests {
 
         let (chain, found) = Chain::open(disk.clone(), blocks[0].clone()).unwrap();
         assert_eq!((found.committed.height, found.pending.len()), (43, 7));
-        let range = chain.range(1).unwrap();
-        assert!(range.is_none());
+        // The last three have no proof here yet, so a range ends before them.
+        let range = chain.range(1).unwrap().unwrap();
+        assert_eq!((range.blocks.len(), range.headers.len()), (40, 0));
+        assert!(is_linked(&range, &blocks[0].hash(), 0));
+        assert!(chain.range(41).unwrap().is_none());
         let mut chain = chain;
         let last = Certificate { kind: VoteKind::SecondPhase, view: 45, block: blocks[45].hash(), votes: Vec::new() };
         chain.commit(&blocks[44..46], last).unwrap();

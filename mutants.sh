@@ -52,7 +52,7 @@ mutant too-few-votes $certificate 's/self\.votes\.len() != committee\.quorum() |
 mutant repeated-votes $certificate 's/if member < next ||/if/' '' '.*' & jobs+=($!)
 mutant no-lock-check-at-the-vote $engine 's/ || !may_vote {$/ {/' '' '.*' & jobs+=($!)
 mutant no-vote-signatures $engine 's/if !self\.verifier\.verify(from, kind, view, &block, &signature) {/if false {/' '' '.*' & jobs+=($!)
-mutant no-hash-of-blocks $engine 's/ || is_full || block\.hash() != wanted {/ || is_full {/' '' '.*' & jobs+=($!)
+mutant no-hash-of-blocks $engine 's/ || block\.hash() != wanted {/ {/' '' '.*' & jobs+=($!)
 mutant one-source-of-blocks $engine '/Message::Want { block: fetch\.block }/{n;s/.*//}' '' '.*' & jobs+=($!)
 mutant range-without-valid-proof $engine '/is_linked(&range/{n;s/&& .*;/;/}' '' '.*' & jobs+=($!)
 mutant range-of-another-block $range 's/ && range\.proof\.block == last$//' '' '.*' & jobs+=($!)

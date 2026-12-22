@@ -28,6 +28,20 @@ pub enum LedgerError {
     Divergence(Divergence),
 }
 
+/// What a start had to do again.
+pub struct Executed {
+    pub blocks: u64,
+    pub transfers: usize,
+}
+
+/// The last block that this member made, until it is checked.
+pub struct Made {
+    pub view: u64,
+    pub parent: Hash,
+    pub payload: Vec<u8>,
+    pub after: Accounts,
+}
+
 pub struct Ledger {
     chain: u64,
     /// With the height of the block.
@@ -37,26 +51,30 @@ pub struct Ledger {
     height: u64,
 }
 
-fn are_signed(chain: u64, transfers: &[Transfer]) -> bool {
-    transfers.iter().all(|transfer| transfer.is_signed(chain))
+fn find_unsigned(chain: u64, transfers: &[Transfer]) -> Option<usize> {
+    transfers.iter().position(|transfer| !transfer.is_signed(chain))
 }
 
-/// Checks every signature, on several threads if there are many.
-fn check_signatures(chain: u64, transfers: &[Transfer]) -> bool {
+/// The first transfer with a wrong signature. It takes several threads if there are many.
+fn first_unsigned(chain: u64, transfers: &[Transfer]) -> Option<usize> {
     if transfers.len() < FEW {
-        return are_signed(chain, transfers);
+        return find_unsigned(chain, transfers);
     }
     let size = transfers.len() / THREADS + 1;
     std::thread::scope(|scope| {
         let mut parts = Vec::new();
         for part in transfers.chunks(size) {
-            parts.push(scope.spawn(move || are_signed(chain, part)));
+            parts.push(scope.spawn(move || find_unsigned(chain, part)));
         }
-        let mut are_good = true;
-        for part in parts {
-            are_good = part.join().unwrap_or(false) && are_good;
+        let mut first = None;
+        for (at, part) in parts.into_iter().enumerate() {
+            // A thread that failed has found nothing good.
+            let found = part.join().unwrap_or(Some(0));
+            if first.is_none() {
+                first = found.map(|number| at * size + number);
+            }
         }
-        are_good
+        first
     })
 }
 
@@ -64,9 +82,7 @@ fn check_signatures(chain: u64, transfers: &[Transfer]) -> bool {
 pub fn execute(chain: u64, before: &Accounts, block: &Block) -> Result<Accounts, BodyError> {
     let body = Body::decode(&block.payload).map_err(BodyError::Decode)?;
     let after = body.apply(before)?;
-    if !check_signatures(chain, &body.transfers) {
-        // Which one it is matters to nobody but a reader of the evidence.
-        let number = body.transfers.iter().position(|transfer| !transfer.is_signed(chain)).unwrap_or(0);
+    if let Some(number) = first_unsigned(chain, &body.transfers) {
         return Err(BodyError::Transfer { number, why: Refusal::Signature });
     }
     Ok(after)
@@ -99,14 +115,18 @@ impl Ledger {
         genesis: &Genesis,
         chain: &Chain<D>,
         snapshot: Option<Vec<u8>>,
-    ) -> Result<(Ledger, u64), LedgerError> {
+    ) -> Result<(Ledger, Executed), LedgerError> {
         let start = snapshot.and_then(|bytes| read_snapshot(chain, &bytes)).unwrap_or((0, genesis.accounts.clone()));
         let (from, mut accounts) = start;
+        let mut transfers = 0usize;
         for height in from + 1..chain.height() + 1 {
             let block = chain.at(height).map_err(|error| LedgerError::Disk(format!("{error:?}")))?;
             let Some(block) = block else { return Err(LedgerError::Disk(format!("block {height} is missing"))) };
             let result = match Body::decode(&block.payload) {
-                Ok(body) => body.apply(&accounts),
+                Ok(body) => {
+                    transfers += body.transfers.len();
+                    body.apply(&accounts)
+                }
                 Err(error) => Err(BodyError::Decode(error)),
             };
             accounts = match result {
@@ -118,7 +138,7 @@ impl Ledger {
         let last = chain.hash_at(height).unwrap_or([0; 32]);
         let mut states = BTreeMap::new();
         states.insert(last, (height, accounts));
-        Ok((Ledger { chain: genesis.chain, states, last, height }, chain.height() - from))
+        Ok((Ledger { chain: genesis.chain, states, last, height }, Executed { blocks: height - from, transfers }))
     }
 
     /// The accounts after the last final block.
@@ -180,9 +200,14 @@ impl Ledger {
         }
     }
 
-    /// Keeps the accounts of a block that this member has just made.
-    pub fn insert(&mut self, block: &Block, after: Accounts) {
-        self.states.insert(block.hash(), (block.height, after));
+    /// Keeps the accounts of a block that this member has just made. The pool has only good signatures, so it needs no
+    /// second look. False means that this is another block, even if it has the same payload.
+    pub fn take_own(&mut self, made: &Made, block: &Block) -> bool {
+        let is_own = made.view == block.view && made.parent == block.parent && made.payload == block.payload;
+        if is_own {
+            self.states.insert(block.hash(), (block.height, made.after.clone()));
+        }
+        is_own
     }
 
     /// Makes blocks final, each the child of the one before.
@@ -263,7 +288,11 @@ mod tests {
         let (chain, found) = Chain::open(disk.clone(), Block::genesis(&genesis.network)).unwrap();
         let state = if snapshot { found.snapshot } else { None };
         match Ledger::open(&genesis, &chain, state) {
-            Ok((ledger, executed)) => (chain, ledger, executed),
+            Ok((ledger, executed)) => {
+                // Each block has one.
+                assert_eq!(executed.blocks, executed.transfers as u64);
+                (chain, ledger, executed.blocks)
+            }
             Err(_) => panic!("the ledger doesn't open"),
         }
     }
@@ -338,6 +367,23 @@ mod tests {
         assert_eq!(ledger.accounts().root(), states[4].root());
     }
 
+    /// The same payload on another parent is another block, and its transfers can't be made twice.
+    #[test]
+    fn a_block_of_its_own_is_only_that_one() {
+        let (blocks, states) = build(3);
+        let disk = FaultyDisk::new(1);
+        let (mut chain, mut ledger, _) = open(&disk, true);
+        let own = &blocks[1];
+        let made = Made { view: 1, parent: own.parent, payload: own.payload.clone(), after: states[1].clone() };
+        chain.store(own).unwrap();
+        let again = Block { view: 2, height: 2, parent: own.hash(), payload: own.payload.clone() };
+        assert!(!ledger.take_own(&made, &again));
+        assert!(matches!(ledger.is_valid(&chain, &again), Ok(false)));
+        assert!(!ledger.take_own(&made, &Block { view: 2, ..own.clone() }));
+        assert!(ledger.take_own(&made, own));
+        assert!(matches!(ledger.is_valid(&chain, &blocks[2]), Ok(true)));
+    }
+
     /// Enough transfers for several threads, and one bad signature at any place.
     #[test]
     fn every_signature_counts() {
@@ -345,12 +391,13 @@ mod tests {
         for nonce in 0..100 {
             transfers.push(Transfer::sign(CHAIN, &key(1), address(2), 1, nonce));
         }
-        assert!(check_signatures(CHAIN, &transfers));
-        assert!(!check_signatures(CHAIN + 1, &transfers));
+        assert_eq!(first_unsigned(CHAIN, &transfers), None);
+        assert_eq!(first_unsigned(CHAIN + 1, &transfers), Some(0));
         for at in [0usize, 12, 13, 50, 99] {
             let mut bad = transfers.clone();
             bad[at].amount = 2;
-            assert!(!check_signatures(CHAIN, &bad));
+            bad[99].amount = 3;
+            assert_eq!(first_unsigned(CHAIN, &bad), Some(at));
         }
     }
 }

@@ -1,8 +1,9 @@
 //! The accounts, in a binary Merkle tree that never changes. An update gives a new tree, which shares all but one path
 //! with the old one. So each block that isn't final can have its own state, and to give up a block costs nothing.
 //!
-//! The bits of an address lead to its leaf, and a leaf stands as high as it can: where no other shares its prefix.
-//! So the shape, and with it the root, follows from the set of accounts alone, and not from the order of updates.
+//! The bits of an address's hash lead to its leaf. Anyone can send to any address, so the addresses themselves could be
+//! chosen to make long paths. A branch stands only where two accounts part, so there is one less than there are accounts.
+//! The shape, and with it the root, follows from the set of accounts alone, and not from the order of updates.
 
 use crypto::sha256;
 use prim::{DecodeError, Reader, Writer};
@@ -23,70 +24,105 @@ const EMPTY: [u8; 32] = [0; 32];
 /// An encoded account.
 const ACCOUNT_BYTES: usize = 32 + 8 + 8;
 
+/// The way to a leaf, from the highest bit on.
+type Path = [u8; 32];
+
 enum Node {
-    Leaf { hash: [u8; 32], address: Address, account: Account },
-    Branch { hash: [u8; 32], left: Option<Arc<Node>>, right: Option<Arc<Node>> },
+    Leaf { hash: [u8; 32], path: Path, address: Address, account: Account },
+    /// All paths below share the first `depth` bits of `prefix`, whose other bits are 0, and part after them.
+    Branch { hash: [u8; 32], depth: usize, prefix: Path, left: Arc<Node>, right: Arc<Node> },
 }
 
-fn hash_of(node: &Option<Arc<Node>>) -> [u8; 32] {
-    match node {
-        None => EMPTY,
-        Some(node) => match &**node {
-            Node::Leaf { hash, .. } => *hash,
-            Node::Branch { hash, .. } => *hash,
-        },
+fn hash_of(node: &Arc<Node>) -> [u8; 32] {
+    match &**node {
+        Node::Leaf { hash, .. } => *hash,
+        Node::Branch { hash, .. } => *hash,
     }
 }
 
 // The first byte keeps leaves and branches apart, so that neither can pass for the other.
 
-fn leaf(address: &Address, account: Account) -> Arc<Node> {
+fn leaf(path: &Path, address: &Address, account: Account) -> Arc<Node> {
     let mut out = Writer::new();
     out.u8(0);
     out.fixed(address);
     out.u64(account.balance);
     out.u64(account.nonce);
-    Arc::new(Node::Leaf { hash: sha256(&out.finish()), address: *address, account })
+    Arc::new(Node::Leaf { hash: sha256(&out.finish()), path: *path, address: *address, account })
 }
 
-fn branch(left: Option<Arc<Node>>, right: Option<Arc<Node>>) -> Arc<Node> {
+fn branch(depth: usize, prefix: Path, left: Arc<Node>, right: Arc<Node>) -> Arc<Node> {
     let mut out = Writer::new();
     out.u8(1);
+    out.u8(depth as u8);
+    out.fixed(&prefix);
     out.fixed(&hash_of(&left));
     out.fixed(&hash_of(&right));
-    Arc::new(Node::Branch { hash: sha256(&out.finish()), left, right })
+    Arc::new(Node::Branch { hash: sha256(&out.finish()), depth, prefix, left, right })
 }
 
-/// Whether the path to this address turns right at this depth.
-fn turns_right(address: &Address, depth: usize) -> bool {
-    address[depth / 8] >> (7 - depth % 8) as u32 & 1 == 1
+/// Whether a path turns right after this many bits.
+fn turns_right(path: &Path, depth: usize) -> bool {
+    path[depth / 8] >> (7 - depth % 8) as u32 & 1 == 1
 }
 
-/// The tree below `node` with this account in it. The depth stays below 256, as different addresses part before that.
-fn put(node: &Option<Arc<Node>>, depth: usize, address: &Address, account: Account) -> Arc<Node> {
-    let Some(node) = node else { return leaf(address, account) };
-    match &**node {
-        Node::Leaf { address: other, .. } => {
-            if other == address {
-                return leaf(address, account);
-            }
-            // Moves the other leaf down by one, and tries again there.
-            let below = Some(node.clone());
-            let split = if turns_right(other, depth) { branch(None, below) } else { branch(below, None) };
-            put(&Some(split), depth, address, account)
+/// How many bits two paths share, up to 256.
+fn shared(one: &Path, other: &Path) -> usize {
+    for at in 0..32usize {
+        let difference = one[at] ^ other[at];
+        if difference != 0 {
+            return 8 * at + difference.leading_zeros() as usize;
         }
-        Node::Branch { left, right, .. } => {
-            if turns_right(address, depth) {
-                branch(left.clone(), Some(put(right, depth + 1, address, account)))
+    }
+    256
+}
+
+/// The first bits of a path, which are fewer than 256.
+fn first_bits(path: &Path, depth: usize) -> Path {
+    let mut prefix = [0u8; 32];
+    prefix[..depth / 8].copy_from_slice(&path[..depth / 8]);
+    if depth % 8 != 0 {
+        prefix[depth / 8] = path[depth / 8] & !(0xffu8 >> (depth % 8) as u32);
+    }
+    prefix
+}
+
+/// A branch over a new leaf and a node whose paths part from its own after `depth` bits.
+fn part(depth: usize, path: &Path, new: Arc<Node>, node: &Arc<Node>) -> Arc<Node> {
+    let prefix = first_bits(path, depth);
+    if turns_right(path, depth) {
+        branch(depth, prefix, node.clone(), new)
+    } else {
+        branch(depth, prefix, new, node.clone())
+    }
+}
+
+/// The tree below `node` with this account in it.
+fn put(node: &Arc<Node>, path: &Path, address: &Address, account: Account) -> Arc<Node> {
+    match &**node {
+        Node::Leaf { path: other, .. } => {
+            let depth = shared(path, other);
+            // Two addresses with one hash are out of reach.
+            if depth == 256 {
+                return leaf(path, address, account);
+            }
+            part(depth, path, leaf(path, address, account), node)
+        }
+        Node::Branch { depth, prefix, left, right, .. } => {
+            let common = shared(path, prefix);
+            if common < *depth {
+                return part(common, path, leaf(path, address, account), node);
+            }
+            if turns_right(path, *depth) {
+                branch(*depth, *prefix, left.clone(), put(right, path, address, account))
             } else {
-                branch(Some(put(left, depth + 1, address, account)), right.clone())
+                branch(*depth, *prefix, put(left, path, address, account), right.clone())
             }
         }
     }
 }
 
-fn walk(node: &Option<Arc<Node>>, found: &mut Vec<(Address, Account)>) {
-    let Some(node) = node else { return };
+fn walk(node: &Arc<Node>, found: &mut Vec<(Address, Account)>) {
     match &**node {
         Node::Leaf { address, account, .. } => found.push((*address, *account)),
         Node::Branch { left, right, .. } => {
@@ -108,35 +144,44 @@ impl Accounts {
     }
 
     pub fn root(&self) -> [u8; 32] {
-        hash_of(&self.top)
+        match &self.top {
+            Some(top) => hash_of(top),
+            None => EMPTY,
+        }
     }
 
     /// An account that was never used is empty.
     pub fn get(&self, address: &Address) -> Account {
-        let mut node = &self.top;
-        let mut depth = 0usize;
-        while let Some(here) = node {
-            match &**here {
+        let path = sha256(address);
+        let Some(mut node) = self.top.as_ref() else { return NOTHING };
+        loop {
+            match &**node {
                 Node::Leaf { address: other, account, .. } => {
                     return if other == address { *account } else { NOTHING };
                 }
-                Node::Branch { left, right, .. } => {
-                    node = if turns_right(address, depth) { right } else { left };
-                    depth += 1;
+                // A wrong way only leads to a leaf with another address.
+                Node::Branch { depth, left, right, .. } => {
+                    node = if turns_right(&path, *depth) { right } else { left };
                 }
             }
         }
-        NOTHING
     }
 
     pub fn set(&mut self, address: &Address, account: Account) {
-        self.top = Some(put(&self.top, 0, address, account));
+        let path = sha256(address);
+        self.top = Some(match &self.top {
+            Some(top) => put(top, &path, address, account),
+            None => leaf(&path, address, account),
+        });
     }
 
     /// In the order of their addresses.
     pub fn list(&self) -> Vec<(Address, Account)> {
         let mut found = Vec::new();
-        walk(&self.top, &mut found);
+        if let Some(top) = &self.top {
+            walk(top, &mut found);
+        }
+        found.sort_by(|one, other| one.0.cmp(&other.0));
         found
     }
 
@@ -166,5 +211,75 @@ impl Accounts {
             accounts.set(&address, Account { balance: input.u64()?, nonce: input.u64()? });
         }
         Ok(accounts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How many nodes there are below this one, and the longest way down.
+    fn measure(node: &Arc<Node>) -> (usize, usize) {
+        match &**node {
+            Node::Leaf { .. } => (1, 1),
+            Node::Branch { left, right, .. } => {
+                let (one, other) = (measure(left), measure(right));
+                (one.0 + other.0 + 1, std::cmp::max(one.1, other.1) + 1)
+            }
+        }
+    }
+
+    /// Whoever picks addresses that are almost the same gets no longer paths than others.
+    #[test]
+    fn similar_addresses_take_no_more_room() {
+        let mut accounts = Accounts::new();
+        for number in 0..4096u32 {
+            let mut address = [7u8; 32];
+            address[28..].copy_from_slice(&number.to_be_bytes());
+            accounts.set(&address, Account { balance: 1, nonce: 0 });
+        }
+        let (nodes, depth) = measure(accounts.top.as_ref().unwrap());
+        assert_eq!(nodes, 2 * 4096 - 1);
+        assert!(depth < 40);
+    }
+
+    #[test]
+    fn paths_part_at_the_right_bit() {
+        let (zero, mut other) = ([0u8; 32], [0u8; 32]);
+        assert_eq!(shared(&zero, &other), 256);
+        for depth in 0..256usize {
+            other = [0u8; 32];
+            other[depth / 8] = 0x80 >> (depth % 8) as u32;
+            assert_eq!(shared(&zero, &other), depth);
+            assert!(turns_right(&other, depth) && !turns_right(&zero, depth));
+            assert_eq!(shared(&first_bits(&[0xff; 32], depth), &[0xff; 32]), depth);
+        }
+    }
+
+    /// Paths that share long prefixes, which addresses can't have, in two orders.
+    #[test]
+    fn any_paths_give_one_shape() {
+        let mut paths: Vec<Path> = Vec::new();
+        for depth in 0..256usize {
+            let mut path = [0u8; 32];
+            path[depth / 8] = 0x80 >> (depth % 8) as u32;
+            paths.push(path);
+            path[31] |= 1;
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+        let account = Account { balance: 1, nonce: 0 };
+        let mut one = leaf(&paths[0], &paths[0], account);
+        for path in &paths[1..] {
+            one = put(&one, path, path, account);
+        }
+        let last = paths[paths.len() - 1];
+        let mut other = leaf(&last, &last, account);
+        for path in paths.iter().rev() {
+            other = put(&other, path, path, account);
+        }
+        assert_eq!(hash_of(&one), hash_of(&other));
+        assert_eq!(measure(&one).0, 2 * paths.len() - 1);
     }
 }
