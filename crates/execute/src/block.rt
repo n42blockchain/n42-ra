@@ -1,17 +1,16 @@
-//! Runs blocks that only move ether, without an EVM.
+//! Runs whole blocks.
 //!
-//! Every block also touches four contracts of Ethereum. Their effects are written here natively, as long as they are
-//! simple. Whatever else would need code to run is refused as not supported. That isn't a verdict on the block, and a
-//! caller must stop there.
+//! What this can't run yet is refused as not supported. That isn't a verdict on the block, and a caller must stop there.
 
+use evm::{run_system, End, NotSupported};
 use profile::number::U256;
 use profile::twigs::Change;
 use profile::{Address, Hash};
 
 use crate::gas;
-use crate::receipt::{bloom, receipts_root, transfer_log, Receipt};
+use crate::receipt::{bloom, receipts_root, requests_hash, Receipt};
 use crate::transaction::{Transaction, TransactionError};
-use crate::world::{no_account, World};
+use crate::world::{no_account, to_word, World};
 
 /// What a block's execution depends on besides the state.
 pub struct Block<'a> {
@@ -23,6 +22,8 @@ pub struct Block<'a> {
     pub gas_limit: u64,
     pub base_fee: U256,
     pub evidence_root: Hash,
+    /// What `PREVRANDAO` gives.
+    pub random: Hash,
     pub transactions: &'a [Vec<u8>],
     pub rewards: &'a [(Address, U256)],
 }
@@ -31,6 +32,7 @@ pub struct Block<'a> {
 pub struct Outcome {
     pub state_root: Hash,
     pub receipts_root: Hash,
+    pub requests_hash: Hash,
     pub bloom: [u8; 256],
     pub gas_used: u64,
     pub receipts: Vec<Receipt>,
@@ -42,15 +44,25 @@ pub struct Outcome {
 pub enum Refusal {
     /// This transaction makes the block invalid.
     Transaction(usize, Invalid),
+    /// A contract that collects requests has no code, or fails (rule AM25).
+    Requests,
     /// The rewards don't fit into a balance.
     Rewards,
     /// Nothing is known of the block, as it needs more than this module can do.
     NotSupported(&'static str),
 }
 
+impl From<NotSupported> for Refusal {
+    fn from(what: NotSupported) -> Refusal {
+        Refusal::NotSupported(what.0)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Invalid {
     Alone(TransactionError),
+    /// EIP-3607: a contract can't send.
+    Contract,
     Nonce,
     /// The sender can't pay for the value and all the gas.
     Balance,
@@ -62,28 +74,8 @@ const BEACON_ROOTS: Address = address(0x000f3df6, 0xd732807ef1319fb7b8bb8522d0be
 const HISTORY: Address = address(0x0000f908, 0x27f1c53a10cb7a02335b175320002935);
 const WITHDRAWALS: Address = address(0x00000961, 0xef480eb55e80d19ad83579a64c007002);
 const CONSOLIDATIONS: Address = address(0x0000bbdd, 0xc7ce488642fb579f8b00f3a590007251);
-/// The first two contracts keep this many entries, in a ring.
-const RING: u64 = 8191;
-
-/// `keccak256` of the code that Ethereum has at these four addresses.
-const CODES: [(Address, Hash); 4] = [
-    (BEACON_ROOTS, [
-        0xf5, 0x7a, 0xcd, 0x40, 0x25, 0x98, 0x72, 0x60, 0x6d, 0x76, 0x19, 0x7e, 0xf0, 0x52, 0xf3, 0xd3,
-        0x55, 0x88, 0xda, 0xdf, 0x91, 0x9e, 0xe1, 0xf0, 0xe3, 0xcb, 0x9b, 0x62, 0xd3, 0xf4, 0xb0, 0x2c,
-    ]),
-    (HISTORY, [
-        0x6e, 0x49, 0xe6, 0x67, 0x82, 0x03, 0x7c, 0x05, 0x55, 0x89, 0x78, 0x70, 0xe2, 0x9f, 0xa5, 0xe5,
-        0x52, 0xda, 0xf4, 0x71, 0x95, 0x52, 0x13, 0x1a, 0x0a, 0xbc, 0xe7, 0x79, 0xda, 0xec, 0x0a, 0x5d,
-    ]),
-    (WITHDRAWALS, [
-        0x03, 0x45, 0xa3, 0x65, 0xd2, 0xf4, 0xc5, 0x97, 0x5b, 0x9f, 0x15, 0x99, 0xab, 0xe0, 0xa2, 0xee,
-        0x76, 0xb7, 0xa3, 0xa7, 0x31, 0xbc, 0x68, 0x78, 0x1b, 0xd0, 0x4c, 0x84, 0xe4, 0x85, 0x8f, 0x50,
-    ]),
-    (CONSOLIDATIONS, [
-        0x78, 0xc6, 0xcb, 0x52, 0x02, 0x68, 0x52, 0x28, 0xbb, 0xcb, 0xfb, 0x99, 0x2b, 0x1c, 0x4e, 0x11,
-        0x6c, 0x7e, 0xc5, 0xef, 0x11, 0xe2, 0x5b, 0x8e, 0x92, 0x71, 0x6c, 0xfc, 0x62, 0x8d, 0xdd, 0x60,
-    ]),
-];
+/// Where Ethereum's deposits are logged. It has no code in this profile.
+const DEPOSITS: Address = address(0x00000000, 0x219ab540356cbb839cbe05303d7705fa);
 
 /// The first 4 bytes and the other 16.
 const fn address(high: u32, low: u128) -> Address {
@@ -97,21 +89,18 @@ const fn address(high: u32, low: u128) -> Address {
     address
 }
 
-fn number(value: u64) -> Hash {
-    U256::from_u64(value).to_bytes()
-}
-
 /// Runs a block, and leaves the world as it was if that fails.
 pub fn execute(world: &mut World, block: &Block<'_>) -> Result<Outcome, Refusal> {
     let result = run(world, block);
     if result.is_err() {
         world.undo();
     }
-    let (receipts, gas_used) = result?;
+    let Ran { receipts, requests, gas_used } = result?;
     let (state_root, changes) = world.finish();
     Ok(Outcome {
         state_root,
         receipts_root: receipts_root(&receipts),
+        requests_hash: requests_hash(&requests),
         bloom: bloom(&receipts),
         gas_used,
         receipts,
@@ -119,47 +108,69 @@ pub fn execute(world: &mut World, block: &Block<'_>) -> Result<Outcome, Refusal>
     })
 }
 
-fn run(world: &mut World, block: &Block<'_>) -> Result<(Vec<Receipt>, u64), Refusal> {
+struct Ran {
+    receipts: Vec<Receipt>,
+    requests: Vec<Vec<u8>>,
+    gas_used: u64,
+}
+
+fn run(world: &mut World, block: &Block<'_>) -> Result<Ran, Refusal> {
     let before = block.number.checked_sub(1).ok_or(Refusal::NotSupported("genesis"))?;
-    check_contracts(world)?;
-    // EIP-4788 and EIP-2935.
-    let at = block.time % RING;
-    let value = |bytes: &Hash| U256::from_bytes(bytes).expect("it has 32 bytes");
-    world.set_slot(BEACON_ROOTS, number(at), U256::from_u64(block.time));
-    world.set_slot(BEACON_ROOTS, number(at + RING), value(&block.evidence_root));
-    world.set_slot(HISTORY, number(before % RING), value(&block.parent));
+    world.follow(before, block.parent);
+    let head = evm::Block {
+        chain: block.chain,
+        number: block.number,
+        time: block.time,
+        maker: block.maker,
+        gas_limit: block.gas_limit,
+        base_fee: to_word(block.base_fee),
+        random: block.random,
+        // Rule B10.
+        slot: block.number,
+    };
+    // EIP-4788 and EIP-2935. On Ethereum too, it doesn't matter whether these two succeed.
+    for (address, value) in [(BEACON_ROOTS, block.evidence_root), (HISTORY, block.parent)] {
+        let (_, _, changes) = run_system(world, &head, address, value.to_vec())?;
+        world.apply(changes);
+    }
 
     let mut receipts = Vec::new();
     let mut gas = BlockGas { paid: 0, regular: 0, state: 0 };
     for (at, bytes) in block.transactions.iter().enumerate() {
-        receipts.push(transfer(world, block, &mut gas, bytes).map_err(|stop| match stop {
-            Stop::Invalid(reason) => Refusal::Transaction(at, reason),
-            Stop::NotSupported(reason) => Refusal::NotSupported(reason),
-        })?);
+        let transaction = check(world, block, &gas, bytes).map_err(|reason| Refusal::Transaction(at, reason))?;
+        let done = evm::run(world, &head, &transaction)?;
+        gas.paid += done.paid;
+        gas.regular += done.regular;
+        gas.state += done.state;
+        let logs = done.changes.logs.clone();
+        world.apply(done.changes);
+        if logs.iter().any(|log| log.address == DEPOSITS) {
+            return Err(Refusal::NotSupported("a deposit"));
+        }
+        receipts.push(Receipt { is_good: done.end == End::Good, gas_used: gas.paid, logs });
     }
-    // EIP-7002 and EIP-7251 would run here. No transaction could reach them, so they still have nothing to do.
-    for (address, amount) in block.rewards {
-        credit(world, address, *amount).ok_or(Refusal::Rewards)?;
-    }
-    Ok((receipts, gas.regular.max(gas.state)))
-}
 
-/// Checks that the four contracts are there and that the last two have nothing to do in this block.
-fn check_contracts(world: &World) -> Result<(), Refusal> {
-    for (address, code) in CODES {
-        if world.account(&address).code_hash != code {
-            return Err(Refusal::NotSupported("other code in a contract of Ethereum's"));
+    // EIP-7002 and EIP-7251.
+    let mut requests = Vec::new();
+    for (kind, address) in [(1u8, WITHDRAWALS), (2, CONSOLIDATIONS)] {
+        if world.account(&address).code_hash == no_account().code_hash {
+            return Err(Refusal::Requests);
+        }
+        let (end, output, changes) = run_system(world, &head, address, Vec::new())?;
+        if end != End::Good {
+            return Err(Refusal::Requests);
+        }
+        world.apply(changes);
+        if !output.is_empty() {
+            requests.push([&[kind][..], &output].concat());
         }
     }
-    for address in [WITHDRAWALS, CONSOLIDATIONS] {
-        // The excess of requests, their count in this block, and the head and the tail of the queue.
-        for slot in 0..4u64 {
-            if !world.slot(&address, &number(slot)).is_zero() {
-                return Err(Refusal::NotSupported("requests in a queue"));
-            }
-        }
+    for (address, amount) in block.rewards {
+        let mut account = world.account(address);
+        account.balance = account.balance.add(*amount).ok_or(Refusal::Rewards)?;
+        world.set_account(*address, account);
     }
-    Ok(())
+    Ok(Ran { receipts, requests, gas_used: gas.regular.max(gas.state) })
 }
 
 /// The gas of the block so far.
@@ -171,99 +182,45 @@ struct BlockGas {
     state: u64,
 }
 
-enum Stop {
-    Invalid(Invalid),
-    NotSupported(&'static str),
-}
-
-fn transfer(world: &mut World, block: &Block<'_>, gas: &mut BlockGas, bytes: &[u8]) -> Result<Receipt, Stop> {
-    let alone = |error| Stop::Invalid(Invalid::Alone(error));
-    let transaction = Transaction::read(bytes, block.chain).map_err(alone)?;
-    transaction.check(block.base_fee, block.gas_limit).map_err(alone)?;
+/// Reads a transaction, and checks all that must hold before it runs.
+fn check(world: &World, block: &Block<'_>, gas: &BlockGas, bytes: &[u8]) -> Result<evm::Transaction, Invalid> {
+    let transaction = Transaction::read(bytes, block.chain).map_err(Invalid::Alone)?;
+    transaction.check(block.base_fee, block.gas_limit).map_err(Invalid::Alone)?;
     let has_room = transaction.gas.min(gas::MOST_REGULAR) <= block.gas_limit.saturating_sub(gas.regular)
         && transaction.gas <= block.gas_limit.saturating_sub(gas.state);
     if !has_room {
-        return Err(Stop::Invalid(Invalid::BlockGas));
+        return Err(Invalid::BlockGas);
     }
-
-    let mut sender = world.account(&transaction.sender);
-    if sender.code_hash != no_account().code_hash {
-        return Err(Stop::NotSupported("a sender with code"));
+    let sender = world.account(&transaction.sender);
+    if sender.code_hash != no_account().code_hash && !world.is_delegated(&sender.code_hash) {
+        return Err(Invalid::Contract);
     }
     if sender.nonce != transaction.nonce {
-        return Err(Stop::Invalid(Invalid::Nonce));
+        return Err(Invalid::Nonce);
     }
     let most = transaction.fee.multiply(transaction.gas).and_then(|fee| fee.add(transaction.value));
     if most.and_then(|most| sender.balance.subtract(most)).is_none() {
-        return Err(Stop::Invalid(Invalid::Balance));
+        return Err(Invalid::Balance);
     }
+    let (price, tip) = transaction.price(block.base_fee).ok_or(Invalid::Alone(TransactionError::Fee))?;
 
-    let Some(to) = transaction.to else {
-        return Err(Stop::NotSupported("a creation"));
-    };
-    if transaction.kind == 4 {
-        return Err(Stop::NotSupported("authorizations"));
+    let mut authorizations = Vec::new();
+    for one in &transaction.authorizations {
+        let (chain, address, nonce, signer) = (to_word(one.chain), one.address, one.nonce, one.signer());
+        authorizations.push(evm::Authorization { chain, address, nonce, signer });
     }
-    if is_precompile(&to) {
-        return Err(Stop::NotSupported("a call of a precompile"));
-    }
-    let recipient = world.account(&to);
-    if recipient.code_hash != no_account().code_hash {
-        return Err(Stop::NotSupported("a call of a contract"));
-    }
-
-    // A new account is paid from the gas above `MOST_REGULAR` first, and then from what the rest has left.
-    let due = gas::due_at_start(&transaction);
-    let moves = !transaction.value.is_zero();
-    let state = if moves && recipient.is_empty() { gas::NEW_ACCOUNT } else { 0 };
-    let is_good = state <= transaction.gas - due;
-    if !is_good && transaction.gas > gas::MOST_REGULAR {
-        return Err(Stop::NotSupported("a transfer that runs out of two kinds of gas"));
-    }
-    // One that can't pay for the account takes all its gas and moves nothing.
-    let (used, state) = if is_good { (due + state, state) } else { (transaction.gas, 0) };
-    let floor = gas::floor(&transaction);
-    let paid = used.max(floor);
-
-    // These sums were checked: the sender has enough for all its gas at a higher price.
-    let overflow = Stop::NotSupported("a balance above 2^256");
-    let Some((price, tip)) = transaction.price(block.base_fee) else { return Err(overflow) };
-    let (Some(cost), Some(earned)) = (price.multiply(paid), tip.multiply(paid)) else { return Err(overflow) };
-    let Some(rest) = sender.balance.subtract(cost) else { return Err(overflow) };
-    sender.balance = rest;
-    // `check` refuses the largest nonce.
-    sender.nonce += 1;
-    let mut logs = Vec::new();
-    if is_good && moves && to != transaction.sender {
-        let Some(rest) = sender.balance.subtract(transaction.value) else { return Err(overflow) };
-        sender.balance = rest;
-        world.set_account(transaction.sender, sender);
-        if credit(world, &to, transaction.value).is_none() {
-            return Err(overflow);
-        }
-        logs.push(transfer_log(&transaction.sender, &to, transaction.value));
-    } else {
-        world.set_account(transaction.sender, sender);
-    }
-    if credit(world, &block.maker, earned).is_none() {
-        return Err(overflow);
-    }
-
-    gas.paid += paid;
-    gas.regular += (used - state).max(floor);
-    gas.state += state;
-    Ok(Receipt { is_good, gas_used: gas.paid, logs })
-}
-
-/// `None` if the balance would pass 2^256.
-fn credit(world: &mut World, address: &Address, amount: U256) -> Option<()> {
-    let mut account = world.account(address);
-    account.balance = account.balance.add(amount)?;
-    world.set_account(*address, account);
-    Some(())
-}
-
-/// 1 to 0x11, and 0x100.
-fn is_precompile(address: &Address) -> bool {
-    address[..18] == [0; 18] && matches!((address[18], address[19]), (0, 1..=0x11) | (1, 0))
+    Ok(evm::Transaction {
+        due: gas::due_at_start(&transaction),
+        floor: gas::floor(&transaction),
+        sender: transaction.sender,
+        nonce: transaction.nonce,
+        to: transaction.to,
+        value: to_word(transaction.value),
+        data: transaction.data,
+        access: transaction.access,
+        authorizations,
+        gas: transaction.gas,
+        price: to_word(price),
+        tip: to_word(tip),
+    })
 }
