@@ -170,6 +170,10 @@ fn waits_grow_as_in_gov5() {
     }
     assert_eq!((backoffs.len(), waits.len()), (78, 146));
     // No count is too large, and no time.
+    // No member of 3 may be faulty, and one of 6.
+    for (members, count, expected) in [(3, 1, 10), (6, 1, 5), (6, 2, 10)] {
+        assert_eq!(timers(8000, 5, 99, members).timeout(count), expected);
+    }
     let largest = timers(8000, u64::MAX, u64::MAX, 4);
     assert_eq!((largest.timeout(0), largest.timeout(u64::MAX)), (u64::MAX, u64::MAX));
     assert_eq!(timers(8000, 1, 1 << 40, 1).timeout(39), 1 << 39);
@@ -220,6 +224,8 @@ fn deadlines_are_those_of_the_standard() {
         assert_eq!(timers(8000, row[0], 30_000, 4).again(row[1]), row[2], "{row:?}");
     }
     assert_eq!((entries.len(), restarts.len()), (92, 15));
+    // A parent off the grid of whole seconds is in the slot that has begun.
+    assert_eq!(timers(8000, 6000, 30_000, 4).anchor(START + 9, START * 1000 + 9500), START * 1000 + 16_000);
 }
 
 /// Never earlier than without the slots, never later than the whole time after a slot, for all kinds of times.
@@ -267,7 +273,7 @@ fn votes_go_up_from_view_to_view() {
             continue;
         }
         let number = |at: usize| line[at].parse::<u64>().unwrap();
-        let marks = Marks { voted: number(2), committed: number(3), timed_out: number(4) };
+        let marks = Marks { voted: number(2), committed: number(3), timed_out: number(4), floor: 0 };
         let is_allowed = match line[1].as_str() {
             "round1" => marks.may_vote(number(5), number(6)),
             _ => marks.may_commit(number(5), number(6)),
@@ -276,7 +282,7 @@ fn votes_go_up_from_view_to_view() {
         votes += 1;
     }
     assert_eq!(votes, 16);
-    let marks = |row: &[u64]| Marks { voted: row[0], committed: row[1], timed_out: row[2] };
+    let marks = |row: &[u64]| Marks { voted: row[0], committed: row[1], timed_out: row[2], floor: 0 };
     for row in rows("merge") {
         assert_eq!(marks(&row[..3]).merge(marks(&row[3..6])), marks(&row[6..]));
         assert_eq!(marks(&row[3..6]).merge(marks(&row[..3])), marks(&row[6..]));
@@ -296,7 +302,7 @@ fn a_member_restarts_above_all_that_it_did() {
             lock: number(2),
             committed: number(3),
             entered: number(4),
-            marks: Marks { voted: number(5), committed: number(6), timed_out: number(7) },
+            marks: Marks { voted: number(5), committed: number(6), timed_out: number(7), floor: 0 },
         };
         let entry = saved.restart(|| line[8] == "true", || line[9] == "true");
         assert_eq!(entry.map_or("-".to_string(), |entry| entry.view.to_string()), line[10], "{line:?}");
@@ -306,11 +312,38 @@ fn a_member_restarts_above_all_that_it_did() {
     }
     assert_eq!(starts, 10);
 
-    // One that leads nowhere new changes nothing, and none is checked without need.
-    let marks = Marks { voted: 9, committed: 8, timed_out: 0 };
-    let saved = Saved { view: 5, entered: 9, marks, lock: 8, committed: 7 };
-    assert_eq!(saved.restart(|| true, || true), Some(Entry { view: 9, is_progress: false }));
-    assert_eq!(saved.restart(|| true, || false), None);
-    let saved = Saved { view: 9, ..saved };
-    assert_eq!(saved.restart(|| panic!(), || panic!()), Some(Entry { view: 9, is_progress: false }));
+    let saved = |view: u64, entered: u64, timed_out: u64, lock: u64, committed: u64| {
+        Saved { view, entered, marks: Marks { voted: 5, timed_out, ..Marks::default() }, lock, committed }
+    };
+    let to = |view: u64, is_progress: bool| Some(Entry { view, is_progress });
+    // Never below what it gave up itself, even if a certificate is above the saved view.
+    assert_eq!(saved(5, 5, 12, 7, 4).restart(|| true, || true), to(12, false));
+    assert_eq!(saved(5, 7, 0, 7, 4).restart(|| true, || true), to(8, true));
+    // One that leads nowhere new isn't even checked.
+    for (view, entered, lock, committed) in [(5, 9, 8, 7), (9, 9, 8, 7), (9, 5, 9, 9)] {
+        let saved = saved(view, entered, 0, lock, committed);
+        assert_eq!(saved.restart(|| panic!("the lock"), || panic!("the commit")), to(9, false));
+    }
+    assert_eq!(saved(5, 5, 0, u64::MAX, 4).restart(|| true, || true), None);
+}
+
+/// AM43: a member without its journal.
+#[test]
+fn a_floor_bars_votes_and_proposals_but_starts_nothing() {
+    let marks = Marks { floor: 12, ..Marks::default() };
+    for view in [1, 11, 12] {
+        assert!(!marks.may_vote(view, view) && !marks.may_commit(view, view));
+    }
+    assert!(marks.may_vote(13, 13) && marks.may_commit(13, 13));
+    assert_eq!(marks.merge(Marks::default()), marks);
+    assert_eq!(Marks::default().merge(marks), marks);
+    let saved = Saved { view: 3, entered: 4, marks, lock: 0, committed: 0 };
+    assert_eq!(saved.restart(|| true, || true), Some(Entry { view: 4, is_progress: false }));
+    assert!(!saved.may_propose(12) && saved.may_propose(13));
+    let saved = Saved { marks: Marks::default(), ..saved };
+    assert!(!saved.may_propose(3) && !saved.may_propose(4) && saved.may_propose(5));
+    let saved = Saved { view: 6, ..saved };
+    assert!(!saved.may_propose(6) && saved.may_propose(7));
+    // AM34: nobody signs for the last number.
+    assert!(!Marks::default().may_vote(u64::MAX, u64::MAX) && !Marks::default().may_commit(u64::MAX, u64::MAX));
 }

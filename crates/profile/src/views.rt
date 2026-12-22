@@ -155,24 +155,28 @@ fn short(value: u128) -> u64 {
     value.min(u64::MAX as u128) as u64
 }
 
-/// The highest views in which a member voted, voted to commit, and gave up. They never go down, on the disk or in memory.
-/// 0 stands for none.
+/// The highest views in which a member voted, voted to commit, and gave up. They never go down, on the disk or in
+/// memory. 0 stands for none.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Marks {
     pub voted: u64,
     pub committed: u64,
     pub timed_out: u64,
+    /// A member that lost its journal votes in no view up to this one, as it may have voted there before (AM43). It
+    /// still gives up views there, or the others might wait for it forever.
+    pub floor: u64,
 }
 
 impl Marks {
     /// All votes and timeouts together go up from view to view, across restarts too. The proof of safety needs that.
     pub fn may_vote(&self, current: u64, view: u64) -> bool {
-        view == current && view > self.voted && view > self.committed && view > self.timed_out
+        view > self.voted && self.may_commit(current, view)
     }
 
-    /// A vote to commit may follow the vote in the same view.
+    /// A vote to commit may follow the vote in the same view. Nobody signs for the last number (AM34).
     pub fn may_commit(&self, current: u64, view: u64) -> bool {
-        view == current && view >= self.voted && view > self.committed && view > self.timed_out
+        let is_new = view >= self.voted && view > self.committed && view > self.timed_out;
+        view == current && is_new && view > self.floor && view != u64::MAX
     }
 
     pub fn merge(self, other: Marks) -> Marks {
@@ -180,15 +184,15 @@ impl Marks {
             voted: self.voted.max(other.voted),
             committed: self.committed.max(other.committed),
             timed_out: self.timed_out.max(other.timed_out),
+            floor: self.floor.max(other.floor),
         }
-    }
-
-    pub fn highest(&self) -> u64 {
-        self.voted.max(self.committed).max(self.timed_out)
     }
 }
 
 /// What a member finds on its disk when it starts.
+///
+/// AM50, for a lock that can't be checked as its members are unknown, has no place here: members don't change in this
+/// profile.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Saved {
     pub view: u64,
@@ -201,23 +205,30 @@ pub struct Saved {
 }
 
 impl Saved {
-    /// The view to start in. A certificate above the saved view leads further, but only once it is checked again, which
-    /// `lock_holds` and `committed_holds` do. `None` if one doesn't hold. Then the disk is damaged, and the member must
-    /// not start.
-    pub fn restart(
-        &self,
-        lock_holds: impl Fn() -> bool,
-        committed_holds: impl Fn() -> bool,
-    ) -> Option<Entry> {
-        if self.lock > self.view && !lock_holds() || self.committed > self.view && !committed_holds() {
+    /// The view to start in. The floor doesn't count for it.
+    ///
+    /// A certificate above the saved view leads to the view after it, if that is further than all else. It is only
+    /// believed once it is checked again, which `lock_holds` and `committed_holds` do. `None` if one doesn't hold. Then
+    /// the disk is damaged, and the member must not start.
+    ///
+    /// The standard can be read in two ways here (AM48, 1.5b). n42-rs takes `entered` and the marks for the saved view
+    /// too, and so starts a view earlier if the certificate is for the view entered last. Both are safe.
+    pub fn restart(&self, lock_holds: impl Fn() -> bool, committed_holds: impl Fn() -> bool) -> Option<Entry> {
+        let marks = self.marks.voted.max(self.marks.committed).max(self.marks.timed_out);
+        let written = self.view.max(self.entered).max(marks);
+        let leads = |certificate: u64| certificate > self.view && certificate >= written;
+        if leads(self.lock) && !lock_holds() || leads(self.committed) && !committed_holds() {
             return None;
         }
-        let written = self.view.max(self.entered).max(self.marks.highest());
         let certified = self.lock.max(self.committed);
-        if certified <= self.view {
+        if !leads(certified) {
             return Some(Entry { view: written, is_progress: false });
         }
-        let next = certified.checked_add(1)?;
-        Some(Entry { view: next.max(written), is_progress: next > written })
+        Some(Entry { view: certified.checked_add(1)?, is_progress: true })
+    }
+
+    /// Whether it may propose in a view after a restart: not where it may have done so before.
+    pub fn may_propose(&self, view: u64) -> bool {
+        view > self.view && view > self.entered && view > self.marks.floor
     }
 }
