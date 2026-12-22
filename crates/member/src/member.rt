@@ -80,15 +80,19 @@ pub enum Event {
     Tick,
     /// Its form was checked, by `Message::open`, but none of its signatures.
     Received { message: Message },
+    /// Its hash and form were checked, and the seal of the leader of its view.
     Arrived { block: Link },
+    /// Right after `Start`, for each block above the last final one that is on the disk since a `Check` or a `Run`. This
+    /// member may have voted for it, and may be the last one that has it.
+    Stored { block: Link },
     /// The answer to `Action::Build`. The block has not left the node.
     Built { view: u64, block: Link },
     /// The answer to `Action::Check`.
     Checked { block: Hash, verdict: Verdict },
     /// The answer to `Action::Run`. A good block, its results and its ancestors are durable.
     Ran { block: Hash, verdict: Verdict },
-    /// The last block of a range is final by this certificate. Its blocks have arrived before.
-    Proven { certificate: Certificate },
+    /// The answer to `Action::FetchRange`: blocks that build on each other, and a certificate of a commit for the last.
+    Range { blocks: Vec<Link>, certificate: Certificate },
     /// Another member's report was checked by `read_report`. Its proof counts like any other certificate.
     Reported { proof: Proof },
     /// In no later view may this member have signed before it lost its record.
@@ -121,7 +125,8 @@ pub enum Action {
     FetchRange { from: u64 },
     /// A quorum committed a block of which it isn't known here whether it extends the last commit. For the operator.
     Undecided { proof: Certificate },
-    /// These blocks aren't needed any more, and aren't final.
+    /// These blocks aren't needed any more, and aren't final. One that is on the disk is only among them if it can't
+    /// become final any more, because it doesn't build on the last final block.
     Forget { blocks: Vec<Hash> },
     /// These blocks are final, each the parent of the next.
     Commit { blocks: Vec<Hash>, proof: Certificate },
@@ -147,15 +152,15 @@ struct Block {
     ran: Progress,
     tries: u32,
     is_final: bool,
-    /// This member voted for it.
-    is_voted: bool,
+    /// It is on the disk, and this member may have voted for it. There may be a certificate that isn't known here.
+    is_stored: bool,
     /// That made this very block final, and not one after it.
     proof: Option<Certificate>,
 }
 
 impl Block {
     fn new(link: Link) -> Block {
-        Block { link, checked: Progress::New, ran: Progress::New, tries: 0, is_final: false, is_voted: false, proof: None }
+        Block { link, checked: Progress::New, ran: Progress::New, tries: 0, is_final: false, is_stored: false, proof: None }
     }
 
     /// Also when nothing was asked, as for the block of a restart.
@@ -326,8 +331,10 @@ impl<K: Keys> Member<K> {
         let mut lock = record.lock.clone();
         let mut lock_phase = if keys.is_valid(&lock, Phase::Commit) { Phase::Commit } else { Phase::Vote };
         let mut undecided = None;
-        if record.highest.view() > lock.view() && record.highest.view() <= entry.view {
-            if let Some(phase) = phase_of(&record.highest) {
+        if record.highest != lock && record.highest.view() >= lock.view() && record.highest.view() <= entry.view {
+            let phase = phase_of(&record.highest);
+            // Of two for the same view, the one of the commit says more.
+            if let Some(phase) = phase.filter(|phase| record.highest.view() > lock.view() || *phase == Phase::Commit) {
                 (lock, lock_phase) = (record.highest.clone(), phase);
                 undecided = Some(lock.clone()).filter(|_| phase == Phase::Commit);
             }
@@ -446,12 +453,9 @@ impl<K: Keys> Member<K> {
             }
             Event::Tick => {}
             Event::Received { message } => self.receive(now, message, &mut out),
-            Event::Arrived { block } => self.arrived(block),
-            Event::Proven { certificate } => {
-                if self.keys.is_valid(&certificate, Phase::Commit) {
-                    self.finalize(&certificate, &mut out);
-                }
-            }
+            Event::Arrived { block } => self.arrived(block, false),
+            Event::Stored { block } => self.arrived(block, true),
+            Event::Range { blocks, certificate } => self.take_range(&blocks, &certificate, &mut out),
             Event::Reported { proof } => self.take_report(proof, &mut out),
             Event::Floor { view } => {
                 let floor = self.record.marks.floor.max(view);
@@ -464,11 +468,13 @@ impl<K: Keys> Member<K> {
             Event::Checked { block, verdict } => {
                 if let Some(block) = self.blocks.get_mut(&block) {
                     block.checked = block.progress(now, verdict);
+                    block.is_stored |= verdict == Verdict::Good;
                 }
             }
             Event::Ran { block, verdict } => {
                 if let Some(block) = self.blocks.get_mut(&block) {
                     block.ran = block.progress(now, verdict);
+                    block.is_stored |= verdict == Verdict::Good;
                     let hash = block.link.hash;
                     if block.ran == Progress::Bad && !self.record.refused.contains(&hash) {
                         self.record.refused.push(hash);
@@ -1220,7 +1226,44 @@ impl<K: Keys> Member<K> {
 
     // Blocks.
 
-    fn arrived(&mut self, link: Link) {
+    /// Final blocks from others. They are only looked at together, so none of them can get lost meanwhile.
+    fn take_range(&mut self, blocks: &[Link], certificate: &Certificate, out: &mut Vec<Action>) {
+        let is_known = |block: &&Link| block.number <= self.committed.number;
+        let new = &blocks[blocks.iter().take_while(is_known).count()..];
+        let Some(last) = blocks.last() else { return };
+        let fits = |pair: &[Link]| pair[1].parent == pair[0].hash && Some(pair[1].number) == pair[0].number.checked_add(1);
+        let starts_right = new.first().is_none_or(|first| first.number == self.committed.number + 1);
+        if !starts_right || !new.windows(2).all(fits) || self.block_of(certificate) != last.hash {
+            return;
+        }
+        if !self.keys.is_valid(certificate, Phase::Commit) {
+            return;
+        }
+        for link in new {
+            if !self.blocks.contains_key(&link.hash) {
+                self.blocks.insert(link.hash, self.new_block(*link));
+            }
+        }
+        if !new.is_empty() {
+            self.finalize(certificate, out);
+        }
+        if self.halted.is_none() {
+            self.adopt(certificate, Phase::Commit, certificate.view(), out);
+        }
+    }
+
+    fn new_block(&self, link: Link) -> Block {
+        let mut block = Block::new(link);
+        if self.record.refused.contains(&link.hash) {
+            block.ran = Progress::Bad;
+        }
+        block
+    }
+
+    fn arrived(&mut self, link: Link, is_stored: bool) {
+        if let Some(block) = self.blocks.get_mut(&link.hash) {
+            block.is_stored |= is_stored;
+        }
         // A block has a later view than its parent, so an older one can't build on the last commit.
         let is_over = link.number <= self.committed.number || link.view <= self.committed.view;
         if is_over || self.blocks.contains_key(&link.hash) {
@@ -1237,10 +1280,8 @@ impl<K: Keys> Member<K> {
             }
             is_right
         });
-        let mut block = Block::new(link);
-        if self.record.refused.contains(&link.hash) {
-            block.ran = Progress::Bad;
-        }
+        let mut block = self.new_block(link);
+        block.is_stored = is_stored;
         self.blocks.insert(link.hash, block);
 
         // Anyone can seal any number of blocks for the views that they lead.
@@ -1279,8 +1320,7 @@ impl<K: Keys> Member<K> {
             goals.push(proposal.block);
         }
         for block in self.blocks.values() {
-            // There may be a certificate for it that isn't known here.
-            if block.is_voted {
+            if block.is_stored {
                 goals.push(block.link.hash);
             }
         }
@@ -1461,7 +1501,6 @@ impl<K: Keys> Member<K> {
             out.push(Action::Check { block: hash });
         }
         if block.checked == Progress::Good {
-            block.is_voted = true;
             self.record.marks.voted = self.view;
             self.record(Then::Vote { view: self.view, block: hash }, out);
         }
@@ -1504,7 +1543,7 @@ impl<K: Keys> Member<K> {
         if view != self.view || !self.building || is_taken || self.entering.is_some() {
             return;
         }
-        self.arrived(link);
+        self.arrived(link, false);
         if !self.may_propose_block(&link.hash) {
             // The lock rose meanwhile, so another block is needed.
             self.building = false;
