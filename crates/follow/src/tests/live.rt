@@ -1,19 +1,25 @@
 //! The same chains over the network, from peers that are made here.
 
 use std::fs::{read_to_string, File, OpenOptions};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use peers::request::{Part, Request, UNAVAILABLE};
+use gossip::router::{Verdict, PROTOCOLS};
+use peers::request::{Part, Request, Status, BLOCK, RANGE, STATUS, UNAVAILABLE};
 use peers::{Event, Node, Settings, Target};
 use profile::certificate::{Certificate, Committee, Joined, Phase};
 use profile::header::SEAL_BYTES;
 use profile::message::Message;
 use profile::Hash;
+use stream::connection::{Event as Happened, Local};
+use stream::identity::Identity;
+use stream::link::Link;
+use stream::yamux::Limits;
 use wire::gossip::Topic;
 
-use super::{chain_with, genesis, key, seal};
+use super::{chain_of, chain_with, genesis, key, seal};
 use crate::body;
 use crate::chain::Chain;
 use crate::live::Live;
@@ -23,6 +29,8 @@ use crate::waiting::{Next, Waiting};
 /// All that is served here is on one port, as other crates' tests may have the ports beside it. So these tests take
 /// turns, from before their nodes start until after they end. Each may be a process of its own.
 const PORT: u16 = 27079;
+/// Those of the tests with more peers. Only `net` has others near them.
+const MORE_PORTS: [u16; 2] = [27090, 27091];
 
 fn turn() -> File {
     let file = OpenOptions::new().create(true).write(true).open("build/follow-tests.lock").unwrap();
@@ -36,21 +44,29 @@ fn turn() -> File {
 
 /// A node with blocks for others.
 fn server(key: u8, height: u64, genesis: Hash) -> Node {
+    server_at(PORT, key, height, genesis)
+}
+
+fn server_at(port: u16, key: u8, height: u64, genesis: Hash) -> Node {
     let mut settings = settings(key, genesis);
-    settings.listen = Some(at());
+    settings.listen = Some(at(port));
     let node = Node::start(settings).unwrap();
     node.set_height(height);
     node
 }
 
 fn follower(genesis: Hash) -> Node {
+    follower_of(&[PORT], genesis)
+}
+
+fn follower_of(ports: &[u16], genesis: Hash) -> Node {
     let mut settings = settings(1, genesis);
-    settings.targets = vec![Target { address: at(), id: None }];
+    settings.targets = ports.iter().map(|port| Target { address: at(*port), id: None }).collect();
     Node::start(settings).unwrap()
 }
 
-fn at() -> SocketAddr {
-    format!("127.0.0.1:{PORT}").parse().unwrap()
+fn at(port: u16) -> SocketAddr {
+    format!("127.0.0.1:{port}").parse().unwrap()
 }
 
 fn settings(key: u8, genesis: Hash) -> Settings {
@@ -119,28 +135,32 @@ fn decide(phase: Phase, view: u64, block: Hash) -> Vec<u8> {
     message.seal_for(&Committee::new(&genesis()).unwrap())
 }
 
+fn read(bytes: &[u8]) -> Result<Recorded, String> {
+    body::read(bytes, body::header(bytes)?, 2)
+}
+
 #[test]
 fn bodies_are_read_as_written() {
     let recorded = blocks(&read_to_string("testdata/recorded/contracts.txt").unwrap()).unwrap();
     for block in &recorded {
-        assert_eq!(body::read(&body::write(block)).as_ref(), Ok(block));
+        assert_eq!(read(&body::write(block)).as_ref(), Ok(block));
     }
     let bytes = body::write(&recorded[1]);
     for end in 0..bytes.len() {
-        assert!(body::read(&bytes[..end]).is_err());
+        assert!(read(&bytes[..end]).is_err());
     }
     let mut state = 1u64;
     for _ in 0..5000 {
         state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         let mut changed = bytes.clone();
         changed[(state >> 33) as usize % bytes.len()] = (state >> 20) as u8;
-        let _ = body::read(&changed);
-        let _ = body::read(&changed[(state >> 40) as usize % bytes.len()..]);
+        let _ = read(&changed);
+        let _ = read(&changed[(state >> 40) as usize % bytes.len()..]);
     }
     // More transactions than gas for them, each only one byte.
     let mut full = recorded[1].clone();
     full.transactions = vec![vec![1]; (full.header.gas_limit / 21_000) as usize + 1];
-    assert!(body::read(&body::write(&full)).unwrap_err().contains("more transactions"));
+    assert!(read(&body::write(&full)).unwrap_err().contains("more transactions"));
 }
 
 #[test]
@@ -222,6 +242,233 @@ fn a_connection_that_ends_loses_nothing() {
     assert!(!live.status().contains(" 0 MiB"));
 }
 
+/// So many blocks, each with a certificate for the one before it, and none with a real signature.
+fn unsigned(count: u64) -> Vec<Recorded> {
+    let views: Vec<u64> = (1..=count).collect();
+    let certified: Vec<(u64, u64, u64)> = (2..=count).map(|number| (number, number - 1, number - 1)).collect();
+    chain_of(8, &views, &certified, false)
+}
+
+/// A chain that takes all signatures as good.
+fn trusting() -> Chain {
+    Chain::start(genesis()).unwrap().with_signatures(|header, _| {
+        Ok(Certificate::decode(header.extra()?.certificate).ok())
+    })
+}
+
+/// Its only peer is honest, is 5000 blocks ahead, and publishes its last block and that it is final. That is further than
+/// blocks are kept.
+#[test]
+fn a_follower_far_behind_catches_up() {
+    let blocks = unsigned(5000);
+    let hash = genesis().header.hash();
+    let _turn = turn();
+    let (server, node) = (server(2, 5000, hash), follower(hash));
+    let is_over = AtomicBool::new(false);
+    let mut live = Live::new(&node, trusting());
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while server.mesh(Topic::Block).is_empty() || server.mesh(Topic::Decisions).is_empty() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let last = &blocks[4999];
+            assert!(server.publish(Topic::Block, Topic::Block.pack(&body::write(last)).unwrap()));
+            let message = decide(Phase::Commit, 5000, last.hash);
+            assert!(server.publish(Topic::Decisions, Topic::Decisions.pack(&message).unwrap()));
+            serve(&server, &blocks, &is_over);
+        });
+        let result = live.run(5000, Instant::now() + Duration::from_secs(45), &mut |_| {});
+        is_over.store(true, Ordering::SeqCst);
+        assert!(result.is_ok(), "{:?}", result.err().map(|(_, problem)| problem.what));
+    });
+    assert_eq!(live.chain().head().number, 5000, "{}", live.status());
+}
+
+/// Says that it has a million blocks, and answers each request for some with one byte in each half second.
+fn trickle(listener: TcpListener, genesis: Hash, is_over: &AtomicBool) {
+    let local = Arc::new(Local {
+        identity: Arc::new(Identity::new(&secp::SecretKey::from_bytes(&[9; 32]).unwrap(), [9; 32])),
+        protocols: PROTOCOLS.iter().chain(&[STATUS, RANGE, BLOCK]).map(|name| name.to_string()).collect(),
+        protocol_version: String::new(),
+        agent_version: String::new(),
+        addresses: Vec::new(),
+        limits: Limits::DEFAULT,
+    });
+    let soon = || Instant::now() + Duration::from_secs(20);
+    let (mut link, _) = Link::accept(listener.accept().unwrap().0, &local, soon()).unwrap();
+    let (mut statuses, mut slow) = (Vec::new(), Vec::new());
+    let mut next = Instant::now();
+    while !is_over.load(Ordering::SeqCst) {
+        let Ok(event) = link.next(Instant::now() + Duration::from_millis(20)) else { return };
+        match event {
+            Some(Happened::Opened { stream, protocol, is_ours: false }) => {
+                if protocol == STATUS {
+                    statuses.push(stream);
+                } else if protocol == RANGE || protocol == BLOCK {
+                    slow.push((stream, 0usize));
+                }
+            }
+            Some(Happened::Readable(stream)) => {
+                link.read(stream, usize::MAX);
+                if let Some(at) = statuses.iter().position(|status| *status == stream) {
+                    statuses.remove(at);
+                    let status = Part::Status(Status { genesis, height: 1_000_000 });
+                    let _ = link.write_all(stream, &status.encode(&genesis), soon());
+                    link.close(stream);
+                }
+            }
+            Some(Happened::Reset(stream)) => slow.retain(|(other, _)| *other != stream),
+            _ => {}
+        }
+        if Instant::now() >= next {
+            next += Duration::from_millis(500);
+            // The start of a good answer. 16 KiB of padding follow in one frame.
+            let mut bytes = vec![0];
+            bytes.extend_from_slice(&genesis[..4]);
+            bytes.extend_from_slice(&[0x80, 0x80, 0x40, 0xff, 6, 0, 0, b's', b'N', b'a', b'P', b'p', b'Y', 0xfe, 0, 0x40, 0]);
+            for (stream, sent) in &mut slow {
+                let _ = link.write_all(*stream, &[bytes.get(*sent).copied().unwrap_or(0)], soon());
+                *sent += 1;
+            }
+        }
+    }
+}
+
+/// Two peers are honest. A third one says that it has the most blocks, and holds each request open.
+#[test]
+fn a_slow_liar_holds_nobody_up() {
+    let blocks = unsigned(400);
+    let hash = genesis().header.hash();
+    let _turn = turn();
+    let servers = [server_at(PORT, 2, 400, hash), server_at(MORE_PORTS[0], 3, 400, hash)];
+    let listener = TcpListener::bind(at(MORE_PORTS[1])).unwrap();
+    let is_over = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for server in &servers {
+            scope.spawn(|| serve(server, &blocks, &is_over));
+        }
+        scope.spawn(|| trickle(listener, hash, &is_over));
+        let node = follower_of(&[MORE_PORTS[1], PORT, MORE_PORTS[0]], hash);
+        // Only the liar is there at first.
+        let mut live = Live::new(&node, trusting());
+        let result = live.run(399, Instant::now() + Duration::from_secs(20), &mut |_| {});
+        is_over.store(true, Ordering::SeqCst);
+        assert!(result.is_ok());
+        assert_eq!(live.chain().head().number, 399, "{}", live.status());
+    });
+}
+
+/// The most memory that this process had, in MiB.
+fn peak() -> usize {
+    let text = read_to_string("/proc/self/status").unwrap();
+    let line = text.lines().find_map(|line| line.strip_prefix("VmHWM:")).unwrap();
+    line.trim().split(' ').next().unwrap().parse::<usize>().unwrap() / 1024
+}
+
+/// A block of almost 64 MiB with nothing but transactions of one byte. Each would take 25 bytes or more here.
+fn bomb(mut block: Recorded) -> Vec<u8> {
+    let count = (64 << 20) - 5000;
+    block.transactions.clear();
+    let small = body::write(&block);
+    // Behind the header comes the empty list of transactions.
+    let header = block.header.encode();
+    let at = small.windows(header.len()).position(|bytes| bytes == &header[..]).unwrap() + header.len();
+    let start = header.len() + 4 + count + small.len() - at - 1;
+    let mut bytes = vec![0xfb];
+    bytes.extend_from_slice(&(start as u32).to_be_bytes());
+    bytes.extend_from_slice(&header);
+    bytes.push(0xfa);
+    bytes.extend_from_slice(&(count as u32).to_be_bytes()[1..]);
+    bytes.resize(bytes.len() + count, 1);
+    bytes.extend_from_slice(&small[at + 1..]);
+    bytes
+}
+
+/// The largest message costs little if its header isn't a leader's, and not much more than its bytes if it is.
+#[test]
+fn a_large_message_costs_no_more_than_its_size() {
+    let chain = Chain::start(genesis()).unwrap();
+    let good = certified(1).remove(0);
+    let mut stranger = good.clone();
+    let last = stranger.header.extra.len() - 1;
+    stranger.header.extra[last] ^= 1;
+    let mut generous = good.clone();
+    generous.header.gas_limit = u64::MAX;
+    seal(&mut generous.header, 0);
+
+    let mut settings = settings(1, genesis().header.hash());
+    settings.targets = Vec::new();
+    let node = Node::start(settings).unwrap();
+    let mut live = Live::new(&node, chain);
+    for (block, most) in [(stranger, 8), (generous, 8), (good, 80)] {
+        let data = Topic::Block.pack(&bomb(block)).unwrap();
+        let before = peak();
+        assert_eq!(live.judge(&data).ok(), Some(Verdict::Reject));
+        let more = peak() - before;
+        // What it took to make the message may still be there, so this can only find too much.
+        assert!(more <= most, "{more} MiB");
+    }
+}
+
+/// The same as an answer, whose bytes wait here twice at most.
+#[test]
+fn a_large_answer_costs_no_more_than_its_size() {
+    let block = certified(1).remove(0);
+    let hash = genesis().header.hash();
+    let parts = [Part::Block(bomb(block))];
+    let _turn = turn();
+    let (server, node) = (server(2, 5, hash), follower(hash));
+    let is_over = AtomicBool::new(false);
+    let mut live = Live::new(&node, Chain::start(genesis()).unwrap());
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !is_over.load(Ordering::SeqCst) {
+                let event = server.next(Instant::now() + Duration::from_millis(20));
+                if let Some(Event::Asked { ticket, peer, .. }) = event {
+                    server.answer(peer, ticket, &parts);
+                }
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let before = peak();
+        while node.peers().is_empty() || !live.status().contains(" 1 connections ended") {
+            assert!(Instant::now() < deadline, "{}", live.status());
+            assert!(live.run(5, Instant::now() + Duration::from_millis(50), &mut |_| {}).is_ok());
+            if live.status().contains(" 1 connections ended") {
+                break;
+            }
+        }
+        is_over.store(true, Ordering::SeqCst);
+        let more = peak() - before;
+        assert!(more <= 400, "{more} MiB");
+    });
+    assert_eq!(live.chain().head().number, 0);
+}
+
+/// A block that has run already is no free way to send something wrong.
+#[test]
+fn wrong_blocks_with_an_old_header_are_a_fault() {
+    let blocks = certified(2);
+    let mut settings = settings(1, genesis().header.hash());
+    settings.targets = Vec::new();
+    let node = Node::start(settings).unwrap();
+    let mut chain = Chain::start(genesis()).unwrap();
+    chain.add(&blocks[0]).unwrap();
+    let mut live = Live::new(&node, chain);
+    let mut judge = |bytes: &[u8]| live.judge(&Topic::Block.pack(bytes).unwrap()).ok().unwrap();
+    let old = body::write(&blocks[0]);
+    assert_eq!(judge(&old), Verdict::Ignore);
+    assert_eq!(judge(&old[..old.len() - 1]), Verdict::Reject);
+    let mut wrong = blocks[0].clone();
+    wrong.rewards.clear();
+    assert_eq!(judge(&body::write(&wrong)), Verdict::Reject);
+    wrong = blocks[0].clone();
+    let last = wrong.header.extra.len() - 1;
+    wrong.header.extra[last] ^= 1;
+    assert_eq!(judge(&body::write(&wrong)), Verdict::Reject);
+    assert_eq!(judge(&body::write(&blocks[1])), Verdict::Accept);
+}
+
 /// The first peer changes a block on the way. Another one that takes its place gives them as they are.
 #[test]
 fn a_peer_that_gives_wrong_blocks_is_left() {
@@ -295,7 +542,7 @@ fn only_final_blocks_run() {
     // Another block 3 that no certificate is for, from a later view, and one behind it.
     let other = chain_with(8, &[1, 2, 6, 7], &[]);
     let add = |waiting: &mut Waiting, block: &Recorded, head: u64| {
-        let certificate = chain.check_alone(block).unwrap();
+        let certificate = chain.check_header(&block.header).unwrap();
         waiting.add(block.clone(), certificate.as_ref(), head)
     };
     let hashes: Vec<Hash> = good.iter().map(|block| block.hash).collect();
@@ -369,13 +616,13 @@ fn a_final_block_far_away_holds_nothing_up() {
     }
     assert_eq!(waiting.next(&head, is_genesis), Ok(Next::Missing([9; 32])));
     for block in &good[..3] {
-        let certificate = chain.check_alone(block).unwrap();
+        let certificate = chain.check_header(&block.header).unwrap();
         waiting.add(block.clone(), certificate.as_ref(), 0).unwrap();
     }
     // Block 2 got its place when block 3 showed that it is final.
     assert_eq!(waiting.next(&head, is_genesis), Ok(Next::Run(vec![good[0].hash, good[1].hash])));
     // If block 3 weren't here, it would be the next to ask for, and not the one far away.
-    let certificate = chain.check_alone(&good[3]).unwrap();
+    let certificate = chain.check_header(&good[3].header).unwrap();
     waiting.add(good[3].clone(), certificate.as_ref(), 0).unwrap();
     for block in &good[..3] {
         waiting.take(&block.hash).unwrap();
