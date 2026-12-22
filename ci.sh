@@ -1,0 +1,58 @@
+#!/bin/bash
+# ci.sh: builds, runs every test, and then checks that each guard in build.sh really refuses.
+set -euo pipefail
+cd "$(dirname "$(realpath "$0")")"
+fail() { echo "CI FAILED: $*" >&2; exit 1; }
+
+./build.sh build
+./build.sh test
+[ "$(./build/build/node)" = "n42-ra chain 4242" ] || fail "node printed something else"
+
+# The guards run on copies, each with its own build folder, and against a lock of their own.
+scratch=$(mktemp -d); trap 'rm -rf "$scratch"' EXIT
+export RATTLE_SOURCE=${RATTLE_SOURCE:-$(realpath ../rattle/rattle)}
+copy() { mkdir "$scratch/$1"; cp -r build.sh crates.list crates "$scratch/$1/"; mkdir "$scratch/$1/build"; cp -r build/library-* "$scratch/$1/build/"; }
+
+no_dialect() {
+  copy dialect; sed -i 1d "$scratch/dialect/crates/prim/src/lib.rt"
+  ! "$scratch/dialect/build.sh" > "$scratch/dialect.log" 2>&1 && grep -q 'must start with' "$scratch/dialect.log"
+}
+leaves_dialect() {
+  copy leaves; printf '#![dialect(Rattle)]\n' > "$scratch/leaves/crates/prim/src/plain.rt"
+  ! "$scratch/leaves/build.sh" > "$scratch/leaves.log" 2>&1 && grep -q 'leaves the Rust dialect' "$scratch/leaves.log"
+}
+failing_test() {
+  copy failing; sed -i 's/vec!\[4u8, 3, 2, 1\]/vec![9u8, 3, 2, 1]/' "$scratch/failing/crates/prim/src/lib.rt"
+  ! "$scratch/failing/build.sh" test > "$scratch/failing.log" 2>&1 && grep -q '^FAILED  prim::tests::is_little_endian' "$scratch/failing.log"
+}
+upward_dependency() {
+  copy upward; sed -i 's/^prim lib$/prim lib node/' "$scratch/upward/crates.list"
+  ! "$scratch/upward/build.sh" > "$scratch/upward.log" 2>&1 && grep -q "isn't above it" "$scratch/upward.log"
+}
+held_slot() {
+  local status=0
+  mkdir "$scratch/held.lock"; echo 'owner=x kind=PERF' > "$scratch/held.lock/info"
+  SLOT_LOCK=$scratch/held.lock ./build.sh > "$scratch/held.log" 2>&1 || status=$?
+  [ $status = 75 ]
+}
+# A lock that appears while a test hangs has to end the run, and the test's process, within 10 s.
+taken_slot() {
+  copy taken; local status=0 started
+  sed -i 's|^    fn round_trip() {|&\n        std::thread::sleep(std::time::Duration::from_secs(40));|' "$scratch/taken/crates/prim/src/lib.rt"
+  SLOT_LOCK=$scratch/taken.lock "$scratch/taken/build.sh" test > "$scratch/taken.log" 2>&1 & local run=$!
+  for _ in {1..100}; do pgrep -f "prim.harness/plain" > /dev/null && break; sleep 0.1; done
+  sleep 0.5; kill -0 $run || return 1
+  mkdir "$scratch/taken.lock"; echo 'owner=x kind=MEASURING' > "$scratch/taken.lock/info"; started=$SECONDS
+  wait $run || status=$?
+  [ $status = 75 ] && [ $((SECONDS - started)) -le 10 ] && ! pgrep -f "$scratch/taken/build" > /dev/null
+}
+
+guards=(no_dialect leaves_dialect failing_test upward_dependency held_slot taken_slot)
+declare -A jobs
+for guard in "${guards[@]}"; do $guard & jobs[$guard]=$!; done
+bad=0
+for guard in "${guards[@]}"; do
+  if wait "${jobs[$guard]}"; then echo "guard ok   $guard"; else echo "guard FAIL $guard"; cat "$scratch/"*.log >&2; bad=1; fi
+done
+[ $bad = 0 ] || fail "a guard does not hold"
+echo "CI passed"
