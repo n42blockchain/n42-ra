@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 use profile::certificate::{Certificate, Joined, Phase, Relayed, TimeoutCertificate};
 use profile::message::{Message, Vote};
-use profile::report::Proof;
+use profile::json::{parse, Json};
+use profile::report::{Collection, Proof, Report};
 use profile::views::{Schedule, Timers};
 use profile::Hash;
 
@@ -1328,8 +1329,12 @@ fn a_range_may_be_longer_than_the_room_for_spare_blocks() {
     for view in 1..1201u64 {
         chain.push(block(chain[view as usize - 1], view, 0));
     }
-    // One maker leads all views of the range, or all members in turn do.
+    // One that doesn't begin after the last final block is dropped whole, or its blocks would stay with no limit.
+    let certificate = certify(Phase::Commit, 1200, chain[1200].hash);
     let mut one = One::new(1);
+    assert_eq!(one.step(Event::Range { blocks: chain[2..].to_vec(), certificate }), []);
+    assert_eq!((one.member.committed(), one.member.view()), (GENESIS, 1));
+    // One maker leads all views of the range, or all members in turn do.
     let range = Event::Range { blocks: chain[1..].to_vec(), certificate: certify(Phase::Commit, 1200, chain[1200].hash) };
     one.step(range);
     assert_eq!((one.member.committed(), one.member.view(), one.member.lock_view()), (chain[1200], 1201, 1200));
@@ -1474,4 +1479,226 @@ fn a_block_that_ran_or_came_from_the_disk_stays() {
         }
         assert_eq!(lost.contains(&wanted.hash), way == 2, "{way}");
     }
+}
+
+fn field<'a>(object: &'a Json, name: &str) -> Option<&'a Json> {
+    let Json::Object(fields) = object else { panic!("{object:?}") };
+    fields.iter().find(|(key, _)| key == name).map(|(_, value)| value)
+}
+
+/// Null is an object with nothing in it.
+fn expected_object(value: &Json) -> &Json {
+    const NOTHING: &Json = &Json::Object(Vec::new());
+    if *value == Json::Null { NOTHING } else { value }
+}
+
+fn number(object: &Json, name: &str) -> Option<u64> {
+    match field(object, name) {
+        Some(Json::Number(number)) => Some(*number),
+        _ => None,
+    }
+}
+
+/// What a member that knows nothing says.
+fn knows_nothing(member: usize) -> Report {
+    Report { member, view: 1, proof: Proof::Vote(Certificate::Start), leads_to: 1 }
+}
+
+/// Whether it votes for the block of this name, which the leader of view 16 made on one of view 8.
+fn votes_for(one: &mut One, name: &str) -> bool {
+    let parent = block(GENESIS, 8, 1);
+    let lock = certify(Phase::Vote, 8, parent.hash);
+    let made = Link { hash: [name.as_bytes()[0]; 32], ..block(parent, 16, 2) };
+    one.step(Event::Arrived { block: parent });
+    one.steps(good(parent));
+    one.steps([new_view(2, 16, timeout(9, lock.clone())), Event::Arrived { block: made }]);
+    let mut actions = one.step(propose(2, 16, made, lock));
+    actions.extend(one.step(Event::Checked { block: made.hash, verdict: Verdict::Good }));
+    let is_vote = votes(&actions) == [(Phase::Vote, 16, made.hash)];
+    assert!(is_vote || votes(&actions).is_empty());
+    is_vote
+}
+
+/// The vectors that ra gave to the shared set: who lost its record must not say that it never signed.
+#[test]
+fn lost_records_give_no_second_vote() {
+    let vectors = parse(&std::fs::read_to_string("testdata/lost-records.json").unwrap()).unwrap();
+    let schedule = config(0, 4, 8).schedule;
+    let Some(Json::List(vectors)) = field(&vectors, "vectors") else { panic!() };
+    let mut asked = 0;
+    for vector in vectors {
+        let parent = block(GENESIS, 8, 1);
+        let lock = certify(Phase::Vote, 8, parent.hash);
+        let mut all: Vec<One> = (0..4usize).map(One::new).collect();
+        let mut is_waiting = false;
+        let Some(Json::List(steps)) = field(vector, "steps") else { panic!() };
+        for step in steps {
+            let what = format!("{step:?}");
+            if let Some(me) = number(step, "asks") {
+                let mut collection = Collection::new([1; 32]);
+                let (mut counted, mut floor, mut proofs) = (0, None, Vec::new());
+                for member in [0usize, 2, 3] {
+                    let expected = field(field(step, "answers").unwrap(), &member.to_string()).unwrap();
+                    // The second one lies.
+                    let report = match all[member].member.report() {
+                        _ if member == 2 => knows_nothing(2),
+                        None => {
+                            assert_eq!(*expected, Json::Null, "{what}");
+                            continue;
+                        }
+                        Some((view, proof)) => {
+                            Report { member, view, leads_to: proof.leads_to(&schedule).unwrap(), proof }
+                        }
+                    };
+                    let found = (Some(report.view), Some(report.leads_to));
+                    assert_eq!(found, (number(expected, "v_m"), number(expected, "enter")), "{what}");
+                    counted += 1;
+                    floor = collection.count(&report, 4, &schedule);
+                    proofs.push(report.proof);
+                }
+                assert_eq!((Some(counted), floor), (number(step, "counted"), number(step, "floor")), "{what}");
+                if let Some(without) = field(step, "without_the_rule") {
+                    let wrong = collection.count(&knows_nothing(0), 4, &schedule);
+                    assert_eq!(wrong, number(without, "floor"), "{what}");
+                    // With that floor it votes again.
+                    let mut again = One::new(1);
+                    again.member = start(1, 8, Record::lost(), GENESIS).expect("the record is right");
+                    again.steps([Event::Start, Event::Floor { view: wrong.unwrap() }]);
+                    assert!(votes_for(&mut again, "B"));
+                }
+                let one = &mut all[me as usize];
+                proofs.into_iter().for_each(|proof| drop(one.step(Event::Reported { proof })));
+                if let Some(view) = floor {
+                    one.step(Event::Floor { view });
+                }
+                asked += 1;
+                continue;
+            }
+            let me = number(step, "member").unwrap() as usize;
+            let one = &mut all[me];
+            if let Some(saved) = field(step, "restarts_with") {
+                let mut record = Record::new();
+                record.view = number(saved, "view").unwrap();
+                record.marks.voted = number(saved, "voted").unwrap();
+                record.lock = lock.clone();
+                one.member = start(me, 8, record, GENESIS).expect("the record is right");
+                is_waiting = true;
+                continue;
+            }
+            if let Some(known) = number(step, "disk_shows_view") {
+                let Some(Json::List(starts)) = field(step, "starts") else { panic!() };
+                for tried in starts {
+                    let floor = number(tried, "floor").unwrap();
+                    let record = Record::with_floor(floor, known);
+                    assert_eq!(field(tried, "accepted"), Some(&Json::Bool(record.is_some())), "{what}");
+                    let Some(record) = record else { continue };
+                    *one = One::new(me);
+                    one.member = start(me, 8, record, GENESIS).expect("the record is right");
+                    one.step(Event::Start);
+                    assert!(!votes_for(one, "B"), "{floor}");
+                }
+                // A new chain has nothing on the disk, and with that the member would vote again.
+                *one = One::new(me);
+                one.member = start(me, 8, Record::with_floor(0, 0).unwrap(), GENESIS).expect("the record is right");
+                one.step(Event::Start);
+                assert!(votes_for(one, "B"));
+                *one = One::new(me);
+                one.member = start(me, 8, Record::lost(), GENESIS).expect("the record is right");
+                one.step(Event::Start);
+                continue;
+            }
+            if field(step, "is_asked").is_some() {
+                let answer = one.member.report().map(|(view, proof)| (view, proof.leads_to(&schedule).unwrap()));
+                let expected = field(step, "answer").unwrap();
+                let expected = number(expected_object(expected), "v_m").zip(number(expected_object(expected), "enter"));
+                assert_eq!(answer, expected, "{what}");
+                continue;
+            }
+            if field(step, "loses_record").is_some() {
+                *one = One::new(me);
+                one.member = start(me, 8, Record::lost(), GENESIS).expect("the record is right");
+                one.step(Event::Start);
+            } else if let Some(view) = number(step, "operator_floor") {
+                one.step(Event::Floor { view });
+            } else if field(step, "signs").is_some() {
+                // One that comes back says at once that it gives up its view.
+                let event = if is_waiting { Event::Start } else { Event::Tick };
+                (one.now, is_waiting) = (one.now + 100_000, false);
+                let given_up = timeouts(&one.step(event)).last().map(|(view, _)| *view);
+                assert_eq!(given_up, number(step, "view"), "{what}");
+            } else if let Some(Json::Text(made)) = field(step, "offered") {
+                assert_eq!(field(step, "votes"), Some(&Json::Bool(votes_for(one, made))), "{what}");
+            } else {
+                let view = number(step, "view").unwrap();
+                if field(step, "receives") == Some(&Json::Text("TC".to_string())) {
+                    one.step(relay(3, view, Certificate::Start, &timeout(view, lock.clone())));
+                } else {
+                    one.step(prepared(view, parent.hash));
+                }
+                assert_eq!(Some(one.member.view()), number(step, "enters"), "{what}");
+            }
+        }
+    }
+    assert_eq!(asked, 4);
+}
+
+#[test]
+fn a_report_covers_a_sealed_block_and_has_no_damaged_certificate() {
+    let first = block(GENESIS, 8, 1);
+    let lock = certify(Phase::Vote, 8, first.hash);
+    let report = |record: Record| start(1, 8, record, GENESIS).expect("the record is right").report();
+    let record = Record { view: 9, lock: lock.clone(), ..Record::new() };
+    assert_eq!(report(record.clone()), Some((9, Proof::Vote(lock.clone()))));
+    // It led view 10 and made a block there, without a certificate that leads to it.
+    assert_eq!(report(Record { sealed: Some((10, [5; 32])), view: 10, ..record.clone() }), None);
+
+    // Nobody signed this one. A start takes it, as it doesn't move the view, but it is worth nothing to others.
+    let Certificate::Of { joined, .. } = &lock else { panic!() };
+    let damaged = Certificate::Of { view: 8, block: [6; 32], joined: joined.clone() };
+    assert_eq!(report(Record { lock: damaged.clone(), ..record.clone() }), Some((1, Proof::Vote(Certificate::Start))));
+    let within = Some(TimeoutCertificate { highest: damaged, ..timeout(9, Certificate::Start) });
+    let shown = report(Record { timeout: within, ..Record::new() });
+    assert_eq!(shown, Some((1, Proof::Timeout(timeout(9, Certificate::Start)))));
+}
+
+#[test]
+fn the_floor_of_a_new_chain_ends_the_wait_for_good() {
+    let mut one = One::new(1);
+    one.member = start(1, 8, Record::lost(), GENESIS).expect("the record is right");
+    one.steps([Event::Start, Event::Floor { view: 0 }]);
+    let record = one.records.last().expect("it wrote").clone();
+    assert_eq!((record.abstains, record.marks.floor), (false, 0));
+    one.member = start(1, 8, record, GENESIS).expect("the record is right");
+    one.step(Event::Start);
+    // Nobody has to say it again.
+    assert_eq!(vote_in(&mut one, 32), 2);
+}
+
+/// How many votes it gives for a block of this view, which member 0 leads.
+fn vote_in(one: &mut One, view: u64) -> usize {
+    let made = block(GENESIS, view, 0);
+    one.steps([new_view(0, view, timeout(view - 1, Certificate::Start)), Event::Arrived { block: made }]);
+    let mut actions = one.steps([propose(0, view, made, Certificate::Start)]);
+    actions.extend(one.steps(good(made)));
+    actions.extend(one.step(prepared(view, made.hash)));
+    votes(&actions).len()
+}
+
+#[test]
+fn a_common_stall_silences_nobody() {
+    // All four came to view 16 by a certificate and gave it up. Then one loses its record.
+    let schedule = config(0, 4, 8).schedule;
+    let mut collection = Collection::new([1; 32]);
+    let mut floor = None;
+    for member in 0..3usize {
+        let mut one = One::new(member);
+        one.step(relay(3, 9, Certificate::Start, &timeout(9, Certificate::Start)));
+        one.now += 100_000;
+        assert_eq!(timeouts(&one.step(Event::Tick)).last().map(|(view, _)| *view), Some(16));
+        let (view, proof) = one.member.report().expect("it isn't silent");
+        let leads_to = proof.leads_to(&schedule).unwrap();
+        assert_eq!((view, leads_to), (16, 16));
+        floor = collection.count(&Report { member, view, proof, leads_to }, 4, &schedule);
+    }
+    assert_eq!(floor, Some(24));
 }

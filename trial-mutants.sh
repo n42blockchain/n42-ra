@@ -13,9 +13,10 @@ export RATTLE_SOURCE=${RATTLE_SOURCE:-$(realpath ../rattle/rattle)}
 mutant() {
   local there=$scratch/$1.d by= file=${3:-member.rt} members
   mkdir -p "$there/build"; cp -r build.sh watched.sh crates.list crates "$there/"; cp -r build/library-* "$there/build/"
+  ln -s "$PWD/testdata" "$there/testdata"
   sed -i -E '/^(prim|crypto|bls|profile|member|trial) /!d' "$there/crates.list"
   sed -i "$2" "$there/crates/member/src/$file"
-  ! cmp -s "crates/member/src/$file" "$there/crates/member/src/$file" || { echo "$1: the rule is no longer where it was"; return 1; }
+  [ "$1" = nothing ] || ! cmp -s "crates/member/src/$file" "$there/crates/member/src/$file" || { echo "$1: the rule is no longer where it was"; return 1; }
   "$there/build.sh" release trial > "$scratch/$1.build" 2>&1 || { echo "$1 doesn't compile"; cat "$scratch/$1.build"; return 1; }
   timeout 120 "$there/build.sh" test member > "$scratch/$1.test" 2>&1 || by+=" tests($(grep -c '^FAILED' "$scratch/$1.test" || true))"
   for members in 4 7; do
@@ -27,6 +28,11 @@ mutant() {
       by+=$(grep -q panicked "$scratch/$1.$members" && echo " trial-$members(panic)" || true)
     fi
   done
+  if [ "$1" = nothing ]; then
+    # Else all others would count as caught.
+    [ -z "$by" ] || { echo "without any change something fails:$by"; cat "$scratch/$1.test"; return 1; }
+    echo "nothing changed, and nothing found"; return
+  fi
   [ -n "$by" ] || { echo "$1: MISSED"; return 1; }
   echo "$1: caught by$by"
 }
@@ -36,6 +42,7 @@ start() {
   while [ "$(jobs -rp | wc -l)" -ge "$at_once" ]; do sleep 0.2; done
   mutant "$@" & jobs+=($!)
 }
+mutant nothing '' || exit 1
 start no-vote-rule 's/^        is_safe$/        true/'
 start any-parent 's/^            if self\.block_of(justify) == block\.link\.parent \&\& /            if /'
 start any-header-view 's/^            && self\.config\.schedule\.is_in_order(justify\.view(), block\.link\.view, \*view)$//'
@@ -92,8 +99,11 @@ start margin-for-the-leader 's/self\.config\.timers\.proposal_time(parent, now)/
 start votes-without-a-floor 's/self\.view) \&\& !self\.record\.abstains;$/self.view);/;s/may_commit(view, view) \&\& !self\.record\.abstains;$/may_commit(view, view);/'
 start proposes-without-a-floor 's/ \&\& !self\.record\.abstains \&\& self\.saved/ \&\& self.saved/'
 start reports-by-view 's/^            if after > leads_to || .*{$/            if timeout.view > self.lock.view() {/'
-start reports-too-little 's/^        if self\.halted\.is_some() || leads_to < signed /        if self.halted.is_some() /'
-start reports-below-the-floor 's/\.max(marks\.timed_out)\.max(marks\.floor);$/.max(marks.timed_out);/'
+start reports-too-little 's/ || self\.record\.abstains || leads_to < signed / || self.record.abstains /'
+start reports-below-the-floor 's/\.max(sealed)\.max(marks\.floor);$/.max(sealed);/'
+start reports-below-its-own-block 's/^        let sealed = self\.record\.sealed\.map_or.*$/        let sealed = 0;/'
+start reports-a-damaged-lock 's/^            _ if !is_right(\&self\.lock) => .*$//'
+start reports-a-damaged-certificate 's/ \&\& is_right(known) {$/ {/'
 start reports-without-a-floor 's/ || self\.record\.abstains || leads_to < signed / || leads_to < signed /'
 start reports-a-later-certificate 's/^                    if known\.view() < timeout\.view \&\& /                    if /'
 start reports-no-lock 's/^                for known in \[\&timeout\.highest, \&self\.lock\] {$/                for known in [\&timeout.highest] {/'
