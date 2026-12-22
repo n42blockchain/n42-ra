@@ -1,0 +1,81 @@
+# The consensus engine for Profile 1
+
+Step 5 of [PROFILE1.md](PROFILE1.md). Nothing here is written yet but the numbers in `crates/profile/src/views.rt`.
+
+## A new engine beside the old one
+
+`crates/consensus` follows the paper with rules of its own, and the first chain of ra uses it. Profile 1 differs in most
+places, so it gets a crate of its own, `member`, with the same shape: a state machine without IO, whose `step` takes the
+time and an event and gives actions. The old one stays as it is until the node runs on Profile 1.
+
+| | `consensus` | `member` |
+|---|---|---|
+| Signatures | Lists of Ed25519 signatures | Joined BLS signatures, on the messages of `profile::message` |
+| Leader | Another one in each view | Stays for the tenure. A timeout ends its time (A15, A22) |
+| Second-phase votes go to | The next leader | The same leader, which sends `Decide` (AM38, item 10) |
+| A certificate of view v leads to | View v | View v + 1, or v if the member still has to vote there (AM48, 1.2) |
+| A block's header | Names its view | The same, but the block may come again in a later view of its leader (AM38, item 6) |
+| Leader after a timeout | Waits for the locks of others | Proposes on the highest certificate at once (AM38, items 1 to 4) |
+| First vote needs | The parent's state | The results of the parent, run here, and transactions that can run (AM19) |
+| Second vote needs | A stored block | A block that ran here and is durable, and then a durable lock (A13, AM35) |
+| Timers | Double with each failure | Double with each group of failures, from the slot that the block belongs to (AM33, AM46a) |
+
+## State
+
+- **Durable**, written before anything that depends on it is sent: the view and how it was entered, `Marks`, the lock,
+  the certificate of the last commit, and the count of timeouts. All go forward only.
+- **In memory**: the proposal of the view, votes and timeouts by view, blocks that aren't final, messages for later
+  views, and evidence of members that signed twice.
+
+The lock is one certificate and serves as the highest one too. Its view is never above the member's own (AM48, 1.1).
+
+## Actions
+
+`Record` asks for a durable write and names what waits for it. Its answer, `Recorded`, releases the signature or the view.
+If the write fails, there is no answer: the member stays where it was, and signs nothing (AM44, item 1). So a missing
+answer is always safe, and a test can leave out any of them.
+
+`Check` asks whether a block's header fits the parent's results and its transactions can run, `Run` executes and stores
+it. Both take a while, so each vote is examined again when it is cast, against the lock of that time (AM44, item 3).
+
+## Rules that safety rests on, each in one place
+
+1. `Marks::may_vote` and `Marks::may_commit`: all votes and timeouts of a member go up from view to view (AM48, 1.5a).
+2. `may_vote_for`: the vote rule of AM38, item 6, with `Schedule::is_in_order` for the views and the maker.
+3. `adopt`: the only way to raise the lock. It verifies, and then follows the table of AM48, 1.2.
+4. The lock is durable before the second vote, and the block before the lock (AM35).
+5. `commit`: only a certificate of the second round, and only for what extends the last commit. Otherwise the member stops.
+
+## What is easy to get wrong
+
+- A certificate for the member's own view, carried by a message for a later one, doesn't move a member that still owes
+  its second vote, or a leader that collects them. A `Decide` does, and then no second vote is given.
+- A timeout certificate that is old moves nobody, but the certificate in it can.
+- The certificate in a timeout whose own signature is wrong still counts, and so does that of a refused proposal.
+- A proposal that is sent again with another certificate keeps the first one, as no signature covers it.
+- A certificate that wins against its timeout certificate resets the count of timeouts. On a tie it doesn't.
+- f + 1 timeouts for the current view make a member give up at once, however it came into the view.
+- The leader checks the views of a block that it proposes again when it sends it, and not when it chooses it.
+
+## Tests
+
+1. The tables of AM36 and AM48, and V6 with its verdicts that depend on earlier messages.
+2. The simulator with the new engine: loss, partitions, crashes between any two writes, failed writes, members that lie,
+   tenure 1 and 8, epochs, committees of 4 and 7. After each step it checks that no two members commit different blocks,
+   that no member's votes go back, that no lock is above its member's view, and that a second vote has a durable block.
+   On a good network a new block has to come within a bound.
+3. Mutants of every rule above. The simulator or a table must catch each.
+4. The hidden lock of AM38: one member holds a lock that nobody else saw. Two views after the network heals, there must
+   be a new block.
+5. A throwaway fleet of the other clients, which ra first follows without a key.
+
+## Order
+
+1. `member` with proposals, both votes, certificates and commits in good order. The simulator without faults.
+2. Timeouts, new views, and `adopt` with its whole table.
+3. Restarts and failed writes.
+4. Missing blocks: by hash, and ranges.
+5. Liars, mutants, and an independent review.
+
+A follower without a key needs none of this but `Decide`, blocks and ranges from the network. It comes with step 4 of
+PROFILE1.md, and can be ready before the engine.
