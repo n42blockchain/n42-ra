@@ -1,7 +1,9 @@
 # The consensus engine for Profile 1
 
-Step 5 of [PROFILE1.md](PROFILE1.md). *`crates/member` has the first of the steps at the end: proposals, both rounds of
-votes and commits, with the rules for the disk. It has no timeouts yet, so one missing leader stops it. Not reviewed.*
+Step 5 of [PROFILE1.md](PROFILE1.md). *`crates/member` has the first two of the steps at the
+end, restarts with all that they need from the record, and fetches missing blocks one by one. `trial.sh` runs it in
+simulated time, and `trial-mutants.sh` breaks its rules one by one. Not there yet: ranges of blocks, limits on how many
+blocks it keeps, floors from the reports of others, and answers to members that are behind. Not reviewed.*
 
 ## A new engine beside the old one
 
@@ -97,9 +99,9 @@ durable before the member votes again.
 
 ## Order
 
-1. `member` with proposals, both votes, certificates and commits in good order. The simulator without faults.
-2. Timeouts, new views, and `adopt` with its whole table.
-3. Restarts and failed writes.
+1. `member` with proposals, both votes, certificates and commits in good order. *Done.*
+2. Timeouts, new views, and `adopt` with its whole table. *Done.*
+3. Restarts and failed writes. *Done, but for a member without a record, which needs the reports of others.*
 4. Missing blocks: by hash, and ranges.
 5. Liars, mutants, and an independent review.
 

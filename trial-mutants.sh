@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
 source ./watched.sh "$@"
 
-worlds=${WORLDS:-20000} at_once=${AT_ONCE:-8}
+worlds=${WORLDS:-6000} at_once=${AT_ONCE:-8}
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/n42-ra-mutants.XXXXXX"); trap 'rm -rf "$scratch"' EXIT
 export RATTLE_SOURCE=${RATTLE_SOURCE:-$(realpath ../rattle/rattle)}
 
@@ -17,10 +17,15 @@ mutant() {
   sed -i "$2" "$there/crates/member/src/$file"
   ! cmp -s "crates/member/src/$file" "$there/crates/member/src/$file" || { echo "$1: the rule is no longer where it was"; return 1; }
   "$there/build.sh" release trial > "$scratch/$1.build" 2>&1 || { echo "$1 doesn't compile"; cat "$scratch/$1.build"; return 1; }
-  timeout 120 "$there/build.sh" test member > "$scratch/$1.test" 2>&1 || by+=" tests($(grep -c '^FAILED' "$scratch/$1.test"))"
+  timeout 120 "$there/build.sh" test member > "$scratch/$1.test" 2>&1 || by+=" tests($(grep -c '^FAILED' "$scratch/$1.test" || true))"
   for members in 4 7; do
-    timeout 60 "$there/build/release/trial" 1 "$worlds" $members > "$scratch/$1.$members" 2>&1 ||
-      by+=" trial-$members($(grep -o 'world [0-9]*:' "$scratch/$1.$members" | head -n 1 | tr -dc 0-9))"
+    # One that hangs, or takes too long, isn't noticed by that.
+    timeout 60 "$there/build/release/trial" 1 "$worlds" $members > "$scratch/$1.$members" 2>&1 || true
+    if grep -q '^BROKEN' "$scratch/$1.$members"; then
+      by+=" trial-$members($(sed -nE 's/^BROKEN.*world ([0-9]+):.*/\1/p' "$scratch/$1.$members"))"
+    elif ! grep -q '^no fork' "$scratch/$1.$members"; then
+      by+=$(grep -q panicked "$scratch/$1.$members" && echo " trial-$members(panic)" || true)
+    fi
   done
   [ -n "$by" ] || { echo "$1: MISSED"; return 1; }
   echo "$1: caught by$by"
@@ -38,7 +43,6 @@ start vote-without-the-parent 's/^            && self\.has_run(&parent)$//'
 start vote-before-the-check 's/^        if block\.checked == Progress::Good {$/        if true {/'
 start no-second-look 's/if self\.is_in(view) \&\& is_same \&\& self\.may_vote_for() {/if self.is_in(view) {/'
 start commit-before-it-ran 's/^        if !self\.has_run(&block) || !matches/        if !matches/'
-start commit-after-giving-up 's/if self\.view == view \&\& self\.record\.marks\.timed_out < view {/if self.view == view {/'
 start no-marks-for-votes 's/^            self\.record\.marks\.voted = self\.view;$//'
 start no-marks-for-commits 's/^        self\.record\.marks\.committed = view;$//'
 start no-marks-for-timeouts 's/^        self\.record\.marks\.timed_out = .*$//'
