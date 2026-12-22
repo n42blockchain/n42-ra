@@ -95,19 +95,26 @@ Speed is measured from the first version on. The need is modest: rounds use 150 
 the interpreter and the pairing.
 
 A block full of one operation has to run at 60 million gas per second to end within the slot. On one core, with an
-optimized build, most do. These don't, in the worst case of each (million gas per second, measured 2026-12-22):
+optimized build, all precompiles do. These were the slowest, in the worst case of each (million gas per second, measured
+2026-12-22, the best of three runs on one core, before and after the work on the curves):
 
-| Operation | Speed | Full block |
-|---|---|---|
-| Multiples on BLS12-381's second group (0x0e), one point | 42 | 11.4 s |
-| The same, 64 to 300 points | 47 to 53 | 10.2 s |
-| A multiple on BN254 (0x07) | 52 to 57 | 9.2 s |
-| One pairing on BN254 (0x08) | 52 to 63 | 9.2 s |
+| Operation | Before | Now | Full block now |
+|---|---|---|---|
+| Multiples on BLS12-381's second group (0x0e), one point | 43 | 143 | 3.4 s |
+| The same, 32 to 600 points | 42 to 58 | 138 to 154 | 3.5 s |
+| Multiples on the first group (0x0c), one to 1,000 points | 59 to 80 | 113 to 132 | 4.2 s |
+| A multiple on BN254 (0x07) | 58 | 204 | 2.4 s |
+| Pairings on BN254 (0x08), 1 to 20 pairs | 63 | 83 to 89 | 5.8 s |
+| Pairings on BLS12-381 (0x0f), 1 to 20 pairs | 71 | 100 to 111 | 4.8 s |
+| A KZG proof (0x0a) | 34 | 65 | 7.4 s |
+| BLAKE2 (0x09), a million rounds | 64 | 84 | 5.7 s |
+| Hashing to the first group (0x10) | 68 | 92 | 5.2 s |
 
 Recovering a key (0x01) runs at 81. A block's own signatures are checked before it runs, by 8 threads.
 
-KZG proofs (0x0a), long inputs of Keccak-256 and BLAKE2 are only just above 60. Nobody sends such blocks today, but
-somebody could. Until these are faster, or run on several cores, ra may fall behind for the length of such an attack.
+KZG proofs and long inputs of Keccak-256 are the slowest now. A KZG proof reads and checks two points of the first group
+and pairs two pairs, with lines that are computed once. BLAKE2 with a few rounds pays mostly for the call, which costs
+the caller more gas than the rounds. Nobody sends such blocks today, but somebody could.
 
 ## Order
 
