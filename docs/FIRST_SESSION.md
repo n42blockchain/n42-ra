@@ -1,0 +1,51 @@
+# The first session with another client
+
+A plan. Nothing of it runs before the coordinator says so.
+
+## Terms
+
+- A throwaway chain made for this, with its own chain id, genesis and keys, on this machine only. Never a node of a run
+  in progress, and never chain 94.
+- ra has no consensus key. It signs nothing, sends no consensus message, block or transaction, and forwards nothing in
+  steps 1 to 4. The only key that it has is a new one for its libp2p identity.
+- gov5 first, since the custom chain is defined by it, then n42-rs, then n42-26, before ra sees a mixed fleet. Steps 1 to 3
+  need one node without a key on a copy of a finished chain. From step 4 on it is a small fleet that makes blocks, and ra
+  dials exactly one of it.
+- The chain has transactions, contract calls, and at least one request of each of the contracts at 7002 and 7251.
+  Otherwise equal roots say little.
+- ra's own ports are 27100 to 27139 on 127.0.0.1, checked with `ss` before use.
+- ra dials. It doesn't listen in steps 1 to 4, and it knows no other address than the one that it is given.
+
+## Steps
+
+Each starts only when the one before passed. ra writes a log of all that it sends and receives.
+
+| | What | Passes if |
+| --- | --- | --- |
+| 1 | Noise, yamux, identify, and `/rpc/status/1/ssz_snappy` both ways, for five minutes. gov5 says goodbye to a dialler that hasn't asked for its status within 10 s, and asks for ra's status and pings it after about two minutes. | Both know the right peer id, the status has 72 bytes, the same genesis hash, and the committed height of the other's own RPC. All questions are answered, and nobody disconnects. |
+| 2 | The same with a wrong genesis hash on ra's side. | Both sides end the connection, and neither tries again at once. |
+| 3 | One block by hash, a hash that nobody has, then a range of ten blocks from height 1. | The bytes hash to the block's hash, the miss has its code, and ra executes the ten blocks to the recorded roots. |
+| 4 | Subscribe to blocks and decisions, as every node without a key does, and here to `consensus` too, from a member and only to decode it. Only receive, for ten minutes. | Every message decodes and has the id of G3, every certificate verifies, and the peer doesn't penalise ra for its silence. |
+| 5 | Follow: ra gets the whole chain by ranges, then new blocks by gossip, for an hour. Then it is stopped, and started again ten minutes later. | From here on ra subscribes to blocks and decisions only. Each block becomes final only with its certificate, all roots are the same as the peer's at each height, and ra reaches the head again after the break. |
+| 6 | The same in a mixed throwaway fleet of the three clients with tenure 8. In a gossip mesh a member has to forward, so ra now forwards blocks and decisions that it has verified, and still makes nothing itself. It isn't in the mesh of `consensus`, so no vote depends on it. | As in 5, and the fleet's views, rounds and timeouts are as they are without ra. |
+
+## It stops at once if
+
+- a root, a hash or a certificate differs. The block, both results and the log are kept, and nobody guesses who is right.
+- the other node logs an error that names ra, restarts, or its views slow down.
+- ra would send anything that isn't in the step.
+- ra's memory passes 2 GiB, or the peer's memory or open streams grow because of ra.
+
+A gov5 node above its limit of peers, 5 if nobody sets it, sends those away every two minutes that aren't on its list. ra's
+peer id goes on that list for the first session. All the same, from step 4 on a disconnect is no failure: ra dials again
+after a growing pause, and counts it.
+
+## What is needed from the other side
+
+A fleet of the throwaway chain with a few hundred blocks, its genesis file, the listening address and peer id of one node,
+that node's log, and an RPC to compare with.
+
+## Before step 1
+
+The findings of the review of the network layers are fixed, ra's gossip has worked with go-libp2p-pubsub and rust-libp2p
+as throwaway peers, and `follow` has taken a recorded chain from a peer of its own over the same code.

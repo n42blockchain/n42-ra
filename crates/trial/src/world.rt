@@ -1,0 +1,837 @@
+//! One committee in simulated time: a bad network with crashes for a while, and then a good one.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use member::member::{Action, Config, Event, Link, Member, Time, Verdict};
+use member::record::Record;
+use profile::certificate::{Certificate, Phase};
+use profile::message::Message;
+use profile::report::{Collection, Proof, Report};
+use profile::views::{Schedule, Timers};
+use profile::Hash;
+
+use crate::keys::Plain;
+use crate::traitor::Traitors;
+
+pub struct Random(pub u64);
+
+impl Random {
+    pub fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mixed = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        mixed ^ (mixed >> 31)
+    }
+
+    pub fn below(&mut self, end: u64) -> u64 {
+        self.next() % end
+    }
+
+    /// True once in so many times.
+    pub fn one_in(&mut self, times: u64) -> bool {
+        self.below(times) == 0
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    None,
+    /// The disk says that a record is there before it is. The checks have to notice that.
+    EarlyRecords,
+    /// Of seven members, five start again from an old commit, while the two that know more are away. There has to be a
+    /// fork, as nothing in the protocol can prevent one.
+    OldStart,
+    /// Of seven members, three lose their records after a commit that the other two honest ones missed, and come back
+    /// with a safe floor but an old lock. There has to be a fork: only f members may be faulty or without their lock.
+    LostLocks,
+    /// No record is ever written, and members crash often. Only forks count here, and not the votes that lead to them.
+    ForksOnly,
+}
+
+#[derive(Default)]
+pub struct Totals {
+    pub views: u64,
+    pub blocks: u64,
+    pub restarts: u64,
+    pub failed_writes: u64,
+    pub timeouts: u64,
+    pub fetched: u64,
+    pub traitor_acts: u64,
+    pub accusations: u64,
+    pub lost_locks: u64,
+    pub refusals: u64,
+    pub ranges: u64,
+    pub undecided: u64,
+    /// Members that lost their records and got a floor from the others.
+    pub floors: u64,
+    /// In milliseconds, from a good network to a new block at each honest member.
+    pub slowest: u64,
+}
+
+pub const GENESIS: Link = Link { hash: [9; 32], parent: [0; 32], number: 0, view: 0, time: 1000 };
+const BEGIN: Time = 1_000_000;
+
+struct Seat {
+    member: Option<Member<Plain>>,
+    /// Events for an earlier life don't arrive.
+    life: u64,
+    /// What a crash leaves.
+    record: Record,
+    written: u64,
+    /// An earlier record, for a member that loses its latest.
+    old_record: Record,
+    /// It said that it stops for good.
+    has_stopped: bool,
+    durable: BTreeSet<Hash>,
+    /// Blocks that are on the disk, maybe without their results.
+    stored: BTreeSet<Hash>,
+    /// All blocks that came here, durable or not.
+    held: BTreeSet<Hash>,
+    timer: Time,
+    /// The height of the last commit here, in any life.
+    height: u64,
+    /// The highest view that it signed anything for: votes, second votes, timeouts.
+    signed: [u64; 3],
+}
+
+enum Item {
+    Event { life: u64, event: Event },
+    Written { life: u64, ticket: u64, record: Record, is_told: bool },
+    Restart,
+    Attack,
+    Partition,
+    /// A member that lost its record asks all others for theirs.
+    Ask { life: u64 },
+}
+
+pub struct World {
+    now: Time,
+    order: u64,
+    queue: BTreeMap<(Time, u64), (usize, Item)>,
+    random: Random,
+    config: Config,
+    members: usize,
+    seats: Vec<Seat>,
+    traitors: Traitors,
+    links: BTreeMap<Hash, Link>,
+    bad: BTreeSet<Hash>,
+    /// Good blocks that are bad for this one member, as if its execution had a fault.
+    refuser: Option<usize>,
+    refused: BTreeSet<Hash>,
+    /// A member that will lose its record at its next crash. With the liars and the refuser there are at most f of these.
+    loser: Option<usize>,
+    /// The certificates of the commits.
+    proofs: BTreeMap<Hash, Certificate>,
+    sides: Vec<bool>,
+    is_good: bool,
+    loss: u64,
+    crashes: u64,
+    /// Crashes come often.
+    is_harsh: bool,
+    fault: Fault,
+    /// Of a run that breaks the rules on purpose, only the end counts.
+    only_forks: bool,
+    /// The one history that all honest members have to share.
+    chain: BTreeMap<u64, Hash>,
+    /// What each member let out as its block of a view.
+    published: BTreeMap<(usize, u64), Hash>,
+    problem: Option<String>,
+}
+
+pub fn run(seed: u64, members: usize, fault: Fault, total: &mut Totals) -> Result<(), String> {
+    let mut random = Random(seed);
+    let tenure = [1u64, 3, 8][random.below(3) as usize];
+    let epoch_length = [10u64, 200, 10_800][random.below(3) as usize];
+    let schedule = Schedule { members: members as u64, tenure, epoch_length };
+    let timers = Timers { genesis_time: 1000, interval: 8000, base: 12_000, most: 60_000, members: members as u64 };
+    let config = Config { me: 0, genesis: GENESIS.hash, schedule, timers };
+    let mut liars = Vec::new();
+    let most = (members as u64 - 1) / 3;
+    if fault != Fault::OldStart && fault != Fault::LostLocks {
+        for _ in 0..random.below(most + 1) {
+            let seat = random.below(members as u64) as usize;
+            if !liars.contains(&seat) {
+                liars.push(seat);
+            }
+        }
+    }
+    // Whoever is neither a liar nor any of the first members may have one of the other faults.
+    let (mut refuser, mut loser, mut late) = (None, None, None);
+    if fault == Fault::None {
+        let mut spare = most as usize - liars.len();
+        for (seat, which) in (0..members).filter(|seat| !liars.contains(seat)).zip([&mut refuser, &mut loser, &mut late]) {
+            if spare > 0 && random.one_in(2) {
+                *which = Some(seat);
+                spare -= 1;
+            }
+        }
+    }
+    let mut traitors = Traitors::new(members, liars, schedule);
+    traitors.is_silent = random.one_in(4);
+    traitors.withholds = random.one_in(4);
+    traitors.relays_within = [None, None, Some(50), Some(400)][random.below(4) as usize];
+    let is_harsh = fault == Fault::ForksOnly || random.one_in(4);
+    let mut seats = Vec::new();
+    for _ in 0..members {
+        seats.push(Seat {
+            member: None,
+            life: 0,
+            record: Record::new(),
+            written: 0,
+            old_record: Record::new(),
+            has_stopped: false,
+            durable: BTreeSet::new(),
+            stored: BTreeSet::new(),
+            held: BTreeSet::new(),
+            timer: Time::MAX,
+            height: 0,
+            signed: [0; 3],
+        });
+    }
+    let mut world = World {
+        now: BEGIN,
+        order: 0,
+        queue: BTreeMap::new(),
+        config,
+        members,
+        seats,
+        traitors,
+        links: BTreeMap::new(),
+        bad: BTreeSet::new(),
+        refuser,
+        refused: BTreeSet::new(),
+        loser,
+        proofs: BTreeMap::new(),
+        sides: vec![true; members],
+        is_good: matches!(fault, Fault::OldStart | Fault::LostLocks),
+        loss: random.below(30),
+        is_harsh,
+        crashes: if is_harsh { 30 } else { random.below(4) },
+        random,
+        fault,
+        only_forks: matches!(fault, Fault::ForksOnly | Fault::OldStart | Fault::LostLocks),
+        chain: BTreeMap::new(),
+        published: BTreeMap::new(),
+        problem: None,
+    };
+    world.links.insert(GENESIS.hash, GENESIS);
+    let result = world.live(late, total);
+    match result {
+        Ok(()) => Ok(()),
+        Err(problem) => Err(format!("{problem}\n{}", world.describe())),
+    }
+}
+
+impl World {
+    fn is_honest(&self, seat: usize) -> bool {
+        !self.traitors.has(seat)
+    }
+
+    fn live(&mut self, late: Option<usize>, total: &mut Totals) -> Result<(), String> {
+        for seat in 0..self.members {
+            if self.is_honest(seat) && late != Some(seat) {
+                self.start(seat, total);
+            }
+        }
+        if self.fault == Fault::OldStart {
+            self.start_from_old(total)?;
+        }
+        if self.fault == Fault::LostLocks {
+            self.lose_locks(total)?;
+        }
+        self.later(0, 3000, Item::Attack);
+        self.later(0, 1, Item::Partition);
+        // Now and then one is away for hundreds of blocks.
+        let is_long = late.is_some() && self.random.one_in(20);
+        if is_long {
+            self.pass(self.now + 5_000_000, true, total)?;
+        }
+        let trouble = 100_000 + self.random.below(900_000);
+        self.pass(self.now + trouble, false, total)?;
+
+        // From here on all messages arrive soon, and nobody crashes. Each honest member has to get a new block.
+        self.is_good = true;
+        self.sides = vec![true; self.members];
+        let from = self.now;
+        for seat in 0..self.members {
+            if self.is_honest(seat) && self.seats[seat].member.is_none() {
+                self.start(seat, total);
+            }
+        }
+        let goal = self.chain.len() as u64 + 2;
+        for _ in 0..60 {
+            self.pass(self.now + 60_000, true, total)?;
+            let lowest = (0..self.members).filter(|seat| self.is_honest(*seat) && !self.seats[*seat].has_stopped).map(|seat| self.seats[seat].height).min();
+            if lowest.unwrap_or(0) >= goal {
+                let is_final = self.chain.values().any(|block| self.refused.contains(block));
+                if self.seats.iter().any(|seat| seat.has_stopped) && !is_final {
+                    // The others may be about to hear of it.
+                    continue;
+                }
+                total.slowest = total.slowest.max(self.now - from);
+                total.blocks += self.chain.len() as u64;
+                for seat in &self.seats {
+                    total.views = total.views.max(0) + seat.member.as_ref().map(|member| member.view()).unwrap_or(0) / self.members as u64;
+                }
+                return Ok(());
+            }
+        }
+        Err(format!("no new block for everyone in an hour, or a member stopped for no commit; the goal was {goal}"))
+    }
+
+    fn start_from_old(&mut self, total: &mut Totals) -> Result<(), String> {
+        self.pass(self.now + 100_000, true, total)?;
+        let old = self.seats[2].record.clone();
+        self.pass(self.now + 100_000, true, total)?;
+        let highest = self.seats.iter().map(|seat| seat.record.view).max().unwrap_or(0);
+        for seat in 0..self.members {
+            self.stop(seat);
+            if seat < 2 {
+                // Away for the rest of the run.
+                continue;
+            }
+            let mut record = old.clone();
+            record.marks.floor = highest + 20;
+            self.seats[seat].record = record;
+            self.seats[seat].written = 0;
+            self.start(seat, total);
+        }
+        self.pass(self.now + 10_000_000, true, total)?;
+        Err("five members with an old commit made no other block".to_string())
+    }
+
+    /// Members 0 to 4 commit while 5 and 6 are cut off. Then 2, 3 and 4 lose their locks, and meet 5 and 6 without 0 and 1.
+    fn lose_locks(&mut self, total: &mut Totals) -> Result<(), String> {
+        self.pass(self.now + 100_000, true, total)?;
+        let mut old = Vec::new();
+        for seat in 2..5 {
+            old.push(self.seats[seat].record.clone());
+        }
+        for seat in 5..7 {
+            self.sides[seat] = false;
+        }
+        self.pass(self.now + 400_000, true, total)?;
+        let highest = self.seats.iter().map(|seat| seat.record.view).max().unwrap_or(0);
+        for seat in 0..5 {
+            self.stop(seat);
+        }
+        self.sides = vec![true; self.members];
+        for (seat, mut record) in (2..5usize).zip(old) {
+            record.marks.floor = highest + 20;
+            self.seats[seat].record = record;
+            self.start(seat, total);
+        }
+        self.pass(self.now + 10_000_000, true, total)?;
+        Err("three members without their locks made no other block".to_string())
+    }
+
+    /// Runs until then.
+    fn pass(&mut self, until: Time, is_quiet: bool, total: &mut Totals) -> Result<(), String> {
+        while let Some((&(at, _), _)) = self.queue.first_key_value() {
+            if at > until {
+                break;
+            }
+            let Some(((_, _), (seat, item))) = self.queue.pop_first() else { break };
+            self.now = at;
+            match item {
+                Item::Event { life, event } => {
+                    if self.seats[seat].life == life {
+                        self.step(seat, event, total);
+                    }
+                }
+                Item::Written { life, ticket, record, is_told } => {
+                    if self.seats[seat].life == life {
+                        if ticket > self.seats[seat].written {
+                            self.seats[seat].written = ticket;
+                            self.check_record(seat, &record);
+                            if self.random.one_in(20) {
+                                self.seats[seat].old_record = record.clone();
+                            }
+                            self.seats[seat].record = record;
+                        }
+                        if is_told {
+                            self.step(seat, Event::Recorded { ticket }, total);
+                        } else {
+                            total.failed_writes += 1;
+                        }
+                    }
+                }
+                Item::Restart => {
+                    if self.seats[seat].member.is_none() {
+                        self.start(seat, total);
+                    }
+                }
+                Item::Attack if self.traitors.is_silent && self.is_good => {}
+                Item::Attack => {
+                    let mut sent = Vec::new();
+                    self.traitors.attack(&mut self.random, &mut self.links, &mut self.bad, &mut sent);
+                    total.traitor_acts += sent.len() as u64;
+                    for (to, event) in sent {
+                        let after = self.random.below(400);
+                        self.deliver(to, after, event);
+                    }
+                    let after = 100 + self.random.below(3000);
+                    self.later(0, after, Item::Attack);
+                }
+                Item::Ask { life } if life == self.seats[seat].life => self.ask(seat, total),
+                Item::Ask { .. } => {}
+                Item::Partition => {
+                    if !self.is_good && !is_quiet {
+                        let is_split = self.random.one_in(2);
+                        for side in &mut self.sides {
+                            *side = !is_split || self.random.one_in(2);
+                        }
+                        let after = 5000 + self.random.below(60_000);
+                        self.later(0, after, Item::Partition);
+                    }
+                }
+            }
+            if let Some(problem) = self.problem.take() {
+                return Err(problem);
+            }
+        }
+        self.now = until;
+        Ok(())
+    }
+
+    fn later(&mut self, seat: usize, after: Time, item: Item) {
+        self.order += 1;
+        self.queue.insert((self.now + after, self.order), (seat, item));
+    }
+
+    fn fail(&mut self, problem: String) {
+        if self.problem.is_none() {
+            self.problem = Some(problem);
+        }
+    }
+
+    /// Whatever the disk names has to be on it, and be of the one history if it is final.
+    fn check_record(&mut self, seat: usize, record: &Record) {
+        for (certificate, is_final) in [(&record.lock, false), (&record.committed, true)] {
+            let Certificate::Of { block, .. } = certificate else { continue };
+            let is_known = self.chain.get(&self.links[block].number) == Some(block);
+            if !self.only_forks && (!self.seats[seat].durable.contains(block) || (is_final && !is_known)) {
+                self.fail(format!("the disk of member {seat} names a block that it doesn't have: {record:?}"));
+            }
+        }
+    }
+
+    fn start(&mut self, seat: usize, total: &mut Totals) {
+        let record = self.seats[seat].record.clone();
+        let head = match &record.committed {
+            Certificate::Start => GENESIS,
+            Certificate::Of { block, .. } => self.links[block],
+        };
+        let mut config = self.config;
+        config.me = seat;
+        let keys = Plain { me: seat, members: self.members };
+        let has_results = head == GENESIS || !self.random.one_in(3);
+        let member = match Member::new(config, keys, record, head, has_results) {
+            Ok(member) => member,
+            Err(refused) => {
+                self.fail(format!("member {seat} can't start: {refused:?}"));
+                return;
+            }
+        };
+        self.seats[seat].member = Some(member);
+        self.seats[seat].life += 1;
+        self.seats[seat].timer = Time::MAX;
+        self.seats[seat].written = 0;
+        self.seats[seat].held = self.seats[seat].stored.clone();
+        self.step(seat, Event::Start, total);
+        let life = self.seats[seat].life;
+        self.later(seat, 1000, Item::Ask { life });
+        for hash in self.seats[seat].stored.clone() {
+            let block = self.links[&hash];
+            self.step(seat, Event::Stored { block }, total);
+        }
+    }
+
+    fn ask(&mut self, seat: usize, total: &mut Totals) {
+        let abstains = self.seats[seat].record.abstains;
+        let life = self.seats[seat].life;
+        if !abstains {
+            return;
+        }
+        let mut collection = Collection::new([0; 32]);
+        for other in 0..self.members {
+            if other == seat || !self.can_reach(seat, other) || self.random.below(100) < if self.is_good { 0 } else { self.loss } {
+                continue;
+            }
+            let answer = if self.is_honest(other) {
+                self.seats[other].member.as_ref().and_then(|member| member.report())
+            } else if self.traitors.is_silent || self.random.one_in(2) {
+                None
+            } else {
+                Some((1, Proof::Vote(Certificate::Start)))
+            };
+            let Some((view, proof)) = answer else { continue };
+            let leads_to = proof.leads_to(&self.config.schedule).unwrap_or(0);
+            self.later(seat, 100, Item::Event { life, event: Event::Reported { proof: proof.clone() } });
+            let report = Report { member: other, view, proof, leads_to };
+            if let Some(view) = collection.count(&report, self.members, &self.config.schedule) {
+                total.floors += 1;
+                self.later(seat, 100, Item::Event { life, event: Event::Floor { view } });
+                return;
+            }
+        }
+        self.later(seat, 2000, Item::Ask { life });
+    }
+
+    fn stop(&mut self, seat: usize) {
+        self.seats[seat].member = None;
+        self.seats[seat].life += 1;
+    }
+
+    fn step(&mut self, seat: usize, event: Event, total: &mut Totals) {
+        if let Event::Tick = event {
+            if self.seats[seat].timer != self.now {
+                return;
+            }
+            self.seats[seat].timer = Time::MAX;
+        }
+        if let Event::Arrived { block } = &event {
+            self.seats[seat].held.insert(block.hash);
+        }
+        if let Event::Ran { block, verdict: Verdict::Good } = &event {
+            self.seats[seat].durable.insert(*block);
+            self.seats[seat].stored.insert(*block);
+        }
+        if let Event::Checked { block, verdict: Verdict::Good } = &event {
+            self.seats[seat].stored.insert(*block);
+        }
+        let now = self.now;
+        let Some(member) = &mut self.seats[seat].member else { return };
+        let before = member.view();
+        let actions = member.step(now, event);
+        let (view, lock) = (member.view(), member.lock_view());
+        if lock > view || view < before {
+            self.fail(format!("member {seat} is in view {view} after {before} with a lock of view {lock}"));
+        }
+        for action in actions {
+            // A crash can come between any two of them.
+            if !self.is_good && self.crashes > 0 && self.random.one_in(if self.is_harsh || self.loser == Some(seat) { 200 } else { 2000 }) {
+                self.crashes -= 1;
+                total.restarts += 1;
+                self.stop(seat);
+                if self.loser == Some(seat) && !self.seats[seat].has_stopped {
+                    // Its floor is above all that it signed, but its lock may be too low.
+                    self.loser = None;
+                    total.lost_locks += 1;
+                    let highest = self.seats[seat].signed.iter().max().copied().unwrap_or(0).max(self.seats[seat].record.view);
+                    // Or it knows nothing at all.
+                    let mut record = Record::lost();
+                    if self.random.one_in(2) {
+                        record = self.seats[seat].old_record.clone();
+                        record.marks.floor = highest + 1 + self.random.below(20);
+                    }
+                    self.seats[seat].record = record;
+                }
+                let after = self.random.below(60_000);
+                self.later(seat, after, Item::Restart);
+                return;
+            }
+            self.act(seat, action, total);
+        }
+        let Some(member) = &self.seats[seat].member else { return };
+        let next = member.next_deadline();
+        if next <= self.now {
+            self.fail(format!("member {seat} wants to be asked again at once"));
+            return;
+        }
+        if next != self.seats[seat].timer {
+            self.seats[seat].timer = next;
+            let life = self.seats[seat].life;
+            self.later(seat, next - self.now, Item::Event { life, event: Event::Tick });
+        }
+    }
+
+    fn act(&mut self, seat: usize, action: Action, total: &mut Totals) {
+        let life = self.seats[seat].life;
+        let mut answer = |world: &mut World, most: u64, event: Event| {
+            let after = world.random.below(most);
+            world.later(seat, after, Item::Event { life, event });
+        };
+        match action {
+            Action::Send { to, message } => {
+                self.check_message(seat, &message, total);
+                self.send(seat, to, message);
+            }
+            Action::Broadcast { message } => {
+                self.check_message(seat, &message, total);
+                for to in 0..self.members {
+                    if to != seat {
+                        self.send(seat, to, message.clone());
+                    }
+                }
+            }
+            Action::Build { view, parent, .. } => {
+                let parent = self.links[&parent];
+                let made = make_block(parent, view, seat as u64, self.random.next());
+                self.links.insert(made.hash, made);
+                answer(self, 1000, Event::Built { view, block: made });
+            }
+            Action::Publish { block } => {
+                let link = self.links[&block];
+                let is_recorded = self.seats[seat].record.sealed.is_some_and(|(_, hash)| hash == block);
+                if !is_recorded && !self.only_forks {
+                    self.fail(format!("member {seat} let a block out that isn't recorded"));
+                }
+                if let Some(other) = self.published.insert((seat, link.view), block) {
+                    if other != block && !self.only_forks {
+                        self.fail(format!("member {seat} let two blocks out in view {}", link.view));
+                    }
+                }
+                self.seats[seat].held.insert(block);
+                if self.refuser.is_some() && self.random.one_in(20) {
+                    self.refused.insert(block);
+                }
+                for to in 0..self.members {
+                    if to != seat && self.can_reach(seat, to) {
+                        let after = self.random.below(800);
+                        self.deliver(to, after, Event::Arrived { block: link });
+                    }
+                }
+            }
+            Action::Check { block } => {
+                let verdict = self.verdict(seat, &block);
+                answer(self, 100, Event::Checked { block, verdict });
+            }
+            Action::Run { block } => {
+                let parent = self.links[&block].parent;
+                if parent != GENESIS.hash && !self.seats[seat].durable.contains(&parent) {
+                    self.fail(format!("member {seat} runs a block before its parent"));
+                }
+                let verdict = self.verdict(seat, &block);
+                answer(self, 1000, Event::Ran { block, verdict });
+            }
+            Action::Record { ticket, record } => {
+                // A failed write may have reached the disk all the same.
+                let is_told = self.is_good || !self.random.one_in(20);
+                let is_early = matches!(self.fault, Fault::EarlyRecords | Fault::ForksOnly);
+                if is_early {
+                    self.later(seat, 1, Item::Event { life, event: Event::Recorded { ticket } });
+                    if self.fault == Fault::EarlyRecords {
+                        let after = self.random.below(30_000);
+                        self.later(seat, after, Item::Written { life, ticket, record, is_told: false });
+                    }
+                } else if is_told || self.random.one_in(2) {
+                    let after = self.random.below(20);
+                    self.later(seat, after, Item::Written { life, ticket, record, is_told });
+                }
+            }
+            Action::Fetch { block } => {
+                let from = self.random.below(self.members as u64) as usize;
+                let has_it = if from == seat {
+                    self.seats[seat].held.contains(&block)
+                } else if self.is_honest(from) {
+                    self.can_reach(seat, from) && self.seats[from].member.is_some() && self.seats[from].held.contains(&block)
+                } else {
+                    !self.traitors.withholds && self.random.one_in(2)
+                };
+                if let (true, Some(link)) = (has_it, self.links.get(&block).copied()) {
+                    total.fetched += 1;
+                    answer(self, 600, Event::Arrived { block: link });
+                }
+            }
+            Action::Undecided { .. } => total.undecided += 1,
+            Action::Forget { blocks } => {
+                for block in blocks {
+                    self.seats[seat].held.remove(&block);
+                    // Nobody else may have it, so it has to stay as long as it can become final.
+                    let mut root = self.links[&block];
+                    while root.number > self.seats[seat].height {
+                        root = self.links[&root.parent];
+                    }
+                    let is_open = root.hash == GENESIS.hash || self.chain.get(&root.number) == Some(&root.hash);
+                    let is_final = self.chain.values().any(|hash| *hash == block);
+                    if self.seats[seat].stored.remove(&block) && (is_open || is_final) {
+                        self.fail(format!("member {seat} drops a block that it stored"));
+                    }
+                }
+            }
+            Action::FetchRange { from } => {
+                let peer = self.random.below(self.members as u64) as usize;
+                let is_right = self.is_honest(peer) || self.random.one_in(2);
+                let is_there = !self.is_honest(peer) || self.seats[peer].member.is_some() && self.can_reach(seat, peer);
+                let height = if self.is_honest(peer) { self.seats[peer].height } else { self.chain.len() as u64 };
+                let last = height.min(from + self.random.below(1000));
+                let proof = (from..=last).rev().find_map(|number| self.proofs.get(self.chain.get(&number)?).cloned());
+                if let (true, Some(Certificate::Of { block, .. }), Some(certificate)) = (is_there, &proof, proof.clone()) {
+                    total.ranges += 1;
+                    let mut blocks = Vec::new();
+                    for number in from..=self.links[block].number {
+                        blocks.push(self.links[&self.chain[&number]]);
+                    }
+                    if !is_right {
+                        let at = self.random.below(blocks.len() as u64) as usize;
+                        match self.random.below(3) {
+                            0 => {
+                                blocks.remove(at);
+                            }
+                            1 => blocks[at] = make_block(GENESIS, 1, 0, 0),
+                            _ => blocks.truncate(at),
+                        }
+                    }
+                    for block in &blocks {
+                        self.seats[seat].held.insert(block.hash);
+                        self.links.insert(block.hash, *block);
+                    }
+                    self.later(seat, 300, Item::Event { life, event: Event::Range { blocks, certificate } });
+                }
+            }
+            Action::Commit { blocks, proof } => {
+                if let Certificate::Of { view, block, joined } = &proof {
+                    self.proofs.insert(*block, proof.clone());
+                    if !crate::keys::is_valid(self.members, joined, Phase::Commit, *view, block) {
+                        self.fail(format!("member {seat} commits without a quorum"));
+                    }
+                }
+                for hash in blocks {
+                    let number = self.links[&hash].number;
+                    self.seats[seat].height = self.seats[seat].height.max(number);
+                    let first = *self.chain.entry(number).or_insert(hash);
+                    if first != hash {
+                        self.fail(format!("FORK at height {number}, seen by member {seat}"));
+                    }
+                }
+            }
+            Action::Accuse { member, .. } => {
+                total.accusations += 1;
+                if self.is_honest(member) && !self.only_forks {
+                    self.fail(format!("member {seat} accuses the honest member {member}"));
+                }
+            }
+            // A fork stops members too. Which of the two shows first doesn't matter.
+            Action::Halt { reason } if self.only_forks => self.fail(format!("FORK: member {seat} stopped: {reason:?}")),
+            Action::Halt { .. } if self.refuser == Some(seat) => {
+                // Nothing may be signed after it. That the block became final is checked at the end.
+                self.seats[seat].has_stopped = true;
+                total.refusals += 1;
+            }
+            Action::Halt { reason } => self.fail(format!("member {seat} stopped: {reason:?}")),
+        }
+    }
+
+    /// Another machine's trouble comes now and then on the bad network.
+    fn verdict(&mut self, seat: usize, block: &Hash) -> Verdict {
+        if self.random.one_in(if self.is_good { 50 } else { 10 }) {
+            Verdict::NotYet
+        } else if self.bad.contains(block) || (self.refuser == Some(seat) && self.refused.contains(block)) {
+            Verdict::Bad
+        } else {
+            Verdict::Good
+        }
+    }
+
+    /// Everything that an honest member signs has to be on its disk, and to go forward only.
+    fn check_message(&mut self, seat: usize, message: &Message, total: &mut Totals) {
+        if self.seats[seat].has_stopped {
+            self.fail(format!("member {seat} says something after it stopped: {message:?}"));
+        }
+        let mut problem = None;
+        let disk = &self.seats[seat];
+        let marks = &disk.record.marks;
+        let [voted, committed, timed_out] = disk.signed;
+        match message {
+            Message::Vote(vote) => {
+                if marks.voted < vote.view || vote.view <= voted.max(committed).max(timed_out) {
+                    problem = Some(format!("votes in view {} after {:?} with {marks:?} on the disk", vote.view, disk.signed));
+                }
+                self.seats[seat].signed[0] = vote.view;
+            }
+            Message::Commit(vote) => {
+                let is_locked = disk.record.lock.view() >= vote.view;
+                let is_refused = self.refuser == Some(seat) && self.refused.contains(&vote.block);
+                let is_durable = disk.durable.contains(&vote.block) && !is_refused;
+                let is_new = vote.view >= voted && vote.view > committed.max(timed_out);
+                if marks.committed < vote.view || !is_locked || !is_durable || !is_new {
+                    problem = Some(format!("commits in view {} after {:?} with {marks:?} on the disk, locked: {is_locked}, durable: {is_durable}", vote.view, disk.signed));
+                }
+                self.seats[seat].signed[1] = vote.view;
+            }
+            Message::Timeout { view, .. } => {
+                total.timeouts += 1;
+                if marks.timed_out < *view || (*view < voted.max(committed).max(timed_out) && *view > marks.floor && !disk.record.abstains) {
+                    problem = Some(format!("gives up view {view} after {:?} with {marks:?} on the disk", disk.signed));
+                }
+                self.seats[seat].signed[2] = timed_out.max(*view);
+            }
+            Message::NewView { timeout, .. } => {
+                if let Certificate::Of { view, block, joined } = &timeout.highest {
+                    let is_right = |phase| crate::keys::is_valid(self.members, joined, phase, *view, block);
+                    if !is_right(Phase::Vote) && !is_right(Phase::Commit) {
+                        problem = Some(format!("signs a new view with a forged certificate of view {view}"));
+                    }
+                }
+            }
+            Message::Proposal { .. } | Message::Prepared { .. } | Message::Decide { .. } => {}
+        }
+        if let (Some(problem), true) = (problem, !self.only_forks) {
+            self.fail(format!("member {seat} {problem}"));
+        }
+    }
+
+    fn can_reach(&self, from: usize, to: usize) -> bool {
+        self.sides[from] == self.sides[to]
+    }
+
+    fn send(&mut self, from: usize, to: usize, message: Message) {
+        if self.traitors.has(to) {
+            self.traitors.learn(&message);
+            self.relay(&message);
+            return;
+        }
+        if !self.can_reach(from, to) || (!self.is_good && self.random.below(100) < self.loss) {
+            return;
+        }
+        let most = if !self.is_good && self.random.one_in(10) { 20_000 } else { 400 };
+        let after = self.random.below(most);
+        self.deliver(to, after, Event::Received { message });
+    }
+
+    /// No signature covers the certificate of a proposal.
+    fn relay(&mut self, message: &Message) {
+        let Some(most) = self.traitors.relays_within else { return };
+        let Message::Proposal { view, block, justify, proposer, signature, .. } = message else { return };
+        let Some(older) = self.traitors.older(justify.view()) else { return };
+        for to in 0..self.members {
+            let message = Message::Proposal {
+                view: *view,
+                block: *block,
+                justify: older.clone(),
+                proposer: *proposer,
+                signature: *signature,
+                prepared: None,
+                transactions: [0; 32],
+            };
+            let after = self.random.below(most) + self.random.below(most);
+            self.deliver(to, after, Event::Received { message });
+        }
+    }
+
+    fn deliver(&mut self, to: usize, after: Time, event: Event) {
+        if self.is_honest(to) {
+            let life = self.seats[to].life;
+            self.later(to, after, Item::Event { life, event });
+        }
+    }
+
+    fn describe(&self) -> String {
+        let mut text = format!("  time {}, {:?}\n", self.now - BEGIN, self.config.schedule);
+        for (at, seat) in self.seats.iter().enumerate() {
+            let view = seat.member.as_ref().map(|member| (member.view(), member.lock_view()));
+            let kind = if self.is_honest(at) { "honest" } else { "traitor" };
+            text += &format!("  {at} {kind}: view and lock {view:?}, height {}, signed {:?}, {:?}\n", seat.height, seat.signed, seat.record.marks);
+        }
+        text
+    }
+}
+
+pub fn make_block(parent: Link, view: u64, maker: u64, salt: u64) -> Link {
+    let mut bytes = parent.hash.to_vec();
+    for number in [view, maker, salt] {
+        bytes.extend_from_slice(&number.to_le_bytes());
+    }
+    Link { hash: crypto::sha256(&bytes), parent: parent.hash, number: parent.number + 1, view, time: parent.time + 8 }
+}

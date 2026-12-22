@@ -1,0 +1,334 @@
+//! What a member says of its view to one that lost its record (AM43, V14-1). The nonce of the one who asks is signed too,
+//! so that nobody can answer with something old.
+
+use crypto::keccak256;
+use prim::{DecodeError, Reader, Writer};
+
+use crate::certificate::{Certificate, Committee, Phase, TimeoutCertificate};
+use crate::views::Schedule;
+use crate::Hash;
+
+pub const PROTOCOL: &str = "/rpc/view_report/1/ssz_snappy";
+/// With a list of 4096 members.
+pub const LONGEST_REPORT: usize = 16_636;
+const VERSION: u8 = 1;
+/// The kind of signature, beside those of `Phase`.
+const REPORT: u8 = 7;
+const TAG: &[u8] = b"N42VIEWRPT";
+
+/// Why a member may be in its view.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Proof {
+    /// Of the first round, or the start.
+    Vote(Certificate),
+    Commit(Certificate),
+    Timeout(TimeoutCertificate),
+    /// So many members that one of them is honest gave up these views.
+    Join { views: Vec<(usize, u64)>, signature: [u8; 96] },
+}
+
+impl Proof {
+    fn kind(&self) -> u8 {
+        match self {
+            Proof::Vote(_) => 1,
+            Proof::Commit(_) => 2,
+            Proof::Timeout(_) => 3,
+            Proof::Join { .. } => 4,
+        }
+    }
+
+    /// The view that it lets a member enter. `None` if there is none.
+    pub fn leads_to(&self, schedule: &Schedule) -> Option<u64> {
+        match self {
+            Proof::Vote(certificate) | Proof::Commit(certificate) => certificate.view().checked_add(1),
+            Proof::Timeout(certificate) => schedule.after_timeout(certificate.view),
+            Proof::Join { views, .. } => views.iter().map(|(_, view)| *view).min(),
+        }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        match self {
+            Proof::Vote(certificate) | Proof::Commit(certificate) => certificate.encode(),
+            Proof::Timeout(certificate) => certificate.encode(),
+            Proof::Join { views, signature } => encode_join(views, signature),
+        }
+    }
+}
+
+/// Why a report doesn't count.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refusal {
+    TooLong,
+    Length,
+    Version,
+    /// Not of a member, or of the one who asks.
+    Member,
+    Signature,
+    Kind,
+    /// Profile 1 has no change of members.
+    Change,
+    Encoding,
+    Certificate,
+    Timeout,
+    /// The certificate within a timeout certificate.
+    Highest,
+    Join(JoinFault),
+    /// The proof doesn't lead to the view that the member says it is in.
+    Bound,
+}
+
+/// What is wrong with the proof of a join.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum JoinFault {
+    Length,
+    NoGroup,
+    EmptyGroup,
+    ViewOrder,
+    SignerOrder,
+    Twice,
+    Count,
+    Member,
+    ViewZero,
+    Signature,
+}
+
+impl Refusal {
+    /// Whether the sender did wrong. The others may just be late, or sent to the wrong one.
+    pub fn is_fault(&self) -> bool {
+        !matches!(self, Refusal::Member | Refusal::Bound)
+    }
+}
+
+/// A report that counts.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Report {
+    pub member: usize,
+    /// Its view, or the one that its proof leads to if that is lower.
+    pub view: u64,
+    pub proof: Proof,
+    /// The view that the proof leads to.
+    pub leads_to: u64,
+}
+
+fn signed_bytes(committee: &Committee, view: u64, nonce: &Hash, kind: u8, change: &[u8], proof: &[u8]) -> Vec<u8> {
+    let mut covered = vec![kind];
+    covered.extend_from_slice(change);
+    covered.extend_from_slice(proof);
+    let mut bytes = committee.start_of(REPORT, view);
+    bytes.extend_from_slice(TAG);
+    bytes.extend_from_slice(nonce);
+    bytes.extend_from_slice(&keccak256(&covered));
+    bytes
+}
+
+/// The answer to a nonce. `sign` makes a signature with the member's key.
+pub fn write_report(
+    committee: &Committee,
+    member: usize,
+    view: u64,
+    proof: &Proof,
+    nonce: &Hash,
+    sign: impl FnOnce(&[u8]) -> [u8; 96],
+) -> Vec<u8> {
+    let encoded = proof.encode();
+    let mut bytes = Writer::new();
+    bytes.u8(VERSION);
+    bytes.u32(member as u32);
+    bytes.u64(view);
+    bytes.u8(proof.kind());
+    bytes.fixed(&[0; 32]);
+    bytes.bytes(&encoded);
+    bytes.fixed(&sign(&signed_bytes(committee, view, nonce, proof.kind(), &[0; 32], &encoded)));
+    bytes.finish()
+}
+
+/// Reads and checks the answer to this nonce. `me` is the member who asks.
+pub fn read_report(
+    body: &[u8],
+    nonce: &Hash,
+    me: usize,
+    committee: &Committee,
+    schedule: &Schedule,
+) -> Result<Report, Refusal> {
+    if body.len() > LONGEST_REPORT {
+        return Err(Refusal::TooLong);
+    }
+    let (version, member, view, kind, change, encoded, signature) = read_fields(body).map_err(|_| Refusal::Length)?;
+    if version != VERSION {
+        return Err(Refusal::Version);
+    }
+    let member = member as usize;
+    let Some(key) = committee.key(member).filter(|_| member != me) else { return Err(Refusal::Member) };
+    if !key.verify(&signed_bytes(committee, view, nonce, kind, &change, encoded), &signature) {
+        return Err(Refusal::Signature);
+    }
+    let proof = match kind {
+        1 | 2 => {
+            let certificate = Certificate::decode(encoded).map_err(|_| Refusal::Encoding)?;
+            if certificate.encode() != encoded {
+                return Err(Refusal::Encoding);
+            }
+            if kind == 1 { Proof::Vote(certificate) } else { Proof::Commit(certificate) }
+        }
+        3 => {
+            let certificate = TimeoutCertificate::decode(encoded).map_err(|_| Refusal::Encoding)?;
+            if certificate.encode() != encoded {
+                return Err(Refusal::Encoding);
+            }
+            Proof::Timeout(certificate)
+        }
+        4 => read_join(encoded, committee.len()).map_err(Refusal::Join)?,
+        _ => return Err(Refusal::Kind),
+    };
+    if change != [0; 32] {
+        return Err(Refusal::Change);
+    }
+    match &proof {
+        Proof::Vote(certificate) => {
+            if *certificate != Certificate::Start && !certificate.is_valid(Phase::Vote, committee) {
+                return Err(Refusal::Certificate);
+            }
+        }
+        Proof::Commit(certificate) => {
+            if !certificate.is_valid(Phase::Commit, committee) {
+                return Err(Refusal::Certificate);
+            }
+        }
+        Proof::Timeout(certificate) => {
+            if !certificate.is_valid(committee) {
+                return Err(Refusal::Timeout);
+            }
+            // The standard will allow one of the same view, or of a later one, once all clients take it (AM48, 1.4). It
+            // has to be taken already then, so only its signatures matter here.
+            let highest = &certificate.highest;
+            let is_right = *highest == Certificate::Start
+                || highest.is_valid(Phase::Vote, committee)
+                || highest.is_valid(Phase::Commit, committee);
+            if !is_right || certificate.view == 0 {
+                return Err(Refusal::Highest);
+            }
+        }
+        Proof::Join { views, signature } => {
+            if !committee.have_given_up(views, signature) {
+                return Err(Refusal::Join(JoinFault::Signature));
+            }
+        }
+    }
+    match proof.leads_to(schedule) {
+        Some(leads_to) if leads_to >= view => Ok(Report { member, view, proof, leads_to }),
+        _ => Err(Refusal::Bound),
+    }
+}
+
+type Fields<'a> = (u8, u32, u64, u8, [u8; 32], &'a [u8], [u8; 96]);
+
+fn read_fields(body: &[u8]) -> Result<Fields<'_>, DecodeError> {
+    let mut bytes = Reader::new(body);
+    let (version, member, view, kind) = (bytes.u8()?, bytes.u32()?, bytes.u64()?, bytes.u8()?);
+    let change = bytes.array::<32>()?;
+    let proof = bytes.bytes(LONGEST_REPORT)?;
+    let signature = bytes.array::<96>()?;
+    bytes.finish()?;
+    Ok((version, member, view, kind, change, proof, signature))
+}
+
+/// In groups by view, both views and members rising.
+fn encode_join(views: &[(usize, u64)], signature: &[u8; 96]) -> Vec<u8> {
+    let mut groups: Vec<(u64, Vec<usize>)> = Vec::new();
+    let mut sorted: Vec<(u64, usize)> = views.iter().map(|(member, view)| (*view, *member)).collect();
+    sorted.sort();
+    for (view, member) in sorted {
+        match groups.last_mut() {
+            Some((last, members)) if *last == view => members.push(member),
+            _ => groups.push((view, vec![member])),
+        }
+    }
+    let mut bytes = Writer::new();
+    bytes.u16(groups.len() as u16);
+    for (view, members) in &groups {
+        bytes.u64(*view);
+        bytes.u16(members.len() as u16);
+        for member in members {
+            bytes.u16(*member as u16);
+        }
+    }
+    bytes.fixed(signature);
+    bytes.finish()
+}
+
+fn read_join(encoded: &[u8], members: usize) -> Result<Proof, JoinFault> {
+    let short = |_: DecodeError| JoinFault::Length;
+    let mut bytes = Reader::new(encoded);
+    let groups = bytes.u16().map_err(short)?;
+    if groups == 0 {
+        return Err(JoinFault::NoGroup);
+    }
+    let mut views: Vec<(usize, u64)> = Vec::new();
+    let mut last_view = None;
+    for _ in 0..groups {
+        let view = bytes.u64().map_err(short)?;
+        if last_view.is_some_and(|last| view <= last) {
+            return Err(JoinFault::ViewOrder);
+        }
+        last_view = Some(view);
+        let count = bytes.u16().map_err(short)?;
+        if count == 0 {
+            return Err(JoinFault::EmptyGroup);
+        }
+        let mut last_member = None;
+        for _ in 0..count {
+            let member = bytes.u16().map_err(short)? as usize;
+            if views.iter().any(|(other, _)| *other == member) {
+                return Err(JoinFault::Twice);
+            }
+            if last_member.is_some_and(|last| member < last) {
+                return Err(JoinFault::SignerOrder);
+            }
+            last_member = Some(member);
+            views.push((member, view));
+            // No committee needs more, so the search above stays short.
+            if views.len() > (members - 1) / 3 + 1 {
+                return Err(JoinFault::Count);
+            }
+        }
+    }
+    let signature = bytes.array::<96>().map_err(short)?;
+    bytes.finish().map_err(short)?;
+    if views.len() != (members - 1) / 3 + 1 {
+        return Err(JoinFault::Count);
+    }
+    if views.iter().any(|(member, _)| *member >= members) {
+        return Err(JoinFault::Member);
+    }
+    if views.iter().any(|(_, view)| *view == 0) {
+        return Err(JoinFault::ViewZero);
+    }
+    Ok(Proof::Join { views, signature })
+}
+
+/// The answers to one nonce, until enough members have answered for a floor.
+pub struct Collection {
+    pub nonce: Hash,
+    /// The highest view that a proof of each member leads to.
+    answers: Vec<(usize, u64)>,
+}
+
+impl Collection {
+    /// The nonce has to be new and unpredictable each time. Answers to different ones never count together.
+    pub fn new(nonce: Hash) -> Collection {
+        Collection { nonce, answers: Vec::new() }
+    }
+
+    /// Counts a report that `read_report` accepted for this nonce. Gives the floor once 2f + 1 other members have
+    /// answered: this member may have voted in no later view.
+    pub fn count(&mut self, report: &Report, members: usize, schedule: &Schedule) -> Option<u64> {
+        if !self.answers.iter().any(|(member, _)| *member == report.member) {
+            self.answers.push((report.member, report.leads_to));
+        }
+        if self.answers.len() < 2 * ((members - 1) / 3) + 1 {
+            return None;
+        }
+        let highest = self.answers.iter().map(|(_, view)| *view).max().unwrap_or(1).max(1);
+        schedule.after_timeout(highest)
+    }
+}

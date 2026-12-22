@@ -65,9 +65,10 @@ wait $releasing || { cat "$scratch/release"; fail "the release build"; }
 [ "$(./build/release/bench check)" = "913 verdicts, 128 signatures, 10 of BLS, 2749 of ECDSA and 852 of links hold" ] || fail "the optimized cryptography is wrong"
 
 ./table.sh
-# Short runs, all at once. `./storm.sh`, `./sim.sh`, `./mutants.sh` and `./cluster.sh 3600` alone are the long ones.
+# Short runs, all at once. `./storm.sh`, `./sim.sh`, `./trial.sh`, `./mutants.sh`, `./trial-mutants.sh` and
+# `./cluster.sh 3600` alone are the long ones.
 logs=$scratch/logs; mkdir "$logs"
-parts=("storm.sh 32000 640" "sim.sh 200000" "mutants.sh 2" "cluster.sh 10")
+parts=("storm.sh 32000 640" "sim.sh 200000" "trial.sh 30000" "mutants.sh 2" "cluster.sh 10")
 # Fast blocks, so that a member gets far behind within seconds.
 export INTERVAL=50
 declare -A running
