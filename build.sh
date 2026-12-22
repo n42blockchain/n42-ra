@@ -1,5 +1,6 @@
 #!/bin/bash
-# build.sh [build|test [CRATE...]]: compiles the crates of crates.list with no proofs, and runs their tests.
+# build.sh [build|release|test [CRATE...]]: compiles the crates of crates.list with no proofs, and runs their tests.
+# A release is at O3; the others use the baseline code generator, which compiles fastest.
 #
 # It uses the compiler alone, without Bazel. No theorem covers what it builds.
 # It yields the machine: it refuses to start, and stops, while another client measures.
@@ -37,7 +38,7 @@ fi
 
 [ -x "$RATTLE" ] || die "there is no compiler at $RATTLE"
 mode=${1:-build}; shift || true
-case $mode in build|test) ;; *) die "usage: build.sh [build|test [CRATE...]]" ;; esac
+case $mode in build|release|test) ;; *) die "usage: build.sh [build|release|test [CRATE...]]" ;; esac
 
 names=(); declare -A kind deps
 while read -r name what below; do
@@ -77,6 +78,20 @@ compile() {
     run ${step%:*} --crate-name "$2" --output "$1/$2.${step##*:}" "${@:4}" "$3"
   done
 }
+
+if [ "$mode" = release ]; then
+  for name in "${names[@]}"; do
+    [ "${kind[$name]}" = bin ] || continue
+    sources=(); below=
+    for it in "${library[@]}"; do sources+=("$it=$SOURCE/library/$it/src/lib.rt$below"); below+=,$it; done
+    for it in $(closure "$name" | awk '!seen[$0]++') "$name"; do
+      sources+=("$it=$(root "$it"),core,std$(printf ',%s' ${deps[$it]:-} | grep -v '^,$' || true)")
+    done
+    run build --unproved -O3 --whole-program --threads "$JOBS" --crate-name "$name" --output "$out/$name" "${sources[@]}"
+    echo "built $out/$name"
+  done
+  exit
+fi
 
 if [ ! -e "$lib/done" ]; then
   mkdir -p "$lib"; below=()

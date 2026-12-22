@@ -6,6 +6,7 @@ fail() { echo "CI FAILED: $*" >&2; exit 1; }
 
 ./build.sh build
 ./build.sh test
+./build.sh release
 [ "$(./build/build/node)" = "n42-ra chain 4242" ] || fail "node printed something else"
 
 # The guards run on copies, each with its own build folder, and against a lock of their own.
@@ -22,8 +23,8 @@ leaves_dialect() {
   ! "$scratch/leaves/build.sh" > "$scratch/leaves.log" 2>&1 && grep -q 'leaves the Rust dialect' "$scratch/leaves.log"
 }
 failing_test() {
-  copy failing; sed -i 's/vec!\[4u8, 3, 2, 1\]/vec![9u8, 3, 2, 1]/' "$scratch/failing/crates/prim/src/lib.rt"
-  ! "$scratch/failing/build.sh" test > "$scratch/failing.log" 2>&1 && grep -q '^FAILED  prim::tests::is_little_endian' "$scratch/failing.log"
+  copy failing; sed -i 's/vec!\[2u8, 1, 6, 5, 4, 3\]/vec![9u8, 1, 6, 5, 4, 3]/' "$scratch/failing/crates/prim/src/tests.rt"
+  ! "$scratch/failing/build.sh" test prim > "$scratch/failing.log" 2>&1 && grep -q '^FAILED  prim::tests::integers_are_little_endian' "$scratch/failing.log"
 }
 upward_dependency() {
   copy upward; sed -i 's/^prim lib$/prim lib node/' "$scratch/upward/crates.list"
@@ -38,9 +39,9 @@ held_slot() {
 # A lock that appears while a test hangs has to end the run, and the test's process, within 10 s.
 taken_slot() {
   copy taken; local status=0 started
-  sed -i 's|^    fn round_trip() {|&\n        std::thread::sleep(std::time::Duration::from_secs(40));|' "$scratch/taken/crates/prim/src/lib.rt"
-  SLOT_LOCK=$scratch/taken.lock "$scratch/taken/build.sh" test > "$scratch/taken.log" 2>&1 & local run=$!
-  for _ in {1..100}; do pgrep -f "prim.harness/plain" > /dev/null && break; sleep 0.1; done
+  sed -i 's|^fn round_trip() {|&\n    std::thread::sleep(std::time::Duration::from_secs(40));|' "$scratch/taken/crates/prim/src/tests.rt"
+  SLOT_LOCK=$scratch/taken.lock "$scratch/taken/build.sh" test prim > "$scratch/taken.log" 2>&1 & local run=$!
+  for _ in {1..100}; do pgrep -f "$scratch/taken/build/test/prim.harness/plain" > /dev/null && break; sleep 0.1; done
   sleep 0.5; kill -0 $run || return 1
   mkdir "$scratch/taken.lock"; echo 'owner=x kind=MEASURING' > "$scratch/taken.lock/info"; started=$SECONDS
   wait $run || status=$?

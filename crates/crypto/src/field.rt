@@ -1,0 +1,203 @@
+//! Integers modulo p = 2^255 - 19, as five limbs of 51 bits.
+//!
+//! Limbs may exceed 51 bits between operations. `mul`, `square`, `sub` and `from_bytes` give limbs below 2^52,
+//! `add` gives the sum of its operands' bounds, and `mul` and `sub` take limbs below 2^54.
+
+const MASK: u64 = (1 << 51) - 1;
+
+#[derive(Clone, Copy)]
+pub struct Field([u64; 5]);
+
+pub const ZERO: Field = Field([0, 0, 0, 0, 0]);
+pub const ONE: Field = Field([1, 0, 0, 0, 0]);
+/// d = -121665 / 121666, of the curve -x^2 + y^2 = 1 + d x^2 y^2.
+pub const D: Field = Field([929955233495203, 466365720129213, 1662059464998953, 2033849074728123, 1442794654840575]);
+pub const TWICE_D: Field = Field([1859910466990425, 932731440258426, 1072319116312658, 1815898335770999, 633789495995903]);
+/// 2^((p - 1) / 4), a square root of -1.
+pub const ROOT_OF_MINUS_ONE: Field =
+    Field([1718705420411056, 234908883556509, 2233514472574048, 2117202627021982, 765476049583133]);
+
+fn load(bytes: &[u8; 32], at: usize) -> u64 {
+    let mut word = [0u8; 8];
+    word.copy_from_slice(&bytes[at..at + 8]);
+    u64::from_le_bytes(word)
+}
+
+impl Field {
+    /// Ignores the top bit. The value may be p or more, so a caller that cares compares `to_bytes`.
+    pub fn from_bytes(bytes: &[u8; 32]) -> Field {
+        Field([
+            load(bytes, 0) & MASK,
+            (load(bytes, 6) >> 3) & MASK,
+            (load(bytes, 12) >> 6) & MASK,
+            (load(bytes, 19) >> 1) & MASK,
+            (load(bytes, 24) >> 12) & MASK,
+        ])
+    }
+
+    /// The one encoding of the value, below p.
+    pub fn to_bytes(self) -> [u8; 32] {
+        let Field([mut a, mut b, mut c, mut d, mut e]) = self.carried();
+
+        // The value is below 2p. This is 1 if it is at least p, and then subtracts p by adding 19 modulo 2^255.
+        let mut over = (a + 19) >> 51;
+        over = (b + over) >> 51;
+        over = (c + over) >> 51;
+        over = (d + over) >> 51;
+        over = (e + over) >> 51;
+        a += 19 * over;
+        b += a >> 51;
+        c += b >> 51;
+        d += c >> 51;
+        e += d >> 51;
+        a &= MASK;
+        b &= MASK;
+        c &= MASK;
+        d &= MASK;
+        e &= MASK;
+
+        let words = [a | (b << 51), (b >> 13) | (c << 38), (c >> 26) | (d << 25), (d >> 39) | (e << 12)];
+        let mut bytes = [0u8; 32];
+        for at in 0..4usize {
+            bytes[at * 8..at * 8 + 8].copy_from_slice(&words[at].to_le_bytes());
+        }
+        bytes
+    }
+
+    fn carried(self) -> Field {
+        let Field([a, b, c, d, e]) = self;
+        Field([
+            (a & MASK) + 19 * (e >> 51),
+            (b & MASK) + (a >> 51),
+            (c & MASK) + (b >> 51),
+            (d & MASK) + (c >> 51),
+            (e & MASK) + (d >> 51),
+        ])
+    }
+
+    pub fn add(self, other: Field) -> Field {
+        let Field([a, b, c, d, e]) = self;
+        let Field([v, w, x, y, z]) = other;
+        Field([a + v, b + w, c + x, d + y, e + z])
+    }
+
+    pub fn sub(self, other: Field) -> Field {
+        // 16p keeps each limb from going below 0.
+        const LOW: u64 = 36028797018963664;
+        const HIGH: u64 = 36028797018963952;
+        let Field([a, b, c, d, e]) = self;
+        let Field([v, w, x, y, z]) = other;
+        Field([a + LOW - v, b + HIGH - w, c + HIGH - x, d + HIGH - y, e + HIGH - z]).carried()
+    }
+
+    pub fn negate(self) -> Field {
+        ZERO.sub(self)
+    }
+
+    pub fn mul(self, other: Field) -> Field {
+        let Field([a, b, c, d, e]) = self;
+        let Field([v, w, x, y, z]) = other;
+        let (w19, x19, y19, z19) = (w * 19, x * 19, y * 19, z * 19);
+        reduced(
+            wide(a, v) + wide(b, z19) + wide(c, y19) + wide(d, x19) + wide(e, w19),
+            wide(a, w) + wide(b, v) + wide(c, z19) + wide(d, y19) + wide(e, x19),
+            wide(a, x) + wide(b, w) + wide(c, v) + wide(d, z19) + wide(e, y19),
+            wide(a, y) + wide(b, x) + wide(c, w) + wide(d, v) + wide(e, z19),
+            wide(a, z) + wide(b, y) + wide(c, x) + wide(d, w) + wide(e, v),
+        )
+    }
+
+    pub fn square(self) -> Field {
+        let Field([a, b, c, d, e]) = self;
+        let (a2, b2) = (a * 2, b * 2);
+        let (d19, e19) = (d * 19, e * 19);
+        reduced(
+            wide(a, a) + wide(b2, e19) + wide(c * 2, d19),
+            wide(a2, b) + wide(c * 2, e19) + wide(d, d19),
+            wide(a2, c) + wide(b, b) + wide(d * 2, e19),
+            wide(a2, d) + wide(b2, c) + wide(e, e19),
+            wide(a2, e) + wide(b2, d) + wide(c, c),
+        )
+    }
+
+    fn squares(self, count: u32) -> Field {
+        let mut value = self;
+        for _ in 0..count {
+            value = value.square();
+        }
+        value
+    }
+
+    /// The powers 2^250 - 1 and 11, from which both exponents below are made.
+    fn ladder(self) -> (Field, Field) {
+        let two = self.square();
+        let nine = two.squares(2).mul(self);
+        let eleven = nine.mul(two);
+        let to5 = eleven.square().mul(nine);
+        let to10 = to5.squares(5).mul(to5);
+        let to20 = to10.squares(10).mul(to10);
+        let to40 = to20.squares(20).mul(to20);
+        let to50 = to40.squares(10).mul(to10);
+        let to100 = to50.squares(50).mul(to50);
+        let to200 = to100.squares(100).mul(to100);
+        (to200.squares(50).mul(to50), eleven)
+    }
+
+    /// The power p - 2, which is the inverse, or 0 for 0.
+    pub fn invert(self) -> Field {
+        let (to250, eleven) = self.ladder();
+        to250.squares(5).mul(eleven)
+    }
+
+    /// The power (p - 5) / 8 = 2^252 - 3.
+    pub fn root_power(self) -> Field {
+        let (to250, _) = self.ladder();
+        to250.squares(2).mul(self)
+    }
+
+    pub fn equals(self, other: Field) -> bool {
+        self.to_bytes() == other.to_bytes()
+    }
+
+    pub fn is_zero(self) -> bool {
+        self.to_bytes() == [0u8; 32]
+    }
+
+    /// The lowest bit of the encoding, which an encoded point has as x's sign.
+    pub fn is_odd(self) -> bool {
+        self.to_bytes()[0] & 1 == 1
+    }
+
+    /// `other` if every bit of `mask` is 1, or `self` if every bit is 0. It takes the same steps for both.
+    pub fn select(self, other: Field, mask: u64) -> Field {
+        let Field([a, b, c, d, e]) = self;
+        let Field([v, w, x, y, z]) = other;
+        Field([
+            a ^ ((a ^ v) & mask),
+            b ^ ((b ^ w) & mask),
+            c ^ ((c ^ x) & mask),
+            d ^ ((d ^ y) & mask),
+            e ^ ((e ^ z) & mask),
+        ])
+    }
+}
+
+fn wide(a: u64, b: u64) -> u128 {
+    (a as u128) * (b as u128)
+}
+
+/// Carries five columns, each below 2^115, into limbs below 2^52.
+fn reduced(a: u128, b: u128, c: u128, d: u128, e: u128) -> Field {
+    let b = b + (a >> 51);
+    let c = c + (b >> 51);
+    let d = d + (c >> 51);
+    let e = e + (d >> 51);
+    let low = (a as u64 & MASK) as u128 + (e >> 51) * 19;
+    Field([
+        low as u64 & MASK,
+        (b as u64 & MASK) + (low >> 51) as u64,
+        c as u64 & MASK,
+        d as u64 & MASK,
+        e as u64 & MASK,
+    ])
+}

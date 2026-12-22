@@ -1,0 +1,223 @@
+//! Points of edwards25519 in extended coordinates: x = X/Z, y = Y/Z and T = XY/Z.
+//!
+//! The addition formulas are complete, so they need no case for equal points or for the identity.
+
+use crate::field::{Field, D, ONE, ROOT_OF_MINUS_ONE, TWICE_D, ZERO};
+use crate::scalar::Scalar;
+use std::sync::OnceLock;
+
+#[derive(Clone, Copy)]
+pub struct Point {
+    x: Field,
+    y: Field,
+    z: Field,
+    t: Field,
+}
+
+/// A point as the right operand of an addition.
+#[derive(Clone, Copy)]
+struct Addend {
+    sum: Field,
+    difference: Field,
+    twice_z: Field,
+    scaled_t: Field,
+}
+
+const IDENTITY: Point = Point { x: ZERO, y: ONE, z: ONE, t: ZERO };
+
+/// y = 4/5, with an even x.
+const BASE: [u8; 32] = [
+    0x58, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+    0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+];
+
+/// The width of the digits of the base point's scalar, and of the other's.
+const BASE_WIDTH: u32 = 8;
+const WIDTH: u32 = 5;
+
+struct BaseTables {
+    /// 0, 1, .. 15 times the base point, for secret scalars.
+    multiples: Vec<Addend>,
+    /// 1, 3, .. 127 times the base point.
+    odd: Vec<Addend>,
+}
+
+static TABLES: OnceLock<BaseTables> = OnceLock::new();
+
+fn tables() -> &'static BaseTables {
+    TABLES.get_or_init(|| {
+        let base = Point::decode(&BASE).expect("the base point is on the curve");
+        let mut multiples = Vec::new();
+        let mut point = IDENTITY;
+        for _ in 0..16u32 {
+            multiples.push(point.addend());
+            point = point.add(&base.addend());
+        }
+        BaseTables { multiples, odd: odd_multiples(&base, 64) }
+    })
+}
+
+fn odd_multiples(point: &Point, count: u32) -> Vec<Addend> {
+    let twice = point.double().addend();
+    let mut multiples = Vec::new();
+    let mut next = *point;
+    for _ in 0..count {
+        multiples.push(next.addend());
+        next = next.add(&twice);
+    }
+    multiples
+}
+
+impl Point {
+    /// Refuses a y of p or more, a y with no x, and a negative zero x. So each point has one encoding.
+    pub fn decode(bytes: &[u8; 32]) -> Option<Point> {
+        let negative = bytes[31] >> 7 == 1;
+        let mut magnitude = *bytes;
+        magnitude[31] &= 0x7f;
+        let y = Field::from_bytes(&magnitude);
+        if y.to_bytes() != magnitude {
+            return None;
+        }
+
+        // x^2 = u / v, and a candidate for the root is u v^3 (u v^7)^((p - 5) / 8).
+        let y2 = y.square();
+        let u = y2.sub(ONE);
+        let v = y2.mul(D).add(ONE);
+        let v3 = v.square().mul(v);
+        let v7 = v3.square().mul(v);
+        let mut x = u.mul(v3).mul(u.mul(v7).root_power());
+        let check = x.square().mul(v);
+        if !check.equals(u) {
+            if !check.equals(u.negate()) {
+                return None;
+            }
+            x = x.mul(ROOT_OF_MINUS_ONE);
+        }
+        if negative && x.is_zero() {
+            return None;
+        }
+        if x.is_odd() != negative {
+            x = x.negate();
+        }
+        Some(Point { x, y, z: ONE, t: x.mul(y) })
+    }
+
+    pub fn encode(&self) -> [u8; 32] {
+        let inverse = self.z.invert();
+        let mut bytes = self.y.mul(inverse).to_bytes();
+        if self.x.mul(inverse).is_odd() {
+            bytes[31] |= 0x80;
+        }
+        bytes
+    }
+
+    pub fn negate(&self) -> Point {
+        Point { x: self.x.negate(), y: self.y, z: self.z, t: self.t.negate() }
+    }
+
+    fn addend(&self) -> Addend {
+        Addend {
+            sum: self.y.add(self.x),
+            difference: self.y.sub(self.x),
+            twice_z: self.z.add(self.z),
+            scaled_t: self.t.mul(TWICE_D),
+        }
+    }
+
+    fn add(&self, other: &Addend) -> Point {
+        let a = self.y.sub(self.x).mul(other.difference);
+        let b = self.y.add(self.x).mul(other.sum);
+        let c = self.t.mul(other.scaled_t);
+        let d = self.z.mul(other.twice_z);
+        finish(b.sub(a), d.sub(c), d.add(c), b.add(a))
+    }
+
+    fn subtract(&self, other: &Addend) -> Point {
+        let a = self.y.sub(self.x).mul(other.sum);
+        let b = self.y.add(self.x).mul(other.difference);
+        let c = self.t.mul(other.scaled_t);
+        let d = self.z.mul(other.twice_z);
+        finish(b.sub(a), d.add(c), d.sub(c), b.add(a))
+    }
+
+    fn double(&self) -> Point {
+        let a = self.x.square();
+        let b = self.y.square();
+        let z2 = self.z.square();
+        let h = a.add(b);
+        let e = h.sub(self.x.add(self.y).square());
+        let g = a.sub(b);
+        finish(e, z2.add(z2).add(g), g, h)
+    }
+
+    /// Whether 8 times the point is the identity, so that it has no part in the large subgroup.
+    pub fn has_small_order(&self) -> bool {
+        let point = self.double().double().double();
+        point.x.is_zero() && point.y.equals(point.z)
+    }
+}
+
+fn finish(e: Field, f: Field, g: Field, h: Field) -> Point {
+    Point { x: e.mul(f), y: g.mul(h), z: f.mul(g), t: e.mul(h) }
+}
+
+/// Reads every entry, so that the address doesn't tell the index.
+fn select(table: &[Addend], index: u8) -> Addend {
+    let mut chosen = IDENTITY.addend();
+    let mut at = 0u64;
+    for entry in table {
+        // All ones if they are equal: only 0 - 1 has its top bit set.
+        let differs = at ^ index as u64;
+        let mask = 0u64.wrapping_sub(differs.wrapping_sub(1) >> 63);
+        chosen = Addend {
+            sum: chosen.sum.select(entry.sum, mask),
+            difference: chosen.difference.select(entry.difference, mask),
+            twice_z: chosen.twice_z.select(entry.twice_z, mask),
+            scaled_t: chosen.scaled_t.select(entry.scaled_t, mask),
+        };
+        at += 1;
+    }
+    chosen
+}
+
+/// A secret number times the base point. The source takes the same steps for every number,
+/// but nothing shows that the compiler keeps it so.
+pub fn times_base(secret: Scalar) -> Point {
+    let table = &tables().multiples;
+    let bytes = secret.to_bytes();
+    let mut point = IDENTITY;
+    for place in 0..32usize {
+        let byte = bytes[31 - place];
+        for digit in [byte >> 4, byte & 15] {
+            point = point.double().double().double().double().add(&select(table, digit));
+        }
+    }
+    point
+}
+
+/// a * A + b * B for the base point B. It takes a time that depends on its arguments, which have to be public.
+pub fn sum_of_products(a: Scalar, point: &Point, b: Scalar) -> Point {
+    let base = &tables().odd;
+    let table = odd_multiples(point, 8);
+    let a_digits = a.sparse_digits(WIDTH);
+    let b_digits = b.sparse_digits(BASE_WIDTH);
+
+    let mut sum = IDENTITY;
+    for place in 0..256usize {
+        let at = 255 - place;
+        sum = sum.double();
+        sum = add_digit(sum, &table, a_digits[at]);
+        sum = add_digit(sum, base, b_digits[at]);
+    }
+    sum
+}
+
+fn add_digit(sum: Point, odd: &[Addend], digit: i8) -> Point {
+    if digit > 0 {
+        sum.add(&odd[(digit / 2) as usize])
+    } else if digit < 0 {
+        sum.subtract(&odd[(-digit / 2) as usize])
+    } else {
+        sum
+    }
+}
