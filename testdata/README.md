@@ -23,6 +23,10 @@ and `tools/make-bls-testdata.sh` the others, except those that name another sour
 | `execute-random.txt` | Random blocks that only move ether, with what N42-gov5 at 1259da274 made of them. A test program that isn't here made it | Our own |
 | `execute-*.txt`, `genesis/{logs,edges,jumps,plain,requests}.json` | The vectors V2, V3, V4, V5, V10, V10b, FUSED_OPS and P1_NO_0302 of N42's shared standard, by `tools/make-execute-testdata.sh` | As the next line |
 | `recorded/` | Blocks of throwaway chains of n42-rs from its RPC interface, by `tools/make-recorded-blocks.sh`, and their genesis files. `transactions.txt` has made-up transactions, from a few lines of Python | MIT or Apache-2.0 |
+| `x25519.txt` | `x25519_test.json.gz` of curve25519-voi 2ab5a27a1729, which is from Project Wycheproof, by `tools/make-stream-testdata.sh` | Wycheproof's Apache-2.0 license |
+| `chacha20poly1305.txt` | The vectors of golang.org/x/crypto 0.59.0 with nonces of 12 bytes, by the same tool | Go's BSD-3-Clause license, as above |
+| `secp256k1-der.txt` | `ecdsa_secp256k1_sha256_bitcoin_test.json` of Project Wycheproof, as libsecp256k1 has it, by the same tool. It refuses an s above half the order | Wycheproof's Apache-2.0 license |
+| `noise.txt` | The vectors of Noise_XX_25519_ChaChaPoly_SHA256 in `cacophony.txt` and `snow.txt` of the crate snow 0.10.0, by the same tool | snow's license, MIT or Apache-2.0 |
 | `gossip.txt` | The vector V9 of N42's shared standard, by `tools/make-wire-testdata.sh` | As `profile-*.txt` |
 | `snappy/` | A part of Newton's Opticks, and what the C++ version of Snappy made of it, from golang/snappy v1.0.0, by the same tool. `plain.sz` has the frames that this module's `NewBufferedWriter` makes of the text | The text is in the public domain, and the module under a BSD license |
 | `profile-views.txt` | The vectors V7, AM33, AM36, AM46 and AM48 of N42's shared standard, from n42-rs at 1025d576e, by `tools/make-views-testdata.sh` | MIT or Apache-2.0. V7 and AM33 come from N42-gov5, as in the next line |

@@ -1,0 +1,211 @@
+//! ChaCha20-Poly1305, from RFC 8439.
+//!
+//! No step here depends on a key or on what is encrypted, only on lengths.
+
+use std::cmp::min;
+
+pub const TAG: usize = 16;
+
+fn word(bytes: &[u8], at: usize) -> u32 {
+    let mut word = [0u8; 4];
+    word.copy_from_slice(&bytes[at..at + 4]);
+    u32::from_le_bytes(word)
+}
+
+fn quarter(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    state[a] = state[a].wrapping_add(state[b]);
+    state[d] = (state[d] ^ state[a]).rotate_left(16);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_left(12);
+    state[a] = state[a].wrapping_add(state[b]);
+    state[d] = (state[d] ^ state[a]).rotate_left(8);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_left(7);
+}
+
+/// The words before the first round, with 0 as the number of the block.
+fn start(key: &[u8; 32], nonce: &[u8; 12]) -> [u32; 16] {
+    let mut state = [0u32; 16];
+    // "expand 32-byte k"
+    state[..4].copy_from_slice(&[0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574]);
+    for at in 0..8usize {
+        state[4 + at] = word(key, at * 4);
+    }
+    for at in 0..3usize {
+        state[13 + at] = word(nonce, at * 4);
+    }
+    state
+}
+
+fn block(start: &[u32; 16]) -> [u8; 64] {
+    let mut state = *start;
+    for _ in 0..10u32 {
+        quarter(&mut state, 0, 4, 8, 12);
+        quarter(&mut state, 1, 5, 9, 13);
+        quarter(&mut state, 2, 6, 10, 14);
+        quarter(&mut state, 3, 7, 11, 15);
+        quarter(&mut state, 0, 5, 10, 15);
+        quarter(&mut state, 1, 6, 11, 12);
+        quarter(&mut state, 2, 7, 8, 13);
+        quarter(&mut state, 3, 4, 9, 14);
+    }
+    let mut bytes = [0u8; 64];
+    for at in 0..16usize {
+        bytes[at * 4..at * 4 + 4].copy_from_slice(&state[at].wrapping_add(start[at]).to_le_bytes());
+    }
+    bytes
+}
+
+/// Encrypts or decrypts, from block 1 on. Block 0 makes the key of the tag.
+fn apply(start: &[u32; 16], bytes: &mut [u8]) {
+    let mut state = *start;
+    for part in bytes.chunks_mut(64) {
+        state[12] = state[12].wrapping_add(1);
+        let stream = block(&state);
+        for (byte, with) in part.iter_mut().zip(&stream) {
+            *byte ^= *with;
+        }
+    }
+}
+
+const LOW: u64 = (1 << 44) - 1;
+const HIGH: u64 = (1 << 42) - 1;
+
+/// A number modulo 2^130 - 5 in limbs of 44, 44 and 42 bits.
+struct Poly1305 {
+    by: [u64; 3],
+    sum: [u64; 3],
+    last: [u64; 2],
+}
+
+/// 128 bits in limbs.
+fn limbs(bytes: &[u8; 16]) -> [u64; 3] {
+    let value = u128::from_le_bytes(*bytes);
+    [value as u64 & LOW, (value >> 44) as u64 & LOW, (value >> 88) as u64]
+}
+
+fn wide(a: u64, b: u64) -> u128 {
+    a as u128 * b as u128
+}
+
+impl Poly1305 {
+    fn new(key: &[u8]) -> Poly1305 {
+        let mut by = [0u8; 16];
+        by.copy_from_slice(&key[..16]);
+        let by = u128::from_le_bytes(by) & 0x0fff_fffc_0fff_fffc_0fff_fffc_0fff_ffff;
+        let mut last = [0u64; 2];
+        for at in 0..2usize {
+            last[at] = word(key, 16 + at * 8) as u64 | (word(key, 20 + at * 8) as u64) << 32;
+        }
+        Poly1305 { by: limbs(&by.to_le_bytes()), sum: [0; 3], last }
+    }
+
+    /// Adds 128 bits and `top` times 2^128, and multiplies.
+    fn block(&mut self, bytes: &[u8; 16], top: u64) {
+        let [a, b, c] = limbs(bytes);
+        let [a, b, c] = [self.sum[0] + a, self.sum[1] + b, self.sum[2] + (c | top << 40)];
+        let [x, y, z] = self.by;
+        // 2^132 is 20 here.
+        let (y20, z20) = (y * 20, z * 20);
+        let first = wide(a, x) + wide(b, z20) + wide(c, y20);
+        let second = wide(a, y) + wide(b, x) + wide(c, z20) + (first >> 44);
+        let third = wide(a, z) + wide(b, y) + wide(c, x) + (second >> 44);
+        let low = (first as u64 & LOW) + (third >> 42) as u64 * 5;
+        self.sum = [low & LOW, (second as u64 & LOW) + (low >> 44), third as u64 & HIGH];
+    }
+
+    /// Adds bytes, and zeros up to a whole block.
+    fn padded(&mut self, bytes: &[u8]) {
+        for part in bytes.chunks(16) {
+            let mut block = [0u8; 16];
+            block[..part.len()].copy_from_slice(part);
+            self.block(&block, 1);
+        }
+    }
+
+    fn finish(self) -> [u8; TAG] {
+        let [mut a, mut b, mut c] = self.sum;
+        // Twice around, as the first carry out of the top can make another.
+        for _ in 0..2u32 {
+            b += a >> 44;
+            a &= LOW;
+            c += b >> 44;
+            b &= LOW;
+            a += (c >> 42) * 5;
+            c &= HIGH;
+        }
+        b += a >> 44;
+        a &= LOW;
+        c += b >> 44;
+        b &= LOW;
+        // The value less the prime, if that isn't below 0.
+        let x = a + 5;
+        let y = b + (x >> 44);
+        let z = c + (y >> 44);
+        let keep = (z >> 42).wrapping_sub(1);
+        a ^= (a ^ (x & LOW)) & !keep;
+        b ^= (b ^ (y & LOW)) & !keep;
+        c ^= (c ^ (z & HIGH)) & !keep;
+        let value = a as u128 | (b as u128) << 44 | (c as u128) << 88;
+        let last = self.last[0] as u128 | (self.last[1] as u128) << 64;
+        value.wrapping_add(last).to_le_bytes()
+    }
+}
+
+/// The tag of a message alone, which may end within a block.
+#[cfg(test)]
+pub fn poly1305(key: &[u8; 32], message: &[u8]) -> [u8; TAG] {
+    let mut sum = Poly1305::new(key);
+    for part in message.chunks(16) {
+        let mut block = [0u8; 16];
+        block[..part.len()].copy_from_slice(part);
+        if part.len() < 16 {
+            block[part.len()] = 1;
+        }
+        sum.block(&block, (part.len() / 16) as u64);
+    }
+    sum.finish()
+}
+
+fn tag(start: &[u32; 16], added: &[u8], sealed: &[u8]) -> [u8; TAG] {
+    let mut sum = Poly1305::new(&block(start)[..32]);
+    sum.padded(added);
+    sum.padded(sealed);
+    let mut lengths = [0u8; 16];
+    lengths[..8].copy_from_slice(&(added.len() as u64).to_le_bytes());
+    lengths[8..].copy_from_slice(&(sealed.len() as u64).to_le_bytes());
+    sum.block(&lengths, 1);
+    sum.finish()
+}
+
+/// The encrypted bytes and their tag. A key may never have the same nonce twice. The limit of 256 GiB for a message is
+/// the caller's to keep.
+pub fn seal(key: &[u8; 32], nonce: &[u8; 12], added: &[u8], plain: &[u8]) -> Vec<u8> {
+    let start = start(key, nonce);
+    let mut sealed = Vec::with_capacity(plain.len() + TAG);
+    sealed.extend_from_slice(plain);
+    apply(&start, &mut sealed);
+    let tag = tag(&start, added, &sealed);
+    sealed.extend_from_slice(&tag);
+    sealed
+}
+
+/// `None` if the key didn't seal these bytes with this nonce and these added ones.
+pub fn open(key: &[u8; 32], nonce: &[u8; 12], added: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
+    let (bytes, given) = sealed.split_at(sealed.len() - min(TAG, sealed.len()));
+    if given.len() < TAG {
+        return None;
+    }
+    let start = start(key, nonce);
+    let expected = tag(&start, added, bytes);
+    let mut difference = 0u8;
+    for (a, b) in expected.iter().zip(given) {
+        difference |= a ^ b;
+    }
+    if difference != 0 {
+        return None;
+    }
+    let mut plain = bytes.to_vec();
+    apply(&start, &mut plain);
+    Some(plain)
+}
