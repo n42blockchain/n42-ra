@@ -114,7 +114,14 @@ block, between two events.
 
 ## Not in v0.1
 
-Fees, new coins, changes of the members, removal of old blocks, and snapshots from others.
+Decided by the owner on 2026-12-22, as the coordinator of the N42 clients passed it on:
+
+- no fees, so only the limits of the pool and of a block hold back useless transfers,
+- no new coins, so the sum of all balances stays that of genesis,
+- a fixed set of 7 members, though the code takes up to 31,
+- no time in blocks.
+
+Also left out: removal of old blocks, and snapshots from others.
 
 ## Acceptance
 
