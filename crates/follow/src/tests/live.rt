@@ -1,9 +1,10 @@
 //! The same chains over the network, from peers that are made here.
 
-use std::fs::{read_to_string, File, OpenOptions};
+use std::collections::VecDeque;
+use std::fs::{read_to_string, write, File, OpenOptions};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gossip::router::{Verdict, PROTOCOLS};
@@ -12,12 +13,14 @@ use peers::{Event, Node, Settings, Target};
 use profile::certificate::{Certificate, Committee, Joined, Phase};
 use profile::header::SEAL_BYTES;
 use profile::message::Message;
+use profile::rlp::Writer;
 use profile::Hash;
 use stream::connection::{Event as Happened, Local};
 use stream::identity::Identity;
 use stream::link::Link;
 use stream::yamux::Limits;
 use wire::gossip::Topic;
+use wire::snappy::frame;
 
 use super::{chain_of, chain_with, genesis, key, seal};
 use crate::body;
@@ -30,7 +33,7 @@ use crate::waiting::{Next, Waiting};
 /// turns, from before their nodes start until after they end. Each may be a process of its own.
 const PORT: u16 = 27079;
 /// Those of the tests with more peers. Only `net` has others near them.
-const MORE_PORTS: [u16; 2] = [27090, 27091];
+const MORE_PORTS: [u16; 5] = [27090, 27091, 27096, 27097, 27098];
 
 fn turn() -> File {
     let file = OpenOptions::new().create(true).write(true).open("build/follow-tests.lock").unwrap();
@@ -157,6 +160,17 @@ fn bodies_are_read_as_written() {
         let _ = read(&changed);
         let _ = read(&changed[(state >> 40) as usize % bytes.len()..]);
     }
+    // Something in the list that is empty in this profile. No header would show it.
+    let mut fields = Writer::new();
+    fields.encoded(&recorded[1].header.encode());
+    fields.list(Writer::new());
+    let mut junk = Writer::new();
+    junk.string(&[1, 2, 3]);
+    fields.list(junk);
+    fields.list(Writer::new());
+    let mut whole = Writer::new();
+    whole.list(fields);
+    assert!(read(&whole.finish()).unwrap_err().contains("list that is empty"));
     // More transactions than gas for them, each only one byte.
     let mut full = recorded[1].clone();
     full.transactions = vec![vec![1]; (full.header.gas_limit / 21_000) as usize + 1];
@@ -284,10 +298,13 @@ fn a_follower_far_behind_catches_up() {
     assert_eq!(live.chain().head().number, 5000, "{}", live.status());
 }
 
-/// Says that it has a million blocks, and answers each request for some with one byte in each half second.
-fn trickle(listener: TcpListener, genesis: Hash, is_over: &AtomicBool) {
+/// What a liar sends for a request, a piece in each half second.
+type Lie<'a> = &'a (dyn Fn(Request) -> VecDeque<Vec<u8>> + Sync);
+
+/// Says that it has a million blocks, and answers requests for some with lies.
+fn lie(listener: TcpListener, key: u8, genesis: Hash, answer: Lie, is_over: &AtomicBool) {
     let local = Arc::new(Local {
-        identity: Arc::new(Identity::new(&secp::SecretKey::from_bytes(&[9; 32]).unwrap(), [9; 32])),
+        identity: Arc::new(Identity::new(&secp::SecretKey::from_bytes(&[key; 32]).unwrap(), [key; 32])),
         protocols: PROTOCOLS.iter().chain(&[STATUS, RANGE, BLOCK]).map(|name| name.to_string()).collect(),
         protocol_version: String::new(),
         agent_version: String::new(),
@@ -296,25 +313,30 @@ fn trickle(listener: TcpListener, genesis: Hash, is_over: &AtomicBool) {
     });
     let soon = || Instant::now() + Duration::from_secs(20);
     let (mut link, _) = Link::accept(listener.accept().unwrap().0, &local, soon()).unwrap();
-    let (mut statuses, mut slow) = (Vec::new(), Vec::new());
+    let mut asked: Vec<(u32, String, Vec<u8>)> = Vec::new();
+    let mut slow: Vec<(u32, VecDeque<Vec<u8>>)> = Vec::new();
     let mut next = Instant::now();
     while !is_over.load(Ordering::SeqCst) {
         let Ok(event) = link.next(Instant::now() + Duration::from_millis(20)) else { return };
         match event {
             Some(Happened::Opened { stream, protocol, is_ours: false }) => {
-                if protocol == STATUS {
-                    statuses.push(stream);
-                } else if protocol == RANGE || protocol == BLOCK {
-                    slow.push((stream, 0usize));
+                if [STATUS, RANGE, BLOCK].contains(&protocol.as_str()) {
+                    asked.push((stream, protocol.to_string(), Vec::new()));
                 }
             }
             Some(Happened::Readable(stream)) => {
-                link.read(stream, usize::MAX);
-                if let Some(at) = statuses.iter().position(|status| *status == stream) {
-                    statuses.remove(at);
-                    let status = Part::Status(Status { genesis, height: 1_000_000 });
-                    let _ = link.write_all(stream, &status.encode(&genesis), soon());
-                    link.close(stream);
+                let bytes = link.read(stream, usize::MAX);
+                if let Some(at) = asked.iter().position(|(other, _, _)| *other == stream) {
+                    asked[at].2.extend_from_slice(&bytes);
+                    let Ok(Some(request)) = Request::read(&asked[at].1, &asked[at].2) else { continue };
+                    asked.remove(at);
+                    if let Request::Status(_) = request {
+                        let status = Part::Status(Status { genesis, height: 1_000_000 });
+                        let _ = link.write_all(stream, &status.encode(&genesis), soon());
+                        link.close(stream);
+                    } else {
+                        slow.push((stream, answer(request)));
+                    }
                 }
             }
             Some(Happened::Reset(stream)) => slow.retain(|(other, _)| *other != stream),
@@ -322,16 +344,59 @@ fn trickle(listener: TcpListener, genesis: Hash, is_over: &AtomicBool) {
         }
         if Instant::now() >= next {
             next += Duration::from_millis(500);
-            // The start of a good answer. 16 KiB of padding follow in one frame.
-            let mut bytes = vec![0];
-            bytes.extend_from_slice(&genesis[..4]);
-            bytes.extend_from_slice(&[0x80, 0x80, 0x40, 0xff, 6, 0, 0, b's', b'N', b'a', b'P', b'p', b'Y', 0xfe, 0, 0x40, 0]);
-            for (stream, sent) in &mut slow {
-                let _ = link.write_all(*stream, &[bytes.get(*sent).copied().unwrap_or(0)], soon());
-                *sent += 1;
+            for (stream, pieces) in &mut slow {
+                if let Some(piece) = pieces.pop_front() {
+                    let _ = link.write_all(*stream, &piece, soon());
+                }
             }
         }
     }
+}
+
+/// The start of a good answer, byte for byte. 16 KiB of padding follow in one frame.
+fn trickle(genesis: &Hash) -> VecDeque<Vec<u8>> {
+    let mut bytes = vec![0];
+    bytes.extend_from_slice(&genesis[..4]);
+    bytes.extend_from_slice(&[0x80, 0x80, 0x40, 0xff, 6, 0, 0, b's', b'N', b'a', b'P', b'p', b'Y', 0xfe, 0, 0x40, 0]);
+    bytes.resize(200, 0);
+    bytes.into_iter().map(|byte| vec![byte]).collect()
+}
+
+/// A block of 32 MiB that is none, at 96 KiB/s.
+fn junk(genesis: &Hash) -> VecDeque<Vec<u8>> {
+    let mut state = 1u64;
+    let bytes: Vec<u8> = (0..6usize << 20).map(|_| {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 40) as u8
+    }).collect();
+    let mut answer = vec![0];
+    answer.extend_from_slice(&genesis[..4]);
+    answer.extend_from_slice(&[0x80, 0x80, 0x80, 0x10]);
+    answer.extend_from_slice(&frame(&bytes));
+    answer.chunks(48 << 10).map(|piece| piece.to_vec()).collect()
+}
+
+/// A good block every 2.5 s, with as much padding as keeps the connection's least speed.
+fn padded(genesis: &Hash, blocks: &[Recorded], request: Request) -> VecDeque<Vec<u8>> {
+    let mut pieces = VecDeque::new();
+    let Request::Range { start, count } = request else { return pieces };
+    for block in blocks.iter().filter(|block| (start..start + count).contains(&block.header.number)) {
+        let answer = Part::Block(body::write(block)).encode(genesis);
+        let mut at = 5usize;
+        while answer[at] >= 0x80 {
+            at += 1;
+        }
+        // Behind the length and the name of the format.
+        let (first, rest) = answer.split_at(at + 11);
+        pieces.push_back(first.to_vec());
+        for _ in 0..3u32 {
+            let mut padding = vec![0xfe, 0, 0, 1];
+            padding.resize(4 + (64 << 10), 0);
+            pieces.push_back(padding);
+        }
+        pieces.push_back(rest.to_vec());
+    }
+    pieces
 }
 
 /// Two peers are honest. A third one says that it has the most blocks, and holds each request open.
@@ -347,7 +412,7 @@ fn a_slow_liar_holds_nobody_up() {
         for server in &servers {
             scope.spawn(|| serve(server, &blocks, &is_over));
         }
-        scope.spawn(|| trickle(listener, hash, &is_over));
+        scope.spawn(|| lie(listener, 9, hash, &|_| trickle(&hash), &is_over));
         let node = follower_of(&[MORE_PORTS[1], PORT, MORE_PORTS[0]], hash);
         // Only the liar is there at first.
         let mut live = Live::new(&node, trusting());
@@ -358,7 +423,108 @@ fn a_slow_liar_holds_nobody_up() {
     });
 }
 
-/// The most memory that this process had, in MiB.
+/// The same with a liar that gives good blocks, each just before it would count as slow.
+#[test]
+fn a_liar_just_fast_enough_holds_nobody_up() {
+    let blocks = unsigned(400);
+    let hash = genesis().header.hash();
+    let _turn = turn();
+    let server = server(2, 0, hash);
+    let listener = TcpListener::bind(at(MORE_PORTS[0])).unwrap();
+    let is_over = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| serve(&server, &blocks, &is_over));
+        scope.spawn(|| lie(listener, 9, hash, &|request| padded(&hash, &blocks, request), &is_over));
+        let node = follower_of(&[MORE_PORTS[0], PORT], hash);
+        let mut live = Live::new(&node, trusting());
+        // Only the liar has blocks at first.
+        assert!(live.run(399, Instant::now() + Duration::from_secs(5), &mut |_| {}).is_ok());
+        assert!(live.status().contains("asks peer") && live.chain().head().number < 5, "{}", live.status());
+        server.set_height(400);
+        let result = live.run(399, Instant::now() + Duration::from_secs(25), &mut |_| {});
+        is_over.store(true, Ordering::SeqCst);
+        assert!(result.is_ok());
+        assert_eq!(live.chain().head().number, 399, "{}", live.status());
+    });
+}
+
+/// As many liars as requests may be open send something without end, before an honest peer has anything.
+#[test]
+fn liars_with_all_requests_make_room() {
+    let blocks = unsigned(400);
+    let hash = genesis().header.hash();
+    let _turn = turn();
+    let server = server(2, 0, hash);
+    let liars: Vec<(u8, u16)> = [9u8, 10, 11, 12].iter().copied().zip(MORE_PORTS).collect();
+    let is_over = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| serve(&server, &blocks, &is_over));
+        for (key, port) in &liars {
+            let listener = TcpListener::bind(at(*port)).unwrap();
+            let is_over = &is_over;
+            scope.spawn(move || lie(listener, *key, hash, &|_| junk(&hash), is_over));
+        }
+        let mut ports: Vec<u16> = liars.iter().map(|(_, port)| *port).collect();
+        ports.push(PORT);
+        let node = follower_of(&ports, hash);
+        let mut live = Live::new(&node, trusting());
+        assert!(live.run(399, Instant::now() + Duration::from_secs(12), &mut |_| {}).is_ok());
+        assert_eq!(live.status().matches("peer ").count(), 4, "{}", live.status());
+        server.set_height(400);
+        let result = live.run(399, Instant::now() + Duration::from_secs(25), &mut |_| {});
+        is_over.store(true, Ordering::SeqCst);
+        assert!(result.is_ok());
+        assert_eq!(live.chain().head().number, 399, "{}", live.status());
+    });
+}
+
+/// While this node is busy, its peers aren't slow. If they were, both would be asked for the same.
+#[test]
+fn own_work_is_no_fault_of_a_peer() {
+    let blocks = unsigned(100);
+    let hash = genesis().header.hash();
+    let _turn = turn();
+    let servers = [server_at(PORT, 2, 100, hash), server_at(MORE_PORTS[0], 3, 100, hash)];
+    let is_over = AtomicBool::new(false);
+    let starts = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for server in &servers {
+            let (blocks, is_over, starts) = (&blocks, &is_over, &starts);
+            scope.spawn(move || {
+                while !is_over.load(Ordering::SeqCst) {
+                    let event = server.next(Instant::now() + Duration::from_millis(20));
+                    let Some(Event::Asked { ticket, peer, request: Request::Range { start, count } }) = event else { continue };
+                    starts.lock().unwrap().push(start);
+                    let wanted = |block: &&Recorded| (start..start + count).contains(&block.header.number);
+                    let parts: Vec<Part> = blocks.iter().filter(wanted).map(|block| Part::Block(body::write(block))).collect();
+                    server.answer(peer, ticket, &parts);
+                }
+            });
+        }
+        let node = follower_of(&[PORT, MORE_PORTS[0]], hash);
+        let mut live = Live::new(&node, trusting());
+        while node.peers().len() < 2 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let result = live.run(99, Instant::now() + Duration::from_secs(30), &mut |chain| {
+            if chain.head().number == 5 {
+                std::thread::sleep(Duration::from_millis(3500));
+            }
+        });
+        is_over.store(true, Ordering::SeqCst);
+        assert!(result.is_ok());
+        assert_eq!(live.chain().head().number, 99, "{}", live.status());
+    });
+    assert_eq!(*starts.lock().unwrap(), [1, 65]);
+}
+
+/// From now on `peak` is about what comes, and not about what it took to make a message.
+fn forget_peak() -> usize {
+    write("/proc/self/clear_refs", "5").unwrap();
+    peak()
+}
+
+/// The most memory that this process had since then, in MiB.
 fn peak() -> usize {
     let text = read_to_string("/proc/self/status").unwrap();
     let line = text.lines().find_map(|line| line.strip_prefix("VmHWM:")).unwrap();
@@ -402,10 +568,9 @@ fn a_large_message_costs_no_more_than_its_size() {
     let mut live = Live::new(&node, chain);
     for (block, most) in [(stranger, 8), (generous, 8), (good, 80)] {
         let data = Topic::Block.pack(&bomb(block)).unwrap();
-        let before = peak();
+        let before = forget_peak();
         assert_eq!(live.judge(&data).ok(), Some(Verdict::Reject));
         let more = peak() - before;
-        // What it took to make the message may still be there, so this can only find too much.
         assert!(more <= most, "{more} MiB");
     }
 }
@@ -430,7 +595,7 @@ fn a_large_answer_costs_no_more_than_its_size() {
             }
         });
         let deadline = Instant::now() + Duration::from_secs(30);
-        let before = peak();
+        let before = forget_peak();
         while node.peers().is_empty() || !live.status().contains(" 1 connections ended") {
             assert!(Instant::now() < deadline, "{}", live.status());
             assert!(live.run(5, Instant::now() + Duration::from_millis(50), &mut |_| {}).is_ok());
@@ -496,6 +661,27 @@ fn the_same_decision_is_checked_once() {
     }
     // 200 checks would take 20 s here.
     assert!(since.elapsed() < Duration::from_secs(3), "{:?}", since.elapsed());
+}
+
+/// Anybody can make such messages out of the certificates in old headers. They are of no use, so they cost no check.
+#[test]
+fn old_decisions_are_not_checked() {
+    let mut settings = settings(1, genesis().header.hash());
+    settings.targets = Vec::new();
+    let node = Node::start(settings).unwrap();
+    let mut live = Live::new(&node, Chain::start(genesis()).unwrap());
+    let judge = |live: &mut Live, message: &[u8]| live.judge_decide(&Topic::Decisions.pack(message).unwrap());
+    let old: Vec<Vec<u8>> = (1..41u64).map(|view| decide(Phase::Commit, view, [view as u8; 32])).collect();
+    assert_eq!(judge(&mut live, &decide(Phase::Commit, 40, [40; 32])), Verdict::Accept);
+    let since = Instant::now();
+    for _ in 0..5u32 {
+        for message in &old {
+            assert_eq!(judge(&mut live, message), Verdict::Ignore);
+        }
+    }
+    assert!(since.elapsed() < Duration::from_secs(3), "{:?}", since.elapsed());
+    assert_eq!(judge(&mut live, &decide(Phase::Vote, 41, [41; 32])), Verdict::Reject);
+    assert_eq!(judge(&mut live, &decide(Phase::Commit, 42, [42; 32])), Verdict::Accept);
 }
 
 /// The first peer changes a block on the way. Another one that takes its place gives them as they are.
@@ -665,15 +851,16 @@ fn a_final_block_far_away_holds_nothing_up() {
 fn messages_that_say_final_are_checked() {
     let chain = Chain::start(genesis()).unwrap();
     let good = decide(Phase::Commit, 3, [5; 32]);
-    assert_eq!(chain.check_decide(&good), Ok((3, [5; 32])));
-    assert!(chain.check_decide(&decide(Phase::Vote, 3, [5; 32])).is_err());
+    assert_eq!(chain.check_decide(&good, 2), Ok(Some((3, [5; 32]))));
+    assert_eq!(chain.check_decide(&good, 3), Ok(None));
+    assert!(chain.check_decide(&decide(Phase::Vote, 3, [5; 32]), 0).is_err());
     for at in 0..good.len() {
         let mut changed = good.clone();
         changed[at] ^= 1;
         // The signature is over all that counts.
         if at % 16 == 0 || at < 60 {
-            assert!(chain.check_decide(&changed).is_err(), "{at}");
+            assert!(chain.check_decide(&changed, 0).is_err(), "{at}");
         }
-        assert!(chain.check_decide(&good[..at]).is_err());
+        assert!(chain.check_decide(&good[..at], 0).is_err());
     }
 }
