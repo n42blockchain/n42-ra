@@ -1,0 +1,557 @@
+use std::collections::BTreeMap;
+
+use profile::certificate::{Certificate, Joined, Phase};
+use profile::message::{Message, Vote};
+use profile::views::{Schedule, Timers};
+use profile::Hash;
+
+use crate::keys::{Keys, Signature};
+use crate::member::{Action, Config, Event, Link, Member, Refused, Time, Verdict};
+use crate::record::{Halt, Record};
+
+const GENESIS: Link = Link { hash: [9; 32], parent: [0; 32], number: 0, view: 0, time: 1000 };
+/// In milliseconds, the time of genesis.
+const BEGIN: Time = 1_000_000;
+
+/// Signatures that anyone could make, which is enough here. A joined one is the exclusive or of all.
+struct Plain {
+    me: usize,
+    members: usize,
+}
+
+fn sign(member: usize, phase: Phase, view: u64, block: &Hash) -> Signature {
+    let mut bytes = vec![member as u8, phase as u8];
+    bytes.extend_from_slice(&view.to_le_bytes());
+    bytes.extend_from_slice(block);
+    let mut signature = [0u8; 96];
+    for part in 0..3usize {
+        bytes.push(part as u8);
+        signature[part * 32..part * 32 + 32].copy_from_slice(&crypto::sha256(&bytes));
+    }
+    signature
+}
+
+fn join(members: usize, votes: &[(usize, Signature)]) -> Option<Joined> {
+    let (mut list, mut joined) = (Vec::new(), [0u8; 96]);
+    for (member, signature) in votes {
+        list.push(*member);
+        for at in 0..96usize {
+            joined[at] ^= signature[at];
+        }
+    }
+    Joined::with_signature(members, &list, joined)
+}
+
+fn quorum(members: usize) -> usize {
+    members - (members - 1) / 3
+}
+
+impl Keys for Plain {
+    fn members(&self) -> usize {
+        self.members
+    }
+
+    fn quorum(&self) -> usize {
+        quorum(self.members)
+    }
+
+    fn sign(&self, phase: Phase, view: u64, block: &Hash) -> Signature {
+        sign(self.me, phase, view, block)
+    }
+
+    fn has_signed(&self, member: usize, phase: Phase, view: u64, block: &Hash, signature: &Signature) -> bool {
+        sign(member, phase, view, block) == *signature
+    }
+
+    fn is_valid(&self, certificate: &Certificate, phase: Phase) -> bool {
+        let Certificate::Of { view, block, joined } = certificate else { return false };
+        let mut votes = Vec::new();
+        for member in 0..self.members {
+            if joined.has(member) {
+                votes.push((member, sign(member, phase, *view, block)));
+            }
+        }
+        votes.len() >= self.quorum() && join(self.members, &votes).is_some_and(|right| right == *joined)
+    }
+
+    fn join(&self, votes: &[(usize, Signature)]) -> Option<Joined> {
+        join(self.members, votes)
+    }
+}
+
+fn certify(phase: Phase, view: u64, block: Hash) -> Certificate {
+    let votes: Vec<(usize, Signature)> = (0..3usize).map(|member| (member, sign(member, phase, view, &block))).collect();
+    Certificate::Of { view, block, joined: join(4, &votes).expect("the votes are right") }
+}
+
+fn config(me: usize, members: usize, tenure: u64) -> Config {
+    let timers = Timers { genesis_time: 1000, interval: 8000, base: 12_000, most: 60_000, members: members as u64 };
+    let schedule = Schedule { members: members as u64, tenure, epoch_length: 200 };
+    Config { me, genesis: GENESIS.hash, schedule, timers }
+}
+
+fn start(me: usize, tenure: u64, record: Record, head: Link) -> Result<Member<Plain>, Refused> {
+    Member::new(config(me, 4, tenure), Plain { me, members: 4 }, record, head)
+}
+
+/// The block that a leader makes in this view. `kind` tells several of them apart.
+fn block(parent: Link, view: u64, kind: u8) -> Link {
+    let mut bytes = parent.hash.to_vec();
+    bytes.extend_from_slice(&view.to_le_bytes());
+    bytes.push(kind);
+    Link { hash: crypto::sha256(&bytes), parent: parent.hash, number: parent.number + 1, view, time: parent.time + 8 }
+}
+
+fn propose(leader: usize, view: u64, block: Link, justify: Certificate) -> Event {
+    let signature = sign(leader, Phase::Proposal, view, &block.hash);
+    let message = Message::Proposal {
+        view,
+        block: block.hash,
+        justify,
+        proposer: leader as u32,
+        signature,
+        prepared: None,
+        transactions: [0; 32],
+    };
+    Event::Received { message }
+}
+
+fn prepared(view: u64, block: Hash) -> Event {
+    Event::Received { message: Message::Prepared { view, block, certificate: certify(Phase::Vote, view, block) } }
+}
+
+fn decide(view: u64, block: Hash) -> Event {
+    Event::Received { message: Message::Decide { view, block, certificate: certify(Phase::Commit, view, block) } }
+}
+
+fn good(block: Link) -> [Event; 2] {
+    [
+        Event::Checked { block: block.hash, verdict: Verdict::Good },
+        Event::Ran { block: block.hash, verdict: Verdict::Good },
+    ]
+}
+
+/// One member, whose disk always works unless `disk` is false. It gives all actions but the records.
+struct One {
+    member: Member<Plain>,
+    disk: bool,
+    records: Vec<Record>,
+    now: Time,
+}
+
+impl One {
+    /// With tenure 8, member 0 leads the views 1 to 7.
+    fn new(me: usize) -> One {
+        let mut one = One {
+            member: start(me, 8, Record::new(), GENESIS).expect("the record is right"),
+            disk: true,
+            records: Vec::new(),
+            now: BEGIN,
+        };
+        one.step(Event::Start);
+        one
+    }
+
+    fn step(&mut self, event: Event) -> Vec<Action> {
+        let (mut events, mut all) = (vec![event], Vec::new());
+        while let Some(event) = events.pop() {
+            for action in self.member.step(self.now, event) {
+                if let Action::Record { ticket, record } = action {
+                    if self.disk {
+                        self.records.push(record);
+                        events.push(Event::Recorded { ticket });
+                    }
+                } else {
+                    all.push(action);
+                }
+            }
+        }
+        all
+    }
+
+    fn steps(&mut self, events: impl IntoIterator<Item = Event>) -> Vec<Action> {
+        let mut all = Vec::new();
+        for event in events {
+            all.extend(self.step(event));
+        }
+        all
+    }
+}
+
+/// The votes among some actions: the round, the view and the block.
+fn votes(actions: &[Action]) -> Vec<(Phase, u64, Hash)> {
+    let mut votes = Vec::new();
+    for action in actions {
+        match action {
+            Action::Send { message: Message::Vote(vote), .. } => votes.push((Phase::Vote, vote.view, vote.block)),
+            Action::Send { message: Message::Commit(vote), .. } => votes.push((Phase::Commit, vote.view, vote.block)),
+            _ => {}
+        }
+    }
+    votes
+}
+
+// Whole committees.
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, end: u64) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 33) % end
+    }
+}
+
+/// Runs a committee without faults, whose messages take different times. Gives the final blocks of each.
+fn run(members: usize, tenure: u64, seed: u64, slots: u64) -> Vec<Vec<Hash>> {
+    let mut random = Random(seed);
+    let mut queue: BTreeMap<(Time, u64), (usize, Event)> = BTreeMap::new();
+    let mut all: Vec<Member<Plain>> = Vec::new();
+    let mut links: BTreeMap<Hash, Link> = BTreeMap::new();
+    let mut chains: Vec<Vec<Hash>> = vec![Vec::new(); members];
+    links.insert(GENESIS.hash, GENESIS);
+    let mut order = 0u64;
+    for me in 0..members {
+        let keys = Plain { me, members };
+        all.push(Member::new(config(me, members, tenure), keys, Record::new(), GENESIS).expect("the record is right"));
+        queue.insert((BEGIN + random.below(200), order), (me, Event::Start));
+        order += 1;
+    }
+    while let Some(((now, _), (at, event))) = queue.pop_first() {
+        if now > BEGIN + slots * 8000 {
+            break;
+        }
+        for action in all[at].step(now, event) {
+            let mut later = |to: usize, after: u64, event: Event| {
+                order += 1;
+                queue.insert((now + after, order), (to, event));
+            };
+            match action {
+                Action::Send { to, message } => later(to, random.below(300), Event::Received { message }),
+                Action::Broadcast { message } => {
+                    for to in 0..members {
+                        if to != at {
+                            later(to, random.below(300), Event::Received { message: message.clone() });
+                        }
+                    }
+                }
+                Action::Build { view, parent, .. } => {
+                    let mut made = block(links[&parent], view, at as u8);
+                    made.time = now.div_ceil(1000);
+                    links.insert(made.hash, made);
+                    later(at, random.below(100), Event::Built { view, block: made });
+                }
+                Action::Publish { block } => {
+                    for to in 0..members {
+                        if to != at {
+                            later(to, random.below(600), Event::Arrived { block: links[&block] });
+                        }
+                    }
+                }
+                Action::Check { block } => {
+                    later(at, random.below(50), Event::Checked { block, verdict: Verdict::Good });
+                }
+                Action::Run { block } => {
+                    let verdict = if random.below(8) == 0 { Verdict::NotYet } else { Verdict::Good };
+                    later(at, random.below(500), Event::Ran { block, verdict });
+                }
+                // One write in ten fails.
+                Action::Record { ticket, .. } => {
+                    if random.below(10) != 0 {
+                        later(at, random.below(10), Event::Recorded { ticket });
+                    }
+                }
+                Action::Commit { blocks, .. } => chains[at].extend(blocks),
+                Action::Accuse { .. } | Action::Halt { .. } => panic!("nobody did anything wrong"),
+            }
+        }
+        let next = all[at].next_deadline();
+        if next != Time::MAX {
+            order += 1;
+            queue.insert((next.max(now + 1), order), (at, Event::Tick));
+        }
+    }
+    chains
+}
+
+#[test]
+fn a_block_becomes_final_in_each_slot() {
+    for (members, tenure) in [(1usize, 1u64), (4, 1), (4, 8), (7, 8)] {
+        for seed in 0..20u64 {
+            let mut chains = run(members, tenure, seed, 30);
+            chains.sort_by_key(|chain| chain.len());
+            let longest = chains.last().expect("there are members").clone();
+            assert!(longest.len() >= 28 && longest.len() <= 30, "{members} {tenure} {seed}: {} blocks", longest.len());
+            for chain in &chains {
+                assert!(chain.len() + 1 >= longest.len(), "{members} {tenure} {seed}: one is behind");
+                assert_eq!(*chain, longest[..chain.len()]);
+            }
+        }
+    }
+}
+
+// One member.
+
+#[test]
+fn a_member_votes_twice_and_commits() {
+    let mut one = One::new(1);
+    let first = block(GENESIS, 1, 0);
+    assert_eq!(one.step(propose(0, 1, first, Certificate::Start)), []);
+    assert_eq!(one.step(Event::Arrived { block: first }), [Action::Check { block: first.hash }]);
+    let checked = one.step(Event::Checked { block: first.hash, verdict: Verdict::Good });
+    assert_eq!(votes(&checked), [(Phase::Vote, 1, first.hash)]);
+    assert!(checked.contains(&Action::Run { block: first.hash }));
+    // The certificate alone isn't enough. The block has to have run.
+    assert_eq!(one.step(prepared(1, first.hash)), []);
+    let ran = one.step(Event::Ran { block: first.hash, verdict: Verdict::Good });
+    assert_eq!(votes(&ran), [(Phase::Commit, 1, first.hash)]);
+    assert_eq!(one.records.last().expect("it wrote").lock.view(), 1);
+    let proof = certify(Phase::Commit, 1, first.hash);
+    assert_eq!(one.step(decide(1, first.hash)), [Action::Commit { blocks: vec![first.hash], proof }]);
+    assert_eq!((one.member.view(), one.member.committed()), (2, first));
+}
+
+#[test]
+fn nothing_is_signed_before_the_record() {
+    let mut one = One::new(1);
+    let first = block(GENESIS, 1, 0);
+    one.steps([propose(0, 1, first, Certificate::Start), Event::Arrived { block: first }]);
+    one.disk = false;
+    assert_eq!(votes(&one.steps(good(first))), []);
+    one.now += 5000;
+    assert_eq!(votes(&one.step(Event::Tick)), []);
+    // It tries again by itself, and then the vote goes out once.
+    one.disk = true;
+    one.now = one.member.next_deadline();
+    assert_eq!(votes(&one.step(Event::Tick)), [(Phase::Vote, 1, first.hash)]);
+    assert_eq!(one.records.last().expect("it wrote").marks.voted, 1);
+    assert_eq!(one.member.next_deadline(), Time::MAX);
+    assert_eq!(one.step(Event::Tick), []);
+
+    // It doesn't enter a view that it couldn't record, and doesn't raise the lock to one of it either.
+    one.disk = false;
+    assert_eq!(one.step(prepared(1, first.hash)), []);
+    one.step(decide(1, first.hash));
+    assert_eq!(one.member.view(), 1);
+}
+
+#[test]
+fn a_vote_is_examined_again_when_it_is_cast() {
+    let mut one = One::new(1);
+    let (first, other) = (block(GENESIS, 1, 0), block(GENESIS, 1, 1));
+    one.steps([propose(0, 1, first, Certificate::Start), Event::Arrived { block: first }]);
+    one.disk = false;
+    one.steps(good(first));
+    // Meanwhile a quorum voted for another block, so the lock rose.
+    one.step(prepared(1, other.hash));
+    one.disk = true;
+    one.now = one.member.next_deadline();
+    assert_eq!(votes(&one.step(Event::Tick)), []);
+}
+
+#[test]
+fn a_leader_waits_for_its_own_block_too() {
+    let mut one = One::new(0);
+    one.now = one.member.next_deadline();
+    assert_eq!(one.now, BEGIN + 8000);
+    let built = one.step(Event::Tick);
+    assert_eq!(built, [Action::Build { view: 1, parent: GENESIS.hash, proof: Certificate::Start }]);
+    let (first, second) = (block(GENESIS, 1, 0), block(GENESIS, 1, 1));
+
+    // Nothing of the block leaves before its hash is recorded.
+    one.disk = false;
+    assert_eq!(one.step(Event::Built { view: 1, block: first }), []);
+    assert_eq!(one.step(Event::Built { view: 1, block: second }), []);
+    one.disk = true;
+    one.now = one.member.next_deadline();
+    let sent = one.step(Event::Tick);
+    assert_eq!(sent[0], Action::Publish { block: first.hash });
+    assert_eq!(one.records.last().expect("it wrote").sealed, Some((1, first.hash)));
+    // One block for each view, whatever the builder says.
+    assert_eq!(one.step(Event::Built { view: 1, block: second }), []);
+
+    one.step(Event::Checked { block: first.hash, verdict: Verdict::Good });
+    let vote = |member: usize, phase: Phase| {
+        let signature = sign(member, phase, 1, &first.hash);
+        let vote = Vote { view: 1, block: first.hash, voter: member as u32, signature, timeout: None };
+        let message = if phase == Phase::Vote { Message::Vote(vote) } else { Message::Commit(vote) };
+        Event::Received { message }
+    };
+    one.step(vote(1, Phase::Vote));
+    let formed = one.step(vote(2, Phase::Vote));
+    assert!(matches!(&formed[0], Action::Broadcast { message: Message::Prepared { .. } }), "{formed:?}");
+    // The leader refuses its own block after all. The others can still commit it, but not with its vote.
+    one.step(Event::Ran { block: first.hash, verdict: Verdict::Bad });
+    assert_eq!(one.records.last().expect("it wrote").marks.committed, 0);
+    one.step(vote(1, Phase::Commit));
+    assert_eq!(one.step(vote(2, Phase::Commit)), []);
+    let last = one.step(vote(3, Phase::Commit));
+    assert!(last.contains(&Action::Halt { reason: Halt::Refused }), "{last:?}");
+}
+
+#[test]
+fn a_refused_block_gets_no_vote() {
+    let first = block(GENESIS, 1, 0);
+    let mut one = One::new(1);
+    one.steps([propose(0, 1, first, Certificate::Start), Event::Arrived { block: first }]);
+    assert_eq!(one.step(Event::Checked { block: first.hash, verdict: Verdict::Bad }), []);
+    // The certificate says that others see it differently, so it has to run. Here that fails too.
+    assert_eq!(one.step(prepared(1, first.hash)), [Action::Run { block: first.hash }]);
+    assert_eq!(one.step(Event::Ran { block: first.hash, verdict: Verdict::Bad }), []);
+    // A quorum committed what is invalid here. The member stops, and its record says so.
+    let end = one.step(decide(1, first.hash));
+    assert!(end.contains(&Action::Halt { reason: Halt::Refused }), "{end:?}");
+    let record = one.records.last().expect("it wrote").clone();
+    assert_eq!(record.halted, Some(Halt::Refused));
+    let mut again = start(1, 8, record, GENESIS).expect("the record is right");
+    assert_eq!(again.step(one.now, Event::Start), []);
+}
+
+#[test]
+fn what_failed_here_is_tried_again() {
+    let first = block(GENESIS, 1, 0);
+    let mut one = One::new(1);
+    one.steps([propose(0, 1, first, Certificate::Start), Event::Arrived { block: first }]);
+    let mut last = 0;
+    for _ in 0..12 {
+        assert_eq!(one.step(Event::Checked { block: first.hash, verdict: Verdict::NotYet }), []);
+        let wait = one.member.next_deadline() - one.now;
+        assert!(wait >= last && wait <= 10_000, "{wait}");
+        last = wait;
+        one.now += wait - 1;
+        assert_eq!(one.step(Event::Tick), []);
+        one.now += 1;
+        assert_eq!(one.step(Event::Tick), [Action::Check { block: first.hash }]);
+    }
+    assert_eq!(last, 10_000);
+    assert_eq!(votes(&one.steps(good(first))), [(Phase::Vote, 1, first.hash)]);
+}
+
+#[test]
+fn a_child_waits_for_the_results_of_its_parent() {
+    let (first, second) = (block(GENESIS, 1, 0), block(block(GENESIS, 1, 0), 2, 0));
+    let mut one = One::new(1);
+    let justify = certify(Phase::Commit, 1, first.hash);
+    let run = one.steps([propose(0, 2, second, justify), Event::Arrived { block: second }, Event::Arrived { block: first }]);
+    // The parent is final by the proposal's certificate. The child isn't even checked yet.
+    assert!(run.contains(&Action::Run { block: first.hash }) && !run.contains(&Action::Check { block: second.hash }));
+    let next = one.step(Event::Ran { block: first.hash, verdict: Verdict::Good });
+    assert_eq!(next, [Action::Check { block: second.hash }]);
+    assert_eq!(votes(&one.steps(good(second))), [(Phase::Vote, 2, second.hash)]);
+}
+
+#[test]
+fn a_commit_waits_until_its_ancestors_are_known() {
+    let first = block(GENESIS, 1, 0);
+    let (second, sibling) = (block(first, 2, 0), block(GENESIS, 1, 7));
+    let mut one = One::new(1);
+    one.step(Event::Arrived { block: second });
+    // Undecided: the lock may rise in memory, but nothing is final, and the durable lock stays.
+    assert_eq!(one.step(decide(2, second.hash)), []);
+    assert_eq!((one.member.view(), one.member.lock_view(), one.member.committed()), (3, 2, GENESIS));
+    assert_eq!(one.records.last().expect("it wrote").lock, Certificate::Start);
+    // A wrong sibling of the parent changes nothing.
+    assert_eq!(one.step(Event::Arrived { block: sibling }), []);
+    let end = one.step(Event::Arrived { block: first });
+    let proof = certify(Phase::Commit, 2, second.hash);
+    assert_eq!(end[0], Action::Commit { blocks: vec![first.hash, second.hash], proof });
+    // They run from the bottom up, also after they are final. Only then is the lock on the disk.
+    assert_eq!(end[1..], [Action::Run { block: first.hash }]);
+    assert_eq!(one.step(Event::Ran { block: first.hash, verdict: Verdict::Good }), [Action::Run { block: second.hash }]);
+    one.step(Event::Ran { block: second.hash, verdict: Verdict::Good });
+    let third = block(second, 3, 0);
+    one.steps([propose(0, 3, third, certify(Phase::Commit, 2, second.hash)), Event::Arrived { block: third }]);
+    assert_eq!(votes(&one.steps(good(third))), [(Phase::Vote, 3, third.hash)]);
+    assert_eq!(one.records.last().expect("it wrote").lock.view(), 2);
+}
+
+#[test]
+fn a_conflicting_commit_stops_the_member_for_good() {
+    let (first, other) = (block(GENESIS, 1, 0), block(GENESIS, 1, 1));
+    let child = block(other, 2, 0);
+    let mut one = One::new(1);
+    one.steps([Event::Arrived { block: first }, decide(1, first.hash), Event::Arrived { block: child }]);
+    assert_eq!(one.member.committed(), first);
+    let end = one.step(decide(2, child.hash));
+    assert_eq!(end, [Action::Halt { reason: Halt::Conflict }]);
+    assert_eq!(one.records.last().expect("it wrote").halted, Some(Halt::Conflict));
+    assert_eq!(one.step(propose(0, 3, block(first, 3, 0), certify(Phase::Vote, 1, first.hash))), []);
+}
+
+#[test]
+fn wrong_proposals_get_no_vote() {
+    let (first, other) = (block(GENESIS, 1, 0), block(GENESIS, 1, 1));
+    let certificate = certify(Phase::Commit, 1, first.hash);
+    let second = block(first, 2, 0);
+    let bad_certificate = Certificate::Of { view: 1, block: other.hash, joined: join(4, &[(0, sign(0, Phase::Vote, 1, &other.hash))]).expect("one vote") };
+    let cases = [
+        ("another member's", propose(1, 2, second, certificate.clone()), second),
+        ("not on the certificate's block", propose(0, 2, block(other, 2, 0), certificate.clone()), block(other, 2, 0)),
+        ("a certificate without a quorum", propose(0, 2, block(other, 2, 0), bad_certificate), block(other, 2, 0)),
+        ("a header from a later view", propose(0, 2, block(first, 3, 0), certificate.clone()), block(first, 3, 0)),
+        ("a header from the certificate's view", propose(0, 2, block(first, 1, 0), certificate.clone()), block(first, 1, 0)),
+        ("from genesis again", propose(0, 2, block(GENESIS, 2, 0), Certificate::Start), block(GENESIS, 2, 0)),
+        ("not signed", Event::Received { message: Message::Proposal { view: 2, block: second.hash, justify: certificate.clone(), proposer: 0, signature: [0; 96], prepared: None, transactions: [0; 32] } }, second),
+    ];
+    for (name, proposal, link) in cases {
+        let mut one = One::new(1);
+        one.steps([Event::Arrived { block: first }, Event::Arrived { block: other }, decide(1, first.hash)]);
+        one.steps([Event::Ran { block: first.hash, verdict: Verdict::Good }]);
+        let mut all = one.steps([Event::Arrived { block: link }, proposal]);
+        all.extend(one.steps(good(link)));
+        assert_eq!(votes(&all), [], "{name}");
+    }
+}
+
+#[test]
+fn two_proposals_are_evidence() {
+    let (first, other) = (block(GENESIS, 1, 0), block(GENESIS, 1, 1));
+    let mut one = One::new(1);
+    one.steps([Event::Arrived { block: first }, Event::Arrived { block: other }]);
+    one.step(propose(0, 1, first, Certificate::Start));
+    let signature = |block: Link| (block.hash, sign(0, Phase::Proposal, 1, &block.hash));
+    let accused = Action::Accuse { member: 0, phase: Phase::Proposal, view: 1, first: signature(first), second: signature(other) };
+    assert_eq!(one.step(propose(0, 1, other, Certificate::Start)), [accused]);
+    assert_eq!(votes(&one.steps(good(other))), []);
+    assert_eq!(votes(&one.steps(good(first))), [(Phase::Vote, 1, first.hash)]);
+}
+
+#[test]
+fn a_start_needs_a_record_that_fits() {
+    let first = block(GENESIS, 1, 0);
+    let commit = certify(Phase::Commit, 1, first.hash);
+    let with = |view: u64, lock: Certificate, committed: Certificate| Record { view, lock, committed, ..Record::new() };
+    let fails = |record: Record, head: Link| start(1, 8, record, head).err();
+    // A chain that is past genesis, and a new record.
+    assert_eq!(fails(Record::new(), first), Some(Refused::Chain));
+    assert_eq!(fails(with(2, commit.clone(), commit.clone()), GENESIS), Some(Refused::Chain));
+    assert_eq!(fails(with(2, Certificate::Start, commit.clone()), first), Some(Refused::Chain));
+    // A certificate above the view leads on, but only a valid one.
+    let forged = Certificate::Of { view: 5, block: first.hash, joined: join(4, &[(0, [1; 96])]).expect("one vote") };
+    assert_eq!(fails(with(2, forged, commit.clone()), first), Some(Refused::Certificate));
+    let mut member = start(1, 8, with(0, commit.clone(), commit), first).expect("the record is right");
+    member.step(BEGIN, Event::Start);
+    assert_eq!(member.view(), 2);
+}
+
+#[test]
+fn a_member_that_starts_again_votes_and_proposes_nowhere_twice() {
+    let first = block(GENESIS, 1, 0);
+    let mut one = One::new(1);
+    one.steps([propose(0, 1, first, Certificate::Start), Event::Arrived { block: first }]);
+    one.steps(good(first));
+    let record = one.records.last().expect("it wrote").clone();
+    let again = |me: usize, record: Record| {
+        let member = start(me, 8, record, GENESIS).expect("the record is right");
+        let mut one = One { member, disk: true, records: Vec::new(), now: BEGIN };
+        one.step(Event::Start);
+        one
+    };
+    let mut second = again(1, record);
+    let other = block(GENESIS, 1, 1);
+    second.steps([propose(0, 1, other, Certificate::Start), Event::Arrived { block: other }]);
+    assert_eq!(votes(&second.steps(good(other))), []);
+    // A leader that entered the view before may have proposed there.
+    let leader = again(0, Record { view: 1, ..Record::new() });
+    assert_eq!(leader.member.next_deadline(), Time::MAX);
+}

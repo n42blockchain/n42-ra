@@ -1,0 +1,925 @@
+//! The state machine.
+//!
+//! The rules that safety rests on are few, and each is in one place:
+//! - `Marks`, in `profile::views`: votes only go forward.
+//! - `may_vote_for`: the vote rule (AM38, item 6), asked when a vote is considered and again when it is cast.
+//! - `adopt`: the lock only rises, and only to a certificate that was verified.
+//! - `release`: the only place that signs. It runs only once the record is durable.
+//! - `settle`: only a certificate of the second round commits, and only what extends the last commit.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use profile::certificate::{Certificate, Phase};
+use profile::message::{Message, Vote};
+use profile::views::{Entry, Schedule, Timers};
+use profile::Hash;
+
+use crate::keys::{Keys, Signature};
+use crate::record::{Halt, Record, Then};
+
+/// Milliseconds since 1970, since slots depend on the time of blocks.
+pub type Time = u64;
+
+/// The first wait before something that failed for a reason of this machine is tried again, which doubles each time.
+const RETRY: Time = 100;
+const LONGEST_RETRY: Time = 10_000;
+/// How many messages may wait while the member enters a view.
+const MOST_WAITING: usize = 1024;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    pub me: usize,
+    /// The hash of the block of height 0.
+    pub genesis: Hash,
+    pub schedule: Schedule,
+    pub timers: Timers,
+}
+
+/// What this needs to know of a block. The node has checked that the leader of the header's view sealed it, and that it
+/// has this hash. It keeps the block itself.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Link {
+    pub hash: Hash,
+    pub parent: Hash,
+    pub number: u64,
+    /// The header's view, which can be before that of a proposal.
+    pub view: u64,
+    /// In seconds.
+    pub time: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Verdict {
+    Good,
+    /// Every member finds the same.
+    Bad,
+    /// This machine can't tell, for example since its disk failed or a result is missing. It says nothing of the block.
+    NotYet,
+}
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    Start,
+    /// It is time for `next_deadline`.
+    Tick,
+    /// Its form was checked, by `Message::open`, but none of its signatures.
+    Received { message: Message },
+    Arrived { block: Link },
+    /// The answer to `Action::Build`. The block has not left the node.
+    Built { view: u64, block: Link },
+    /// The answer to `Action::Check`.
+    Checked { block: Hash, verdict: Verdict },
+    /// The answer to `Action::Run`. A good block, its results and its ancestors are durable.
+    Ran { block: Hash, verdict: Verdict },
+    /// The answer to `Action::Record`. A write that failed has none.
+    Recorded { ticket: u64 },
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Action {
+    Send { to: usize, message: Message },
+    /// To every other member.
+    Broadcast { message: Message },
+    /// Make a block on this parent, whose results are here, and seal it. `proof` is for its header.
+    Build { view: u64, parent: Hash, proof: Certificate },
+    /// Let a block of this member's leave the node.
+    Publish { block: Hash },
+    /// Whether the header is right for the results of the parent, which are here, its time isn't too late, and its
+    /// transactions can run (AM19).
+    Check { block: Hash },
+    /// Execute the block, whose parent's results are here, and store both durably.
+    Run { block: Hash },
+    Record { ticket: u64, record: Record },
+    /// These blocks are final, each the parent of the next.
+    Commit { blocks: Vec<Hash>, proof: Certificate },
+    /// This member signed two different things. The signatures prove it.
+    Accuse { member: usize, phase: Phase, view: u64, first: (Hash, Signature), second: (Hash, Signature) },
+    /// The node must take no part any more, not even after a restart. The record says so too.
+    Halt { reason: Halt },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Progress {
+    New,
+    Asked,
+    Good,
+    Bad,
+    /// Not before this time.
+    Later(Time),
+}
+
+struct Block {
+    link: Link,
+    checked: Progress,
+    ran: Progress,
+    tries: u32,
+    is_final: bool,
+    /// That made this very block final, and not one after it.
+    proof: Option<Certificate>,
+}
+
+impl Block {
+    fn new(link: Link) -> Block {
+        Block { link, checked: Progress::New, ran: Progress::New, tries: 0, is_final: false, proof: None }
+    }
+
+    /// Also when nothing was asked, as for the block of a restart.
+    fn progress(&mut self, now: Time, verdict: Verdict) -> Progress {
+        match verdict {
+            Verdict::Good => Progress::Good,
+            Verdict::Bad => Progress::Bad,
+            Verdict::NotYet => {
+                let wait = RETRY.saturating_mul(1u64 << self.tries.min(20)).min(LONGEST_RETRY);
+                self.tries = self.tries.saturating_add(1);
+                Progress::Later(now.saturating_add(wait))
+            }
+        }
+    }
+}
+
+fn is_due(progress: Progress, now: Time) -> bool {
+    match progress {
+        Progress::New => true,
+        Progress::Later(at) => now >= at,
+        _ => false,
+    }
+}
+
+struct Proposal {
+    view: u64,
+    block: Hash,
+    justify: Certificate,
+    signature: Signature,
+}
+
+enum Ancestry {
+    Whole,
+    /// This ancestor, or the block itself, isn't here.
+    Missing,
+    /// It leads past the last commit.
+    Conflict,
+}
+
+struct Entering {
+    view: u64,
+    /// The certificate that led there, which becomes the lock with the entry.
+    lock: Option<(Certificate, Phase)>,
+}
+
+/// The latest vote for each round from one member. That is enough, since an honest one only goes forward.
+#[derive(Clone)]
+struct Ballot {
+    latest: [Option<(u64, Hash, Signature)>; 2],
+}
+
+pub struct Member<K> {
+    config: Config,
+    keys: K,
+
+    view: u64,
+    /// The view that the member goes to once that is recorded. Until then it signs nothing.
+    entering: Option<Entering>,
+    /// What came meanwhile.
+    waiting: VecDeque<Message>,
+
+    /// The highest certificate that this member knows, and the round it is of.
+    lock: Certificate,
+    lock_phase: Phase,
+    /// As it will be on the disk with the next `Action::Record`, or is there already.
+    record: Record,
+    /// What the disk said when the member started.
+    saved: profile::views::Saved,
+    tickets: u64,
+    after: Vec<(u64, Then)>,
+    /// When to record again if there is no answer.
+    record_again: Time,
+
+    /// The last final block.
+    committed: Link,
+    proof: Certificate,
+    /// The certificate of a commit whose block isn't known to extend the last one yet.
+    undecided: Option<Certificate>,
+    blocks: BTreeMap<Hash, Block>,
+
+    /// The first valid proposal of this view.
+    proposal: Option<Proposal>,
+    /// Only for the leader: when to propose, and what came of it.
+    propose_at: Option<Time>,
+    building: bool,
+    prepared: bool,
+    decided: bool,
+
+    ballots: Vec<Ballot>,
+    accused: Vec<bool>,
+    halted: Option<Halt>,
+}
+
+/// Why a member can't start. Its disk is damaged, or something is missing that it can't guess.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refused {
+    /// The record names another last commit than the chain has.
+    Chain,
+    /// A certificate that would move the member isn't valid.
+    Certificate,
+}
+
+impl<K: Keys> Member<K> {
+    /// `head` is the last final block, whose results are here. `Event::Start` has to come next.
+    pub fn new(config: Config, keys: K, record: Record, head: Link) -> Result<Member<K>, Refused> {
+        // Which certificate it is doesn't matter to a member that stopped, so nothing else is refused then.
+        let is_halted = record.halted.is_some();
+        let members = keys.members();
+        assert!(config.me < members && config.schedule.members == members as u64, "the committee is wrong");
+        let fits = match &record.committed {
+            Certificate::Start => head.hash == config.genesis,
+            Certificate::Of { block, .. } => *block == head.hash,
+        };
+        if !is_halted && (!fits || record.lock == Certificate::Start && record.committed != Certificate::Start) {
+            return Err(Refused::Chain);
+        }
+        let saved = record.saved();
+        let holds = |certificate: &Certificate, phases: &[Phase]| {
+            phases.iter().any(|phase| keys.is_valid(certificate, *phase))
+        };
+        let entry = saved.restart(
+            || holds(&record.lock, &[Phase::Vote, Phase::Commit]),
+            || holds(&record.committed, &[Phase::Commit]),
+        );
+        let entry = match entry {
+            Some(entry) => entry,
+            None if is_halted => Entry { view: record.view, is_progress: false },
+            None => return Err(Refused::Certificate),
+        };
+        let mut blocks = BTreeMap::new();
+        let mut block = Block::new(head);
+        block.checked = Progress::Good;
+        block.ran = Progress::Good;
+        block.is_final = true;
+        blocks.insert(head.hash, block);
+        Ok(Member {
+            config,
+            view: entry.view.max(1),
+            entering: None,
+            waiting: VecDeque::new(),
+            lock_phase: if keys.is_valid(&record.lock, Phase::Commit) { Phase::Commit } else { Phase::Vote },
+            lock: record.lock.clone(),
+            proof: record.committed.clone(),
+            halted: record.halted,
+            record,
+            saved,
+            tickets: 0,
+            after: Vec::new(),
+            record_again: Time::MAX,
+            committed: head,
+            undecided: None,
+            blocks,
+            proposal: None,
+            propose_at: None,
+            building: false,
+            prepared: false,
+            decided: false,
+            ballots: vec![Ballot { latest: [None, None] }; members],
+            accused: vec![false; members],
+            keys,
+        })
+    }
+
+    pub fn view(&self) -> u64 {
+        self.view
+    }
+
+    pub fn lock_view(&self) -> u64 {
+        self.lock.view()
+    }
+
+    pub fn committed(&self) -> Link {
+        self.committed
+    }
+
+    /// When the member wants `Event::Tick`.
+    pub fn next_deadline(&self) -> Time {
+        let mut next = self.record_again;
+        if let Some(at) = self.propose_at {
+            next = next.min(at);
+        }
+        for block in self.blocks.values() {
+            for progress in [block.checked, block.ran] {
+                if let Progress::Later(at) = progress {
+                    next = next.min(at);
+                }
+            }
+        }
+        next
+    }
+
+    pub fn step(&mut self, now: Time, event: Event) -> Vec<Action> {
+        let mut out = Vec::new();
+        if self.halted.is_some() {
+            return out;
+        }
+        match event {
+            Event::Start => self.enter(self.view, None, &mut out),
+            Event::Tick => {}
+            Event::Received { message } => self.receive(now, message, &mut out),
+            Event::Arrived { block } => self.arrived(block),
+            Event::Built { view, block } => self.built(view, block, &mut out),
+            Event::Checked { block, verdict } => {
+                if let Some(block) = self.blocks.get_mut(&block) {
+                    block.checked = block.progress(now, verdict);
+                }
+            }
+            Event::Ran { block, verdict } => {
+                if let Some(block) = self.blocks.get_mut(&block) {
+                    block.ran = block.progress(now, verdict);
+                }
+            }
+            Event::Recorded { ticket } => self.recorded(now, ticket, &mut out),
+        }
+        self.go_on(now, &mut out);
+        out
+    }
+
+    /// Does whatever has become possible.
+    fn go_on(&mut self, now: Time, out: &mut Vec<Action>) {
+        self.settle(out);
+        if self.halted.is_some() {
+            return;
+        }
+        self.vote_second(out);
+        self.vote_first(now, out);
+        self.build(now, out);
+        self.run_blocks(now, out);
+        if self.halted.is_some() {
+            return;
+        }
+        if now >= self.record_again {
+            self.write(out);
+        }
+        for action in out.iter() {
+            if let Action::Record { .. } = action {
+                self.record_again = now.saturating_add(RETRY);
+            }
+        }
+    }
+
+    fn leader(&self, view: u64) -> usize {
+        self.config.schedule.leader(view) as usize
+    }
+
+    fn is_leader(&self) -> bool {
+        self.leader(self.view) == self.config.me
+    }
+
+    /// The block that a certificate is for.
+    fn block_of(&self, certificate: &Certificate) -> Hash {
+        match certificate {
+            Certificate::Start => self.config.genesis,
+            Certificate::Of { block, .. } => *block,
+        }
+    }
+
+    // The record.
+
+    /// Has `then` done once the record is durable, and not before.
+    fn record(&mut self, then: Then, out: &mut Vec<Action>) {
+        self.after.push((self.tickets + 1, then));
+        self.write(out);
+    }
+
+    fn write(&mut self, out: &mut Vec<Action>) {
+        self.update_record();
+        self.tickets += 1;
+        out.push(Action::Record { ticket: self.tickets, record: self.record.clone() });
+    }
+
+    /// Moves the last commit and the lock of the record on, as far as their blocks are durable.
+    fn update_record(&mut self) {
+        for block in self.blocks.values() {
+            if let (Some(proof), Progress::Good) = (&block.proof, block.ran) {
+                if proof.view() > self.record.committed.view() {
+                    self.record.committed = proof.clone();
+                }
+            }
+        }
+        if self.record.committed.view() > self.record.lock.view() {
+            self.record.lock = self.record.committed.clone();
+        }
+        // A crash may take a block that isn't durable, and then nobody could ever extend the lock (AM35). A lock whose
+        // block doesn't extend the last commit is worth nothing either.
+        if self.lock.view() > self.record.lock.view() && self.has_run(&self.block_of(&self.lock)) {
+            if let Ancestry::Whole = self.ancestry(&self.block_of(&self.lock)) {
+                self.record.lock = self.lock.clone();
+            }
+        }
+    }
+
+    /// Each record has all of those before it.
+    fn recorded(&mut self, now: Time, ticket: u64, out: &mut Vec<Action>) {
+        let mut done = Vec::new();
+        self.after.retain(|(of, then)| {
+            if *of <= ticket {
+                done.push(then.clone());
+            }
+            *of > ticket
+        });
+        if ticket >= self.tickets {
+            self.record_again = Time::MAX;
+        }
+        for then in done {
+            self.release(now, then, out);
+        }
+    }
+
+    /// Signs what was recorded, if it is still right to do so.
+    fn release(&mut self, now: Time, then: Then, out: &mut Vec<Action>) {
+        match then {
+            Then::Enter { view } => {
+                let Some(entering) = &self.entering else { return };
+                if entering.view == view {
+                    self.begin_view(now, out);
+                }
+            }
+            Then::Propose { view, block } => {
+                if !self.is_in(view) || !self.may_propose_block(&block) {
+                    return;
+                }
+                let signature = self.keys.sign(Phase::Proposal, view, &block);
+                let justify = self.lock.clone();
+                let message = Message::Proposal {
+                    view,
+                    block,
+                    justify: justify.clone(),
+                    proposer: self.config.me as u32,
+                    signature,
+                    prepared: None,
+                    transactions: [0; 32],
+                };
+                out.push(Action::Publish { block });
+                out.push(Action::Broadcast { message });
+                self.proposal = Some(Proposal { view, block, justify, signature });
+            }
+            Then::Vote { view, block } => {
+                let is_same = self.proposal.as_ref().is_some_and(|proposal| proposal.block == block);
+                if self.is_in(view) && is_same && self.may_vote_for() {
+                    self.send_vote(now, Phase::Vote, view, block, out);
+                }
+            }
+            Then::Commit { view, block } => {
+                if self.is_in(view) {
+                    self.send_vote(now, Phase::Commit, view, block, out);
+                }
+            }
+        }
+    }
+
+    /// Whether the member may still sign for this view.
+    fn is_in(&self, view: u64) -> bool {
+        self.view == view && self.entering.is_none() && self.record.marks.timed_out < view
+    }
+
+    fn send_vote(&mut self, now: Time, phase: Phase, view: u64, block: Hash, out: &mut Vec<Action>) {
+        let signature = self.keys.sign(phase, view, &block);
+        let leader = self.leader(view);
+        if leader == self.config.me {
+            self.count_vote(now, leader, phase, view, block, signature, out);
+            return;
+        }
+        let vote = Vote { view, block, voter: self.config.me as u32, signature, timeout: None };
+        let message = if phase == Phase::Vote { Message::Vote(vote) } else { Message::Commit(vote) };
+        out.push(Action::Send { to: leader, message });
+    }
+
+    // Views.
+
+    /// Goes to a view once that is recorded. `lock` is the certificate that leads there.
+    fn enter(&mut self, view: u64, lock: Option<(Certificate, Phase)>, out: &mut Vec<Action>) {
+        if let Some(entering) = &self.entering {
+            if view <= entering.view {
+                return;
+            }
+        }
+        self.record.view = self.record.view.max(view);
+        if lock.is_some() {
+            self.record.timeouts = 0;
+        }
+        self.entering = Some(Entering { view, lock });
+        self.record(Then::Enter { view }, out);
+    }
+
+    fn begin_view(&mut self, now: Time, out: &mut Vec<Action>) {
+        let Some(Entering { view, lock }) = self.entering.take() else { return };
+        self.view = view;
+        if let Some((lock, phase)) = lock {
+            self.raise(lock, phase);
+        }
+        self.proposal = None;
+        self.propose_at = None;
+        self.building = false;
+        self.prepared = false;
+        self.decided = false;
+        if self.is_leader() && self.saved.may_propose(view) {
+            let parent = match self.blocks.get(&self.block_of(&self.lock)) {
+                Some(block) => block.link.time,
+                None => 0,
+            };
+            self.propose_at = Some(self.config.timers.anchor(parent, now));
+        }
+        for message in std::mem::take(&mut self.waiting) {
+            self.receive(now, message, out);
+        }
+    }
+
+    // Certificates.
+
+    /// The round that a certificate is of, or `None` if it isn't valid.
+    fn phase_of(&self, certificate: &Certificate) -> Option<Phase> {
+        if *certificate == Certificate::Start {
+            return Some(Phase::Vote);
+        }
+        [Phase::Vote, Phase::Commit].into_iter().find(|phase| self.keys.is_valid(certificate, *phase))
+    }
+
+    /// Of two for the same view, the one that makes the block final says more.
+    fn raise(&mut self, certificate: Certificate, phase: Phase) {
+        let says_more = phase == Phase::Commit && self.lock_phase == Phase::Vote;
+        if certificate.view() > self.lock.view() || (certificate.view() == self.lock.view() && says_more) {
+            self.lock = certificate;
+            self.lock_phase = phase;
+        }
+    }
+
+    /// Takes a certificate that was verified, from a message about the view `about` (AM48, 1.2).
+    fn adopt(&mut self, certificate: &Certificate, phase: Phase, about: u64, out: &mut Vec<Action>) {
+        if *certificate == Certificate::Start {
+            return;
+        }
+        let of = certificate.view();
+        if phase == Phase::Commit {
+            let last = self.undecided.as_ref().map(|other| other.view()).unwrap_or(0).max(self.proof.view());
+            if of > last {
+                self.undecided = Some(certificate.clone());
+            }
+        }
+        if of < self.view || (of == self.view && phase == Phase::Vote && about <= self.view) {
+            self.raise(certificate.clone(), phase);
+        } else {
+            self.enter(of.saturating_add(1), Some((certificate.clone(), phase)), out);
+        }
+    }
+
+    // Messages.
+
+    fn receive(&mut self, now: Time, message: Message, out: &mut Vec<Action>) {
+        if self.entering.is_some() {
+            if self.waiting.len() < MOST_WAITING {
+                self.waiting.push_back(message);
+            }
+            return;
+        }
+        match message {
+            Message::Proposal { view, block, justify, proposer, signature, .. } => {
+                let proposer = proposer as usize;
+                if view < self.view || proposer != self.leader(view) || justify.view() >= view {
+                    return;
+                }
+                if let Some(first) = &self.proposal {
+                    // A relay may have put another certificate into it, as no signature covers that. The first stays.
+                    if first.view == view && first.block == block {
+                        return;
+                    }
+                }
+                if !self.keys.has_signed(proposer, Phase::Proposal, view, &block, &signature) {
+                    return;
+                }
+                if let Some(first) = &self.proposal {
+                    if first.view == view {
+                        let first = (first.block, first.signature);
+                        self.accuse(proposer, Phase::Proposal, view, first, (block, signature), out);
+                        return;
+                    }
+                }
+                let phase = if justify == self.lock { Some(self.lock_phase) } else { self.phase_of(&justify) };
+                let Some(phase) = phase else { return };
+                self.adopt(&justify, phase, view, out);
+                if self.entering.is_some() {
+                    let message = Message::Proposal {
+                        view,
+                        block,
+                        justify,
+                        proposer: proposer as u32,
+                        signature,
+                        prepared: None,
+                        transactions: [0; 32],
+                    };
+                    self.waiting.push_back(message);
+                } else if view == self.view {
+                    self.proposal = Some(Proposal { view, block, justify, signature });
+                }
+            }
+            Message::Vote(vote) => self.receive_vote(now, Phase::Vote, vote, out),
+            Message::Commit(vote) => self.receive_vote(now, Phase::Commit, vote, out),
+            Message::Prepared { view, certificate, .. } => {
+                if view > self.lock.view() && self.keys.is_valid(&certificate, Phase::Vote) {
+                    self.adopt(&certificate, Phase::Vote, view, out);
+                }
+            }
+            Message::Decide { view, certificate, .. } => {
+                if view > self.proof.view() && self.keys.is_valid(&certificate, Phase::Commit) {
+                    self.adopt(&certificate, Phase::Commit, view, out);
+                }
+            }
+            // Not here yet.
+            Message::Timeout { .. } | Message::NewView { .. } => {}
+        }
+    }
+
+    fn receive_vote(&mut self, now: Time, phase: Phase, vote: Vote, out: &mut Vec<Action>) {
+        let voter = vote.voter as usize;
+        if self.leader(vote.view) != self.config.me || voter >= self.ballots.len() || voter == self.config.me {
+            return;
+        }
+        if let Some((view, block, _)) = &self.ballots[voter].latest[round(phase)] {
+            if vote.view < *view || (vote.view == *view && vote.block == *block) {
+                return;
+            }
+        }
+        if self.keys.has_signed(voter, phase, vote.view, &vote.block, &vote.signature) {
+            self.count_vote(now, voter, phase, vote.view, vote.block, vote.signature, out);
+        }
+    }
+
+    /// The signature is right. Forms a certificate if there is a quorum.
+    fn count_vote(
+        &mut self,
+        _now: Time,
+        voter: usize,
+        phase: Phase,
+        view: u64,
+        block: Hash,
+        signature: Signature,
+        out: &mut Vec<Action>,
+    ) {
+        if let Some((latest, other, first)) = self.ballots[voter].latest[round(phase)] {
+            if latest == view && other != block {
+                self.accuse(voter, phase, view, (other, first), (block, signature), out);
+                return;
+            }
+        }
+        self.ballots[voter].latest[round(phase)] = Some((view, block, signature));
+        if view != self.view || (if phase == Phase::Vote { self.prepared } else { self.decided }) {
+            return;
+        }
+        let quorum = self.keys.quorum();
+        let mut votes = Vec::new();
+        for (member, ballot) in self.ballots.iter().enumerate() {
+            if let Some((of, for_block, signature)) = &ballot.latest[round(phase)] {
+                if *of == view && *for_block == block && votes.len() < quorum {
+                    votes.push((member, *signature));
+                }
+            }
+        }
+        if votes.len() < quorum {
+            return;
+        }
+        let Some(joined) = self.keys.join(&votes) else { return };
+        let certificate = Certificate::Of { view, block, joined };
+        let message = if phase == Phase::Vote {
+            self.prepared = true;
+            Message::Prepared { view, block, certificate: certificate.clone() }
+        } else {
+            self.decided = true;
+            Message::Decide { view, block, certificate: certificate.clone() }
+        };
+        out.push(Action::Broadcast { message });
+        self.adopt(&certificate, phase, view, out);
+    }
+
+    fn accuse(
+        &mut self,
+        member: usize,
+        phase: Phase,
+        view: u64,
+        first: (Hash, Signature),
+        second: (Hash, Signature),
+        out: &mut Vec<Action>,
+    ) {
+        if !self.accused[member] {
+            self.accused[member] = true;
+            out.push(Action::Accuse { member, phase, view, first, second });
+        }
+    }
+
+    // Blocks.
+
+    fn arrived(&mut self, link: Link) {
+        if link.number > self.committed.number && !self.blocks.contains_key(&link.hash) {
+            self.blocks.insert(link.hash, Block::new(link));
+        }
+    }
+
+    fn has_run(&self, hash: &Hash) -> bool {
+        self.blocks.get(hash).is_some_and(|block| block.ran == Progress::Good)
+    }
+
+    /// Whether a block leads down to the last commit.
+    fn ancestry(&self, block: &Hash) -> Ancestry {
+        let mut hash = *block;
+        while hash != self.committed.hash {
+            let Some(block) = self.blocks.get(&hash) else { return Ancestry::Missing };
+            // No other block of that height can be final.
+            if block.link.number <= self.committed.number + 1 && block.link.parent != self.committed.hash {
+                return Ancestry::Conflict;
+            }
+            hash = block.link.parent;
+        }
+        Ancestry::Whole
+    }
+
+    /// Has the lowest block run that isn't yet, on the ways to the last commit, the lock, and the proposal if its check
+    /// passed.
+    fn run_blocks(&mut self, now: Time, out: &mut Vec<Action>) {
+        let mut goals = vec![self.committed.hash, self.block_of(&self.lock)];
+        if let Some(proposal) = &self.proposal {
+            if self.blocks.get(&proposal.block).is_some_and(|block| block.checked == Progress::Good) {
+                goals.push(proposal.block);
+            }
+        }
+        for goal in goals {
+            let mut hash = goal;
+            while let Some(block) = self.blocks.get(&hash) {
+                if block.ran == Progress::Good {
+                    break;
+                }
+                if block.ran == Progress::Bad {
+                    if block.is_final {
+                        self.halt(Halt::Refused, out);
+                    }
+                    break;
+                }
+                if self.has_run(&block.link.parent) {
+                    if is_due(block.ran, now) {
+                        out.push(Action::Run { block: hash });
+                        if let Some(block) = self.blocks.get_mut(&hash) {
+                            block.ran = Progress::Asked;
+                        }
+                    }
+                    break;
+                }
+                hash = block.link.parent;
+            }
+        }
+    }
+
+    /// The vote rule of AM38, item 6, and what else a first vote says (AM19): this block is the leader's, extends the
+    /// certificate of its proposal, may be final after the lock, and can run on its parent, which ran here.
+    fn may_vote_for(&self) -> bool {
+        let Some(Proposal { view, block, justify, .. }) = &self.proposal else { return false };
+        let Some(block) = self.blocks.get(block) else { return false };
+        let parent = self.block_of(justify);
+        let is_safe = justify.view() >= self.lock.view() || block.link.hash == self.block_of(&self.lock);
+        is_safe
+            && *view == self.view
+            && block.link.parent == parent
+            && self.config.schedule.is_in_order(justify.view(), block.link.view, *view)
+            && block.checked != Progress::Bad
+            && block.ran != Progress::Bad
+            && self.has_run(&parent)
+            && matches!(self.ancestry(&parent), Ancestry::Whole)
+    }
+
+    fn vote_first(&mut self, now: Time, out: &mut Vec<Action>) {
+        if self.entering.is_some() || !self.record.marks.may_vote(self.view, self.view) || !self.may_vote_for() {
+            return;
+        }
+        let Some(proposal) = &self.proposal else { return };
+        let hash = proposal.block;
+        let Some(block) = self.blocks.get_mut(&hash) else { return };
+        if is_due(block.checked, now) {
+            block.checked = Progress::Asked;
+            out.push(Action::Check { block: hash });
+        }
+        if block.checked == Progress::Good {
+            self.record.marks.voted = self.view;
+            self.record(Then::Vote { view: self.view, block: hash }, out);
+        }
+    }
+
+    /// The lock is of this view, and its block ran here and is durable (A13, AM35). The record has the lock too.
+    fn vote_second(&mut self, out: &mut Vec<Action>) {
+        let view = self.view;
+        if self.entering.is_some() || self.lock.view() != view || !self.record.marks.may_commit(view, view) {
+            return;
+        }
+        let block = self.block_of(&self.lock);
+        if !self.has_run(&block) || !matches!(self.ancestry(&block), Ancestry::Whole) {
+            return;
+        }
+        self.record.marks.committed = view;
+        self.record(Then::Commit { view, block }, out);
+    }
+
+    // The leader's part.
+
+    fn build(&mut self, now: Time, out: &mut Vec<Action>) {
+        let is_time = self.propose_at.is_some_and(|at| now >= at);
+        let parent = self.block_of(&self.lock);
+        if !is_time || self.building || self.entering.is_some() || !self.has_run(&parent) {
+            return;
+        }
+        self.building = true;
+        out.push(Action::Build { view: self.view, parent, proof: self.proof.clone() });
+    }
+
+    fn built(&mut self, view: u64, link: Link, out: &mut Vec<Action>) {
+        let is_taken = self.record.sealed.is_some_and(|(sealed, _)| sealed >= view);
+        if view != self.view || !self.building || is_taken || self.entering.is_some() {
+            return;
+        }
+        self.arrived(link);
+        if !self.may_propose_block(&link.hash) {
+            // The lock rose meanwhile, so another block is needed.
+            self.building = false;
+            return;
+        }
+        self.propose_at = None;
+        self.record.sealed = Some((view, link.hash));
+        self.record(Then::Propose { view, block: link.hash }, out);
+    }
+
+    /// The certificate that goes with it is the lock of this moment, which may have risen.
+    fn may_propose_block(&self, block: &Hash) -> bool {
+        let Some(block) = self.blocks.get(block) else { return false };
+        block.link.parent == self.block_of(&self.lock)
+            && self.config.schedule.is_in_order(self.lock.view(), block.link.view, self.view)
+    }
+
+    // Commits.
+
+    fn settle(&mut self, out: &mut Vec<Action>) {
+        let Some(proof) = &self.undecided else { return };
+        let goal = self.block_of(proof);
+        match self.ancestry(&goal) {
+            Ancestry::Missing => return,
+            Ancestry::Conflict => {
+                self.halt(Halt::Conflict, out);
+                return;
+            }
+            Ancestry::Whole => {}
+        }
+        let mut path = Vec::new();
+        let mut hash = goal;
+        while hash != self.committed.hash {
+            let Some(block) = self.blocks.get_mut(&hash) else { return };
+            block.is_final = true;
+            path.push(hash);
+            hash = block.link.parent;
+        }
+        let Some(proof) = self.undecided.take() else { return };
+        self.proof = proof.clone();
+        if let Some(block) = self.blocks.get_mut(&goal) {
+            block.proof = Some(proof.clone());
+        }
+        // The same block may be committed again in a later view.
+        if path.is_empty() {
+            return;
+        }
+        path.reverse();
+        if let Some(block) = self.blocks.get(&goal) {
+            self.committed = block.link;
+        }
+        out.push(Action::Commit { blocks: path, proof });
+        self.update_record();
+        self.drop_blocks();
+    }
+
+    /// Drops what can't matter any more: all that the commit ruled out, and the final blocks that ran, except for the
+    /// last and the one that the next to run builds on.
+    fn drop_blocks(&mut self) {
+        let number = self.committed.number;
+        let mut lowest = number;
+        for block in self.blocks.values() {
+            if block.is_final && block.ran != Progress::Good {
+                lowest = lowest.min(block.link.number.saturating_sub(1));
+            }
+        }
+        self.blocks.retain(|_, block| {
+            if block.is_final { block.link.number >= lowest } else { block.link.number > number }
+        });
+    }
+
+    /// Stops for good. Nothing that waits for the record will be signed any more.
+    fn halt(&mut self, reason: Halt, out: &mut Vec<Action>) {
+        if self.halted.is_some() {
+            return;
+        }
+        self.halted = Some(reason);
+        self.record.halted = Some(reason);
+        self.after.clear();
+        self.write(out);
+        out.push(Action::Halt { reason });
+    }
+}
+
+fn round(phase: Phase) -> usize {
+    if phase == Phase::Vote { 0 } else { 1 }
+}

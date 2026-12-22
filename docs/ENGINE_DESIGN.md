@@ -1,6 +1,7 @@
 # The consensus engine for Profile 1
 
-Step 5 of [PROFILE1.md](PROFILE1.md). Nothing here is written yet but the numbers in `crates/profile/src/views.rt`.
+Step 5 of [PROFILE1.md](PROFILE1.md). *`crates/member` has the first of the steps at the end: proposals, both rounds of
+votes and commits, with the rules for the disk. It has no timeouts yet, so one missing leader stops it. Not reviewed.*
 
 ## A new engine beside the old one
 
