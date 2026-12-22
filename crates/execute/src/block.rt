@@ -141,8 +141,8 @@ fn run(world: &mut World, block: &Block<'_>) -> Result<Ran, Refusal> {
 
     let mut receipts = Vec::new();
     let mut gas = BlockGas::default();
-    for (at, bytes) in block.transactions.iter().enumerate() {
-        receipts.push(transact(world, block, &head, &mut gas, at, bytes)?);
+    for (at, transaction) in read_all(block.transactions, block.chain).into_iter().enumerate() {
+        receipts.push(transact(world, block, &head, &mut gas, at, transaction)?);
     }
 
     // EIP-7002 and EIP-7251.
@@ -168,6 +168,36 @@ fn run(world: &mut World, block: &Block<'_>) -> Result<Ran, Refusal> {
     Ok(Ran { receipts, requests, gas_used: gas.regular.max(gas.state) })
 }
 
+/// A transaction as it was read.
+pub type Read = Result<Transaction, TransactionError>;
+
+/// How many threads read the transactions of a block, unless it has fewer than `FEW`.
+const THREADS: usize = 8;
+const FEW: usize = 32;
+
+/// Reads transactions, and recovers their senders, which takes most of the time of a simple one. No result depends on
+/// another transaction, so several threads can do it.
+pub fn read_all(transactions: &[Vec<u8>], chain: u64) -> Vec<Read> {
+    let read_part = |part: &[Vec<u8>]| -> Vec<Read> {
+        part.iter().map(|bytes| Transaction::read(bytes, chain)).collect()
+    };
+    if transactions.len() < FEW {
+        return read_part(transactions);
+    }
+    std::thread::scope(|scope| {
+        let mut parts = Vec::new();
+        for part in transactions.chunks(transactions.len().div_ceil(THREADS)) {
+            parts.push((part, scope.spawn(move || read_part(part))));
+        }
+        let mut all = Vec::with_capacity(transactions.len());
+        for (part, thread) in parts {
+            // If a thread failed, nothing is known of its part yet.
+            all.extend(thread.join().unwrap_or_else(|_| read_part(part)));
+        }
+        all
+    })
+}
+
 /// The gas of the block so far.
 #[derive(Default)]
 pub struct BlockGas {
@@ -185,9 +215,9 @@ pub fn transact(
     head: &evm::Block,
     gas: &mut BlockGas,
     at: usize,
-    bytes: &[u8],
+    transaction: Read,
 ) -> Result<Receipt, Refusal> {
-    let transaction = check(world, block, gas, bytes).map_err(|reason| Refusal::Transaction(at, reason))?;
+    let transaction = check(world, block, gas, transaction).map_err(|reason| Refusal::Transaction(at, reason))?;
     let done = evm::run(world, head, &transaction)?;
     gas.paid += done.paid;
     gas.regular += done.regular;
@@ -200,9 +230,9 @@ pub fn transact(
     Ok(Receipt { is_good: done.end == End::Good, gas_used: gas.paid, logs })
 }
 
-/// Reads a transaction, and checks all that must hold before it runs.
-fn check(world: &World, block: &Block<'_>, gas: &BlockGas, bytes: &[u8]) -> Result<evm::Transaction, Invalid> {
-    let transaction = Transaction::read(bytes, block.chain).map_err(Invalid::Alone)?;
+/// Checks all that must hold before it runs.
+fn check(world: &World, block: &Block<'_>, gas: &BlockGas, transaction: Read) -> Result<evm::Transaction, Invalid> {
+    let transaction = transaction.map_err(Invalid::Alone)?;
     transaction.check(block.base_fee, block.gas_limit).map_err(Invalid::Alone)?;
     let has_room = transaction.gas.min(gas::MOST_REGULAR) <= block.gas_limit.saturating_sub(gas.regular)
         && transaction.gas <= block.gas_limit.saturating_sub(gas.state);
