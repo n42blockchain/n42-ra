@@ -1,0 +1,145 @@
+//! The few file operations that the store needs, on one flat folder.
+//!
+//! A write, a resize, a rename, a creation or a removal may be lost, cut or reordered by a crash until the matching
+//! sync returns: `sync` for a file's contents, and `sync_names` for which names exist.
+
+use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::FileExt;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum DiskError {
+    Missing,
+    Exists,
+    /// Another process has this folder.
+    Locked,
+    /// Only the simulated disk gives this.
+    Crashed,
+    Failed(String),
+}
+
+pub trait Disk {
+    fn list(&self) -> Result<Vec<String>, DiskError>;
+    fn length(&self, name: &str) -> Result<u64, DiskError>;
+    /// Exactly `count` bytes, or an error.
+    fn read_at(&self, name: &str, offset: u64, count: usize) -> Result<Vec<u8>, DiskError>;
+    /// Fails if the name exists.
+    fn create(&mut self, name: &str) -> Result<(), DiskError>;
+    fn write_at(&mut self, name: &str, offset: u64, bytes: &[u8]) -> Result<(), DiskError>;
+    fn resize(&mut self, name: &str, length: u64) -> Result<(), DiskError>;
+    fn sync(&mut self, name: &str) -> Result<(), DiskError>;
+    /// Replaces `to` if it exists.
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), DiskError>;
+    fn remove(&mut self, name: &str) -> Result<(), DiskError>;
+    fn sync_names(&mut self) -> Result<(), DiskError>;
+}
+
+const LOCK: &str = "lock";
+
+/// A real folder, which one process at a time may open.
+pub struct Folder {
+    path: String,
+    files: BTreeMap<String, File>,
+    /// Holds the lock until the process ends or this is dropped.
+    _lock: File,
+}
+
+fn failed(error: std::io::Error) -> DiskError {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => DiskError::Missing,
+        std::io::ErrorKind::AlreadyExists => DiskError::Exists,
+        _ => DiskError::Failed(error.to_string()),
+    }
+}
+
+impl Folder {
+    /// The folder has to exist already.
+    pub fn open(path: &str) -> Result<Folder, DiskError> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true);
+        let lock = options.open(&format!("{path}/{LOCK}")).map_err(failed)?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Err(DiskError::Locked),
+            Err(std::fs::TryLockError::Error(error)) => return Err(failed(error)),
+        }
+
+        let mut files = BTreeMap::new();
+        for entry in std::fs::read_dir(path).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            let Some(name) = entry.file_name().to_str().map(|name| name.to_string()) else {
+                return Err(DiskError::Failed("a file's name isn't UTF-8".to_string()));
+            };
+            if name == LOCK {
+                continue;
+            }
+            let mut options = OpenOptions::new();
+            options.read(true).write(true);
+            let file = options.open(&format!("{path}/{name}")).map_err(failed)?;
+            files.insert(name, file);
+        }
+        Ok(Folder { path: path.to_string(), files, _lock: lock })
+    }
+
+    fn file(&self, name: &str) -> Result<&File, DiskError> {
+        self.files.get(&name.to_string()).ok_or(DiskError::Missing)
+    }
+}
+
+impl Disk for Folder {
+    fn list(&self) -> Result<Vec<String>, DiskError> {
+        let mut names = Vec::new();
+        for (name, _) in self.files.iter() {
+            names.push(name.clone());
+        }
+        Ok(names)
+    }
+
+    fn length(&self, name: &str) -> Result<u64, DiskError> {
+        Ok(self.file(name)?.metadata().map_err(failed)?.len())
+    }
+
+    fn read_at(&self, name: &str, offset: u64, count: usize) -> Result<Vec<u8>, DiskError> {
+        let mut bytes = vec![0u8; count];
+        self.file(name)?.read_exact_at(&mut bytes, offset).map_err(failed)?;
+        Ok(bytes)
+    }
+
+    fn create(&mut self, name: &str) -> Result<(), DiskError> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        let file = options.open(&format!("{}/{name}", self.path)).map_err(failed)?;
+        self.files.insert(name.to_string(), file);
+        Ok(())
+    }
+
+    fn write_at(&mut self, name: &str, offset: u64, bytes: &[u8]) -> Result<(), DiskError> {
+        self.file(name)?.write_all_at(bytes, offset).map_err(failed)
+    }
+
+    fn resize(&mut self, name: &str, length: u64) -> Result<(), DiskError> {
+        self.file(name)?.set_len(length).map_err(failed)
+    }
+
+    /// `fdatasync`, which also writes a changed length.
+    fn sync(&mut self, name: &str) -> Result<(), DiskError> {
+        self.file(name)?.sync_data().map_err(failed)
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), DiskError> {
+        std::fs::rename(&format!("{}/{from}", self.path), &format!("{}/{to}", self.path)).map_err(failed)?;
+        let Some(file) = self.files.remove(&from.to_string()) else { return Err(DiskError::Missing) };
+        self.files.insert(to.to_string(), file);
+        Ok(())
+    }
+
+    fn remove(&mut self, name: &str) -> Result<(), DiskError> {
+        std::fs::remove_file(&format!("{}/{name}", self.path)).map_err(failed)?;
+        self.files.remove(&name.to_string());
+        Ok(())
+    }
+
+    fn sync_names(&mut self) -> Result<(), DiskError> {
+        File::open(self.path.as_str()).map_err(failed)?.sync_all().map_err(failed)
+    }
+}

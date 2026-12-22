@@ -1,0 +1,431 @@
+//! An append-only log of numbered records, in segments, with snapshots of the state that they lead to.
+//!
+//! A record is durable once `commit` returns. Each record also says up to which number the log was durable when it was
+//! written. So recovery can tell two cases apart: a damaged end that nobody was promised, which it cuts off, and
+//! damage to a durable record, which it refuses to open.
+//!
+//! What it can't notice is a durable end that vanished or was damaged with no later record to tell. The journal of
+//! votes doesn't depend on this log for that reason.
+
+use crate::disk::{Disk, DiskError};
+use crypto::sha256;
+use prim::{Reader, Writer};
+
+pub const MAX_RECORD_BYTES: usize = 8 << 20;
+pub const MAX_SNAPSHOT_BYTES: usize = 1 << 30;
+
+const RECORD_MAGIC: [u8; 4] = *b"n42r";
+const SNAPSHOT_MAGIC: [u8; 8] = *b"n42snap1";
+/// Magic, length, number, durable number and checksum.
+const HEADER_BYTES: usize = 4 + 4 + 8 + 8 + 32;
+const SNAPSHOT_HEADER_BYTES: usize = 8 + 8 + 4 + 32;
+const TEMPORARY: &str = "snapshot.tmp";
+const KEPT_SNAPSHOTS: usize = 2;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum LogError {
+    Disk(DiskError),
+    /// Something that was durable is damaged or gone. A person has to look at it.
+    Corrupt(String),
+    TooLarge,
+    /// An earlier call failed, so this process may not go on.
+    Stopped,
+    NotFound,
+}
+
+struct Segment {
+    name: String,
+    /// The number of its first record, whether or not it has one yet.
+    first: u64,
+    /// Where each record starts.
+    starts: Vec<u64>,
+    length: u64,
+}
+
+pub struct Snapshot {
+    /// The last record that the state includes.
+    pub number: u64,
+    pub state: Vec<u8>,
+}
+
+pub struct Recovered {
+    pub snapshot: Option<Snapshot>,
+    /// How many bytes were cut off the end, none of which was durable.
+    pub cut: u64,
+    /// Snapshots that were passed over since they are damaged.
+    pub damaged_snapshots: u32,
+}
+
+pub struct Log<D> {
+    disk: D,
+    segments: Vec<Segment>,
+    /// The numbers of the snapshots that are kept, in order.
+    snapshots: Vec<u64>,
+    last: u64,
+    durable: u64,
+    segment_bytes: u64,
+    stopped: bool,
+}
+
+struct Record<'a> {
+    number: u64,
+    durable: u64,
+    payload: &'a [u8],
+    size: usize,
+}
+
+fn record_checksum(length: u32, number: u64, durable: u64, payload: &[u8]) -> [u8; 32] {
+    let mut hash = crypto::Sha256::new();
+    hash.update(&length.to_le_bytes());
+    hash.update(&number.to_le_bytes());
+    hash.update(&durable.to_le_bytes());
+    hash.update(payload);
+    hash.finish()
+}
+
+fn encode_record(number: u64, durable: u64, payload: &[u8]) -> Vec<u8> {
+    let length = payload.len() as u32;
+    let mut out = Writer::new();
+    out.fixed(&RECORD_MAGIC);
+    out.u32(length);
+    out.u64(number);
+    out.u64(durable);
+    out.fixed(&record_checksum(length, number, durable, payload));
+    out.fixed(payload);
+    out.finish()
+}
+
+/// The valid record at the front of these bytes.
+fn decode_record(bytes: &[u8]) -> Option<Record<'_>> {
+    let mut input = Reader::new(bytes);
+    if input.array::<4>().ok()? != RECORD_MAGIC {
+        return None;
+    }
+    let length = input.u32().ok()?;
+    if length as usize > MAX_RECORD_BYTES {
+        return None;
+    }
+    let number = input.u64().ok()?;
+    let durable = input.u64().ok()?;
+    let checksum = input.array::<32>().ok()?;
+    let payload = input.take(length as usize).ok()?;
+    if record_checksum(length, number, durable, payload) != checksum {
+        return None;
+    }
+    Some(Record { number, durable, payload, size: HEADER_BYTES + length as usize })
+}
+
+fn numbered(name: &str, prefix: &str) -> Option<u64> {
+    let digits = name.strip_prefix(prefix)?;
+    let number = u64::from_str_radix(digits, 16).ok()?;
+    // Only the name that this module would write.
+    if format!("{prefix}{number:016x}") == name { Some(number) } else { None }
+}
+
+impl<D: Disk> Log<D> {
+    /// Opens the log, or starts one in an empty folder. A segment is closed when it exceeds `segment_bytes`.
+    pub fn open(disk: D, segment_bytes: u64) -> Result<(Log<D>, Recovered), LogError> {
+        let mut log = Log {
+            disk,
+            segments: Vec::new(),
+            snapshots: Vec::new(),
+            last: 0,
+            durable: 0,
+            segment_bytes,
+            stopped: false,
+        };
+        let recovered = log.recover()?;
+        Ok((log, recovered))
+    }
+
+    fn recover(&mut self) -> Result<Recovered, LogError> {
+        let mut firsts: Vec<u64> = Vec::new();
+        for name in self.disk.list().map_err(LogError::Disk)? {
+            if name == TEMPORARY {
+                self.disk.remove(TEMPORARY).map_err(LogError::Disk)?;
+            } else if let Some(first) = numbered(&name, "log-") {
+                firsts.push(first);
+            } else if let Some(number) = numbered(&name, "snapshot-") {
+                self.snapshots.push(number);
+            } else {
+                return Err(LogError::Corrupt(format!("there is a file {name}")));
+            }
+        }
+        firsts.sort();
+        self.snapshots.sort();
+        // After a kill, names may be there that aren't durable yet.
+        self.disk.sync_names().map_err(LogError::Disk)?;
+
+        let mut cut = 0u64;
+        let count = firsts.len();
+        for (at, first) in firsts.into_iter().enumerate() {
+            if first == 0 || (at > 0 && first != self.last + 1) {
+                return Err(LogError::Corrupt(format!("records are missing before {first}")));
+            }
+            self.last = first - 1;
+            cut += self.read_segment(first, at + 1 == count)?;
+        }
+        self.durable = self.last;
+
+        let mut snapshot = None;
+        let mut damaged_snapshots = 0u32;
+        for &number in self.snapshots.iter().rev() {
+            match self.read_snapshot(number)? {
+                Some(state) => {
+                    snapshot = Some(Snapshot { number, state });
+                    break;
+                }
+                None => damaged_snapshots += 1,
+            }
+        }
+        let covered = match &snapshot {
+            Some(snapshot) => snapshot.number,
+            None => 0,
+        };
+        match self.segments.first() {
+            Some(segment) if segment.first > covered + 1 => {
+                return Err(LogError::Corrupt(format!("no snapshot leads to record {}", segment.first)));
+            }
+            None if count == 0 && !self.snapshots.is_empty() => {
+                return Err(LogError::Corrupt("there are snapshots but no log".to_string()));
+            }
+            _ => {}
+        }
+        // A snapshot is only made of durable records.
+        if let Some(&newest) = self.snapshots.last() {
+            if newest > self.last {
+                return Err(LogError::Corrupt(format!("the log ends at {}, before snapshot {newest}", self.last)));
+            }
+        }
+        if self.segments.is_empty() {
+            self.start_segment().map_err(LogError::Disk)?;
+        }
+        Ok(Recovered { snapshot, cut, damaged_snapshots })
+    }
+
+    /// Reads a segment's records, and cuts a damaged end off if it is the newest. It gives the number of bytes cut.
+    fn read_segment(&mut self, first: u64, is_newest: bool) -> Result<u64, LogError> {
+        let name = format!("log-{first:016x}");
+        let length = self.disk.length(&name).map_err(LogError::Disk)?;
+        let bytes = self.disk.read_at(&name, 0, length as usize).map_err(LogError::Disk)?;
+        let mut starts = Vec::new();
+        let mut at = 0usize;
+        while at < bytes.len() {
+            match decode_record(&bytes[at..]) {
+                Some(record) if record.number == self.last + 1 => {
+                    starts.push(at as u64);
+                    self.last += 1;
+                    at += record.size;
+                }
+                _ => break,
+            }
+        }
+
+        let cut = (bytes.len() - at) as u64;
+        if cut > 0 {
+            let lost = self.last + 1;
+            // A segment gets a successor only after all of it is durable.
+            if !is_newest || promises(&bytes[at..], lost) {
+                return Err(LogError::Corrupt(format!("record {lost} was durable, and is damaged")));
+            }
+            self.disk.resize(&name, at as u64).map_err(LogError::Disk)?;
+        }
+        if is_newest {
+            // Its records may be only in the kernel's memory, and from now on they count as durable. This also makes
+            // the cut durable before anything is written after it.
+            self.disk.sync(&name).map_err(LogError::Disk)?;
+        }
+        self.segments.push(Segment { name, first, starts, length: at as u64 });
+        Ok(cut)
+    }
+
+    fn read_snapshot(&self, number: u64) -> Result<Option<Vec<u8>>, LogError> {
+        let name = format!("snapshot-{number:016x}");
+        let length = self.disk.length(&name).map_err(LogError::Disk)?;
+        if length > (SNAPSHOT_HEADER_BYTES + MAX_SNAPSHOT_BYTES) as u64 {
+            return Ok(None);
+        }
+        let bytes = self.disk.read_at(&name, 0, length as usize).map_err(LogError::Disk)?;
+        Ok(decode_snapshot(&bytes, number))
+    }
+
+    fn start_segment(&mut self) -> Result<(), DiskError> {
+        let first = self.last + 1;
+        let name = format!("log-{first:016x}");
+        self.disk.create(&name)?;
+        self.disk.sync(&name)?;
+        self.disk.sync_names()?;
+        self.segments.push(Segment { name, first, starts: Vec::new(), length: 0 });
+        Ok(())
+    }
+
+    /// The number of the last record, durable or not. It is 0 if there never was one.
+    pub fn last(&self) -> u64 {
+        self.last
+    }
+
+    pub fn durable(&self) -> u64 {
+        self.durable
+    }
+
+    /// The first record that is still here.
+    pub fn first(&self) -> u64 {
+        self.segments[0].first
+    }
+
+    /// Runs a step after which a failure is final.
+    fn guarded<T>(&mut self, step: impl FnOnce(&mut Log<D>) -> Result<T, LogError>) -> Result<T, LogError> {
+        if self.stopped {
+            return Err(LogError::Stopped);
+        }
+        self.stopped = true;
+        let result = step(self)?;
+        self.stopped = false;
+        Ok(result)
+    }
+
+    /// Writes a record and gives its number. Nobody may be told of it before `commit`.
+    pub fn append(&mut self, payload: &[u8]) -> Result<u64, LogError> {
+        if payload.len() > MAX_RECORD_BYTES {
+            return Err(LogError::TooLarge);
+        }
+        if self.segments[self.segments.len() - 1].length >= self.segment_bytes {
+            self.commit()?;
+            self.guarded(|log| log.start_segment().map_err(LogError::Disk))?;
+        }
+        self.guarded(|log| {
+            let number = log.last + 1;
+            let record = encode_record(number, log.durable, payload);
+            let at = log.segments.len() - 1;
+            let segment = &mut log.segments[at];
+            log.disk.write_at(&segment.name, segment.length, &record).map_err(LogError::Disk)?;
+            segment.starts.push(segment.length);
+            segment.length += record.len() as u64;
+            log.last = number;
+            Ok(number)
+        })
+    }
+
+    /// Makes every record so far durable, and gives the number of the last.
+    pub fn commit(&mut self) -> Result<u64, LogError> {
+        self.guarded(|log| {
+            if log.durable < log.last {
+                let at = log.segments.len() - 1;
+                log.disk.sync(&log.segments[at].name).map_err(LogError::Disk)?;
+                log.durable = log.last;
+            }
+            Ok(log.durable)
+        })
+    }
+
+    /// Checks the record again as it reads it.
+    pub fn read(&self, number: u64) -> Result<Vec<u8>, LogError> {
+        if number == 0 || number > self.last || number < self.first() {
+            return Err(LogError::NotFound);
+        }
+        let mut at = self.segments.len() - 1;
+        while self.segments[at].first > number {
+            at -= 1;
+        }
+        let segment = &self.segments[at];
+        let index = (number - segment.first) as usize;
+        let start = segment.starts[index];
+        let end = if index + 1 < segment.starts.len() { segment.starts[index + 1] } else { segment.length };
+        let bytes = self.disk.read_at(&segment.name, start, (end - start) as usize).map_err(LogError::Disk)?;
+        match decode_record(&bytes) {
+            Some(record) if record.number == number => Ok(record.payload.to_vec()),
+            _ => Err(LogError::Corrupt(format!("record {number} is damaged"))),
+        }
+    }
+
+    /// Stores the state after the last record, which this commits first. It keeps this snapshot and the one before.
+    pub fn snapshot(&mut self, state: &[u8]) -> Result<u64, LogError> {
+        if state.len() > MAX_SNAPSHOT_BYTES {
+            return Err(LogError::TooLarge);
+        }
+        let number = self.commit()?;
+        if self.snapshots.contains(&number) {
+            return Ok(number);
+        }
+        self.guarded(|log| {
+            log.write_snapshot(number, state).map_err(LogError::Disk)?;
+            Ok(number)
+        })
+    }
+
+    fn write_snapshot(&mut self, number: u64, state: &[u8]) -> Result<(), DiskError> {
+        self.disk.create(TEMPORARY)?;
+        self.disk.write_at(TEMPORARY, 0, &encode_snapshot(number, state))?;
+        self.disk.sync(TEMPORARY)?;
+        self.disk.rename(TEMPORARY, &format!("snapshot-{number:016x}"))?;
+        self.disk.sync_names()?;
+        self.snapshots.push(number);
+        while self.snapshots.len() > KEPT_SNAPSHOTS {
+            let oldest = self.snapshots.remove(0);
+            self.disk.remove(&format!("snapshot-{oldest:016x}"))?;
+        }
+        Ok(())
+    }
+
+    /// Drops whole segments of records below `number`. It keeps all that the older kept snapshot needs,
+    /// so that damage to the newer one loses nothing. It gives the first record that is left.
+    pub fn prune(&mut self, number: u64) -> Result<u64, LogError> {
+        self.guarded(|log| {
+            let safe = if log.snapshots.len() < KEPT_SNAPSHOTS { 0 } else { log.snapshots[0] };
+            while log.segments.len() > 1 {
+                let next = log.segments[1].first;
+                if next > number || next > safe + 1 {
+                    break;
+                }
+                let segment = log.segments.remove(0);
+                log.disk.remove(&segment.name).map_err(LogError::Disk)?;
+                // One at a time, or a crash could keep an older segment and lose a newer one.
+                log.disk.sync_names().map_err(LogError::Disk)?;
+            }
+            Ok(log.segments[0].first)
+        })
+    }
+}
+
+/// Whether a valid record anywhere in these bytes says that `number` was durable.
+fn promises(bytes: &[u8], number: u64) -> bool {
+    let mut at = 0usize;
+    while at + HEADER_BYTES <= bytes.len() {
+        if bytes[at] == RECORD_MAGIC[0] {
+            if let Some(record) = decode_record(&bytes[at..]) {
+                if record.durable >= number {
+                    return true;
+                }
+            }
+        }
+        at += 1;
+    }
+    false
+}
+
+fn encode_snapshot(number: u64, state: &[u8]) -> Vec<u8> {
+    let mut out = Writer::new();
+    out.fixed(&SNAPSHOT_MAGIC);
+    out.u64(number);
+    out.fixed(&snapshot_checksum(number, state));
+    out.bytes(state);
+    out.finish()
+}
+
+fn snapshot_checksum(number: u64, state: &[u8]) -> [u8; 32] {
+    let mut numbered = Writer::new();
+    numbered.u64(number);
+    numbered.fixed(&sha256(state));
+    sha256(&numbered.finish())
+}
+
+fn decode_snapshot(bytes: &[u8], number: u64) -> Option<Vec<u8>> {
+    let mut input = Reader::new(bytes);
+    if input.array::<8>().ok()? != SNAPSHOT_MAGIC || input.u64().ok()? != number {
+        return None;
+    }
+    let checksum = input.array::<32>().ok()?;
+    let state = input.bytes(MAX_SNAPSHOT_BYTES).ok()?;
+    input.finish().ok()?;
+    if snapshot_checksum(number, state) == checksum { Some(state.to_vec()) } else { None }
+}

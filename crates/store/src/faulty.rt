@@ -1,0 +1,344 @@
+//! A disk in memory that crashes at a chosen operation, for tests.
+//!
+//! When the power fails, each operation that wasn't synced is kept, lost or, for a write, cut into sectors that are
+//! each kept, lost or filled with garbage. Later operations may survive earlier ones. That is harsher than any real
+//! file system. When only the process is killed, everything written so far stays, but still isn't durable.
+
+use crate::disk::{Disk, DiskError};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+const SECTOR: u64 = 512;
+
+pub struct Random(u64);
+
+impl Random {
+    pub fn new(seed: u64) -> Random {
+        // Spreads nearby seeds apart, and avoids 0, where the generator would stay.
+        let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x6a09_e667_f3bc_c909);
+        if random.0 == 0 {
+            random.0 = 1;
+        }
+        for _ in 0..8u32 {
+            random.next();
+        }
+        random
+    }
+
+    pub fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    /// A number below `bound`, which isn't 0.
+    pub fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+}
+
+#[derive(Clone)]
+enum Change {
+    Write(u64, Vec<u8>),
+    Resize(u64),
+}
+
+#[derive(Clone)]
+enum NameChange {
+    Create(String, usize),
+    Rename(String, String, usize),
+    Remove(String),
+}
+
+/// A file apart from its name, as a rename keeps it.
+struct Content {
+    now: Vec<u8>,
+    durable: Vec<u8>,
+    unsynced: Vec<Change>,
+}
+
+struct World {
+    contents: Vec<Content>,
+    names: BTreeMap<String, usize>,
+    durable_names: BTreeMap<String, usize>,
+    unsynced_names: Vec<NameChange>,
+    random: Random,
+    /// How many more operations succeed.
+    left: Option<u64>,
+    crashed: bool,
+    operations: u64,
+    /// Syncs of files whose names start so do nothing, but claim success. It shows that the tests notice.
+    liar: Option<String>,
+}
+
+/// Clones share one disk, so a test keeps it while the store that used it is gone.
+#[derive(Clone)]
+pub struct FaultyDisk {
+    world: Rc<RefCell<World>>,
+}
+
+fn apply(bytes: &mut Vec<u8>, change: &Change) {
+    match change {
+        Change::Write(offset, new) => {
+            let start = *offset as usize;
+            if bytes.len() < start + new.len() {
+                bytes.resize(start + new.len(), 0);
+            }
+            bytes[start..start + new.len()].copy_from_slice(new);
+        }
+        Change::Resize(length) => bytes.resize(*length as usize, 0),
+    }
+}
+
+fn apply_name(names: &mut BTreeMap<String, usize>, change: &NameChange) {
+    match change {
+        NameChange::Create(name, content) => {
+            names.insert(name.clone(), *content);
+        }
+        NameChange::Rename(from, to, content) => {
+            names.remove(from);
+            names.insert(to.clone(), *content);
+        }
+        NameChange::Remove(name) => {
+            names.remove(name);
+        }
+    }
+}
+
+/// Applies a part of a write, sector by sector.
+fn apply_torn(bytes: &mut Vec<u8>, offset: u64, new: &[u8], random: &mut Random) {
+    let mut at = 0usize;
+    while at < new.len() {
+        let here = offset + at as u64;
+        let room = (SECTOR - here % SECTOR) as usize;
+        let end = std::cmp::min(at + room, new.len());
+        match random.below(4) {
+            0 => {}
+            1 => {
+                let mut garbage = Vec::new();
+                for _ in at..end {
+                    garbage.push(random.next() as u8);
+                }
+                apply(bytes, &Change::Write(here, garbage));
+            }
+            _ => apply(bytes, &Change::Write(here, new[at..end].to_vec())),
+        }
+        at = end;
+    }
+}
+
+impl World {
+    /// Counts an operation. At the crash, it says whether this last one still takes effect.
+    fn step(&mut self) -> Result<bool, DiskError> {
+        if self.crashed {
+            return Err(DiskError::Crashed);
+        }
+        self.operations += 1;
+        match self.left {
+            Some(0) => {
+                self.crashed = true;
+                Ok(false)
+            }
+            Some(left) => {
+                self.left = Some(left - 1);
+                Ok(true)
+            }
+            None => Ok(true),
+        }
+    }
+
+    fn find(&self, name: &str) -> Result<usize, DiskError> {
+        if self.crashed {
+            return Err(DiskError::Crashed);
+        }
+        self.names.get(&name.to_string()).copied().ok_or(DiskError::Missing)
+    }
+
+    fn change(&mut self, name: &str, change: Change) -> Result<(), DiskError> {
+        let content = self.find(name)?;
+        let whole = self.step()?;
+        if whole || self.random.below(2) == 0 {
+            let content = &mut self.contents[content];
+            apply(&mut content.now, &change);
+            content.unsynced.push(change);
+        }
+        if whole { Ok(()) } else { Err(DiskError::Crashed) }
+    }
+
+    fn change_name(&mut self, change: NameChange) -> Result<(), DiskError> {
+        let whole = self.step()?;
+        if whole || self.random.below(2) == 0 {
+            apply_name(&mut self.names, &change);
+            self.unsynced_names.push(change);
+        }
+        if whole { Ok(()) } else { Err(DiskError::Crashed) }
+    }
+}
+
+impl FaultyDisk {
+    pub fn new(seed: u64) -> FaultyDisk {
+        let world = World {
+            contents: Vec::new(),
+            names: BTreeMap::new(),
+            durable_names: BTreeMap::new(),
+            unsynced_names: Vec::new(),
+            random: Random::new(seed),
+            left: None,
+            crashed: false,
+            operations: 0,
+            liar: None,
+        };
+        FaultyDisk { world: Rc::new(RefCell::new(world)) }
+    }
+
+    /// Lets this many operations that change the disk succeed, and crashes at the next.
+    pub fn crash_after(&self, operations: u64) {
+        self.world.borrow_mut().left = Some(operations);
+    }
+
+    pub fn lie_about(&self, prefix: &str) {
+        self.world.borrow_mut().liar = Some(prefix.to_string());
+    }
+
+    pub fn operations(&self) -> u64 {
+        self.world.borrow().operations
+    }
+
+    pub fn has_crashed(&self) -> bool {
+        self.world.borrow().crashed
+    }
+
+    /// Starts again after the process died. What it wrote is still in the kernel's memory.
+    pub fn restart_after_kill(&self) {
+        let mut world = self.world.borrow_mut();
+        world.crashed = false;
+        world.left = None;
+    }
+
+    /// Starts again after the machine died.
+    pub fn restart_after_power_loss(&self) {
+        let mut borrowed = self.world.borrow_mut();
+        let world = &mut *borrowed;
+        for content in world.contents.iter_mut() {
+            let mut bytes = std::mem::take(&mut content.durable);
+            for change in &content.unsynced {
+                match (world.random.below(4), change) {
+                    (0, _) => {}
+                    (1, Change::Write(offset, new)) => apply_torn(&mut bytes, *offset, new, &mut world.random),
+                    _ => apply(&mut bytes, change),
+                }
+            }
+            content.unsynced.clear();
+            content.now = bytes.clone();
+            content.durable = bytes;
+        }
+        for change in &world.unsynced_names {
+            if world.random.below(2) == 0 {
+                apply_name(&mut world.durable_names, change);
+            }
+        }
+        world.unsynced_names.clear();
+        world.names = world.durable_names.clone();
+        world.crashed = false;
+        world.left = None;
+    }
+
+    /// Damages a durable byte, as failing hardware does.
+    pub fn flip(&self, name: &str, offset: u64) {
+        let mut world = self.world.borrow_mut();
+        let at = world.find(name).unwrap();
+        let content = &mut world.contents[at];
+        content.now[offset as usize] ^= 0x40;
+        content.durable = content.now.clone();
+    }
+}
+
+impl Disk for FaultyDisk {
+    fn list(&self) -> Result<Vec<String>, DiskError> {
+        let world = self.world.borrow();
+        if world.crashed {
+            return Err(DiskError::Crashed);
+        }
+        let mut names = Vec::new();
+        for (name, _) in world.names.iter() {
+            names.push(name.clone());
+        }
+        Ok(names)
+    }
+
+    fn length(&self, name: &str) -> Result<u64, DiskError> {
+        let world = self.world.borrow();
+        let at = world.find(name)?;
+        Ok(world.contents[at].now.len() as u64)
+    }
+
+    fn read_at(&self, name: &str, offset: u64, count: usize) -> Result<Vec<u8>, DiskError> {
+        let world = self.world.borrow();
+        let at = world.find(name)?;
+        match world.contents[at].now.get(offset as usize..offset as usize + count) {
+            Some(bytes) => Ok(bytes.to_vec()),
+            None => Err(DiskError::Failed("the file is shorter".to_string())),
+        }
+    }
+
+    fn create(&mut self, name: &str) -> Result<(), DiskError> {
+        let mut world = self.world.borrow_mut();
+        match world.find(name) {
+            Ok(_) => return Err(DiskError::Exists),
+            Err(DiskError::Missing) => {}
+            Err(error) => return Err(error),
+        }
+        let content = world.contents.len();
+        world.contents.push(Content { now: Vec::new(), durable: Vec::new(), unsynced: Vec::new() });
+        world.change_name(NameChange::Create(name.to_string(), content))
+    }
+
+    fn write_at(&mut self, name: &str, offset: u64, bytes: &[u8]) -> Result<(), DiskError> {
+        self.world.borrow_mut().change(name, Change::Write(offset, bytes.to_vec()))
+    }
+
+    fn resize(&mut self, name: &str, length: u64) -> Result<(), DiskError> {
+        self.world.borrow_mut().change(name, Change::Resize(length))
+    }
+
+    fn sync(&mut self, name: &str) -> Result<(), DiskError> {
+        let mut world = self.world.borrow_mut();
+        let at = world.find(name)?;
+        let whole = world.step()?;
+        let lies = match &world.liar {
+            Some(prefix) => name.starts_with(prefix.as_str()),
+            None => false,
+        };
+        if !lies && (whole || world.random.below(2) == 0) {
+            let content = &mut world.contents[at];
+            content.durable = content.now.clone();
+            content.unsynced.clear();
+        }
+        if whole { Ok(()) } else { Err(DiskError::Crashed) }
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), DiskError> {
+        let mut world = self.world.borrow_mut();
+        let content = world.find(from)?;
+        world.change_name(NameChange::Rename(from.to_string(), to.to_string(), content))
+    }
+
+    fn remove(&mut self, name: &str) -> Result<(), DiskError> {
+        let mut world = self.world.borrow_mut();
+        world.find(name)?;
+        world.change_name(NameChange::Remove(name.to_string()))
+    }
+
+    fn sync_names(&mut self) -> Result<(), DiskError> {
+        let mut world = self.world.borrow_mut();
+        let whole = world.step()?;
+        let lies = world.liar == Some("names".to_string());
+        if !lies && (whole || world.random.below(2) == 0) {
+            world.durable_names = world.names.clone();
+            world.unsynced_names.clear();
+        }
+        if whole { Ok(()) } else { Err(DiskError::Crashed) }
+    }
+}

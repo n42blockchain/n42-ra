@@ -1,0 +1,271 @@
+//! The journal of votes, which keeps a member from ever signing twice in one view.
+//!
+//! It is one small file with two copies of the same record, in different sectors. Each change writes and syncs the
+//! first copy and then the second, and only then is it reported. So a crash tears at most one copy, and the other
+//! has everything that was reported. Damage to one copy later loses nothing either.
+//!
+//! Opening never makes a new journal: without the old one, nobody knows what this key has signed.
+
+use crate::disk::{Disk, DiskError};
+use crypto::sha256;
+use prim::{Reader, Writer};
+
+const NAME: &str = "votes";
+const TEMPORARY: &str = "votes.tmp";
+const MAGIC: [u8; 8] = *b"n42vote1";
+/// The distance between the copies, which exceeds the unit in which any usual disk writes.
+const COPY_BYTES: u64 = 4096;
+
+/// What a member may sign once in each view.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VoteKind {
+    Proposal,
+    FirstPhase,
+    SecondPhase,
+    Timeout,
+}
+
+pub const KINDS: [VoteKind; 4] =
+    [VoteKind::Proposal, VoteKind::FirstPhase, VoteKind::SecondPhase, VoteKind::Timeout];
+
+impl VoteKind {
+    /// Its number on the wire and on the disk, which never changes.
+    pub fn code(self) -> u8 {
+        match self {
+            VoteKind::Proposal => 1,
+            VoteKind::FirstPhase => 2,
+            VoteKind::SecondPhase => 3,
+            VoteKind::Timeout => 4,
+        }
+    }
+
+    fn index(self) -> usize {
+        self.code() as usize - 1
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum JournalError {
+    Disk(DiskError),
+    /// There is no journal. Only `create` makes one, for a key that never signed.
+    Missing,
+    /// Neither copy is valid.
+    Corrupt,
+    /// The journal is of another key or another chain.
+    WrongOwner,
+    /// This member already voted so in this view or a later one, or the view is below the floor.
+    Refused,
+    /// An earlier call failed, so this process may not go on.
+    Stopped,
+}
+
+/// Whose votes these are.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Owner {
+    pub chain: u64,
+    pub key: [u8; 32],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Votes {
+    /// Grows with each change, so that the newer copy is known.
+    change: u64,
+    /// No vote of any kind is allowed below this view.
+    floor: u64,
+    /// The highest view of each kind of vote, or 0, and what it was for.
+    last: [(u64, [u8; 32]); 4],
+}
+
+/// Shows that a vote is durable. Only the journal makes one, once for each vote, and `Signer` takes it to sign.
+pub struct Permit {
+    kind: VoteKind,
+    view: u64,
+    block: [u8; 32],
+}
+
+impl Permit {
+    pub fn kind(&self) -> VoteKind {
+        self.kind
+    }
+
+    pub fn view(&self) -> u64 {
+        self.view
+    }
+
+    pub fn block(&self) -> [u8; 32] {
+        self.block
+    }
+}
+
+pub struct Journal<D> {
+    disk: D,
+    owner: Owner,
+    votes: Votes,
+    stopped: bool,
+}
+
+fn encode(owner: &Owner, votes: &Votes) -> Vec<u8> {
+    let mut out = Writer::new();
+    out.fixed(&MAGIC);
+    out.u64(owner.chain);
+    out.fixed(&owner.key);
+    out.u64(votes.change);
+    out.u64(votes.floor);
+    for (view, block) in votes.last {
+        out.u64(view);
+        out.fixed(&block);
+    }
+    let mut bytes = out.finish();
+    let checksum = sha256(&bytes);
+    bytes.extend_from_slice(&checksum);
+    bytes
+}
+
+/// Magic, chain, key, change, floor, four votes and the checksum.
+const RECORD_BYTES: usize = 8 + 8 + 32 + 8 + 8 + 4 * 40 + 32;
+
+fn decode(bytes: &[u8]) -> Option<(Owner, Votes)> {
+    if bytes.len() != RECORD_BYTES {
+        return None;
+    }
+    let (body, checksum) = bytes.split_at(RECORD_BYTES - 32);
+    if sha256(body).as_slice() != checksum {
+        return None;
+    }
+    let mut input = Reader::new(body);
+    if input.array::<8>().ok()? != MAGIC {
+        return None;
+    }
+    let owner = Owner { chain: input.u64().ok()?, key: input.array::<32>().ok()? };
+    let mut votes = Votes { change: input.u64().ok()?, floor: input.u64().ok()?, last: [(0, [0; 32]); 4] };
+    for at in 0..4usize {
+        votes.last[at] = (input.u64().ok()?, input.array::<32>().ok()?);
+    }
+    input.finish().ok()?;
+    Some((owner, votes))
+}
+
+/// The whole rule of what may be signed. It is a function of its own so that it can be proved.
+fn is_allowed(votes: &Votes, kind: VoteKind, view: u64) -> bool {
+    view >= votes.floor && view > votes.last[kind.index()].0
+}
+
+impl<D: Disk> Journal<D> {
+    /// Makes the journal of a key that never signed on this chain. It fails if there is one.
+    pub fn create(mut disk: D, owner: Owner, floor: u64) -> Result<Journal<D>, JournalError> {
+        for name in disk.list().map_err(JournalError::Disk)? {
+            if name == TEMPORARY {
+                // An earlier `create` died before this was the journal, so nothing was signed with it.
+                disk.remove(TEMPORARY).map_err(JournalError::Disk)?;
+            } else {
+                return Err(JournalError::Disk(DiskError::Exists));
+            }
+        }
+        let votes = Votes { change: 1, floor, last: [(0, [0; 32]); 4] };
+        let mut journal = Journal { disk, owner, votes, stopped: false };
+        journal.create_file().map_err(JournalError::Disk)?;
+        Ok(journal)
+    }
+
+    fn create_file(&mut self) -> Result<(), DiskError> {
+        self.disk.create(TEMPORARY)?;
+        let record = encode(&self.owner, &self.votes);
+        self.disk.write_at(TEMPORARY, 0, &record)?;
+        self.disk.write_at(TEMPORARY, COPY_BYTES, &record)?;
+        self.disk.sync(TEMPORARY)?;
+        self.disk.rename(TEMPORARY, NAME)?;
+        self.disk.sync_names()
+    }
+
+    /// Opens the journal, and raises its floor to `floor` if that is higher. Both copies are durable when this
+    /// returns, and a member may send nothing before.
+    pub fn open(disk: D, owner: Owner, floor: u64) -> Result<Journal<D>, JournalError> {
+        if !disk.list().map_err(JournalError::Disk)?.contains(&NAME.to_string()) {
+            return Err(JournalError::Missing);
+        }
+        let mut newest: Option<(Owner, Votes)> = None;
+        for offset in [0, COPY_BYTES] {
+            // A copy that can't be read counts as damaged, for the other may be fine.
+            let copy = match disk.read_at(NAME, offset, RECORD_BYTES) {
+                Ok(bytes) => decode(&bytes),
+                Err(_) => None,
+            };
+            if let Some((owner, votes)) = copy {
+                let is_newer = match &newest {
+                    Some((_, best)) => votes.change > best.change,
+                    None => true,
+                };
+                if is_newer {
+                    newest = Some((owner, votes));
+                }
+            }
+        }
+        let Some((found, votes)) = newest else { return Err(JournalError::Corrupt) };
+        if found != owner {
+            return Err(JournalError::WrongOwner);
+        }
+        let mut journal = Journal { disk, owner, votes, stopped: false };
+        // After a kill, neither the name nor the newest copy may be durable yet.
+        journal.disk.sync_names().map_err(JournalError::Disk)?;
+        let raised = Votes { floor: std::cmp::max(votes.floor, floor), ..votes };
+        journal.replace(raised)?;
+        Ok(journal)
+    }
+
+    /// Makes these votes durable in both copies. If it fails, the journal allows nothing more.
+    fn replace(&mut self, votes: Votes) -> Result<(), JournalError> {
+        if self.stopped {
+            return Err(JournalError::Stopped);
+        }
+        self.stopped = true;
+        let votes = Votes { change: self.votes.change + 1, ..votes };
+        let record = encode(&self.owner, &votes);
+        for offset in [0, COPY_BYTES] {
+            self.disk.write_at(NAME, offset, &record).map_err(JournalError::Disk)?;
+            self.disk.sync(NAME).map_err(JournalError::Disk)?;
+        }
+        self.votes = votes;
+        self.stopped = false;
+        Ok(())
+    }
+
+    /// The only way to vote. It returns after the vote is durable, and refuses a second one of the same kind in
+    /// the same view, even for the same block.
+    pub fn raise_and_record(&mut self, kind: VoteKind, view: u64, block: [u8; 32]) -> Result<Permit, JournalError> {
+        if self.stopped {
+            return Err(JournalError::Stopped);
+        }
+        if !is_allowed(&self.votes, kind, view) {
+            return Err(JournalError::Refused);
+        }
+        let mut votes = self.votes;
+        votes.last[kind.index()] = (view, block);
+        self.replace(votes)?;
+        Ok(Permit { kind, view, block })
+    }
+
+    /// Forbids every vote below a view. It never lowers the floor.
+    pub fn raise_floor(&mut self, floor: u64) -> Result<(), JournalError> {
+        if self.stopped {
+            return Err(JournalError::Stopped);
+        }
+        if floor > self.votes.floor {
+            self.replace(Votes { floor, ..self.votes })?;
+        }
+        Ok(())
+    }
+
+    pub fn floor(&self) -> u64 {
+        self.votes.floor
+    }
+
+    /// The highest view with a vote of this kind, and its block.
+    pub fn last(&self, kind: VoteKind) -> Option<(u64, [u8; 32])> {
+        let (view, block) = self.votes.last[kind.index()];
+        if view == 0 { None } else { Some((view, block)) }
+    }
+
+    pub fn owner(&self) -> Owner {
+        self.owner
+    }
+}
