@@ -1,7 +1,8 @@
 //! The file that all members of a network share, and the folders of each.
 //!
 //! FOLDER/genesis has the chain's parameters and members. FOLDER/N/key is member N's secret, FOLDER/N/votes its journal
-//! of votes, and FOLDER/N/chain its blocks.
+//! of votes, and FOLDER/N/chain its blocks. FOLDER/accounts has the secret from which the keys of the first accounts
+//! follow, for tests only.
 
 use crypto::ed25519::{PublicKey, SecretKey};
 use crypto::sha256;
@@ -10,10 +11,14 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use store::disk::Folder;
+use state::transfer::address_of;
+use state::tree::{Account, Accounts, Address};
 use store::signer::Signer;
 
 const CHAIN: u64 = 4242;
 const MAX_MEMBERS: usize = 31;
+/// The balance of each of the first accounts.
+const FIRST_BALANCE: u64 = 1_000_000_000;
 
 pub struct Genesis {
     pub chain: u64,
@@ -22,6 +27,9 @@ pub struct Genesis {
     pub delay: u64,
     pub keys: Vec<PublicKey>,
     pub addresses: Vec<SocketAddr>,
+    pub accounts: Accounts,
+    /// The sum of all balances, which never changes.
+    pub total: u64,
     /// The hash of the whole file.
     pub network: [u8; 32],
 }
@@ -34,13 +42,14 @@ pub fn to_hex(bytes: &[u8]) -> String {
     text
 }
 
-fn from_hex(text: &str) -> Option<[u8; 32]> {
+/// Exactly N bytes, in small letters.
+pub fn from_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
     let digits = text.as_bytes();
-    if digits.len() != 64 {
+    if digits.len() != 2 * N {
         return None;
     }
-    let mut bytes = [0u8; 32];
-    for at in 0..64usize {
+    let mut bytes = [0u8; N];
+    for at in 0..2 * N {
         let digit = match digits[at] {
             it @ b'0'..=b'9' => it - b'0',
             it @ b'a'..=b'f' => it - b'a' + 10,
@@ -65,17 +74,33 @@ fn sync_folder(path: &str) -> Result<(), String> {
     folder.sync_all().map_err(|error| format!("{path}: {error}"))
 }
 
+/// The key of one of the first accounts.
+pub fn account_key(seed: &[u8; 32], number: u64) -> SecretKey {
+    let mut bytes = seed.to_vec();
+    bytes.extend_from_slice(&number.to_le_bytes());
+    SecretKey::from_seed(&sha256(&bytes))
+}
+
 fn create_folder(path: &str) -> Result<(), String> {
     Folder::create(path).map_err(|error| format!("{path}: {error:?}"))
 }
 
 /// Everything is new here. A folder that exists is refused, as its keys may have voted.
-pub fn init(folder: &str, members: usize, port: u16) -> Result<(), String> {
+pub fn init(folder: &str, members: usize, port: u16, accounts: u64) -> Result<(), String> {
     if members == 0 || members > MAX_MEMBERS || port as usize + members > 65536 {
         return Err(format!("a network has 1 to {MAX_MEMBERS} members, with a port each"));
     }
     create_folder(folder)?;
     let mut text = format!("chain {CHAIN}\ninterval 1000\ndelay 200\n");
+    let mut seed = [0u8; 32];
+    if std::os::linux::getrandom(&mut seed, 0) != 32 {
+        return Err("the kernel gave no random bytes".to_string());
+    }
+    write_new(&format!("{folder}/accounts"), to_hex(&seed).as_bytes())?;
+    for number in 0..accounts {
+        let address = address_of(&account_key(&seed, number).public_bytes());
+        text += &format!("account {} {FIRST_BALANCE}\n", to_hex(&address));
+    }
     for member in 0..members {
         let mut seed = [0u8; 32];
         if std::os::linux::getrandom(&mut seed, 0) != 32 {
@@ -109,6 +134,8 @@ pub fn read(folder: &str) -> Result<Genesis, String> {
         delay: 0,
         keys: Vec::new(),
         addresses: Vec::new(),
+        accounts: Accounts::new(),
+        total: 0,
         network: sha256(text.as_bytes()),
     };
     for line in text.lines() {
@@ -118,8 +145,17 @@ pub fn read(folder: &str) -> Result<Genesis, String> {
             ["chain", number] => genesis.chain = number.parse::<u64>().map_err(|_| wrong())?,
             ["interval", number] => genesis.interval = number.parse::<u64>().map_err(|_| wrong())?,
             ["delay", number] => genesis.delay = number.parse::<u64>().map_err(|_| wrong())?,
+            ["account", address, balance] => {
+                let address: Address = from_hex::<32>(address).ok_or_else(wrong)?;
+                let balance = balance.parse::<u64>().map_err(|_| wrong())?;
+                if genesis.accounts.get(&address).balance != 0 || balance == 0 {
+                    return Err(wrong());
+                }
+                genesis.total = genesis.total.checked_add(balance).ok_or_else(wrong)?;
+                genesis.accounts.set(&address, Account { balance, nonce: 0 });
+            }
             ["member", key, address] => {
-                let key = from_hex(key).ok_or_else(wrong)?;
+                let key = from_hex::<32>(key).ok_or_else(wrong)?;
                 genesis.keys.push(PublicKey::from_bytes(&key).ok_or_else(wrong)?);
                 genesis.addresses.push(address.parse::<SocketAddr>().map_err(|_| wrong())?);
             }
@@ -140,8 +176,7 @@ pub fn read(folder: &str) -> Result<Genesis, String> {
     Ok(genesis)
 }
 
-pub fn read_seed(folder: &str, member: usize) -> Result<[u8; 32], String> {
-    let path = format!("{folder}/{member}/key");
-    let text = std::fs::read_to_string(&path).map_err(|error| format!("{path}: {error}"))?;
-    from_hex(text.trim()).ok_or_else(|| format!("{path}: it isn't a key"))
+pub fn read_seed(path: &str) -> Result<[u8; 32], String> {
+    let text = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
+    from_hex::<32>(text.trim()).ok_or_else(|| format!("{path}: it isn't a key"))
 }

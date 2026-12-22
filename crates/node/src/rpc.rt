@@ -1,0 +1,232 @@
+//! A small HTTP server for clients on the same machine. Its threads never touch what consensus uses: they hand over a
+//! question and wait for the answer, for a limited time and in limited numbers.
+
+use crate::genesis::{from_hex, to_hex};
+use consensus::block::{Block, Hash};
+use net::Waker;
+use prim::{Reader, Writer};
+use state::body::Body;
+use state::transfer::{Transfer, TRANSFER_BYTES};
+use state::tree::{Account, Address};
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const MAX_REQUEST_BYTES: usize = 4096;
+const REQUEST_TIME: Duration = Duration::from_secs(5);
+const MAX_CLIENTS: usize = 64;
+
+pub struct Status {
+    pub height: u64,
+    pub hash: Hash,
+    pub root: [u8; 32],
+}
+
+pub enum Question {
+    Status(Sender<Status>),
+    Block(u64, Sender<Option<Block>>),
+    Account(Address, Sender<Account>),
+    /// With a signature that is checked already.
+    Transfer(Transfer, Sender<Result<(), String>>),
+    /// From another member, and checked too. Nobody waits for an answer.
+    Passed(Vec<Transfer>),
+}
+
+/// The way from other threads to the one that runs consensus.
+#[derive(Clone)]
+pub struct Desk {
+    questions: Arc<Mutex<VecDeque<Question>>>,
+    waker: Waker,
+}
+
+impl Desk {
+    pub fn new(waker: Waker) -> Desk {
+        Desk { questions: Arc::new(Mutex::new(VecDeque::new())), waker }
+    }
+
+    /// The number of clients and of verifiers limits how many wait here.
+    pub fn ask(&self, question: Question) {
+        self.questions.lock().unwrap().push_back(question);
+        self.waker.wake();
+    }
+
+    pub fn len(&self) -> usize {
+        self.questions.lock().unwrap().len()
+    }
+
+    pub fn next(&self) -> Option<Question> {
+        self.questions.lock().unwrap().pop_front()
+    }
+}
+
+pub fn encode_transfer(transfer: &Transfer) -> String {
+    let mut out = Writer::new();
+    transfer.encode(&mut out);
+    to_hex(&out.finish())
+}
+
+pub fn start(port: u16, chain: u64, desk: Desk) -> std::io::Result<()> {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))?;
+    let clients = Arc::new(AtomicUsize::new(0));
+    std::thread::spawn(move || loop {
+        let Ok((stream, _)) = listener.accept() else {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        };
+        if clients.fetch_add(1, Ordering::SeqCst) >= MAX_CLIENTS {
+            clients.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        }
+        let (count, desk) = (clients.clone(), desk.clone());
+        let started = std::thread::Builder::new().spawn(move || {
+            let mut stream = stream;
+            serve(&mut stream, chain, &desk);
+            count.fetch_sub(1, Ordering::SeqCst);
+        });
+        if started.is_err() {
+            clients.fetch_sub(1, Ordering::SeqCst);
+        }
+    });
+    Ok(())
+}
+
+fn serve(stream: &mut TcpStream, chain: u64, desk: &Desk) {
+    let (code, body) = match read_request(stream) {
+        Some((line, body)) => answer(&line, &body, chain, desk),
+        None => (400u32, "{\"error\":\"the request is wrong, too long or too slow\"}".to_string()),
+    };
+    let reason = if code == 200 { "OK" } else { "Error" };
+    let head = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.set_write_timeout(Some(REQUEST_TIME));
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body.as_bytes());
+}
+
+/// The first line and the body.
+fn read_request(stream: &mut TcpStream) -> Option<(String, String)> {
+    let deadline = Instant::now() + REQUEST_TIME;
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut part = [0u8; 1024];
+    loop {
+        if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            let head = std::str::from_utf8(&bytes[..end]).ok()?.to_string();
+            let mut length = 0usize;
+            for line in head.lines() {
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse::<usize>().ok()?;
+                    }
+                }
+            }
+            if length > MAX_REQUEST_BYTES {
+                return None;
+            }
+            if bytes.len() >= end + 4 + length {
+                let body = std::str::from_utf8(&bytes[end + 4..end + 4 + length]).ok()?.to_string();
+                return Some((head.lines().next()?.to_string(), body));
+            }
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || bytes.len() > 2 * MAX_REQUEST_BYTES {
+            return None;
+        }
+        stream.set_read_timeout(Some(left)).ok()?;
+        let count = stream.read(&mut part).ok()?;
+        if count == 0 {
+            return None;
+        }
+        bytes.extend_from_slice(&part[..count]);
+    }
+}
+
+fn wrong(text: &str) -> (u32, String) {
+    (400, format!("{{\"error\":\"{text}\"}}"))
+}
+
+fn answer(line: &str, body: &str, chain: u64, desk: &Desk) -> (u32, String) {
+    let words: Vec<&str> = line.split(' ').collect();
+    if words.len() != 3 {
+        return wrong("this isn't HTTP");
+    }
+    let path: Vec<&str> = words[1].split('/').collect();
+    let late = || (503u32, "{\"error\":\"the node is busy\"}".to_string());
+    match (words[0], path.as_slice()) {
+        ("GET", ["", "height"]) => {
+            let (sender, receiver) = channel();
+            desk.ask(Question::Status(sender));
+            let Ok(status) = receiver.recv_timeout(REQUEST_TIME) else { return late() };
+            let (hash, root) = (to_hex(&status.hash), to_hex(&status.root));
+            (200, format!("{{\"height\":{},\"hash\":\"{hash}\",\"root\":\"{root}\"}}", status.height))
+        }
+        ("GET", ["", "block", height]) => {
+            let Ok(height) = height.parse::<u64>() else { return wrong("the height isn't a number") };
+            let (sender, receiver) = channel();
+            desk.ask(Question::Block(height, sender));
+            match receiver.recv_timeout(REQUEST_TIME) {
+                Ok(Some(block)) => show_block(&block),
+                Ok(None) => (404, "{\"error\":\"there is no such block\"}".to_string()),
+                Err(_) => late(),
+            }
+        }
+        ("GET", ["", "account", address]) => {
+            let Some(address) = from_hex::<32>(address) else { return wrong("the address isn't 64 digits of hex") };
+            let (sender, receiver) = channel();
+            desk.ask(Question::Account(address, sender));
+            let Ok(account) = receiver.recv_timeout(REQUEST_TIME) else { return late() };
+            (200, format!("{{\"balance\":{},\"nonce\":{}}}", account.balance, account.nonce))
+        }
+        ("POST", ["", "transfer"]) => {
+            let Some(bytes) = from_hex::<TRANSFER_BYTES>(body.trim()) else { return wrong("the transfer isn't hex") };
+            let Ok(transfer) = Transfer::decode(&mut Reader::new(&bytes)) else { return wrong("it isn't a transfer") };
+            // The slow part is done here, and not where consensus runs.
+            if !transfer.is_signed(chain) {
+                return wrong("the signature is wrong");
+            }
+            let hash = to_hex(&transfer.hash());
+            let (sender, receiver) = channel();
+            desk.ask(Question::Transfer(transfer, sender));
+            match receiver.recv_timeout(REQUEST_TIME) {
+                Ok(Ok(())) => (200, format!("{{\"hash\":\"{hash}\"}}")),
+                Ok(Err(why)) => wrong(&why),
+                Err(_) => late(),
+            }
+        }
+        _ => (404, "{\"error\":\"there is no such request\"}".to_string()),
+    }
+}
+
+fn show_block(block: &Block) -> (u32, String) {
+    let mut text = format!(
+        "{{\"height\":{},\"view\":{},\"hash\":\"{}\",\"parent\":\"{}\"",
+        block.height,
+        block.view,
+        to_hex(&block.hash()),
+        to_hex(&block.parent)
+    );
+    if let Ok(body) = Body::decode(&block.payload) {
+        text += &format!(",\"root\":\"{}\",\"transfers\":[", to_hex(&body.root));
+        for (number, transfer) in body.transfers.iter().enumerate() {
+            if number > 0 {
+                text += ",";
+            }
+            text += &format!(
+                "{{\"hash\":\"{}\",\"from\":\"{}\",\"to\":\"{}\",\"amount\":{},\"nonce\":{}}}",
+                to_hex(&transfer.hash()),
+                to_hex(&transfer.from),
+                to_hex(&transfer.to),
+                transfer.amount,
+                transfer.nonce
+            );
+        }
+        text += "]";
+    }
+    text += "}";
+    (200, text)
+}

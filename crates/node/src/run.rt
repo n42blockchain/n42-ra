@@ -4,6 +4,8 @@
 
 use crate::chain::Chain;
 use crate::genesis::{self, to_hex};
+use crate::ledger::{Divergence, Ledger, LedgerError};
+use crate::rpc::{self, Desk, Question, Status};
 use consensus::block::{Block, Hash};
 use consensus::certificate::{Committee, Note, Signature, Verifier};
 use consensus::engine::{Action, Config, Engine, Event, Recovered};
@@ -11,10 +13,18 @@ use consensus::message::{Message, MAX_MESSAGE_BYTES};
 use crypto::ed25519::{PublicKey, SecretKey};
 use net::link::Identity;
 use net::Network;
+use prim::{Reader, Writer};
+use state::body::Body;
+use state::pool::Pool;
+use state::transfer::{Transfer, TRANSFER_BYTES};
+use state::tree::Accounts;
 use std::collections::VecDeque;
+use std::fs::OpenOptions;
 use std::io::Write;
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use store::log::LogError;
 use store::disk::Folder;
 use store::journal::{JournalError, VoteKind};
 use store::signer::{vote_message, Signer};
@@ -39,31 +49,174 @@ fn say(line: &str) {
     let _ = out.flush();
 }
 
-/// The blocks of this version are empty.
-fn is_valid(block: &Block) -> bool {
-    block.payload.is_empty()
+/// How a member ends that must not go on. A plain failure is 1.
+pub const DIVERGED: u8 = 4;
+pub const DISK_FULL: u8 = 5;
+
+/// Why a member stops, and with what status.
+pub struct Stop {
+    pub status: u8,
+    pub problem: String,
+}
+
+impl From<String> for Stop {
+    fn from(problem: String) -> Stop {
+        Stop { status: 1, problem }
+    }
+}
+
+/// The first byte of a message with transfers. Those of consensus have low numbers.
+const TRANSFERS: u8 = 100;
+const MAX_PASSED: usize = 1024;
+/// How many transfers a block of this member has at most. Members have to check them all within the delay.
+const BLOCK_TRANSFERS: usize = 4096;
+/// How many batches from other members may wait for their signatures to be checked.
+const MAX_BATCHES: usize = 64;
+const SNAPSHOT_EVERY: u64 = 10_000;
+/// A member stops while there is still this much room, so that no write fails half way.
+const LEAST_ROOM: u64 = 1 << 30;
+
+/// The bytes that this user may still write on the disk of this folder.
+fn room(path: &str) -> Option<u64> {
+    let mut name = path.as_bytes().to_vec();
+    name.push(0);
+    let mut answer = [0u8; 120];
+    if std::os::linux::statfs(&name, &mut answer) != 0 {
+        return None;
+    }
+    let number = |at: usize| {
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&answer[at..at + 8]);
+        u64::from_le_bytes(bytes)
+    };
+    // The size of a block, and how many are free for this user.
+    number(8).checked_mul(number(32))
+}
+
+fn check_room(path: &str) -> Result<(), Stop> {
+    judge_room(path, room(path))
+}
+
+fn judge_room(path: &str, room: Option<u64>) -> Result<(), Stop> {
+    match room {
+        Some(bytes) if bytes < LEAST_ROOM => Err(Stop {
+            status: DISK_FULL,
+            problem: format!("the disk of {path} has only {} MiB left; make room and start again", bytes >> 20),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// Writes lines to a file of evidence, and makes them durable.
+fn keep(path: &str, text: &str) -> Result<(), String> {
+    let mut options = OpenOptions::new();
+    options.append(true).create(true);
+    let mut file = options.open(path).map_err(|error| format!("{path}: {error}"))?;
+    file.write_all(text.as_bytes()).map_err(|error| format!("{path}: {error}"))?;
+    file.sync_all().map_err(|error| format!("{path}: {error}"))
+}
+
+fn hex_of_accounts(accounts: &Accounts) -> String {
+    let mut out = Writer::new();
+    accounts.encode(&mut out);
+    to_hex(&out.finish())
+}
+
+/// Keeps all that it takes to find out who is wrong. While the file is there, the member refuses to run.
+fn stop_diverged(own: &str, divergence: Divergence) -> Stop {
+    let Divergence { block, why, before } = divergence;
+    let path = format!("{own}/DIVERGED");
+    let mut out = Writer::new();
+    block.encode(&mut out);
+    let (mut said, mut got) = ("none".to_string(), "none".to_string());
+    if let Ok(body) = Body::decode(&block.payload) {
+        said = to_hex(&body.root);
+        let mut after = before.clone();
+        if body.transfers.iter().all(|transfer| transfer.execute(&mut after).is_ok()) {
+            got = to_hex(&after.root());
+        }
+    }
+    let text = format!(
+        "height {}\nhash {}\nwhy {why:?}\nroot-in-block {said}\nroot-here {got}\nroot-before {}\nblock {}\naccounts-before {}\n",
+        block.height,
+        to_hex(&block.hash()),
+        to_hex(&before.root()),
+        to_hex(&out.finish()),
+        hex_of_accounts(&before)
+    );
+    let kept = match keep(&path, &text) {
+        Ok(()) => format!("the evidence is in {path}"),
+        Err(error) => format!("the evidence couldn't be written: {error}"),
+    };
+    Stop {
+        status: DIVERGED,
+        problem: format!("DIVERGED at height {}: a certified block is wrong here ({why:?}); {kept}", block.height),
+    }
+}
+
+/// Checks the signatures of what other members pass on, on a thread of its own.
+fn start_verifier(chain: u64, desk: Desk) -> SyncSender<Vec<u8>> {
+    let (sender, receiver) = sync_channel::<Vec<u8>>(MAX_BATCHES);
+    std::thread::spawn(move || {
+        while let Ok(bytes) = receiver.recv() {
+            let mut input = Reader::new(&bytes);
+            let mut good = Vec::new();
+            while let Ok(transfer) = Transfer::decode(&mut input) {
+                if transfer.is_signed(chain) {
+                    good.push(transfer);
+                }
+            }
+            // If consensus is behind, the transfers can go. Their senders will find out.
+            if !good.is_empty() && desk.len() < MAX_BATCHES {
+                desk.ask(Question::Passed(good));
+            }
+        }
+    });
+    sender
 }
 
 struct Member {
     chain: Chain<Folder>,
     signer: Signer<Folder>,
+    ledger: Ledger,
+    pool: Pool,
     network: Network,
+    desk: Desk,
+    verifier: SyncSender<Vec<u8>>,
+    /// New transfers from clients, which the others haven't got yet.
+    unsent: Vec<Transfer>,
+    unsent_since: Instant,
+    /// The accounts after the last block that this member made, until it is checked.
+    made: Option<(Vec<u8>, Accounts)>,
+    /// This member's folder.
+    own: String,
     members: usize,
     me: usize,
     /// Answers to the engine's own requests, which come before anything new.
     answers: VecDeque<Event>,
 }
 
-pub fn run(folder: &str, me: usize) -> Result<(), String> {
+/// Transfers wait this long for others, to go in one message.
+const GATHER: Duration = Duration::from_millis(50);
+
+pub fn run(folder: &str, me: usize, rpc_port: Option<u16>) -> Result<(), Stop> {
     let genesis = genesis::read(folder)?;
     let members = genesis.keys.len();
     if me >= members {
-        return Err(format!("the network has {members} members"));
+        return Err(Stop::from(format!("the network has {members} members")));
     }
-    let seed = genesis::read_seed(folder, me)?;
+    let own = format!("{folder}/{me}");
+    if std::fs::metadata(&format!("{own}/DIVERGED")).is_ok() {
+        return Err(Stop {
+            status: DIVERGED,
+            problem: format!("this member stopped since it disagreed with a certified block. Look at {own}/DIVERGED first"),
+        });
+    }
+    check_room(&own)?;
+    let seed = genesis::read_seed(&format!("{own}/key"))?;
     let key = SecretKey::from_seed(&seed);
     if key.public_bytes() != genesis.keys[me].to_bytes() {
-        return Err("the key isn't this member's".to_string());
+        return Err(Stop::from("the key isn't this member's".to_string()));
     }
 
     // The journal comes first. Its folder's lock keeps a second process with this key out.
@@ -80,14 +233,15 @@ pub fn run(folder: &str, me: usize) -> Result<(), String> {
     let path = format!("{folder}/{me}/chain");
     let disk = Folder::open(&path).map_err(|error| format!("{path}: {error:?}"))?;
     let (chain, found) =
-        Chain::open(disk, Block::genesis(genesis.chain)).map_err(|error| format!("{path}: {error:?}"))?;
-    say(&format!("start member {me} height {} view {view} pending {} cut {}", found.committed.height, found.pending.len(), found.cut));
+        Chain::open(disk, Block::genesis(&genesis.network)).map_err(|error| format!("{path}: {error:?}"))?;
+    let (ledger, executed) = Ledger::open(&genesis, &chain, found.snapshot).map_err(|error| stop(&own, error))?;
+    say(&format!("start member {me} height {} view {view} pending {} cut {} executed {executed}", found.committed.height, found.pending.len(), found.cut));
     if found.is_suspicious {
         say("warning: the log's end was damaged. Unless the machine crashed, check the disk.");
     }
 
     let config = Config {
-        chain: genesis.chain,
+        genesis: Block::genesis(&genesis.network).hash(),
         me,
         committee: Committee { members },
         delay: genesis.delay,
@@ -107,25 +261,132 @@ pub fn run(folder: &str, me: usize) -> Result<(), String> {
     let network =
         Network::start(identity, &genesis.addresses).map_err(|error| format!("{}: {error}", genesis.addresses[me]))?;
 
-    let mut member = Member { chain, signer, network, members, me, answers: VecDeque::new() };
+    let desk = Desk::new(network.waker());
+    if let Some(port) = rpc_port {
+        rpc::start(port, genesis.chain, desk.clone()).map_err(|error| format!("port {port}: {error}"))?;
+    }
+    let mut member = Member {
+        chain,
+        signer,
+        ledger,
+        pool: Pool::new(genesis.chain),
+        network,
+        verifier: start_verifier(genesis.chain, desk.clone()),
+        desk,
+        unsent: Vec::new(),
+        unsent_since: Instant::now(),
+        made: None,
+        own,
+        members,
+        me,
+        answers: VecDeque::new(),
+    };
     member.answers.push_back(Event::Start);
     let started = Instant::now();
     loop {
-        let event = member.next_event(&engine, started);
+        let event = member.next_event(&engine, started)?;
         for action in engine.step(started.elapsed().as_millis() as u64, event) {
             member.perform(action)?;
         }
     }
 }
 
+fn stop(own: &str, error: LedgerError) -> Stop {
+    match error {
+        LedgerError::Disk(problem) => Stop::from(problem),
+        LedgerError::Divergence(divergence) => stop_diverged(own, divergence),
+    }
+}
+
 impl Member {
-    fn next_event(&mut self, engine: &Engine<Keys>, started: Instant) -> Event {
-        if let Some(event) = self.answers.pop_front() {
-            return event;
+    /// Answers what clients ask, and takes in what the verifier has checked.
+    fn answer_questions(&mut self) -> Result<(), Stop> {
+        // At most this many at once, so that consensus gets its turn.
+        for _ in 0..MAX_BATCHES {
+            let Some(question) = self.desk.next() else { return Ok(()) };
+            // A client that waits no more has dropped its end, which is no failure.
+            match question {
+                Question::Status(sender) => {
+                    let height = self.chain.height();
+                    let hash = self.chain.hash_at(height).unwrap_or([0; 32]);
+                    let _ = sender.send(Status { height, hash, root: self.ledger.accounts().root() });
+                }
+                Question::Block(height, sender) => {
+                    let block = self.chain.at(height).map_err(|error| format!("chain: {error:?}"))?;
+                    let _ = sender.send(block);
+                }
+                Question::Account(address, sender) => {
+                    let _ = sender.send(self.ledger.accounts().get(&address));
+                }
+                Question::Transfer(transfer, sender) => {
+                    let result = self.pool.add_signed(&self.ledger.accounts(), transfer.clone());
+                    if result.is_ok() {
+                        if self.unsent.is_empty() {
+                            self.unsent_since = Instant::now();
+                        }
+                        self.unsent.push(transfer);
+                    }
+                    let _ = sender.send(result.map_err(|error| format!("{error:?}")));
+                }
+                Question::Passed(transfers) => {
+                    let accounts = self.ledger.accounts();
+                    for transfer in transfers {
+                        let _ = self.pool.add_signed(&accounts, transfer);
+                    }
+                }
+            }
         }
+        // There may be more.
+        self.network.waker().wake();
+        Ok(())
+    }
+
+    /// Passes new transfers on, once and only to the others directly.
+    fn pass_on(&mut self) {
+        if self.unsent.is_empty() || (self.unsent.len() < MAX_PASSED && self.unsent_since.elapsed() < GATHER) {
+            return;
+        }
+        for part in self.unsent.chunks(MAX_PASSED) {
+            let mut out = Writer::new();
+            out.u8(TRANSFERS);
+            for transfer in part {
+                transfer.encode(&mut out);
+            }
+            let bytes = Arc::new(out.finish());
+            for to in 0..self.members {
+                if to != self.me {
+                    self.network.send(to, bytes.clone());
+                }
+            }
+        }
+        self.unsent.clear();
+    }
+
+    fn next_event(&mut self, engine: &Engine<Keys>, started: Instant) -> Result<Event, Stop> {
+        if let Some(event) = self.answers.pop_front() {
+            return Ok(event);
+        }
+        self.answer_questions()?;
+        self.pass_on();
         let now = started.elapsed().as_millis() as u64;
-        let wait = Duration::from_millis(engine.next_deadline().saturating_sub(now));
-        match self.network.receive(wait) {
+        let mut wait = Duration::from_millis(engine.next_deadline().saturating_sub(now));
+        if !self.unsent.is_empty() {
+            wait = std::cmp::min(wait, GATHER);
+        }
+        Ok(match self.network.receive(wait) {
+            // Another thread of this process has a question.
+            Some((from, _)) if from == self.members => Event::Tick,
+            Some((from, bytes)) if bytes.first() == Some(&TRANSFERS) => {
+                let rest = bytes[1..].to_vec();
+                if rest.is_empty() || rest.len() % TRANSFER_BYTES != 0 || rest.len() > MAX_PASSED * TRANSFER_BYTES {
+                    self.network.punish(from);
+                    say(&format!("warning: member {from} sent transfers that don't decode"));
+                } else {
+                    // If too many wait already, these are dropped.
+                    let _ = self.verifier.try_send(rest);
+                }
+                Event::Tick
+            }
             Some((from, bytes)) => match Message::decode(&bytes) {
                 Ok(message) => Event::Received { from, message },
                 Err(error) => {
@@ -136,10 +397,10 @@ impl Member {
                 }
             },
             None => Event::Tick,
-        }
+        })
     }
 
-    fn perform(&mut self, action: Action) -> Result<(), String> {
+    fn perform(&mut self, action: Action) -> Result<(), Stop> {
         match action {
             Action::Send { to, message } => self.network.send(to, Arc::new(message.encode())),
             Action::Broadcast { message } => {
@@ -151,10 +412,25 @@ impl Member {
                 }
             }
             Action::Build { view, parent } => {
-                self.answers.push_back(Event::Built { view, parent, payload: Vec::new() });
+                let before = self.ledger.after(&self.chain, &parent).map_err(|error| stop(&self.own, error))?;
+                // Without the parent's accounts there is no block, and the view ends by its timer.
+                if let Some(before) = before {
+                    let (body, after) = Body::build(&before, self.pool.choose(&before, BLOCK_TRANSFERS));
+                    let payload = body.encode();
+                    self.made = Some((payload.clone(), after));
+                    self.answers.push_back(Event::Built { view, parent, payload });
+                }
             }
             Action::Check { block } => {
-                if is_valid(&block) {
+                let is_valid = match self.made.take() {
+                    // Its own block needs no second look, as the pool has only good signatures.
+                    Some((payload, after)) if payload == block.payload => {
+                        self.ledger.insert(&block, after);
+                        true
+                    }
+                    _ => self.ledger.is_valid(&self.chain, &block).map_err(|error| stop(&self.own, error))?,
+                };
+                if is_valid {
                     self.chain.store(&block).map_err(|error| format!("chain: {error:?}"))?;
                     self.answers.push_back(Event::Checked { block: block.hash() });
                 }
@@ -164,13 +440,28 @@ impl Member {
                 Ok(signature) => self.answers.push_back(Event::Signed { kind, view, block, signature }),
                 // It voted before it was started again.
                 Err(JournalError::Refused) => {}
-                Err(error) => return Err(format!("votes: {error:?}")),
+                Err(error) => return Err(Stop::from(format!("votes: {error:?}"))),
             },
             Action::Commit { blocks, proof } => {
-                for block in &blocks {
-                    say(&format!("commit {} {} view {}", block.height, to_hex(&block.hash()), block.view));
-                }
+                check_room(&self.own)?;
+                // Nothing is written as final before every root is right.
+                self.ledger.commit(&blocks).map_err(|error| stop(&self.own, error))?;
                 self.chain.commit(&blocks, proof).map_err(|error| format!("chain: {error:?}"))?;
+                self.pool.settle(&self.ledger.accounts());
+                let mut is_due = false;
+                for block in &blocks {
+                    let root = Body::decode(&block.payload).map(|body| to_hex(&body.root)).unwrap_or(String::new());
+                    say(&format!("commit {} {} root {root} view {}", block.height, to_hex(&block.hash()), block.view));
+                    is_due = is_due || block.height % SNAPSHOT_EVERY == 0;
+                }
+                if is_due {
+                    match self.chain.snapshot(&self.ledger.snapshot()) {
+                        Ok(()) => {}
+                        // It only makes the next start faster, so the member can do without.
+                        Err(LogError::TooLarge) => say("note: the accounts are too many for a snapshot"),
+                        Err(error) => return Err(Stop::from(format!("chain: {error:?}"))),
+                    }
+                }
             }
             Action::Serve { to, block } => {
                 let blocks = self.chain.answer(&block).map_err(|error| format!("chain: {error:?}"))?;
@@ -180,18 +471,43 @@ impl Member {
             }
             Action::ServeRange { to, from } => {
                 if let Some(range) = self.chain.range(from).map_err(|error| format!("chain: {error:?}"))? {
+                    say(&format!("range from {from} with {} blocks for member {to}", range.blocks.len()));
                     self.network.send(to, Arc::new(Message::Range { range }.encode()));
                 }
             }
-            Action::Accuse { member, kind, view, first, second } => say(&format!(
-                "evidence: member {member} signed twice as {kind:?} in view {view}: {} {} and {} {}",
-                to_hex(&first.0),
-                to_hex(&first.1),
-                to_hex(&second.0),
-                to_hex(&second.1)
-            )),
-            Action::Halt { reason } => return Err(format!("HALT: {reason}")),
+            Action::Accuse { member, kind, view, first, second } => {
+                let text = format!(
+                    "member {member} signed twice as {kind:?} in view {view}: {} {} and {} {}",
+                    to_hex(&first.0),
+                    to_hex(&first.1),
+                    to_hex(&second.0),
+                    to_hex(&second.1)
+                );
+                keep(&format!("{}/evidence", self.own), &format!("{text}\n"))?;
+                say(&format!("evidence: {text}"));
+            }
+            Action::Halt { reason } => {
+                keep(&format!("{}/DIVERGED", self.own), &format!("halt {reason}\n"))?;
+                return Err(Stop { status: DIVERGED, problem: format!("HALT: {reason}") });
+            },
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_member_stops_before_its_disk_is_full() {
+        // This folder is on a real disk, or the call has failed.
+        assert!(room(".").unwrap() > 0);
+        assert!(judge_room("x", None).is_ok());
+        assert!(judge_room("x", Some(LEAST_ROOM)).is_ok());
+        match judge_room("x", Some(LEAST_ROOM - 1)) {
+            Err(stop) => assert_eq!((stop.status, stop.problem.contains("only 1023 MiB left")), (DISK_FULL, true)),
+            Ok(()) => panic!("it goes on without room"),
+        }
     }
 }

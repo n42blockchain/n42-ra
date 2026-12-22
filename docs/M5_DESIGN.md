@@ -1,6 +1,7 @@
 # M5: the custom chain v0.1
 
-`crates/state` is written and tested; the rest is a plan. Limits here are choices, and not measurements.
+The code is written. The long runs under "Acceptance" say which of them have passed. Limits are choices, and not
+measurements, unless it says so.
 
 ## Genesis
 
@@ -18,7 +19,7 @@ and on all first balances, and no certificate of another network fits.
 | Transfer, 144 bytes | sender's key 32, receiver's address 32, amount 8, nonce 8, signature 64 |
 | Address | SHA-256 of the public key |
 
-A block has at most 16,384 transfers. A transfer's signature covers a domain of its own and the chain's number. One
+A block has at most 16,384 transfers, and a member puts at most 4096 in its own. A transfer's signature covers a domain of its own and the chain's number. One
 transfer that can't be made makes the block invalid. Blocks have no time, as nothing in v0.1 needs one.
 
 ## State root
@@ -31,17 +32,20 @@ answers only if the root is right, so at least t+1 honest members have executed 
 accounts after each block that isn't final. They share their nodes, so that is cheap.
 
 A certified block that gives another root here means that this member's state or program is wrong. It stops, and writes
-the height and both roots.
+both roots, the block and the accounts before it to `DIVERGED` in its folder, ends with status 4, and refuses to start
+while that file is there.
 
 ## Pool
 
 At most 65,536 transfers, 64 for each sender, a nonce less than 64 ahead, and an amount that the sender has now. The
-first transfer with a nonce stays. A block takes one from each sender in turn. A member passes a new transfer on once, in
-a queue apart from consensus, so that a flood of transfers can't push out votes.
+first transfer with a nonce stays. A transfer of zero or to
+oneself is refused. A block takes one from each sender in turn. A member passes a transfer from a client on once. Another
+thread checks the signatures of those that members pass on, and drops them if it is behind. They share the links'
+queues with votes, which are limited for each member.
 
 ## Catching up from any distance
 
-Today a member fetches from the top down and keeps the whole gap in memory. That stays for gaps of up to 64 blocks. A
+For gaps of up to 64 blocks a member fetches from the top down and keeps the whole gap in memory. A
 certificate has no height, so the member learns the gap from the first block that it fetches. For a wider one:
 
 1. It asks one member for the blocks after its last commit, by height: `WantRange { from }`.
@@ -52,7 +56,7 @@ certificate has no height, so the member learns the gap from the first block tha
 3. The member trusts nothing in it. The first block's parent must be its last commit, and each block the parent of the
    next. The headers must continue to the block of the proof. The proof must have a quorum of valid signatures of members
    in genesis. Only then it executes the blocks, compares each root, stores them and commits. Then it asks for more.
-4. An answer that is wrong, empty or later than 2Δ and the time for 4 MiB makes it ask the next member. As at least t+1
+4. An answer that is wrong or later than 10Δ makes it ask the next member, and so does a short one after its commit. As at least t+1
    honest members have every committed block, one of n does.
 
 So memory holds one range at a time, and progress is durable after each. The engine does this, as a pure state machine,
@@ -64,19 +68,23 @@ A new member with an empty log is the same case, with block 0 as its last commit
 ## Disk and restart
 
 v0.1 keeps every block, so any member can serve any height, and nobody needs a snapshot from others. A member writes a
-snapshot of its own accounts every 10,000 blocks. After a restart it loads the newest one, compares its root with that
+snapshot of its own accounts every 10,000 blocks, unless they take more than 256 MiB. After a restart it loads the newest one, compares its root with that
 in the block, and executes the blocks after it.
 
 `node replay FOLDER MEMBER` executes all blocks from genesis one by one, without snapshots, and prints the root at each
 height. It has to be the same for every member.
 
-Evidence of a double vote goes to a file of its own, once for each member and kind.
+Measured: a block takes 675 bytes with its certificate of 5 votes, and a transfer 144. So a million blocks take 0.68 GB,
+or 21 GB in a year with one each second, and a million transfers 0.14 GB. Each block also takes some 100 bytes of memory.
+A member ends with status 5 while there is still 1 GiB free.
+
+Evidence of a double vote goes to the file `evidence` in the member's folder.
 
 ## RPC
 
-HTTP on 127.0.0.1, with JSON answers. A request may have 4 KiB and take 5 s, and 64 may run at once. The threads read a
-shared copy of the last final accounts, and pass transfers on through a queue with a limit, so RPC can't hold up
-consensus.
+HTTP on 127.0.0.1, with JSON answers. A request may have 4 KiB and take 5 s, and 64 may run at once. The threads check
+signatures themselves, and put short questions to the thread that runs consensus, which answers at most 64 between two
+events.
 
 | Request | Answer |
 |---|---|

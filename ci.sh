@@ -15,6 +15,8 @@ fail() { echo "CI FAILED: $*" >&2; exit 1; }
 # Short runs, all at once. `./storm.sh`, `./sim.sh`, `./mutants.sh` and `./cluster.sh 3600` alone are the long ones.
 logs=$(mktemp -d); trap 'rm -rf "$logs"' EXIT
 parts=("storm.sh 32000 640" "sim.sh 200000" "mutants.sh 2" "cluster.sh 10")
+# Fast blocks, so that a member gets far behind within seconds.
+export INTERVAL=50
 declare -A running
 for part in "${parts[@]}"; do ./$part > "$logs/${part%% *}" 2>&1 & running[$part]=$!; done
 broken=

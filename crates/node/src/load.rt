@@ -1,0 +1,88 @@
+//! Sends transfers between the first accounts of a test network, at a steady rate.
+
+use crate::genesis::{self, account_key, Genesis};
+use crate::rpc::encode_transfer;
+use crypto::ed25519::SecretKey;
+use state::transfer::{address_of, Transfer};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
+
+const PATIENCE: Duration = Duration::from_secs(6);
+
+/// The body of the answer, whatever its code is.
+fn request(port: u16, method: &str, path: &str, body: &str) -> std::io::Result<String> {
+    let mut stream = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), PATIENCE)?;
+    stream.set_read_timeout(Some(PATIENCE))?;
+    stream.write_all(format!("{method} {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes())?;
+    let mut text = String::new();
+    stream.read_to_string(&mut text)?;
+    match text.split_once("\r\n\r\n") {
+        Some((_, body)) => Ok(body.to_string()),
+        None => Ok(String::new()),
+    }
+}
+
+fn number(text: &str, name: &str) -> Option<u64> {
+    let (_, rest) = text.split_once(&format!("\"{name}\":"))?;
+    let end = rest.find(|digit: char| !digit.is_ascii_digit()).unwrap_or(rest.len());
+    rest[..end].parse::<u64>().ok()
+}
+
+struct Sender {
+    key: SecretKey,
+    address: [u8; 32],
+    nonce: u64,
+}
+
+/// Each account always asks one member first, and the next ones if that is down. It learns its nonce again after a
+/// refusal, as a member that started again has lost its pool.
+pub fn run(folder: &str, first_port: u16, seconds: u64, rate: u64) -> Result<(), String> {
+    let genesis: Genesis = genesis::read(folder)?;
+    let members = genesis.keys.len() as u64;
+    let seed = genesis::read_seed(&format!("{folder}/accounts"))?;
+    let mut senders = Vec::new();
+    for at in 0..genesis.accounts.list().len() as u64 {
+        let key = account_key(&seed, at);
+        let address = address_of(&key.public_bytes());
+        senders.push(Sender { key, address, nonce: 0 });
+    }
+    if senders.len() < 2 || rate == 0 {
+        return Err("it takes two accounts and a rate".to_string());
+    }
+    let count = senders.len();
+    let started = Instant::now();
+    let (mut accepted, mut refused, mut failed) = (0u64, 0u64, 0u64);
+    let mut turn = 0u64;
+    while started.elapsed() < Duration::from_secs(seconds) {
+        let due = Duration::from_millis(turn * 1000 / rate);
+        let elapsed = started.elapsed();
+        if due > elapsed {
+            std::thread::sleep(due - elapsed);
+        }
+        let at = (turn % count as u64) as usize;
+        let to = senders[(at + 1 + (turn / count as u64) as usize % (count - 1)) % count].address;
+        let sender = &mut senders[at];
+        let transfer = Transfer::sign(genesis.chain, &sender.key, to, 1 + turn % 1000, sender.nonce);
+        let port = first_port + ((at as u64 + turn / count as u64 % 2) % members) as u16;
+        match request(port, "POST", "/transfer", &encode_transfer(&transfer)) {
+            Ok(answer) if answer.contains("\"hash\"") => {
+                accepted += 1;
+                sender.nonce += 1;
+            }
+            Ok(_) => {
+                refused += 1;
+                let path = format!("/account/{}", genesis::to_hex(&sender.address));
+                if let Ok(answer) = request(port, "GET", &path, "") {
+                    if let Some(nonce) = number(&answer, "nonce") {
+                        sender.nonce = nonce;
+                    }
+                }
+            }
+            Err(_) => failed += 1,
+        }
+        turn += 1;
+    }
+    println!("load: {accepted} accepted, {refused} refused, {failed} failed in {seconds} s");
+    Ok(())
+}

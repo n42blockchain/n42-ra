@@ -14,9 +14,11 @@
   that kind of vote for good.
 - **Links aren't encrypted.** The listener knows who dials, but whoever can change packets can change messages. Votes
   and proposals have signatures, so that can stop the chain, and not split it.
-- **A member that is over 8192 blocks or 512 MiB behind can't catch up,** not even after a restart, and gives no votes
-  for blocks while it tries. So it counts as one of the t members that may fail. M5 has to fetch from the bottom up.
-- **Nothing removes old blocks from the disk yet.**
+- **A member that catches up gives no votes for blocks.** So it counts as one of the t members that may fail.
+- **Nothing removes old blocks from the disk,** and the hash of each final block stays in memory. See M5_DESIGN.md for
+  the numbers.
+- **The first accounts of `node init` are for tests.** All their keys follow from one secret in the network's folder.
 - **Evidence of double votes is incomplete.** Only the member that receives both votes can see them, it doesn't compare
-  votes from a view before the voter's latest, and it only prints what it finds, once for each member.
+  votes from a view before the voter's latest, and it keeps what it finds in a file, once for each member. Nothing acts on
+  that.
 - **No real power loss was tested.** Only the simulated disk has them.
