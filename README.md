@@ -59,7 +59,8 @@ Each member answers on its own port, to this machine only: `GET /height`, `/bloc
 | `bls` | BLS signatures on BLS12-381 |
 | `secp` | ECDSA for the EVM: keys recovered on secp256k1, signatures verified on P-256 |
 | `profile` | The genesis file, headers, consensus messages and state tree of Profile 1 |
-| `evm` | Ethereum's virtual machine with the rules of Amsterdam. Eleven precompiles are missing |
+| `bn254` | Sums, multiples and pairings on BN254, for the EVM |
+| `evm` | Ethereum's virtual machine with the rules of Amsterdam |
 | `execute` | Transactions, receipts, requests, and whole blocks of Profile 1 |
 | `store` | The log with its snapshots, and the journal of votes |
 | `consensus` | HotStuff-2 as a state machine without input or output, and catching up |
