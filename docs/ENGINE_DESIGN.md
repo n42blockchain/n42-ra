@@ -2,8 +2,8 @@
 
 Step 5 of [PROFILE1.md](PROFILE1.md). *`crates/member` has the first two of the steps at the
 end, restarts with all that they need from the record, and fetches missing blocks one by one. `trial.sh` runs it in
-simulated time, and `trial-mutants.sh` breaks its rules one by one. Not there yet: ranges of blocks, limits on how many
-blocks it keeps, floors from the reports of others, and answers to members that are behind. Not reviewed.*
+simulated time, and `trial-mutants.sh` breaks its rules one by one. Not there yet: the reports of other
+members' views, for a member that lost its record or is behind, and the engine's place in a node.
 
 ## A new engine beside the old one
 
@@ -68,9 +68,9 @@ All of these were found on 2026-12-22 by tests and audits of the three clients. 
 8. A start without a record of votes, without the certificate of its anchor, or with a lock on genesis although the chain
    is past it, is refused, or the member abstains until it has a floor (AM43). It never guesses a floor.
 
-The lock has a consequence of its own here: if a certificate raised it only in memory, a crash lowers it again. That is
-safe, since only a lock that a second vote promised has to survive. But a lock that replaces a lost journal has to be
-durable before the member votes again.
+Of the lock, only what a second vote promised has to survive a crash, which is the record's `lock`. The record's `highest`
+is for the others: without it nobody might be able to prove that a view is over. Both come back with a restart. A lock that
+replaces a lost record has to be durable before the member votes again.
 
 ## What is easy to get wrong
 
