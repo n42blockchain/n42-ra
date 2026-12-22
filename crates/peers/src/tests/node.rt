@@ -11,7 +11,7 @@ use stream::connection::{Event as Happened, Local};
 use stream::identity::Identity;
 use stream::link::Link;
 use stream::protobuf::put_bytes;
-use stream::varint::put_message;
+use stream::varint::{put_message, read_message};
 use stream::yamux::Limits;
 use wire::gossip::Topic;
 
@@ -103,9 +103,14 @@ fn call(number: u8, port: u16) -> std::io::Result<Link> {
 }
 
 fn local(number: u8) -> Arc<Local> {
+    local_with(number, &[STATUS, RANGE])
+}
+
+/// One that knows gossip and these.
+fn local_with(number: u8, others: &[&str]) -> Arc<Local> {
     Arc::new(Local {
         identity: Arc::new(Identity::new(&key(number), [number; 32])),
-        protocols: PROTOCOLS.iter().chain(&[STATUS, RANGE]).map(|name| name.to_string()).collect(),
+        protocols: PROTOCOLS.iter().chain(others).map(|name| name.to_string()).collect(),
         protocol_version: String::new(),
         agent_version: String::new(),
         addresses: Vec::new(),
@@ -500,6 +505,59 @@ fn a_named_peer_has_to_answer() {
     let wrong = Node::start(wrong).unwrap();
     std::thread::sleep(Duration::from_millis(1500));
     assert!(wrong.peers().is_empty() && wrong.next(Instant::now()).is_none());
+}
+
+/// What this side of a gossip stream hears within so many milliseconds: how many messages, and how many offers.
+fn hear(link: &mut Link, bytes: &mut Vec<u8>, time: u64) -> (usize, usize) {
+    let end = Instant::now() + Duration::from_millis(time);
+    let mut heard = (0, 0);
+    while Instant::now() < end {
+        if let Some(Happened::Readable(stream)) = link.next(end).unwrap() {
+            bytes.extend(link.read(stream, usize::MAX));
+        }
+        while let Some((rpc, length)) = read_message(bytes, 1 << 20).unwrap() {
+            let rpc = Rpc::decode(rpc).unwrap();
+            heard = (heard.0 + rpc.messages.len(), heard.1 + rpc.have.len());
+            bytes.drain(..length);
+        }
+    }
+    heard
+}
+
+/// One peer publishes, and another one is in the mesh at first and then leaves it.
+#[test]
+fn a_node_that_does_not_forward_is_silent() {
+    for (forwards, port) in [(true, 27093), (false, 27094)] {
+        let node = Node::start(Settings { forwards, topics: vec![Topic::Block], ..settings(port, &[]) }).unwrap();
+        // Neither has a status, so only gossip comes.
+        let link = |number: u8| Link::dial(at(port), &local_with(number, &[]), None, soon()).unwrap().0;
+        let (mut one, mut two) = (link(140), link(141));
+        let its = say(&mut one, &framed(&wants_blocks()));
+        let other = say(&mut two, &framed(&wants_blocks()));
+        until("both are in the mesh", || node.mesh(Topic::Block).len() == 2);
+        let mut bytes = Vec::new();
+        let mut publish = |text: &[u8]| {
+            let message = Publication { topic: Topic::Block.name(&GENESIS), data: pack(text), is_signed: false };
+            one.write_all(its, &framed(&Rpc { messages: vec![message], ..Rpc::default() }), soon()).unwrap();
+            let deadline = soon();
+            loop {
+                if let Event::Check { id, .. } = node.next(deadline).unwrap() {
+                    node.judge(&id, Verdict::Accept);
+                    return;
+                }
+            }
+        };
+        publish(b"one");
+        assert_eq!(hear(&mut two, &mut bytes, 1000).0, forwards as usize);
+        let prune = Rpc { prune: vec![(Topic::Block.name(&GENESIS), Some(60))], ..Rpc::default() };
+        two.write_all(other, &framed(&prune), soon()).unwrap();
+        until("one has left the mesh", || node.mesh(Topic::Block).len() == 1);
+        publish(b"two");
+        let (messages, offers) = hear(&mut two, &mut bytes, 2500);
+        assert_eq!((messages, offers > 0), (0, forwards));
+        // Nobody was blamed for a good message.
+        assert_eq!(node.peers().len(), 2);
+    }
 }
 
 #[test]

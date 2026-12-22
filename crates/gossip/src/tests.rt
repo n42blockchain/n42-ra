@@ -3,12 +3,12 @@ use std::sync::{Arc, OnceLock};
 
 use secp::SecretKey;
 use stream::identity::PeerId;
-use stream::varint::read_message;
+use stream::varint::{put_message, read_message};
 use wire::gossip::{message_id, Topic, LONGEST, TOPICS};
 use wire::snappy::longest;
 
-use crate::router::{Action, Peer, Router, Time, Verdict, BEAT, DEGREE, HIGHEST, LONGEST_RPC, LOWEST, OUTBOUND};
-use crate::rpc::{Publication, Rpc, BYTES, MOST_PARTS, PARTS};
+use crate::router::{frame, Action, Peer, Router, Time, Verdict, BEAT, DEGREE, HIGHEST, LONGEST_RPC, LOWEST, OUTBOUND};
+use crate::rpc::{Publication, Rpc, BYTES, MOST_MESSAGES, MOST_PARTS, PARTS};
 
 const GENESIS: [u8; 32] = [7; 32];
 const TOPIC: Topic = Topic::Block;
@@ -19,11 +19,26 @@ fn open(bytes: &[u8]) -> Rpc {
     Rpc::decode(message).expect("it is right")
 }
 
+/// The same actions, with an RPC for each peer that gets a message.
+fn sent_out(actions: Vec<Action>) -> Vec<Action> {
+    let mut all = Vec::new();
+    for action in actions {
+        if let Action::Pass { peers, topic, data } = action {
+            let bytes = frame(&topic, &data);
+            all.extend(peers.iter().map(|peer| Action::Send { peer: *peer, bytes: bytes.clone() }));
+        } else {
+            all.push(action);
+        }
+    }
+    all
+}
+
 /// What each peer gets, and what is to be checked.
 fn sort(actions: Vec<Action>) -> (BTreeMap<Peer, Rpc>, Vec<[u8; 20]>, Vec<Peer>) {
     let (mut sent, mut checks, mut dropped) = (BTreeMap::new(), Vec::new(), Vec::new());
-    for action in actions {
+    for action in sent_out(actions) {
         match action {
+            Action::Pass { .. } => unreachable!(),
             Action::Send { peer, bytes } => {
                 assert!(sent.insert(peer, open(&bytes)).is_none(), "two RPCs for {peer}");
             }
@@ -64,7 +79,8 @@ impl One {
 
     fn say(&mut self, peer: Peer, rpc: Rpc) -> Vec<Action> {
         let mut out = Vec::new();
-        self.router.receive(self.now, peer, &rpc.encode(), &mut out);
+        let incoming = self.router.reader().read(&rpc.encode());
+        self.router.receive(self.now, peer, incoming, &mut out);
         out
     }
 
@@ -167,7 +183,8 @@ fn wrong_messages_cost_a_peer_its_place() {
     assert_eq!((dropped, one.router.mesh(TOPIC)), (vec![0], vec![1, 2]));
     // One that can't be read, at once. Signed ones, after a few.
     let mut out = Vec::new();
-    one.router.receive(one.now, 1, &[0xff], &mut out);
+    let incoming = one.router.reader().read(&[0xff]);
+    one.router.receive(one.now, 1, incoming, &mut out);
     assert_eq!(out, [Action::Drop { peer: 1 }]);
     let mut signed = Vec::new();
     for number in 0..4u8 {
@@ -175,7 +192,8 @@ fn wrong_messages_cost_a_peer_its_place() {
         let mut bytes = Rpc { messages: vec![message(&[number])], ..Rpc::default() }.encode();
         bytes[1] += 3;
         bytes.extend_from_slice(&[0x1a, 1, 9]);
-        one.router.receive(one.now, 2, &bytes, &mut signed);
+        let incoming = one.router.reader().read(&bytes);
+        one.router.receive(one.now, 2, incoming, &mut signed);
     }
     assert_eq!(signed, [Action::Drop { peer: 2 }]);
 }
@@ -346,12 +364,14 @@ fn a_whole_network_gets_every_message() {
             let Some((_, (from, to, bytes))) = queue.pop_first() else { break };
             let (message, _) = read_message(&bytes, LONGEST_RPC).expect("it is right").expect("it is whole");
             let mut out = Vec::new();
-            routers[to].receive(now, from as Peer, message, &mut out);
+            let incoming = routers[to].reader().read(message);
+            routers[to].receive(now, from as Peer, incoming, &mut out);
             actions.push((to, out));
         }
         while let Some((at, list)) = actions.pop() {
-            for action in list {
+            for action in sent_out(list) {
                 match action {
+                    Action::Pass { .. } => unreachable!(),
                     Action::Send { peer, bytes } => {
                         order += 1;
                         copies += open(&bytes).messages.len() as u64;
@@ -389,7 +409,8 @@ fn offers_are_counted_by_rpc() {
             have.push((topic.name(&GENESIS), vec![[number * 10 + at as u8; 20]]));
         }
         let mut out = Vec::new();
-        router.receive(1, 0, &Rpc { have, ..Rpc::default() }.encode(), &mut out);
+        let incoming = router.reader().read(&Rpc { have, ..Rpc::default() }.encode());
+        router.receive(1, 0, incoming, &mut out);
         wanted.push(sort(out).0.get(&0).map_or(0, |rpc| rpc.want.len()));
     }
     assert_eq!(wanted, [6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 0]);
@@ -431,7 +452,8 @@ fn a_router_can_read_all_that_another_sends() {
         for peer in 0..20 {
             router.add_peer(peer, who(peer), false, &mut Vec::new());
             let rpc = Rpc { subscriptions: subscriptions.clone(), ..Rpc::default() };
-            router.receive(0, peer, &rpc.encode(), &mut Vec::new());
+            let incoming = router.reader().read(&rpc.encode());
+            router.receive(0, peer, incoming, &mut Vec::new());
         }
         router.tick(100, &mut Vec::new());
         router
@@ -452,7 +474,8 @@ fn a_router_can_read_all_that_another_sends() {
         assert!(bytes.len() < BYTES + 1000);
         *offered.entry(peer).or_default() += rpc.have.iter().map(|(_, ids)| ids.len()).sum::<usize>();
         let mut answer = Vec::new();
-        other.receive(1, peer, &rpc.encode(), &mut answer);
+        let incoming = other.reader().read(&rpc.encode());
+        other.receive(1, peer, incoming, &mut answer);
         assert!(!answer.contains(&Action::Drop { peer }));
     }
     assert!(offered.values().max() > Some(&15_000), "{offered:?}");
@@ -531,22 +554,168 @@ fn a_beat_answers_a_limited_number_of_bytes() {
         one.router.publish(0, TOPIC, data.clone(), &mut Vec::new());
         ids.push(id(&data));
     }
-    let count = |actions| -> usize {
-        let mut count = 0;
-        for action in actions {
-            if let Action::Send { bytes, .. } = action {
-                count += open(&bytes).messages.len();
-            }
-        }
-        count
-    };
+    let count = |actions| -> usize { messages_of(actions).len() };
     let mut answers = Vec::new();
     for wanted in &ids {
         answers.push(count(one.say(0, Rpc { want: vec![*wanted], ..Rpc::default() })));
     }
     assert_eq!(answers, [1, 1, 1, 0, 0]);
+    // The rest wasn't forgotten.
+    let others = messages_of(one.beat());
+    assert_eq!(others.iter().map(|data| id(data)).collect::<Vec<_>>(), ids[3..]);
+    assert_eq!(count(one.beat()), 0);
+}
+
+/// The data of all messages that go out.
+fn messages_of(actions: Vec<Action>) -> Vec<Vec<u8>> {
+    let mut all = Vec::new();
+    for action in sent_out(actions) {
+        if let Action::Send { bytes, .. } = action {
+            all.extend(open(&bytes).messages.into_iter().map(|message| message.data));
+        }
+    }
+    all
+}
+
+/// Someone outside of the mesh hears of three long blocks, asks for all, and gets them within a few beats.
+#[test]
+fn what_is_offered_is_sent() {
+    let mut one = One::new(20, 0);
     one.beat();
-    assert_eq!(count(one.say(0, Rpc { want: ids[3..].to_vec(), ..Rpc::default() })), 2);
+    for number in 0..3u8 {
+        let data = vec![number; 30 << 20];
+        one.publish(0, &data);
+        one.judge(id(&data), Verdict::Accept);
+    }
+    let (news, ..) = sort(one.beat());
+    let (peer, have) = news.iter().find(|(_, rpc)| !rpc.have.is_empty()).unwrap();
+    let want: Vec<[u8; 20]> = have.have.iter().flat_map(|(_, ids)| ids.clone()).collect();
+    assert_eq!(want.len(), 3);
+    let mut got = messages_of(one.say(*peer, Rpc { want, ..Rpc::default() })).len();
+    assert_eq!(got, 2);
+    got += messages_of(one.beat()).len();
+    assert_eq!(got, 3);
+}
+
+/// It sends what it is asked for, but 3.5 s later, which is after its fault for that.
+#[test]
+fn a_slow_honest_peer_stays() {
+    for every in [1000u64, 2000, 4000] {
+        let mut one = One::new(1, 0);
+        let (mut due, mut number) = (BTreeMap::new(), 0u64);
+        for time in (0..400_000u64).step_by(100) {
+            one.now = time;
+            let mut out = Vec::new();
+            one.router.tick(time, &mut out);
+            if time % every == 0 {
+                number += 1;
+                let data = number.to_le_bytes();
+                let have = Rpc { have: vec![(TOPIC.name(&GENESIS), vec![id(&data)])], ..Rpc::default() };
+                if sort(one.say(0, have)).0.get(&0).is_some_and(|rpc| !rpc.want.is_empty()) {
+                    due.insert(time + 3500, data);
+                }
+            }
+            if let Some(data) = due.remove(&time) {
+                out.extend(one.publish(0, &data));
+                out.extend(one.judge(id(&data), Verdict::Ignore));
+            }
+            assert!(!out.contains(&Action::Drop { peer: 0 }), "a block each {every} ms, after {time} ms");
+        }
+    }
+}
+
+/// All that it promised has to come for that, and not one of many.
+#[test]
+fn one_message_of_many_takes_no_fault_back() {
+    let mut one = One::new(1, 0);
+    let mut dropped = false;
+    for round in 0..40u32 {
+        let ids: Vec<[u8; 20]> = (0..50u32).map(|number| id(&(round * 50 + number).to_le_bytes())).collect();
+        one.say(0, Rpc { have: vec![(TOPIC.name(&GENESIS), ids)], ..Rpc::default() });
+        for _ in 0..5 {
+            dropped |= !sort(one.beat()).2.is_empty();
+        }
+        let data = (round * 50).to_le_bytes();
+        one.publish(0, &data);
+        one.judge(id(&data), Verdict::Ignore);
+    }
+    assert!(dropped);
+}
+
+#[test]
+fn nothing_goes_on_without_forwarding() {
+    for is_forwarding in [true, false] {
+        // Eight get into the mesh, and the others hear what there is.
+        let mut one = One::new(12, 12);
+        one.router.set_forwarding(is_forwarding);
+        one.beat();
+        let block = vec![7u8; 5000];
+        let sender = one.router.mesh(TOPIC)[0];
+        one.publish(sender, &block);
+        let sent = messages_of(one.judge(id(&block), Verdict::Accept)).len();
+        assert_eq!(sent, if is_forwarding { 7 } else { 0 });
+        let offers: usize = (0..4).map(|_| sort(one.beat()).0.values().filter(|rpc| !rpc.have.is_empty()).count()).sum();
+        assert_eq!(offers > 0, is_forwarding);
+        let answer = messages_of(one.say(11, Rpc { want: vec![id(&block)], ..Rpc::default() }));
+        assert_eq!(answer.len(), is_forwarding as usize);
+        // Its own ones go out all the same.
+        let mut out = Vec::new();
+        assert!(one.router.publish(one.now, TOPIC, b"own".to_vec(), &mut out));
+        assert_eq!(messages_of(out).len(), 12);
+    }
+}
+
+#[test]
+fn the_same_again_and_again_is_a_fault() {
+    let mut one = One::new(3, 0);
+    let long = vec![1u8; 5000];
+    // How many times a peer may say this before it has to go.
+    let mut times = |peer: Peer, data: &[u8]| {
+        (1..100).find(|_| one.publish(peer, data).contains(&Action::Drop { peer }))
+    };
+    assert_eq!(times(0, &long), Some(8));
+    assert_eq!(times(1, b"short"), Some(24));
+    // For another peer the count begins anew.
+    assert_eq!(times(2, &long), Some(8));
+}
+
+#[test]
+fn an_rpc_has_a_limited_number_of_messages() {
+    let mut one = One::new(2, 0);
+    let many = |count: usize, data: &[u8]| Rpc { messages: vec![message(data); count], ..Rpc::default() };
+    assert_eq!(Rpc::decode(&many(MOST_MESSAGES, b"x").encode()).map(|rpc| rpc.messages.len()), Ok(MOST_MESSAGES));
+    assert_eq!(one.say(0, many(MOST_MESSAGES + 1, b"x")), [Action::Drop { peer: 0 }]);
+    // An empty message is no Snappy, so nobody has to look at it.
+    assert_eq!(one.say(1, many(4, b"")), [Action::Drop { peer: 1 }]);
+}
+
+#[test]
+fn a_late_verdict_still_counts() {
+    let mut one = One::new(1, 0);
+    for number in 0..4u8 {
+        assert_eq!(sort(one.publish(0, &[number; 9])).1.len(), 1);
+    }
+    one.now += 30_000;
+    one.beat();
+    let mut dropped = Vec::new();
+    for number in 0..4u8 {
+        dropped.extend(sort(one.judge(id(&[number; 9]), Verdict::Reject)).2);
+    }
+    assert_eq!(dropped, [0]);
+    // Nobody has to check it again.
+    one.router.add_peer(1, who(1), false, &mut Vec::new());
+    assert_eq!(one.publish(1, &[2; 9]), []);
+}
+
+#[test]
+fn a_message_is_framed_as_in_an_rpc() {
+    for length in [1usize, 100, 200, 20_000, 3 << 20] {
+        let data = vec![5u8; length];
+        let topic = TOPIC.name(&GENESIS);
+        let mut bytes = Vec::new();
+        put_message(&Rpc { messages: vec![message(&data)], ..Rpc::default() }.encode(), &mut bytes);
+        assert_eq!(*frame(&topic, &data), bytes);
+    }
 }
 
 #[test]
@@ -562,7 +731,8 @@ fn one_peer_leaves_room_for_the_others() {
             junk.push(Publication { topic: topic.name(&GENESIS), data, is_signed: false });
         }
         let mut out = Vec::new();
-        router.receive(now, peer, &Rpc { messages: junk, ..Rpc::default() }.encode(), &mut out);
+        let incoming = router.reader().read(&Rpc { messages: junk, ..Rpc::default() }.encode());
+        router.receive(now, peer, incoming, &mut out);
         let checks = sort(out).1.len();
         router.tick(now, &mut Vec::new());
         checks

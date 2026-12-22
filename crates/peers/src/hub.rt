@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gossip::router::{Action, Peer, Router, Time, Verdict};
+use gossip::router::{frame, Action, Peer, Reader, Router, Time, Verdict};
 use gossip::rpc::Id;
 use stream::connection::Local;
 use stream::identity::PeerId;
@@ -63,7 +63,15 @@ struct State {
     next_peer: Peer,
 }
 
+/// A message for the lines of some peers.
+struct Parcel {
+    lines: Vec<Arc<Line>>,
+    topic: String,
+    data: Arc<Vec<u8>>,
+}
+
 pub struct Hub {
+    reader: Reader,
     pub local: Arc<Local>,
     pub genesis: [u8; 32],
     pub inbox: Inbox,
@@ -86,17 +94,20 @@ impl Hub {
         local: Arc<Local>,
         genesis: [u8; 32],
         topics: &[Topic],
+        is_forwarding: bool,
         targets: Vec<Target>,
         limits: Limits,
         seed: u64,
     ) -> Hub {
+        let mut router = Router::new(genesis, topics, seed, 0);
+        router.set_forwarding(is_forwarding);
         let now = Instant::now();
         let mut calls = Vec::new();
         for target in targets {
             calls.push(Call { target, reached: None, is_busy: false, next: now, wait: FIRST_WAIT });
         }
         let state = State {
-            router: Router::new(genesis, topics, seed, 0),
+            router,
             peers: BTreeMap::new(),
             callers: BTreeMap::new(),
             bans: Vec::new(),
@@ -104,6 +115,7 @@ impl Hub {
             next_peer: 1,
         };
         Hub {
+            reader: state.router.reader(),
             local,
             genesis,
             inbox: Inbox::new(),
@@ -229,7 +241,9 @@ impl Hub {
         self.inbox.push(Event::Came { peer, id, address, is_outbound });
         let mut actions = Vec::new();
         state.router.add_peer(peer, id, is_outbound, &mut actions);
-        self.act(&mut state, actions);
+        let parcels = self.act(&mut state, actions);
+        drop(state);
+        deliver(parcels);
         Ok(())
     }
 
@@ -255,13 +269,19 @@ impl Hub {
         self.state.lock().unwrap().calls[at].target.id
     }
 
-    fn act(&self, state: &mut State, actions: Vec<Action>) {
+    /// Returns what takes longer, for `deliver` once the state is free again.
+    fn act(&self, state: &mut State, actions: Vec<Action>) -> Vec<Parcel> {
+        let mut parcels = Vec::new();
         for action in actions {
             match action {
                 Action::Send { peer, bytes } => {
                     if let Some(entry) = state.peers.get(&peer) {
                         entry.line.push(bytes);
                     }
+                }
+                Action::Pass { peers, topic, data } => {
+                    let entries = peers.iter().filter_map(|peer| state.peers.get(peer));
+                    parcels.push(Parcel { lines: entries.map(|entry| entry.line.clone()).collect(), topic, data });
                 }
                 Action::Check { topic, id, data } => self.inbox.push(Event::Check { topic, id, data }),
                 Action::Drop { peer } => {
@@ -273,13 +293,18 @@ impl Hub {
                 }
             }
         }
+        parcels
     }
 
     pub fn receive(&self, peer: Peer, rpc: &[u8]) {
+        // Reading and naming the messages takes the longest, and needs nothing that others change.
+        let incoming = self.reader.read(rpc);
         let mut actions = Vec::new();
         let mut state = self.state.lock().unwrap();
-        state.router.receive(self.now(), peer, rpc, &mut actions);
-        self.act(&mut state, actions);
+        state.router.receive(self.now(), peer, incoming, &mut actions);
+        let parcels = self.act(&mut state, actions);
+        drop(state);
+        deliver(parcels);
     }
 
     /// Does what the time asks for, and returns how long until the next.
@@ -287,22 +312,29 @@ impl Hub {
         let mut actions = Vec::new();
         let mut state = self.state.lock().unwrap();
         state.router.tick(self.now(), &mut actions);
-        self.act(&mut state, actions);
-        Duration::from_millis(state.router.next_beat().saturating_sub(self.now()))
+        let parcels = self.act(&mut state, actions);
+        let next = state.router.next_beat();
+        drop(state);
+        deliver(parcels);
+        Duration::from_millis(next.saturating_sub(self.now()))
     }
 
     pub fn judge(&self, id: &Id, verdict: Verdict) {
         let mut actions = Vec::new();
         let mut state = self.state.lock().unwrap();
         state.router.judge(id, verdict, &mut actions);
-        self.act(&mut state, actions);
+        let parcels = self.act(&mut state, actions);
+        drop(state);
+        deliver(parcels);
     }
 
     pub fn publish(&self, topic: Topic, data: Vec<u8>) -> bool {
         let mut actions = Vec::new();
         let mut state = self.state.lock().unwrap();
         let is_new = state.router.publish(self.now(), topic, data, &mut actions);
-        self.act(&mut state, actions);
+        let parcels = self.act(&mut state, actions);
+        drop(state);
+        deliver(parcels);
         is_new
     }
 
@@ -362,6 +394,16 @@ impl Hub {
 
     pub fn keeps_nothing(&self, peer: Peer) {
         self.partials.lock().unwrap().remove(&peer);
+    }
+}
+
+/// Each message is framed once for all its peers.
+fn deliver(parcels: Vec<Parcel>) {
+    for Parcel { lines, topic, data } in parcels {
+        let bytes = frame(&topic, &data);
+        for line in lines {
+            line.push(bytes.clone());
+        }
     }
 }
 

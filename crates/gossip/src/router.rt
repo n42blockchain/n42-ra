@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use stream::identity::PeerId;
-use stream::varint::put_message;
+use stream::protobuf::put_bytes;
+use stream::varint::{put, put_message};
 use wire::gossip::{message_id, Topic, LONGEST, TOPICS};
 use wire::snappy::longest;
 
@@ -65,6 +66,18 @@ const MOST_SEEN: usize = 1 << 18;
 const MOST_WAITS: usize = 1 << 16;
 /// A peer that did so much that is wrong is dropped. One of them is forgiven with each ten beats.
 const MOST_FAULTS: u32 = 20;
+/// How often a peer may send the same message: once by itself, and when it was asked. Then it is a fault, and a greater
+/// one if the message is long.
+const MOST_REPEATS: u32 = 4;
+/// Of how many peers this is counted for each message.
+const MOST_SENDERS: usize = 64;
+/// A verdict that comes after `CHECK_TIME` still counts for so long, for so many messages.
+const LATE_TIME: Time = 600_000;
+const MOST_LATE: usize = 4096;
+/// A message that comes after `FOLLOW_UP`, but within this time, takes the fault back.
+const FORGIVE_TIME: Time = 60_000;
+/// Messages from this length on go out with an RPC for each, which is made without holding up the router.
+const LONG: usize = 64 << 10;
 
 #[derive(Clone, Copy, Default)]
 struct Share {
@@ -114,6 +127,8 @@ pub enum Verdict {
 pub enum Action {
     /// With its length first, for the stream of this protocol.
     Send { peer: Peer, bytes: Arc<Vec<u8>> },
+    /// Send these what `frame` makes of a message. That takes a while for a long one.
+    Pass { peers: Vec<Peer>, topic: String, data: Arc<Vec<u8>> },
     /// Check the message, and give `Router::judge` the verdict. Its data is as it was published.
     Check { topic: Topic, id: Id, data: Arc<Vec<u8>> },
     /// End the connection.
@@ -147,7 +162,7 @@ struct Pending {
     topic: usize,
     data: Arc<Vec<u8>>,
     /// Who sent it meanwhile, and needn't get it.
-    from: Vec<Peer>,
+    from: Vec<(Peer, PeerId)>,
     /// Who sent it first, and has its share of the room taken for it. Nobody, if it is this node's own.
     by: Option<PeerId>,
     since: Time,
@@ -160,8 +175,69 @@ struct Cached {
     sent: BTreeMap<PeerId, u32>,
 }
 
+struct Seen {
+    since: Time,
+    /// Who sent it, and how often.
+    by: Vec<(PeerId, u32)>,
+}
+
+/// Messages that a peer was asked for, and that it gets with the next beats.
+#[derive(Default)]
+struct Due {
+    messages: VecDeque<(usize, Arc<Vec<u8>>)>,
+    bytes: usize,
+}
+
+/// Reads RPCs, which needs nothing that changes. So several can be read at once, and beside the router's own work.
+#[derive(Clone)]
+pub struct Reader {
+    genesis: [u8; 32],
+    names: Vec<String>,
+    mine: [bool; TOPICS.len()],
+}
+
+struct Message {
+    topic: usize,
+    id: Id,
+    data: Arc<Vec<u8>>,
+}
+
+/// An RPC that was read. The names of its messages are known.
+pub struct Incoming {
+    /// Without its messages.
+    rpc: Rpc,
+    messages: Vec<Message>,
+    /// How many messages can't be good, whatever is in them.
+    wrong: u32,
+}
+
+impl Reader {
+    /// `None` if it isn't an RPC.
+    pub fn read(&self, bytes: &[u8]) -> Option<Incoming> {
+        let mut rpc = Rpc::decode(bytes).ok()?;
+        let (mut messages, mut wrong) = (Vec::new(), 0);
+        for message in std::mem::take(&mut rpc.messages) {
+            let Some(topic) = self.names.iter().position(|name| *name == message.topic) else { continue };
+            if !self.mine[topic] {
+                continue;
+            }
+            // Not even an empty message is empty once it is compressed.
+            let length = message.data.len();
+            if message.is_signed || length == 0 || length > longest(TOPICS[topic].longest()) {
+                wrong += 1;
+                continue;
+            }
+            let id = message_id(&self.genesis, &message.topic, &message.data);
+            messages.push(Message { topic, id, data: Arc::new(message.data) });
+        }
+        Some(Incoming { rpc, messages, wrong })
+    }
+}
+
 pub struct Router {
     genesis: [u8; 32],
+    /// Whether good messages of others go on to the next peers, and are offered.
+    is_forwarding: bool,
     names: Vec<String>,
     mine: [bool; TOPICS.len()],
     peers: BTreeMap<Peer, Known>,
@@ -171,10 +247,14 @@ pub struct Router {
     faults: BTreeMap<PeerId, u32>,
     /// How many bytes each peer has asked for in this beat, and got.
     answered: BTreeMap<PeerId, usize>,
-    /// Since when.
-    seen: BTreeMap<Id, Time>,
+    due: BTreeMap<Peer, Due>,
+    /// What peers were asked for in vain, in the order of their faults for that.
+    broken: BTreeMap<PeerId, VecDeque<(Time, BTreeSet<Id>)>>,
+    seen: BTreeMap<Id, Seen>,
     seen_order: VecDeque<(Time, Id)>,
     pending: BTreeMap<Id, Pending>,
+    /// Messages without a verdict in time, since when, and who sent them.
+    late: BTreeMap<Id, (Time, Vec<(Peer, PeerId)>)>,
     /// How much of each pool is taken, in all and by each peer.
     taken: [Share; POOLS.len()],
     taken_by: BTreeMap<(PeerId, usize), Share>,
@@ -225,6 +305,7 @@ impl Router {
         history.push_front(Vec::new());
         Router {
             genesis,
+            is_forwarding: true,
             names,
             mine,
             peers: BTreeMap::new(),
@@ -232,9 +313,12 @@ impl Router {
             waits: BTreeMap::new(),
             faults: BTreeMap::new(),
             answered: BTreeMap::new(),
+            due: BTreeMap::new(),
+            broken: BTreeMap::new(),
             seen: BTreeMap::new(),
             seen_order: VecDeque::new(),
             pending: BTreeMap::new(),
+            late: BTreeMap::new(),
             taken: [Share::default(); POOLS.len()],
             taken_by: BTreeMap::new(),
             cache: BTreeMap::new(),
@@ -245,6 +329,15 @@ impl Router {
             beats: 0,
             random: seed,
         }
+    }
+
+    /// With `false`, messages of others are only checked. None goes on, and none is offered to anybody.
+    pub fn set_forwarding(&mut self, is_forwarding: bool) {
+        self.is_forwarding = is_forwarding;
+    }
+
+    pub fn reader(&self) -> Reader {
+        Reader { genesis: self.genesis, names: self.names.clone(), mine: self.mine }
     }
 
     /// The peers that get a topic at once.
@@ -289,6 +382,7 @@ impl Router {
 
     pub fn remove_peer(&mut self, peer: Peer) {
         self.peers.remove(&peer);
+        self.due.remove(&peer);
         for wanted in self.wanted.values_mut() {
             wanted.others.retain(|other| *other != peer);
             let count = wanted.asked.len();
@@ -303,12 +397,12 @@ impl Router {
         }
     }
 
-    /// One RPC, without its length.
-    pub fn receive(&mut self, now: Time, peer: Peer, bytes: &[u8], out: &mut Vec<Action>) {
+    /// One RPC as `Reader::read` gives it, which takes the bytes without their length.
+    pub fn receive(&mut self, now: Time, peer: Peer, incoming: Option<Incoming>, out: &mut Vec<Action>) {
         if !self.peers.contains_key(&peer) {
             return;
         }
-        let Ok(rpc) = Rpc::decode(bytes) else {
+        let Some(Incoming { rpc, messages, wrong }) = incoming else {
             self.drop_peer(peer, out);
             return;
         };
@@ -345,9 +439,10 @@ impl Router {
                 self.take_have(now, peer, topic, ids, &mut answer);
             }
         }
-        self.answer_want(peer, &rpc.want, &mut answer);
+        self.answer_want(peer, &rpc.want, &mut answer, out);
         send(peer, answer, out);
-        for message in rpc.messages {
+        self.blame(peer, wrong.saturating_mul(5));
+        for message in messages {
             self.take_message(now, peer, message, out);
         }
         self.drop_if_bad(peer, out);
@@ -370,9 +465,30 @@ impl Router {
     }
 
     fn blame(&mut self, peer: Peer, by: u32) {
-        if let Some(known) = self.peers.get(&peer) {
-            let faults = self.faults.entry(known.who).or_insert(0);
+        if let Some(who) = self.peers.get(&peer).map(|known| known.who) {
+            self.blame_name(who, by);
+        }
+    }
+
+    fn blame_name(&mut self, who: PeerId, by: u32) {
+        if by > 0 {
+            let faults = self.faults.entry(who).or_insert(0);
             *faults = faults.saturating_add(by);
+        }
+    }
+
+    /// The message came after all, though too late.
+    fn forgive(&mut self, who: PeerId, id: &Id) {
+        let Some(broken) = self.broken.get_mut(&who) else { return };
+        for at in 0..broken.len() {
+            // All that it has the fault for has to come.
+            if broken[at].1.remove(id) && broken[at].1.is_empty() {
+                broken.remove(at);
+                if let Some(faults) = self.faults.get_mut(&who) {
+                    *faults = faults.saturating_sub(1);
+                }
+                return;
+            }
         }
     }
 
@@ -454,12 +570,12 @@ impl Router {
     /// each beat, as it may have lost many messages at once.
     fn ask_others(&mut self, now: Time, news: &mut BTreeMap<Peer, Rpc>) {
         let mut wanted = std::mem::take(&mut self.wanted);
-        let mut broken = BTreeSet::new();
+        let mut broken: BTreeMap<Peer, BTreeSet<Id>> = BTreeMap::new();
         wanted.retain(|id, wanted| {
             wanted.asked.retain(|(peer, since)| {
                 let is_late = since + FOLLOW_UP <= now;
                 if is_late {
-                    broken.insert(*peer);
+                    broken.entry(*peer).or_default().insert(*id);
                     self.owes_less(*peer);
                 }
                 !is_late
@@ -474,64 +590,91 @@ impl Router {
             !wanted.asked.is_empty() || !wanted.others.is_empty()
         });
         self.wanted = wanted;
-        for peer in broken {
+        for (peer, ids) in broken {
             self.blame(peer, 1);
+            if let Some(known) = self.peers.get(&peer) {
+                self.broken.entry(known.who).or_default().push_back((now, ids));
+            }
         }
     }
 
-    fn answer_want(&mut self, peer: Peer, ids: &[Id], answer: &mut Rpc) {
+    /// What is too much for this beat comes with the next ones, as it was offered.
+    fn answer_want(&mut self, peer: Peer, ids: &[Id], answer: &mut Rpc, out: &mut Vec<Action>) {
         let Some(who) = self.peers.get(&peer).map(|known| known.who) else { return };
         if ids.is_empty() {
             return;
         }
+        let due = self.due.entry(peer).or_default();
+        let is_waiting = !due.messages.is_empty();
         let bytes = self.answered.entry(who).or_insert(0);
         for id in ids {
             let Some(cached) = self.cache.get_mut(id) else { continue };
             let sent = cached.sent.entry(who).or_insert(0);
-            // It may ask again in the next beat.
-            if *sent >= RETRANSMISSIONS || (*bytes > 0 && *bytes + cached.data.len() > LONGEST) {
+            let length = cached.data.len();
+            if *sent >= RETRANSMISSIONS {
+                continue;
+            }
+            if is_waiting || !due.messages.is_empty() || (*bytes > 0 && *bytes + length > LONGEST) {
+                if due.bytes + length <= MOST_CACHED_BYTES && due.messages.len() < MOST_ASKED {
+                    *sent += 1;
+                    due.bytes += length;
+                    due.messages.push_back((cached.topic, cached.data.clone()));
+                }
                 continue;
             }
             *sent += 1;
-            *bytes += cached.data.len();
-            let topic = self.names[cached.topic].clone();
-            answer.messages.push(Publication { topic, data: cached.data.to_vec(), is_signed: false });
+            *bytes += length;
+            answer_with(peer, &self.names[cached.topic], &cached.data, answer, out);
         }
     }
 
-    fn take_message(&mut self, now: Time, peer: Peer, message: Publication, out: &mut Vec<Action>) {
-        let Some(at) = self.place_of(&message.topic) else { return };
-        if !self.mine[at] {
-            return;
+    /// Sends what is due since an earlier beat.
+    fn send_due(&mut self, out: &mut Vec<Action>) {
+        for (peer, due) in &mut self.due {
+            let Some(who) = self.peers.get(peer).map(|known| known.who) else { continue };
+            let bytes = self.answered.entry(who).or_insert(0);
+            let mut answer = Rpc::default();
+            while let Some((topic, data)) = due.messages.pop_front() {
+                if *bytes > 0 && *bytes + data.len() > LONGEST {
+                    due.messages.push_front((topic, data));
+                    break;
+                }
+                *bytes += data.len();
+                due.bytes -= data.len();
+                answer_with(*peer, &self.names[topic], &data, &mut answer, out);
+            }
+            send(*peer, answer, out);
         }
-        if message.is_signed || message.data.len() > longest(TOPICS[at].longest()) {
-            self.blame(peer, 5);
-            return;
-        }
-        let id = message_id(&self.genesis, &message.topic, &message.data);
+        self.due.retain(|_, due| !due.messages.is_empty());
+    }
+
+    fn take_message(&mut self, now: Time, peer: Peer, message: Message, out: &mut Vec<Action>) {
+        let Some(who) = self.peers.get(&peer).map(|known| known.who) else { return };
+        let Message { topic: at, id, data } = message;
+        self.forgive(who, &id);
         if let Some(wanted) = self.wanted.remove(&id) {
             for (other, _) in wanted.asked {
                 self.owes_less(other);
             }
         }
         if let Some(pending) = self.pending.get_mut(&id) {
-            if !pending.from.contains(&peer) {
-                pending.from.push(peer);
+            if !pending.from.contains(&(peer, who)) {
+                pending.from.push((peer, who));
+            }
+        }
+        if let Some(seen) = self.seen.get_mut(&id) {
+            if seen.count(who) > MOST_REPEATS {
+                self.blame(peer, if data.len() >= LARGE { 5 } else { 1 });
             }
             return;
         }
-        if self.seen.contains_key(&id) {
-            return;
-        }
-        let Some(who) = self.peers.get(&peer).map(|known| known.who) else { return };
-        let (pool, length) = (pool_of(TOPICS[at]), message.data.len());
+        let (pool, length) = (pool_of(TOPICS[at]), data.len());
         let its_own = self.taken_by.get(&(who, pool)).copied().unwrap_or_default();
         if !self.taken[pool].has_room(POOLS[pool].all, length) || !its_own.has_room(POOLS[pool].each, length) {
             // It isn't seen then, and may come again.
             return;
         }
-        self.see(now, id);
-        let data = Arc::new(message.data);
+        self.see(now, id, Some(who));
         if data.len() >= LARGE {
             for other in &self.meshes[at] {
                 if *other != peer {
@@ -541,13 +684,13 @@ impl Router {
         }
         self.taken[pool].add(length);
         self.taken_by.entry((who, pool)).or_default().add(length);
-        let pending = Pending { topic: at, data: data.clone(), from: vec![peer], by: Some(who), since: now };
+        let pending = Pending { topic: at, data: data.clone(), from: vec![(peer, who)], by: Some(who), since: now };
         self.pending.insert(id, pending);
         out.push(Action::Check { topic: TOPICS[at], id, data });
     }
 
-    fn see(&mut self, now: Time, id: Id) {
-        self.seen.insert(id, now);
+    fn see(&mut self, now: Time, id: Id, by: Option<PeerId>) {
+        self.seen.insert(id, Seen { since: now, by: by.iter().map(|who| (*who, 1)).collect() });
         self.seen_order.push_back((now, id));
         while self.seen_order.len() > MOST_SEEN {
             self.forget_first_seen();
@@ -557,7 +700,7 @@ impl Router {
     fn forget_first_seen(&mut self) {
         let Some((since, id)) = self.seen_order.pop_front() else { return };
         // It may have been forgotten, and seen again later.
-        if self.seen.get(&id) == Some(&since) {
+        if self.seen.get(&id).is_some_and(|seen| seen.since == since) {
             self.seen.remove(&id);
         }
     }
@@ -578,21 +721,35 @@ impl Router {
         Some(pending)
     }
 
-    /// The verdict on a message of `Action::Check`. After 30 seconds it is too late, and the message may come again.
+    /// The verdict on a message of `Action::Check`. After 30 seconds it is too late to pass the message on, and it may
+    /// come again. If it is wrong, those who sent it still have the fault.
     pub fn judge(&mut self, id: &Id, verdict: Verdict, out: &mut Vec<Action>) {
-        let Some(pending) = self.take_pending(id) else { return };
+        let Some(pending) = self.take_pending(id) else {
+            let Some((since, from)) = self.late.remove(id) else { return };
+            if verdict == Verdict::Reject {
+                if !self.seen.contains_key(id) {
+                    self.see(since, *id, None);
+                }
+                self.blame_all(&from, out);
+            }
+            return;
+        };
         match verdict {
+            Verdict::Accept if !self.is_forwarding => {}
             Verdict::Accept => {
                 let mesh: Vec<Peer> = self.meshes[pending.topic].iter().copied().collect();
                 self.pass_on(*id, &pending, &mesh, out);
             }
             Verdict::Ignore => {}
-            Verdict::Reject => {
-                for peer in pending.from {
-                    self.blame(peer, 5);
-                    self.drop_if_bad(peer, out);
-                }
-            }
+            Verdict::Reject => self.blame_all(&pending.from, out),
+        }
+    }
+
+    fn blame_all(&mut self, from: &[(Peer, PeerId)], out: &mut Vec<Action>) {
+        for (peer, who) in from {
+            // It may have left, or have come again.
+            self.blame_name(*who, 5);
+            self.drop_if_bad(*peer, out);
         }
     }
 
@@ -603,7 +760,7 @@ impl Router {
         if self.seen.contains_key(&id) {
             return false;
         }
-        self.see(now, id);
+        self.see(now, id, None);
         let mut peers = Vec::new();
         for (peer, known) in &self.peers {
             if known.topics[at] {
@@ -617,18 +774,13 @@ impl Router {
 
     fn pass_on(&mut self, id: Id, message: &Pending, peers: &[Peer], out: &mut Vec<Action>) {
         let topic = self.names[message.topic].clone();
-        let mut bytes = None;
-        for peer in peers {
-            let wants = self.peers.get(peer).is_some_and(|known| !known.unwanted.contains_key(&id));
-            if !wants || message.from.contains(peer) {
-                continue;
-            }
-            // The same bytes are for all of them.
-            let bytes = bytes.get_or_insert_with(|| {
-                let publication = Publication { topic: topic.clone(), data: message.data.to_vec(), is_signed: false };
-                framed(&Rpc { messages: vec![publication], ..Rpc::default() })
-            });
-            out.push(Action::Send { peer: *peer, bytes: bytes.clone() });
+        let wants = |peer: &&Peer| {
+            self.peers.get(*peer).is_some_and(|known| !known.unwanted.contains_key(&id))
+                && message.from.iter().all(|(from, _)| from != *peer)
+        };
+        let peers: Vec<Peer> = peers.iter().filter(wants).copied().collect();
+        if !peers.is_empty() {
+            out.push(Action::Pass { peers, topic, data: message.data.clone() });
         }
         self.cached_bytes += message.data.len();
         self.cache.insert(id, Cached { topic: message.topic, data: message.data.clone(), sent: BTreeMap::new() });
@@ -660,9 +812,10 @@ impl Router {
             known.asked = 0;
         }
         self.answered.clear();
+        self.send_due(out);
         if beats % 10 == 0 {
             self.faults.retain(|_, faults| {
-                *faults -= 1;
+                *faults = faults.saturating_sub(1);
                 *faults > 0
             });
         }
@@ -671,9 +824,18 @@ impl Router {
         }
         let late = self.pending.iter().filter(|(_, pending)| pending.since + CHECK_TIME <= now);
         for id in late.map(|(id, _)| *id).collect::<Vec<Id>>() {
-            self.take_pending(&id);
+            if let Some(pending) = self.take_pending(&id) {
+                if self.late.len() < MOST_LATE {
+                    self.late.insert(id, (now, pending.from));
+                }
+            }
             self.seen.remove(&id);
         }
+        self.late.retain(|_, (since, _)| *since + LATE_TIME > now);
+        self.broken.retain(|_, broken| {
+            broken.retain(|(since, _)| *since + FORGIVE_TIME > now);
+            !broken.is_empty()
+        });
         self.waits.retain(|_, until| *until > now);
 
         let mut news: BTreeMap<Peer, Rpc> = BTreeMap::new();
@@ -767,6 +929,47 @@ impl Router {
             peers.swap(at, ((mixed ^ (mixed >> 31)) % (at as u64 + 1)) as usize);
         }
         peers
+    }
+}
+
+impl Seen {
+    /// Counts this peer once more, and returns how often it has sent the message.
+    fn count(&mut self, who: PeerId) -> u32 {
+        if let Some((_, count)) = self.by.iter_mut().find(|(other, _)| *other == who) {
+            *count = count.saturating_add(1);
+            return *count;
+        }
+        if self.by.len() < MOST_SENDERS {
+            self.by.push((who, 1));
+        }
+        1
+    }
+}
+
+/// The RPC with one message, with its length first, for the stream.
+pub fn frame(topic: &str, data: &[u8]) -> Arc<Vec<u8>> {
+    // The message is field 2, with its data in field 2 and its topic in field 4.
+    let (mut start, mut end) = (vec![0x12], Vec::new());
+    put(data.len() as u64, &mut start);
+    put_bytes(4, topic.as_bytes(), &mut end);
+    let mut outer = vec![0x12];
+    let length = start.len() + data.len() + end.len();
+    put(length as u64, &mut outer);
+    let mut bytes = Vec::with_capacity(length + outer.len() + 10);
+    put((outer.len() + length) as u64, &mut bytes);
+    for part in [&outer[..], &start, data, &end] {
+        bytes.extend_from_slice(part);
+    }
+    Arc::new(bytes)
+}
+
+/// A long message goes alone, and the others go together.
+fn answer_with(peer: Peer, topic: &str, data: &Arc<Vec<u8>>, answer: &mut Rpc, out: &mut Vec<Action>) {
+    let topic = topic.to_string();
+    if data.len() >= LONG {
+        out.push(Action::Pass { peers: vec![peer], topic, data: data.clone() });
+    } else {
+        answer.messages.push(Publication { topic, data: data.to_vec(), is_signed: false });
     }
 }
 
