@@ -1,7 +1,7 @@
 # A node for Profile 1
 
-Step 7 of [ENGINE_DESIGN.md](ENGINE_DESIGN.md): the engine with the network, the execution and the disk. *Nothing of it is
-written yet.* It is a program of its own, `n42`, so that ra's first chain in `crates/node` stays as it is.
+Step 7 of [ENGINE_DESIGN.md](ENGINE_DESIGN.md): the engine with the network, the execution and the disk. *Only the
+first step is written.* It is a program of its own, `n42`, so that ra's first chain in `crates/node` stays as it is.
 
 It runs only on throwaway chains with throwaway keys. Whether it ever joins a real network is the owner's decision.
 
@@ -83,6 +83,7 @@ by the same maker is evidence and not work: only the first one is checked before
 Each step ends with tests, broken rules that the tests must notice, and a review by somebody else.
 
 1. **A follower that keeps what it has**: archive, snapshots and a start in `follow --live`. It needs no key.
+   *Done, as `follow --keep`, but not reviewed.*
 2. **Branches**, with random trees of blocks against the same blocks run in a row, and the measurement above.
 3. **The record on the disk**, with the faulty disk under it.
 4. **The host**, with the engine, in a fleet of ra alone on this machine: tenure 1 and 8, kills at any moment, a member that

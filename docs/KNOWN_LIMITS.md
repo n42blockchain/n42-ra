@@ -32,8 +32,10 @@
   that time.
 - **`peers` has one lock for its router.** RPCs are read and hashed, and long messages framed, outside of it. A vote
   still can't overtake a block that is already on its way on the same stream.
-- **`follow --live` begins at genesis each time.** It stores nothing, and holds the whole state in memory. It runs a
-  block only when a certificate makes it final, so it is behind by that much. It asks a second peer
-  when the first one is slow.
-  It gets no further if 1 GiB of blocks follow each other of which none shows a certificate.
+- **`follow` holds the whole state in memory.** With `--keep` it writes all of it to the disk after every 500 blocks, and
+  waits for that. A state of more than 256 MiB gets no snapshot, so a start takes longer and longer. Nothing removes old
+  blocks, and a start reads all of them.
+- **`follow --live` runs a block only when a certificate makes it final,** so it is behind by that much. It gets no
+  further if 1 GiB of blocks follow each other of which none shows a certificate. If its own line is slow, it may ask up
+  to four peers for the same blocks.
 - **No real power loss was tested.** Only the simulated disk has them.

@@ -1,11 +1,13 @@
 #![dialect(Rust)]
 
-//! follow GENESIS BLOCKS [FOLDER]: runs the recorded blocks of a Profile 1 chain from genesis on, and compares all
+//! follow [--keep ARCHIVE] GENESIS BLOCKS [FOLDER]: runs the recorded blocks of a Profile 1 chain from genesis on, and compares all
 //! results with the blocks'. `tools/make-recorded-blocks.sh` writes BLOCKS.
 //!
-//! follow --live GENESIS PEERS [LAST [FOLDER]]: the same with blocks from the network, up to the block LAST, or without
+//! follow [--keep ARCHIVE] --live GENESIS PEERS [LAST [FOLDER]]: the same with blocks from the network, up to the block LAST, or without
 //! an end if that is 0 or missing. PEERS are those to call, with commas between them, such as
 //! 127.0.0.1:27060/16Uiu2HA.., where the name is who has to answer. Nobody can call this node.
+//!
+//! With --keep all blocks that ran are kept in the folder ARCHIVE, and the next start goes on after them.
 //!
 //! It ends at the first difference with status 1, and then FOLDER gets a report with the block, both results and all
 //! that the block wrote. It holds no key of a member, signs nothing and publishes nothing.
@@ -30,6 +32,9 @@ use stream::identity::PeerId;
 use stream::link::random;
 use wire::gossip::Topic;
 
+use store::disk::Folder;
+
+use crate::archive::{Archive, Sizes};
 use crate::chain::{Chain, Problem};
 use crate::live::Live;
 use crate::read::Recorded;
@@ -38,13 +43,17 @@ use crate::read::Recorded;
 const STATUS_TIME: Duration = Duration::from_secs(30);
 
 fn main() -> u8 {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let mut arguments: Vec<String> = std::env::args().skip(1).collect();
+    let mut kept = None;
+    if arguments.len() > 1 && arguments[0] == "--keep" {
+        kept = arguments.drain(..2).nth(1);
+    }
     let is_live = arguments.first().is_some_and(|first| first == "--live");
     let result = match arguments.len() {
-        3..=5 if is_live => run_live(&arguments[1..]),
-        2..=3 if !is_live => run(&arguments),
+        3..=5 if is_live => run_live(&arguments[1..], kept),
+        2..=3 if !is_live => run(&arguments, kept),
         _ => {
-            eprintln!("usage: follow GENESIS BLOCKS [FOLDER], or follow --live GENESIS PEERS [LAST [FOLDER]]");
+            eprintln!("usage: follow [--keep ARCHIVE] GENESIS BLOCKS [FOLDER], or the same with --live GENESIS PEERS [LAST [FOLDER]]");
             return 2;
         }
     };
@@ -61,6 +70,23 @@ fn open(path: &String) -> Result<String, String> {
     read_to_string(path).map_err(|error| format!("{path}: {error}"))
 }
 
+type Kept = Option<Archive<Folder>>;
+
+/// The chain at genesis, or after the last block of the archive.
+fn begin(genesis: &String, kept: Option<String>) -> Result<(Chain, Kept), String> {
+    let chain = Chain::new(&open(genesis)?)?;
+    let Some(path) = kept else { return Ok((chain, None)) };
+    create_dir_all(&path).map_err(|error| format!("{path}: {error}"))?;
+    let folder = Folder::open(&path).map_err(|error| format!("{path}: {error:?}"))?;
+    let (archive, chain, found) = Archive::open(folder, chain, Sizes::USUAL)?;
+    let (head, snapshot, again, cut) = (chain.head().number, found.snapshot, found.again, found.cut);
+    println!("the archive ends at block {head}: a snapshot of block {snapshot}, and {again} blocks that ran again");
+    if cut > 0 {
+        println!("odd: {cut} bytes at the end of the archive were no whole record");
+    }
+    Ok((chain, Some(archive)))
+}
+
 fn target(text: &str) -> Result<Target, String> {
     let (address, id) = match text.split_once('/') {
         Some((address, id)) => (address, Some(PeerId::from_text(id).ok_or(format!("{id} is no name of a peer"))?)),
@@ -69,8 +95,9 @@ fn target(text: &str) -> Result<Target, String> {
     Ok(Target { address: address.parse().map_err(|_| format!("{address} is no address"))?, id })
 }
 
-fn run_live(arguments: &[String]) -> Result<(), String> {
-    let chain = Chain::new(&open(&arguments[0])?)?;
+fn run_live(arguments: &[String], kept: Option<String>) -> Result<(), String> {
+    let (chain, mut archive) = begin(&arguments[0], kept)?;
+    let genesis = chain.genesis();
     let last = match arguments.get(2) {
         Some(text) => text.parse::<u64>().map_err(|_| format!("{text} is no number"))?,
         None => 0,
@@ -79,16 +106,30 @@ fn run_live(arguments: &[String]) -> Result<(), String> {
     // Another name each time, as nobody has to know this node again.
     let secret = random().map_err(|error| error.to_string())?;
     let key = SecretKey::from_bytes(&secret).ok_or("the random key is none, which never happens")?;
-    let mut settings = Settings::new(key, chain.head().hash());
+    let mut settings = Settings::new(key, genesis);
     // Those of a node that isn't a member.
     settings.topics = vec![Topic::Block, Topic::Decisions];
     settings.targets = arguments[1].split(',').map(target).collect::<Result<Vec<Target>, String>>()?;
     // It takes no part in passing blocks on.
     settings.forwards = false;
     let node = Node::start(settings).map_err(|error| error.to_string())?;
+    node.set_height(chain.head().number);
     let mut live = Live::new(&node, chain);
     while live.chain().head().number < last {
-        let result = live.run(last, Instant::now() + STATUS_TIME, &mut |chain| println!("{}", chain.summary()));
+        let mut problem = None;
+        let result = live.run(last, Instant::now() + STATUS_TIME, &mut |chain, block| {
+            println!("{}", chain.summary());
+            if let Some(archive) = &mut archive {
+                problem = problem.take().or(archive.add(block, chain).err());
+            }
+        });
+        // What a crash takes away comes again from the others.
+        if let Some(archive) = &mut archive {
+            archive.commit()?;
+        }
+        if let Some(problem) = problem {
+            return Err(problem);
+        }
         if let Err((block, problem)) = result {
             let Some(block) = block else { return Err(problem.what) };
             return Err(tell(arguments.get(3), &block, &problem)?);
@@ -118,21 +159,29 @@ fn finish(chain: &Chain) {
     println!("not checked: evidence, the registry of phones, the size of blocks, the clock, and what only voters check");
 }
 
-fn run(arguments: &[String]) -> Result<(), String> {
-    let mut chain = Chain::new(&open(&arguments[0])?)?;
+fn run(arguments: &[String], kept: Option<String>) -> Result<(), String> {
+    let (mut chain, mut archive) = begin(&arguments[0], kept)?;
+    let first = chain.head().number;
     let blocks = read::blocks(&open(&arguments[1])?)?;
     if blocks.is_empty() {
         return Err("there are no blocks".to_string());
     }
     let mut transactions = 0;
-    for block in &blocks {
+    for block in blocks.iter().filter(|block| block.header.number > first) {
         if let Err(problem) = chain.add(block) {
             return Err(tell(arguments.get(2), block, &problem)?);
+        }
+        if let Some(archive) = &mut archive {
+            archive.add(block, &chain)?;
         }
         transactions += block.transactions.len();
         println!("{}", chain.summary());
     }
-    println!("{} blocks with {transactions} transactions, all as recorded", blocks.len());
+    if let Some(archive) = &mut archive {
+        archive.commit()?;
+    }
+    let count = chain.head().number - first;
+    println!("{count} blocks with {transactions} transactions, all as recorded");
     println!("final by a certificate: up to block {}. Those after it have only a leader's seal", chain.last_final());
     finish(&chain);
     Ok(())
