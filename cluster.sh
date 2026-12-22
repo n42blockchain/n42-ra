@@ -93,11 +93,18 @@ echo "it goes on with 7 of 7"
 
 # What clients see: all members agree, a transfer has arrived, and nonsense gets an answer and does no harm.
 ask() { curl -s -m 10 "http://127.0.0.1:$((rpc + $1))/$2" "${@:3}"; }
-account=$(awk '/^account /{ print $2; exit }' "$folder/net/genesis")
+# A killed member takes transfers with it. Their accounts have to go on without a restart of anyone.
+for account in $(awk '/^account /{ print $2 }' "$folder/net/genesis"); do
+  end=$((SECONDS + 60))
+  until [[ $(ask 3 "account/$account") =~ '"nonce":'[1-9] ]]; do
+    ((SECONDS < end)) || fail "account $account can't send"
+    sleep 0.5
+  done
+done
 one=$(ask 0 block/5)
 [[ $one == '{"height":5,'*'"transfers":['* ]] || fail "block 5 is $one"
 for it in $all; do [ "$(ask "$it" block/5)" = "$one" ] || fail "member $it shows another block 5"; done
-[[ $(ask 3 height) == '{"height":'* && $(ask 3 "account/$account") =~ '"nonce":'[1-9] ]] || fail "wrong height or account"
+[[ $(ask 3 height) == '{"height":'* ]] || fail "wrong height"
 for path in block/999999999 block/x account/12 "" ../key transfer; do
   [[ $(ask 3 "$path") == '{"error":'* ]] || fail "no error for $path"
 done
