@@ -20,14 +20,25 @@ use crate::waiting::{Next, Waiting};
 const BLOCKS: u64 = 64;
 /// A peer that didn't have what it was asked for isn't asked again for so long.
 const REST: Duration = Duration::from_secs(4);
+/// If no block ran for so long though peers have more, the blocks here may be of a branch that was given up.
+const STANDSTILL: Duration = Duration::from_secs(10);
 
 /// What was asked for. Only one request is open at a time.
 struct Asked {
     ticket: u64,
     peer: Peer,
     request: Request,
-    /// How many blocks came.
+    /// How many blocks came, and how many of them are of use.
     count: u64,
+    useful: u64,
+}
+
+enum Kept {
+    /// It has a place now.
+    New,
+    /// It is here or has run already, or there is no place for it.
+    Not,
+    Wrong,
 }
 
 pub struct Live<'a> {
@@ -41,6 +52,8 @@ pub struct Live<'a> {
     is_lost: bool,
     /// Where the last range began. If the next one would begin there too, it didn't help.
     last_start: Option<u64>,
+    /// When a block last ran, or the search for the right branch began anew.
+    moved: Instant,
     transactions: usize,
     /// How many connections have ended. Some nodes send others away every few minutes, and `Node` calls them again.
     ended: u64,
@@ -64,6 +77,7 @@ impl<'a> Live<'a> {
             asked: None,
             is_lost: false,
             last_start: None,
+            moved: Instant::now(),
             transactions: 0,
             ended: 0,
         }
@@ -118,8 +132,9 @@ impl<'a> Live<'a> {
             Event::Part { ticket, peer, part } => self.take_part(ticket, peer, part)?,
             Event::Done { ticket, peer, .. } => {
                 if let Some(asked) = self.asked.take_if(|asked| asked.ticket == ticket) {
-                    if asked.count == 0 {
+                    if asked.useful == 0 {
                         self.rests.insert(peer, Instant::now() + REST);
+                        self.is_lost = matches!(asked.request, Request::Range { .. });
                     }
                 }
             }
@@ -135,7 +150,10 @@ impl<'a> Live<'a> {
         if block.header.number <= self.chain.head().number || self.waiting.has(&block.hash) {
             return Ok(Verdict::Ignore);
         }
-        Ok(if self.keep(block)? { Verdict::Accept } else { Verdict::Reject })
+        Ok(match self.keep(block)? {
+            Kept::Wrong => Verdict::Reject,
+            _ => Verdict::Accept,
+        })
     }
 
     /// A message that a block is final.
@@ -148,14 +166,14 @@ impl<'a> Live<'a> {
         }
     }
 
-    /// Whether the block is good as far as it shows alone.
-    fn keep(&mut self, block: Recorded) -> Result<bool, Stop> {
+    /// Keeps the block if it is good as far as it shows alone.
+    fn keep(&mut self, block: Recorded) -> Result<Kept, Stop> {
         if self.chain.has(&block.hash) || self.waiting.has(&block.hash) {
-            return Ok(true);
+            return Ok(Kept::Not);
         }
-        let Ok(certificate) = self.chain.check_alone(&block) else { return Ok(false) };
-        self.waiting.add(block, certificate.as_ref(), self.chain.head().number).map_err(stop)?;
-        Ok(true)
+        let Ok(certificate) = self.chain.check_alone(&block) else { return Ok(Kept::Wrong) };
+        let is_kept = self.waiting.add(block, certificate.as_ref(), self.chain.head().number).map_err(stop)?;
+        Ok(if is_kept { Kept::New } else { Kept::Not })
     }
 
     fn take_part(&mut self, ticket: u64, peer: Peer, part: Part) -> Result<(), Stop> {
@@ -174,8 +192,14 @@ impl<'a> Live<'a> {
             return self.expel(peer, "it gave another block than it was asked for");
         }
         let (parent, number) = (block.header.parent, block.header.number);
-        if !self.keep(block)? {
-            return self.expel(peer, "it gave a wrong block");
+        match self.keep(block)? {
+            Kept::Wrong => return self.expel(peer, "it gave a wrong block"),
+            Kept::New => {
+                if let Some(asked) = &mut self.asked {
+                    asked.useful += 1;
+                }
+            }
+            Kept::Not => {}
         }
         // The branch that is known so far may be one that was given up.
         if matches!(request, Request::Range { .. }) && at == 0 {
@@ -208,6 +232,8 @@ impl<'a> Live<'a> {
                 return Err((Some(block), problem));
             }
             self.transactions += block.transactions.len();
+            self.moved = Instant::now();
+            self.is_lost = false;
             self.node.set_height(block.header.number);
             self.waiting.forget_until(block.header.number);
             tell(&self.chain);
@@ -220,6 +246,9 @@ impl<'a> Live<'a> {
         let now = Instant::now();
         self.rests.retain(|_, until| *until > now);
         let head = self.head();
+        if now >= self.moved + STANDSTILL && self.heights.values().any(|height| *height > head.0 + 1) {
+            (self.is_lost, self.moved) = (true, now);
+        }
         let linked = if self.is_lost { head.0 } else { self.waiting.linked(&head) };
         let start = linked + 1;
         // The one that is the furthest, or any if several are.
@@ -234,7 +263,7 @@ impl<'a> Live<'a> {
         };
         self.last_start = if helps { Some(start) } else { None };
         match self.node.ask(peer, request) {
-            Some(ticket) => self.asked = Some(Asked { ticket, peer, request, count: 0 }),
+            Some(ticket) => self.asked = Some(Asked { ticket, peer, request, count: 0, useful: 0 }),
             None => {
                 self.heights.remove(&peer);
             }
