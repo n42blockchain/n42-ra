@@ -25,6 +25,10 @@ jq -r '.cases[] | "\(.input_len) \(.hash[:64])"' "$3" > blake3.txt
     (.refusals[] | "\(.rule) \(.name | gsub(" "; "-")) \(.hash | hex) - \(.rlp | hex)")' "$1/vectors/V1/header_profile_v1.json"
 } > profile-headers.txt
 
+# NAME ROOT, then the transactions of the block.
+jq -r "$define"' .blocks[] | [.name, (.header.transactionsRoot | hex), (.transactions[] | hex)] | join(" ")' \
+  "$1/vectors/V5/header_validity.json" > profile-transactions.txt
+
 # NAME SIGNED_BYTES SIGNATURE WIRE ENVELOPE, then the same decide and new view of 100 members with their keys.
 jq -r "$define"' (.messages[] | "\(.name) \(.signingPreimage | hex) \(.signature | hex) \(.wire | hex) \(.h2v4Envelope | hex)"),
   (.sizes[] | select(.n == 100) | "hundred \([.blsPublicKeys[] | hex] | join(",")) \(.decideWire | hex) \(.newViewWire | hex)")' \
