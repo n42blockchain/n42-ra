@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use profile::certificate::{Certificate, Joined, Phase};
+use profile::certificate::{Certificate, Joined, Phase, TimeoutCertificate};
 use profile::message::{Message, Vote};
 use profile::views::{Schedule, Timers};
 use profile::Hash;
@@ -72,6 +72,12 @@ impl Keys for Plain {
             }
         }
         votes.len() >= self.quorum() && join(self.members, &votes).is_some_and(|right| right == *joined)
+    }
+
+    fn is_timeout(&self, certificate: &TimeoutCertificate) -> bool {
+        let TimeoutCertificate { view, joined, .. } = certificate;
+        let same = Certificate::Of { view: *view, block: [0; 32], joined: joined.clone() };
+        self.is_valid(&same, Phase::Timeout)
     }
 
     fn join(&self, votes: &[(usize, Signature)]) -> Option<Joined> {
@@ -202,8 +208,9 @@ impl Random {
     }
 }
 
-/// Runs a committee without faults, whose messages take different times. Gives the final blocks of each.
-fn run(members: usize, tenure: u64, seed: u64, slots: u64) -> Vec<Vec<Hash>> {
+/// Runs a committee whose messages take different times, and of which some members are away. Gives the final blocks of
+/// each.
+fn run(members: usize, tenure: u64, seed: u64, slots: u64, away: &[usize]) -> Vec<Vec<Hash>> {
     let mut random = Random(seed);
     let mut queue: BTreeMap<(Time, u64), (usize, Event)> = BTreeMap::new();
     let mut all: Vec<Member<Plain>> = Vec::new();
@@ -211,18 +218,32 @@ fn run(members: usize, tenure: u64, seed: u64, slots: u64) -> Vec<Vec<Hash>> {
     let mut chains: Vec<Vec<Hash>> = vec![Vec::new(); members];
     links.insert(GENESIS.hash, GENESIS);
     let mut order = 0u64;
+    let mut timers = vec![Time::MAX; members];
     for me in 0..members {
+        let is_away = away.contains(&me);
         let keys = Plain { me, members };
         all.push(Member::new(config(me, members, tenure), keys, Record::new(), GENESIS).expect("the record is right"));
-        queue.insert((BEGIN + random.below(200), order), (me, Event::Start));
+        if !is_away {
+            queue.insert((BEGIN + random.below(200), order), (me, Event::Start));
+        }
         order += 1;
     }
     while let Some(((now, _), (at, event))) = queue.pop_first() {
         if now > BEGIN + slots * 8000 {
             break;
         }
+        // Only the latest timer of a member counts.
+        if let Event::Tick = event {
+            if timers[at] != now {
+                continue;
+            }
+            timers[at] = Time::MAX;
+        }
         for action in all[at].step(now, event) {
             let mut later = |to: usize, after: u64, event: Event| {
+                if away.contains(&to) {
+                    return;
+                }
                 order += 1;
                 queue.insert((now + after, order), (to, event));
             };
@@ -261,14 +282,16 @@ fn run(members: usize, tenure: u64, seed: u64, slots: u64) -> Vec<Vec<Hash>> {
                         later(at, random.below(10), Event::Recorded { ticket });
                     }
                 }
+                Action::Fetch { block } => later(at, random.below(300), Event::Arrived { block: links[&block] }),
                 Action::Commit { blocks, .. } => chains[at].extend(blocks),
                 Action::Accuse { .. } | Action::Halt { .. } => panic!("nobody did anything wrong"),
             }
         }
-        let next = all[at].next_deadline();
-        if next != Time::MAX {
+        let next = all[at].next_deadline().max(now + 1);
+        if next != timers[at] {
+            timers[at] = next;
             order += 1;
-            queue.insert((next.max(now + 1), order), (at, Event::Tick));
+            queue.insert((next, order), (at, Event::Tick));
         }
     }
     chains
@@ -278,12 +301,33 @@ fn run(members: usize, tenure: u64, seed: u64, slots: u64) -> Vec<Vec<Hash>> {
 fn a_block_becomes_final_in_each_slot() {
     for (members, tenure) in [(1usize, 1u64), (4, 1), (4, 8), (7, 8)] {
         for seed in 0..20u64 {
-            let mut chains = run(members, tenure, seed, 30);
+            let mut chains = run(members, tenure, seed, 30, &[]);
             chains.sort_by_key(|chain| chain.len());
             let longest = chains.last().expect("there are members").clone();
             assert!(longest.len() >= 28 && longest.len() <= 30, "{members} {tenure} {seed}: {} blocks", longest.len());
             for chain in &chains {
                 assert!(chain.len() + 1 >= longest.len(), "{members} {tenure} {seed}: one is behind");
+                assert_eq!(*chain, longest[..chain.len()]);
+            }
+        }
+    }
+}
+
+#[test]
+fn missing_leaders_cost_time_but_not_the_chain() {
+    for (members, tenure, away) in [(4usize, 1u64, vec![1usize]), (4, 8, vec![0]), (7, 1, vec![2, 3]), (7, 8, vec![0, 1])] {
+        for seed in 0..10u64 {
+            let slots = 150u64;
+            let mut chains = run(members, tenure, seed, slots, &away);
+            chains.sort_by_key(|chain| chain.len());
+            let longest = chains.last().expect("there are members").clone();
+            // Each missing leader's turn costs a timeout or two, of at most four slots together.
+            let turn = tenure + if tenure == 1 { 0 } else { 1 };
+            let rounds = slots / (members as u64 * turn + 8 * away.len() as u64) + 1;
+            let least = slots.saturating_sub(rounds * 8 * away.len() as u64 + 10) as usize;
+            assert!(longest.len() >= least.min(40), "{members} {tenure} {seed}: {} blocks, {least}", longest.len());
+            for chain in &chains[away.len()..] {
+                assert!(chain.len() + 2 >= longest.len(), "{members} {tenure} {seed}: one is behind");
                 assert_eq!(*chain, longest[..chain.len()]);
             }
         }
@@ -325,7 +369,7 @@ fn nothing_is_signed_before_the_record() {
     one.now = one.member.next_deadline();
     assert_eq!(votes(&one.step(Event::Tick)), [(Phase::Vote, 1, first.hash)]);
     assert_eq!(one.records.last().expect("it wrote").marks.voted, 1);
-    assert_eq!(one.member.next_deadline(), Time::MAX);
+    assert_eq!(one.member.next_deadline(), BEGIN + 12_000);
     assert_eq!(one.step(Event::Tick), []);
 
     // It doesn't enter a view that it couldn't record, and doesn't raise the lock to one of it either.
@@ -411,6 +455,10 @@ fn a_refused_block_gets_no_vote() {
 fn what_failed_here_is_tried_again() {
     let first = block(GENESIS, 1, 0);
     let mut one = One::new(1);
+    let mut config = config(1, 4, 8);
+    config.timers = Timers { base: 1 << 40, most: 1 << 41, ..config.timers };
+    one.member = Member::new(config, Plain { me: 1, members: 4 }, Record::new(), GENESIS).expect("the record is right");
+    one.step(Event::Start);
     one.steps([propose(0, 1, first, Certificate::Start), Event::Arrived { block: first }]);
     let mut last = 0;
     for _ in 0..12 {
@@ -553,5 +601,203 @@ fn a_member_that_starts_again_votes_and_proposes_nowhere_twice() {
     assert_eq!(votes(&second.steps(good(other))), []);
     // A leader that entered the view before may have proposed there.
     let leader = again(0, Record { view: 1, ..Record::new() });
-    assert_eq!(leader.member.next_deadline(), Time::MAX);
+    assert_eq!(leader.member.next_deadline(), BEGIN + 12_000);
+    assert_eq!(leader.records.last().expect("it wrote").marks.timed_out, 1);
+}
+
+fn give_up(member: usize, view: u64, highest: Certificate) -> Event {
+    let signature = sign(member, Phase::Timeout, view, &[0; 32]);
+    Event::Received { message: Message::Timeout { view, highest, sender: member as u32, signature, timeout: None } }
+}
+
+fn timeout(view: u64, highest: Certificate) -> TimeoutCertificate {
+    let votes: Vec<(usize, Signature)> = (0..3usize).map(|at| (at, sign(at, Phase::Timeout, view, &[0; 32]))).collect();
+    TimeoutCertificate { view, joined: join(4, &votes).expect("the votes are right"), highest }
+}
+
+/// The views that a member gave up by some actions, each with the view of the certificate that it sent.
+fn timeouts(actions: &[Action]) -> Vec<(u64, u64)> {
+    let mut views = Vec::new();
+    for action in actions {
+        if let Action::Broadcast { message: Message::Timeout { view, highest, .. } } = action {
+            views.push((*view, highest.view()));
+        }
+    }
+    views
+}
+
+#[test]
+fn who_gave_up_a_view_votes_no_more_in_it() {
+    let first = block(GENESIS, 1, 0);
+    for has_voted in [false, true] {
+        let mut one = One::new(1);
+        one.steps([propose(0, 1, first, Certificate::Start), Event::Arrived { block: first }]);
+        if has_voted {
+            one.steps(good(first));
+        }
+        one.now = BEGIN + 11_999;
+        assert_eq!(timeouts(&one.step(Event::Tick)), []);
+        one.now += 1;
+        assert_eq!(timeouts(&one.step(Event::Tick)), [(1, 0)]);
+        assert_eq!(votes(&one.steps(good(first))), []);
+        assert_eq!(votes(&one.step(prepared(1, first.hash))), []);
+        // It says so again after each base time, now with the certificate that it learned.
+        one.now += 12_000;
+        assert_eq!(timeouts(&one.step(Event::Tick)), [(1, 1)]);
+        assert_eq!(one.records.last().expect("it wrote").timeouts, 1);
+        // A block of the view can still become final.
+        assert!(matches!(one.step(decide(1, first.hash))[0], Action::Commit { .. }));
+        assert_eq!((one.member.view(), one.records.last().expect("it wrote").timeouts), (2, 0));
+    }
+}
+
+#[test]
+fn a_member_joins_when_one_that_gave_up_is_honest() {
+    let mut one = One::new(1);
+    assert_eq!(one.step(give_up(2, 1, Certificate::Start)), []);
+    // The same member again, and one with a wrong signature, don't count.
+    assert_eq!(one.step(give_up(2, 1, Certificate::Start)), []);
+    let message = Message::Timeout { view: 1, highest: Certificate::Start, sender: 3, signature: [3; 96], timeout: None };
+    assert_eq!(one.step(Event::Received { message }), []);
+    let joined = one.step(give_up(3, 1, Certificate::Start));
+    assert_eq!(timeouts(&joined), [(1, 0)]);
+    // Three make a quorum. The next leader has the views from 8 on, and says that it leads.
+    assert_eq!(one.member.view(), 8);
+    assert!(joined.iter().any(|action| matches!(action, Action::Broadcast { message: Message::NewView { view: 8, .. } })));
+
+    // Those that are far ahead take the member along, to the highest view of which one honest member has spoken.
+    let mut one = One::new(2);
+    one.step(give_up(0, 40, Certificate::Start));
+    assert_eq!(one.member.view(), 1);
+    assert_eq!(timeouts(&one.step(give_up(3, 30, Certificate::Start))), [(30, 0)]);
+    assert_eq!(one.records.last().expect("it wrote").timeouts, 1);
+}
+
+#[test]
+fn a_new_leader_proposes_on_the_highest_lock_that_anyone_told() {
+    // Member 1 leads from view 8 on. Only member 3 saw the certificate of view 1, and its timeout comes late.
+    let first = block(GENESIS, 1, 0);
+    let mut one = One::new(1);
+    one.steps([Event::Arrived { block: first }]);
+    let message = Message::NewView {
+        view: 8,
+        timeout: timeout(1, Certificate::Start),
+        leader: 1,
+        signature: sign(1, Phase::NewView, 8, &[0; 32]),
+    };
+    one.step(Event::Received { message });
+    assert_eq!((one.member.view(), one.member.lock_view()), (8, 0));
+    // Its signature is even wrong. The certificate in it holds nevertheless.
+    let highest = certify(Phase::Vote, 1, first.hash);
+    let message = Message::Timeout { view: 1, highest, sender: 3, signature: [0; 96], timeout: None };
+    assert_eq!(one.step(Event::Received { message }), [Action::Run { block: first.hash }]);
+    one.step(Event::Ran { block: first.hash, verdict: Verdict::Good });
+    one.now = one.member.next_deadline();
+    assert_eq!(one.step(Event::Tick), [Action::Build { view: 8, parent: first.hash, proof: Certificate::Start }]);
+    let second = block(first, 8, 1);
+    let sent = one.step(Event::Built { view: 8, block: second });
+    let is_right = |action: &Action| match action {
+        Action::Broadcast { message: Message::Proposal { justify, .. } } => justify.view() == 1,
+        _ => false,
+    };
+    assert!(sent.iter().any(is_right), "{sent:?}");
+}
+
+#[test]
+fn a_leader_that_is_behind_gives_up_at_once() {
+    let first = block(GENESIS, 1, 0);
+    let mut one = One::new(1);
+    // It leads view 8, but the block to build on isn't here.
+    one.step(give_up(0, 1, certify(Phase::Vote, 1, first.hash)));
+    one.steps([give_up(2, 1, Certificate::Start), give_up(3, 1, Certificate::Start)]);
+    assert_eq!(one.member.view(), 8);
+    let mut all = Vec::new();
+    while all.is_empty() {
+        one.now = one.member.next_deadline();
+        all = timeouts(&one.step(Event::Tick));
+    }
+    assert!(one.now <= BEGIN + 8000 && all == [(8, 1)], "{} {all:?}", one.now);
+}
+
+#[test]
+fn a_member_that_owes_its_second_vote_is_not_lured_away() {
+    let first = block(GENESIS, 1, 0);
+    let certificate = certify(Phase::Vote, 1, first.hash);
+    // It has the first round's certificate, but the block is still running.
+    let mut one = One::new(1);
+    one.steps([propose(0, 1, first, Certificate::Start), Event::Arrived { block: first }, prepared(1, first.hash)]);
+    one.step(give_up(3, 2, certificate.clone()));
+    assert_eq!(one.member.view(), 1);
+    let ran = one.step(Event::Ran { block: first.hash, verdict: Verdict::Good });
+    assert_eq!(votes(&ran), [(Phase::Commit, 1, first.hash)]);
+    assert_eq!(one.member.view(), 2);
+
+    // It learns of the certificate only now. It votes if it can, and goes on in any case.
+    let mut one = One::new(1);
+    one.steps([propose(0, 1, first, Certificate::Start), Event::Arrived { block: first }]);
+    one.step(give_up(3, 2, certificate.clone()));
+    assert_eq!(one.member.view(), 2);
+    let mut one = One::new(1);
+    one.steps([propose(0, 1, first, Certificate::Start), Event::Arrived { block: first }]);
+    one.steps(good(first));
+    assert_eq!(votes(&one.step(give_up(3, 2, certificate.clone()))), [(Phase::Commit, 1, first.hash)]);
+    assert_eq!(one.member.view(), 2);
+
+    // The end of the second round moves it at once, and then it owes nothing.
+    let mut one = One::new(1);
+    one.steps([propose(0, 1, first, Certificate::Start), Event::Arrived { block: first }, prepared(1, first.hash)]);
+    let moved = one.step(decide(1, first.hash));
+    assert_eq!((votes(&moved), one.member.view()), (vec![], 2));
+
+    // When the time is up, it goes on too, but gives up first.
+    let mut one = One::new(1);
+    one.steps([propose(0, 1, first, Certificate::Start), Event::Arrived { block: first }, prepared(1, first.hash)]);
+    one.step(give_up(3, 2, certificate));
+    one.now += 12_000;
+    assert_eq!(timeouts(&one.step(Event::Tick)), [(1, 1)]);
+    assert_eq!(one.member.view(), 2);
+}
+
+#[test]
+fn an_old_timeout_certificate_moves_nobody_but_what_is_in_it_can() {
+    let first = block(GENESIS, 1, 0);
+    let relay = |of: TimeoutCertificate, view: u64| {
+        let signature = sign(3, Phase::Timeout, view, &[0; 32]);
+        let timeout = Some(profile::certificate::Relayed::new(&of));
+        let message = Message::Timeout { view, highest: Certificate::Start, sender: 3, signature, timeout };
+        Event::Received { message }
+    };
+    let mut one = One::new(2);
+    one.step(relay(timeout(1, Certificate::Start), 1));
+    assert_eq!(one.member.view(), 8);
+    one.step(relay(timeout(1, Certificate::Start), 1));
+    assert_eq!(one.member.view(), 8);
+    // In the present view it raises the lock in place, and from a later one it leads on.
+    one.step(relay(timeout(1, certify(Phase::Vote, 8, first.hash)), 1));
+    assert_eq!((one.member.view(), one.member.lock_view()), (8, 8));
+    one.step(relay(timeout(1, certify(Phase::Vote, 12, first.hash)), 1));
+    assert_eq!((one.member.view(), one.member.lock_view()), (13, 12));
+    // One that no quorum signed does nothing.
+    let mut forged = timeout(20, Certificate::Start);
+    forged.view = 30;
+    one.step(relay(forged, 30));
+    assert_eq!(one.member.view(), 13);
+}
+
+#[test]
+fn a_missing_block_is_asked_for_until_it_comes() {
+    let first = block(GENESIS, 1, 0);
+    let second = block(first, 2, 0);
+    let mut one = One::new(1);
+    one.step(decide(2, second.hash));
+    let mut asked = Vec::new();
+    for _ in 0..4 {
+        one.now = one.member.next_deadline();
+        asked.extend(one.step(Event::Tick));
+    }
+    assert_eq!(asked, vec![Action::Fetch { block: second.hash }; 4]);
+    one.step(Event::Arrived { block: second });
+    one.now = one.member.next_deadline();
+    assert_eq!(one.step(Event::Tick), [Action::Fetch { block: first.hash }]);
+    assert!(matches!(one.step(Event::Arrived { block: first })[0], Action::Commit { .. }));
 }

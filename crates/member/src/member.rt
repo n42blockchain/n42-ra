@@ -3,13 +3,13 @@
 //! The rules that safety rests on are few, and each is in one place:
 //! - `Marks`, in `profile::views`: votes only go forward.
 //! - `may_vote_for`: the vote rule (AM38, item 6), asked when a vote is considered and again when it is cast.
-//! - `adopt`: the lock only rises, and only to a certificate that was verified.
+//! - `adopt` and `take_timeout`: the lock only rises, and only to a certificate that was verified.
 //! - `release`: the only place that signs. It runs only once the record is durable.
 //! - `settle`: only a certificate of the second round commits, and only what extends the last commit.
 
 use std::collections::{BTreeMap, VecDeque};
 
-use profile::certificate::{Certificate, Phase};
+use profile::certificate::{Certificate, Phase, Relayed, TimeoutCertificate};
 use profile::message::{Message, Vote};
 use profile::views::{Entry, Schedule, Timers};
 use profile::Hash;
@@ -23,8 +23,14 @@ pub type Time = u64;
 /// The first wait before something that failed for a reason of this machine is tried again, which doubles each time.
 const RETRY: Time = 100;
 const LONGEST_RETRY: Time = 10_000;
+/// How long a block has to come by itself before it is fetched.
+const GRACE: Time = 500;
+/// What is signed in place of a block for timeouts and new views.
+const NO_BLOCK: Hash = [0; 32];
 /// How many messages may wait while the member enters a view.
 const MOST_WAITING: usize = 1024;
+/// How many proposals for later views are kept, for the nearest of these.
+const MOST_LATER: usize = 16;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -90,6 +96,8 @@ pub enum Action {
     /// Execute the block, whose parent's results are here, and store both durably.
     Run { block: Hash },
     Record { ticket: u64, record: Record },
+    /// Get this block from the others, who may have it even if it isn't final. It comes again while it is missing.
+    Fetch { block: Hash },
     /// These blocks are final, each the parent of the next.
     Commit { blocks: Vec<Hash>, proof: Certificate },
     /// This member signed two different things. The signatures prove it.
@@ -164,12 +172,16 @@ struct Entering {
     view: u64,
     /// The certificate that led there, which becomes the lock with the entry.
     lock: Option<(Certificate, Phase)>,
+    timeout: Option<TimeoutCertificate>,
+    /// The first view after a start.
+    is_start: bool,
 }
 
 /// The latest vote for each round from one member. That is enough, since an honest one only goes forward.
 #[derive(Clone)]
 struct Ballot {
     latest: [Option<(u64, Hash, Signature)>; 2],
+    given_up: Option<(u64, Signature)>,
 }
 
 pub struct Member<K> {
@@ -181,6 +193,15 @@ pub struct Member<K> {
     entering: Option<Entering>,
     /// What came meanwhile.
     waiting: VecDeque<Message>,
+    /// Proposals for views that no certificate led to yet.
+    later: BTreeMap<u64, Message>,
+    /// When to give up the view, or to say again that the member has.
+    deadline: Time,
+    /// A message for a later view had the first round's certificate for this one. The member goes on once it has done
+    /// its part here (AM48, 1.2). Whether it had such a certificate before.
+    held: Option<bool>,
+    /// The highest timeout certificate, for members that are behind.
+    timeout: Option<TimeoutCertificate>,
 
     /// The highest certificate that this member knows, and the round it is of.
     lock: Certificate,
@@ -200,6 +221,8 @@ pub struct Member<K> {
     /// The certificate of a commit whose block isn't known to extend the last one yet.
     undecided: Option<Certificate>,
     blocks: BTreeMap<Hash, Block>,
+    /// What is missing: how often it was asked for, and when to do so next.
+    missing: BTreeMap<Hash, (u32, Time)>,
 
     /// The first valid proposal of this view.
     proposal: Option<Proposal>,
@@ -207,7 +230,6 @@ pub struct Member<K> {
     propose_at: Option<Time>,
     building: bool,
     prepared: bool,
-    decided: bool,
 
     ballots: Vec<Ballot>,
     accused: Vec<bool>,
@@ -261,6 +283,10 @@ impl<K: Keys> Member<K> {
             view: entry.view.max(1),
             entering: None,
             waiting: VecDeque::new(),
+            later: BTreeMap::new(),
+            deadline: Time::MAX,
+            held: None,
+            timeout: None,
             lock_phase: if keys.is_valid(&record.lock, Phase::Commit) { Phase::Commit } else { Phase::Vote },
             lock: record.lock.clone(),
             proof: record.committed.clone(),
@@ -273,12 +299,12 @@ impl<K: Keys> Member<K> {
             committed: head,
             undecided: None,
             blocks,
+            missing: BTreeMap::new(),
             proposal: None,
             propose_at: None,
             building: false,
             prepared: false,
-            decided: false,
-            ballots: vec![Ballot { latest: [None, None] }; members],
+            ballots: vec![Ballot { latest: [None, None], given_up: None }; members],
             accused: vec![false; members],
             keys,
         })
@@ -299,8 +325,15 @@ impl<K: Keys> Member<K> {
     /// When the member wants `Event::Tick`.
     pub fn next_deadline(&self) -> Time {
         let mut next = self.record_again;
-        if let Some(at) = self.propose_at {
-            next = next.min(at);
+        // Nothing of a view that the member is leaving matters any more.
+        if self.entering.is_none() {
+            next = next.min(self.deadline);
+            if let (Some(at), false) = (self.propose_at, self.building) {
+                next = next.min(at);
+            }
+        }
+        for (_, at) in self.missing.values() {
+            next = next.min(*at);
         }
         for block in self.blocks.values() {
             for progress in [block.checked, block.ran] {
@@ -318,7 +351,10 @@ impl<K: Keys> Member<K> {
             return out;
         }
         match event {
-            Event::Start => self.enter(self.view, None, &mut out),
+            Event::Start => {
+                let first = Entering { view: self.view, lock: None, timeout: None, is_start: true };
+                self.enter(first, false, &mut out);
+            }
             Event::Tick => {}
             Event::Received { message } => self.receive(now, message, &mut out),
             Event::Arrived { block } => self.arrived(block),
@@ -346,12 +382,15 @@ impl<K: Keys> Member<K> {
             return;
         }
         self.vote_second(out);
+        self.go_on_from_held(out);
         self.vote_first(now, out);
+        self.pass_time(now, out);
         self.build(now, out);
         self.run_blocks(now, out);
         if self.halted.is_some() {
             return;
         }
+        self.fetch(now, out);
         if now >= self.record_again {
             self.write(out);
         }
@@ -440,7 +479,12 @@ impl<K: Keys> Member<K> {
                 }
             }
             Then::Propose { view, block } => {
-                if !self.is_in(view) || !self.may_propose_block(&block) {
+                if !self.is_in(view) {
+                    return;
+                }
+                if !self.may_propose_block(&block) {
+                    // No other block may leave in this view.
+                    self.give_up(now, true, out);
                     return;
                 }
                 let signature = self.keys.sign(Phase::Proposal, view, &block);
@@ -464,9 +508,15 @@ impl<K: Keys> Member<K> {
                     self.send_vote(now, Phase::Vote, view, block, out);
                 }
             }
+            // It may be about to leave the view, as long as it has signed nothing else.
             Then::Commit { view, block } => {
-                if self.is_in(view) {
+                if self.view == view && self.record.marks.timed_out < view {
                     self.send_vote(now, Phase::Commit, view, block, out);
+                }
+            }
+            Then::GiveUp { view } => {
+                if self.view == view && self.entering.is_none() {
+                    self.send_timeout(now, out);
                 }
             }
         }
@@ -484,30 +534,40 @@ impl<K: Keys> Member<K> {
             self.count_vote(now, leader, phase, view, block, signature, out);
             return;
         }
-        let vote = Vote { view, block, voter: self.config.me as u32, signature, timeout: None };
+        let vote = Vote { view, block, voter: self.config.me as u32, signature, timeout: self.relayed() };
         let message = if phase == Phase::Vote { Message::Vote(vote) } else { Message::Commit(vote) };
         out.push(Action::Send { to: leader, message });
     }
 
     // Views.
 
-    /// Goes to a view once that is recorded. `lock` is the certificate that leads there.
-    fn enter(&mut self, view: u64, lock: Option<(Certificate, Phase)>, out: &mut Vec<Action>) {
-        if let Some(entering) = &self.entering {
-            if view <= entering.view {
-                return;
+    /// Goes to a view once that is recorded.
+    fn enter(&mut self, mut next: Entering, is_progress: bool, out: &mut Vec<Action>) {
+        // The lock of this moment is never above the view.
+        if let Some((lock, phase)) = &next.lock {
+            if lock.view() <= self.view {
+                self.raise(lock.clone(), *phase);
             }
         }
+        if let Some(entering) = &self.entering {
+            if next.view <= entering.view {
+                return;
+            }
+            if let (None, Some(lock)) = (&next.lock, &entering.lock) {
+                next.lock = Some(lock.clone());
+            }
+        }
+        let view = next.view;
         self.record.view = self.record.view.max(view);
-        if lock.is_some() {
+        if is_progress {
             self.record.timeouts = 0;
         }
-        self.entering = Some(Entering { view, lock });
+        self.entering = Some(next);
         self.record(Then::Enter { view }, out);
     }
 
     fn begin_view(&mut self, now: Time, out: &mut Vec<Action>) {
-        let Some(Entering { view, lock }) = self.entering.take() else { return };
+        let Some(Entering { view, lock, timeout, is_start }) = self.entering.take() else { return };
         self.view = view;
         if let Some((lock, phase)) = lock {
             self.raise(lock, phase);
@@ -516,16 +576,127 @@ impl<K: Keys> Member<K> {
         self.propose_at = None;
         self.building = false;
         self.prepared = false;
-        self.decided = false;
+        self.held = None;
+        if let Some(timeout) = timeout {
+            // The leader that the certificate leads to says so, even if another one took this member further.
+            if let Some(after) = self.config.schedule.after_timeout(timeout.view) {
+                if self.leader(after) == self.config.me {
+                    let signature = self.keys.sign(Phase::NewView, after, &NO_BLOCK);
+                    let leader = self.config.me as u32;
+                    let message = Message::NewView { view: after, timeout: timeout.clone(), leader, signature };
+                    out.push(Action::Broadcast { message });
+                }
+            }
+        }
+
+        let parent = match self.blocks.get(&self.block_of(&self.lock)) {
+            Some(block) => block.link.time,
+            None => 0,
+        };
+        self.deadline = if is_start {
+            self.config.timers.deadline_after_restart(parent, now)
+        } else {
+            self.config.timers.deadline(parent, now, self.record.timeouts)
+        };
         if self.is_leader() && self.saved.may_propose(view) {
-            let parent = match self.blocks.get(&self.block_of(&self.lock)) {
-                Some(block) => block.link.time,
-                None => 0,
-            };
             self.propose_at = Some(self.config.timers.anchor(parent, now));
         }
-        for message in std::mem::take(&mut self.waiting) {
+        if is_start && self.saved.view > 0 {
+            // It doesn't know where the others are, and they don't know that it is here (AM42).
+            self.give_up(now, false, out);
+        }
+        self.join_others(now, out);
+
+        self.later.retain(|of, _| *of >= view);
+        let mut messages: Vec<Message> = std::mem::take(&mut self.later).into_values().collect();
+        messages.extend(std::mem::take(&mut self.waiting));
+        for message in messages {
             self.receive(now, message, out);
+        }
+    }
+
+    fn pass_time(&mut self, now: Time, out: &mut Vec<Action>) {
+        if now < self.deadline || self.entering.is_some() {
+            return;
+        }
+        if self.record.marks.timed_out < self.view {
+            self.give_up(now, true, out);
+            return;
+        }
+        // The others may have missed it. If it isn't recorded yet, it goes out as soon as it is.
+        self.deadline = self.config.timers.again(now);
+        if !self.after.iter().any(|(_, then)| matches!(then, Then::GiveUp { .. })) {
+            self.send_timeout(now, out);
+        }
+    }
+
+    /// From here on the member signs no vote in this view (E7a). `counts` is false if it is no failure of the view.
+    fn give_up(&mut self, now: Time, counts: bool, out: &mut Vec<Action>) {
+        if self.entering.is_some() || (counts && self.record.marks.timed_out >= self.view) {
+            return;
+        }
+        self.record.marks.timed_out = self.record.marks.timed_out.max(self.view);
+        if counts {
+            self.record.timeouts = self.record.timeouts.saturating_add(1);
+        }
+        self.propose_at = None;
+        self.deadline = self.config.timers.again(now);
+        self.record(Then::GiveUp { view: self.view }, out);
+    }
+
+    fn send_timeout(&mut self, now: Time, out: &mut Vec<Action>) {
+        let (view, sender) = (self.view, self.config.me);
+        let signature = self.keys.sign(Phase::Timeout, view, &NO_BLOCK);
+        let highest = self.lock.clone();
+        let message = Message::Timeout { view, highest, sender: sender as u32, signature, timeout: self.relayed() };
+        out.push(Action::Broadcast { message });
+        self.count_timeout(now, sender, view, signature, out);
+    }
+
+    fn relayed(&self) -> Option<Relayed> {
+        self.timeout.as_ref().map(Relayed::new)
+    }
+
+    /// The signature is right, and the view isn't over here.
+    fn count_timeout(&mut self, now: Time, member: usize, view: u64, signature: Signature, out: &mut Vec<Action>) {
+        self.ballots[member].given_up = Some((view, signature));
+        let mut votes = Vec::new();
+        for (member, ballot) in self.ballots.iter().enumerate() {
+            if let Some((of, signature)) = ballot.given_up {
+                if of == view && votes.len() < self.keys.quorum() {
+                    votes.push((member, signature));
+                }
+            }
+        }
+        if votes.len() >= self.keys.quorum() {
+            if let Some(joined) = self.keys.join(&votes) {
+                // The lock is the highest certificate of all timeouts that came here, as each was adopted.
+                let certificate = TimeoutCertificate { view, joined, highest: self.lock.clone() };
+                self.take_timeout(certificate, out);
+            }
+        }
+        self.join_others(now, out);
+    }
+
+    /// If so many members gave up that one of them is honest, this one does too, in the highest view for which that
+    /// holds (AM33).
+    fn join_others(&mut self, now: Time, out: &mut Vec<Action>) {
+        let mut views: Vec<u64> = Vec::new();
+        for ballot in &self.ballots {
+            if let Some((view, _)) = ballot.given_up {
+                views.push(view);
+            }
+        }
+        views.sort();
+        let enough = self.keys.members() - self.keys.quorum() + 1;
+        if views.len() < enough {
+            return;
+        }
+        let view = views[views.len() - enough];
+        if view > self.view {
+            self.enter(Entering { view, lock: None, timeout: None, is_start: false }, false, out);
+        } else if view == self.view {
+            self.give_up(now, true, out);
         }
     }
 
@@ -548,22 +719,105 @@ impl<K: Keys> Member<K> {
         }
     }
 
+    /// Keeps a certificate that was verified in case it makes a block final.
+    fn note_commit(&mut self, certificate: &Certificate, phase: Phase) {
+        let last = self.undecided.as_ref().map(|other| other.view()).unwrap_or(0).max(self.proof.view());
+        if phase == Phase::Commit && certificate.view() > last {
+            self.undecided = Some(certificate.clone());
+            self.record.timeouts = 0;
+        }
+    }
+
     /// Takes a certificate that was verified, from a message about the view `about` (AM48, 1.2).
     fn adopt(&mut self, certificate: &Certificate, phase: Phase, about: u64, out: &mut Vec<Action>) {
         if *certificate == Certificate::Start {
             return;
         }
+        self.note_commit(certificate, phase);
         let of = certificate.view();
-        if phase == Phase::Commit {
-            let last = self.undecided.as_ref().map(|other| other.view()).unwrap_or(0).max(self.proof.view());
-            if of > last {
-                self.undecided = Some(certificate.clone());
+        if of < self.view || (of == self.view && phase == Phase::Vote) {
+            let had_one = self.lock.view() == self.view;
+            self.raise(certificate.clone(), phase);
+            if of == self.view && about > self.view && self.held.is_none() {
+                self.held = Some(had_one);
+            }
+            return;
+        }
+        self.enter_after(certificate, phase, out);
+    }
+
+    fn enter_after(&mut self, certificate: &Certificate, phase: Phase, out: &mut Vec<Action>) {
+        let view = certificate.view().saturating_add(1);
+        let lock = Some((certificate.clone(), phase));
+        self.enter(Entering { view, lock, timeout: None, is_start: false }, true, out);
+    }
+
+    /// Others are in the next view already. A member that still owes its second vote stays, and so does a leader that
+    /// collects them, or a few liars could keep every block from becoming final. It stays until it gave up the view.
+    fn go_on_from_held(&mut self, out: &mut Vec<Action>) {
+        let Some(had_one) = self.held else { return };
+        if self.entering.is_some() {
+            return;
+        }
+        let marks = &self.record.marks;
+        let owes = had_one && marks.may_commit(self.view, self.view);
+        let collects = self.is_leader() && self.prepared && self.last_commit() < self.view;
+        // Its own timeout has to be out before.
+        let has_given_up = marks.timed_out >= self.view;
+        let is_waiting = self.after.iter().any(|(_, then)| matches!(then, Then::GiveUp { .. }));
+        if (has_given_up && !is_waiting) || (!has_given_up && !owes && !collects) {
+            let lock = self.lock.clone();
+            self.enter_after(&lock, self.lock_phase, out);
+        }
+    }
+
+    /// The view of the highest certificate of a commit.
+    fn last_commit(&self) -> u64 {
+        self.undecided.as_ref().map(|other| other.view()).unwrap_or(0).max(self.proof.view())
+    }
+
+    /// Takes a timeout certificate, whose quorum was verified.
+    fn take_timeout(&mut self, mut certificate: TimeoutCertificate, out: &mut Vec<Action>) {
+        let mut lock = None;
+        if certificate.highest.view() > self.lock.view() {
+            match self.phase_of(&certificate.highest) {
+                Some(phase) => {
+                    self.note_commit(&certificate.highest, phase);
+                    lock = Some((certificate.highest.clone(), phase));
+                }
+                // Nobody signed that it belongs there.
+                None => certificate.highest = self.lock.clone(),
             }
         }
-        if of < self.view || (of == self.view && phase == Phase::Vote && about <= self.view) {
-            self.raise(certificate.clone(), phase);
-        } else {
-            self.enter(of.saturating_add(1), Some((certificate.clone(), phase)), out);
+        let entry = self.config.schedule.enter(self.view, certificate.view, certificate.highest.view());
+        if self.timeout.as_ref().is_none_or(|other| other.view < certificate.view) {
+            self.timeout = Some(certificate.clone());
+        }
+        match entry {
+            Some(entry) => {
+                let timeout = Some(certificate);
+                self.enter(Entering { view: entry.view, lock, timeout, is_start: false }, entry.is_progress, out);
+            }
+            // An old one moves nobody, but the certificate in it can.
+            None => {
+                if let Some((lock, phase)) = lock {
+                    self.adopt(&lock, phase, certificate.view, out);
+                }
+            }
+        }
+    }
+
+    /// Takes what came along with a message. It is ignored if it is wrong, since anyone on the way can replace it.
+    fn take_relayed(&mut self, timeout: &Option<Relayed>, out: &mut Vec<Action>) {
+        let Some(timeout) = timeout else { return };
+        let [view, highest] = timeout.views();
+        let leads = self.config.schedule.after_timeout(view).is_some_and(|after| after > self.view);
+        if !leads && highest <= self.lock.view() {
+            return;
+        }
+        let Some(certificate) = timeout.certificate() else { return };
+        if self.keys.is_timeout(&certificate) {
+            self.take_timeout(certificate, out);
         }
     }
 
@@ -601,7 +855,7 @@ impl<K: Keys> Member<K> {
                 let phase = if justify == self.lock { Some(self.lock_phase) } else { self.phase_of(&justify) };
                 let Some(phase) = phase else { return };
                 self.adopt(&justify, phase, view, out);
-                if self.entering.is_some() {
+                if self.entering.is_some() || view > self.view {
                     let message = Message::Proposal {
                         view,
                         block,
@@ -611,8 +865,11 @@ impl<K: Keys> Member<K> {
                         prepared: None,
                         transactions: [0; 32],
                     };
-                    self.waiting.push_back(message);
-                } else if view == self.view {
+                    self.later.insert(view, message);
+                    if self.later.len() > MOST_LATER {
+                        self.later.pop_last();
+                    }
+                } else {
                     self.proposal = Some(Proposal { view, block, justify, signature });
                 }
             }
@@ -624,16 +881,45 @@ impl<K: Keys> Member<K> {
                 }
             }
             Message::Decide { view, certificate, .. } => {
-                if view > self.proof.view() && self.keys.is_valid(&certificate, Phase::Commit) {
+                if view > self.last_commit() && self.keys.is_valid(&certificate, Phase::Commit) {
                     self.adopt(&certificate, Phase::Commit, view, out);
                 }
             }
-            // Not here yet.
-            Message::Timeout { .. } | Message::NewView { .. } => {}
+            Message::Timeout { view, highest, sender, signature, timeout } => {
+                let sender = sender as usize;
+                // The certificate proves itself, whatever is wrong with the rest (AM38, item 1).
+                if highest.view() > self.lock.view() {
+                    if let Some(phase) = self.phase_of(&highest) {
+                        self.adopt(&highest, phase, view, out);
+                    }
+                } else if highest.view() == self.lock.view() {
+                    // There can't be two for different blocks. That the other member is further may matter.
+                    self.adopt(&self.lock.clone(), self.lock_phase, view, out);
+                }
+                self.take_relayed(&timeout, out);
+                let Some(ballot) = self.ballots.get(sender) else { return };
+                let is_new = ballot.given_up.is_none_or(|(latest, _)| view > latest);
+                if view >= self.view && is_new && self.keys.has_signed(sender, Phase::Timeout, view, &NO_BLOCK, &signature) {
+                    self.count_timeout(now, sender, view, signature, out);
+                }
+            }
+            Message::NewView { view, timeout, leader, signature } => {
+                let leader = leader as usize;
+                let is_new = view > self.view || timeout.highest.view() > self.lock.view();
+                if is_new
+                    && self.config.schedule.after_timeout(timeout.view) == Some(view)
+                    && leader == self.leader(view)
+                    && self.keys.has_signed(leader, Phase::NewView, view, &NO_BLOCK, &signature)
+                    && self.keys.is_timeout(&timeout)
+                {
+                    self.take_timeout(timeout, out);
+                }
+            }
         }
     }
 
     fn receive_vote(&mut self, now: Time, phase: Phase, vote: Vote, out: &mut Vec<Action>) {
+        self.take_relayed(&vote.timeout, out);
         let voter = vote.voter as usize;
         if self.leader(vote.view) != self.config.me || voter >= self.ballots.len() || voter == self.config.me {
             return;
@@ -666,7 +952,12 @@ impl<K: Keys> Member<K> {
             }
         }
         self.ballots[voter].latest[round(phase)] = Some((view, block, signature));
-        if view != self.view || (if phase == Phase::Vote { self.prepared } else { self.decided }) {
+        // The second round may still end after the leader left the view.
+        let is_open = match phase {
+            Phase::Vote => view == self.view && !self.prepared,
+            _ => view <= self.view && view > self.last_commit(),
+        };
+        if !is_open {
             return;
         }
         let quorum = self.keys.quorum();
@@ -687,7 +978,6 @@ impl<K: Keys> Member<K> {
             self.prepared = true;
             Message::Prepared { view, block, certificate: certificate.clone() }
         } else {
-            self.decided = true;
             Message::Decide { view, block, certificate: certificate.clone() }
         };
         out.push(Action::Broadcast { message });
@@ -733,6 +1023,41 @@ impl<K: Keys> Member<K> {
             hash = block.link.parent;
         }
         Ancestry::Whole
+    }
+
+    /// Asks for the highest missing block on the way from each block that matters. Its ancestors follow one by one.
+    fn fetch(&mut self, now: Time, out: &mut Vec<Action>) {
+        let mut goals = vec![self.block_of(&self.lock)];
+        if let Some(proof) = &self.undecided {
+            goals.push(self.block_of(proof));
+        }
+        if let Some(proposal) = &self.proposal {
+            goals.push(proposal.block);
+        }
+        let mut missing = Vec::new();
+        for goal in goals {
+            let mut hash = goal;
+            while let Some(block) = self.blocks.get(&hash) {
+                hash = block.link.parent;
+                if block.link.number <= self.committed.number + 1 {
+                    hash = self.committed.hash;
+                    break;
+                }
+            }
+            if hash != self.committed.hash {
+                missing.push(hash);
+            }
+        }
+        self.missing.retain(|hash, _| missing.contains(hash));
+        for hash in missing {
+            // The parent of a block that had to be fetched won't come by itself either.
+            let next = self.missing.entry(hash).or_insert((0, now + GRACE));
+            if now >= next.1 {
+                next.1 = now + RETRY.saturating_mul(4u64 << next.0.min(20)).min(LONGEST_RETRY);
+                next.0 += 1;
+                out.push(Action::Fetch { block: hash });
+            }
+        }
     }
 
     /// Has the lowest block run that isn't yet, on the ways to the last commit, the lock, and the proposal if its check
@@ -823,7 +1148,12 @@ impl<K: Keys> Member<K> {
     fn build(&mut self, now: Time, out: &mut Vec<Action>) {
         let is_time = self.propose_at.is_some_and(|at| now >= at);
         let parent = self.block_of(&self.lock);
-        if !is_time || self.building || self.entering.is_some() || !self.has_run(&parent) {
+        if !is_time || self.building || self.entering.is_some() {
+            return;
+        }
+        if !self.has_run(&parent) {
+            // A leader that is behind doesn't let the others wait for it (AM42, item 4).
+            self.give_up(now, true, out);
             return;
         }
         self.building = true;
