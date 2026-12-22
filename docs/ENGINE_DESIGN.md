@@ -105,8 +105,8 @@ replaces a lost record has to be durable before the member votes again.
 6. Reports of other members' views, for one that lost its record (AM43, V14-1). *Done, but for asking over the network.*
 7. The engine in a node, with the network, the execution and the disk. The node owes the member this:
    - the hash, the form and the maker's seal of a block are checked before `Arrived`;
-   - without a record it starts with `Record::lost`, and `Record::new` is only for an operator who says that the chain is new.
-     If there are blocks on the disk all the same, it refuses a floor that isn't above the view of the highest of them;
+   - without a record it starts with `Record::lost`, or with `Record::with_floor` if its operator gives a floor, which is 0
+     for a new chain. For that it looks up the highest view of all headers and certificates that are on the disk;
    - after a start it gives all blocks that are on the disk, above the last final one, as `Stored`;
    - it limits how many messages each peer may send, and drops a peer whose certificates are forged. The member checks two
      pairings for each copy of a proposal or timeout with another forged certificate, and doesn't know who sent it.

@@ -26,7 +26,7 @@ and `tools/make-bls-testdata.sh` the others, except those that name another sour
 | `gossip.txt` | The vector V9 of N42's shared standard, by `tools/make-wire-testdata.sh` | As `profile-*.txt` |
 | `snappy/` | A part of Newton's Opticks, and what the C++ version of Snappy made of it, from golang/snappy v1.0.0, by the same tool. `plain.sz` has the frames that this module's `NewBufferedWriter` makes of the text | The text is in the public domain, and the module under a BSD license |
 | `profile-views.txt` | The vectors V7, AM33, AM36, AM46 and AM48 of N42's shared standard, from n42-rs at 1025d576e, by `tools/make-views-testdata.sh` | MIT or Apache-2.0. V7 and AM33 come from N42-gov5, as in the next line |
-| `lost-records.json` | Three cases in which members lose their records, for N42's shared standard. ra's own, by hand | Our own |
+| `lost-records.json` | Four cases in which members lose their records, for N42's shared standard. ra's own, by hand | Our own |
 | `profile-reports.txt` | The vectors V14-1 of N42's shared standard, from n42-rs at 3f1716d97, by `tools/make-reports-testdata.sh` | MIT or Apache-2.0 |
 | `profile-*.txt`, `genesis/` | The vectors V1, V3, V6, V8 and AM39 of N42's shared standard, and `lib/qmdb/testdata/cross_client_v1.json`, from N42-gov5 at 1259da274 | Of the same project, whose repository is under GPL-3.0. These are data, and no code of it is here |
 
