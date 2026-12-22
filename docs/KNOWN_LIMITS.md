@@ -26,10 +26,12 @@
   signatures. The standard's draft 2 of `blsPop` fixes it; `bls` can make and check such proofs, `profile` can't read them.
 - **`stream` knows only keys on secp256k1.** libp2p's own programs use Ed25519 unless told otherwise, and such a peer is
   refused. All clients of the standard have secp256k1 (rule G1).
-- **`stream` has fixed windows.** A stream gets at most a window for each round trip, so 256 KiB unless `Limits` says
-  more. The other clients let theirs grow.
-- **Nothing ends a silent connection by itself.** `stream` answers pings, and its user has to send some and to count
-  how many connections it has.
+- **`stream` has fixed windows.** A stream gets at most a window for each round trip. `peers` takes 16 MiB, and the
+  smaller default is 256 KiB. The other clients let theirs grow.
+- **`stream` ends no silent connection by itself.** `peers` does, after 40 s, but only quick tests exist: none waits for
+  that time.
+- **`peers` has one lock for its router.** A long message is hashed and copied under it, and all connections wait for
+  that. A vote can't overtake a block that is already on its way on the same stream either.
 - **`follow --live` begins at genesis each time.** It stores nothing, and holds the whole state in memory. It runs a
   block only when a certificate makes it final, so it is behind by that much. It asks one peer at a time.
 - **No real power loss was tested.** Only the simulated disk has them.
