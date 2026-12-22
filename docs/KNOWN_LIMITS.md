@@ -4,4 +4,12 @@
 - **Signing may leak through timing.** The source of `crypto` takes the same steps for every secret, but nothing checks
   the compiled code. Use throwaway test keys only.
 - **Secret keys stay in memory.** Nothing wipes them after use.
-- **No independent review yet.** `prim` and `crypto` are to be reviewed together with M2, before M3 relies on them.
+- **The last commit can vanish silently if the disk damages it.** No later record says that it was durable. `Recovered`
+  reports the bytes left out. Consensus must not assume that the log holds all that the journal of votes refers to.
+- **A key is guarded by its folder.** The lock is on the folder and not on the key, so a copied or restored folder can
+  sign twice. Never copy one, and never restore a backup of it.
+- **A failed sync of a folder's names is trusted when the process starts again.** File systems with a journal stop
+  after such a failure, but nothing here checks that.
+- **Views from peers need a certificate before they reach the journal.** A vote at the highest possible view would block
+  that kind of vote for good.
+- **No real power loss was tested.** Only the simulated disk has them.

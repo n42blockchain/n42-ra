@@ -9,6 +9,9 @@ fail() { echo "CI FAILED: $*" >&2; exit 1; }
 ./build.sh release
 [ "$(./build/build/node)" = "n42-ra chain 4242" ] || fail "node printed something else"
 
+# The tests use the baseline code generator, so this checks the optimized cryptography.
+[ "$(./build/release/bench check)" = "913 verdicts and 128 signatures hold" ] || fail "the optimized cryptography is wrong"
+
 # A short storm; `./storm.sh` alone is the long one.
 ./storm.sh 32000 640
 
@@ -35,7 +38,7 @@ upward_dependency() {
 }
 held_slot() {
   local status=0
-  mkdir "$scratch/held.lock"; echo 'owner=x kind=PERF' > "$scratch/held.lock/info"
+  mkdir "$scratch/held.lock"; printf 'owner=rs\ncase=PERF/MEASURING\n  /data/n42-build/perf/WAITING.gov5\n' > "$scratch/held.lock/info"
   SLOT_LOCK=$scratch/held.lock ./build.sh > "$scratch/held.log" 2>&1 || status=$?
   [ $status = 75 ]
 }

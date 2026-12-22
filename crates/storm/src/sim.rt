@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use store::disk::DiskError;
+use store::disk::{Disk, DiskError};
 use store::faulty::{FaultyDisk, Random};
 use store::journal::{Journal, JournalError, Owner, KINDS};
 use store::log::{Log, LogError};
@@ -23,24 +23,26 @@ struct Model {
     tried: [u64; 4],
 }
 
-/// Whether a step went on, or the disk crashed in it.
+/// Whether a step went on, or the disk crashed or failed in it.
 enum End {
-    Crashed,
+    Stopped,
     Broken(String),
 }
 
 impl From<LogError> for End {
     fn from(error: LogError) -> End {
-        if error == LogError::Disk(DiskError::Crashed) { End::Crashed } else { End::Broken(format!("log: {error:?}")) }
+        match error {
+            LogError::Disk(DiskError::Crashed | DiskError::Failed(_)) => End::Stopped,
+            error => End::Broken(format!("log: {error:?}")),
+        }
     }
 }
 
 impl From<JournalError> for End {
     fn from(error: JournalError) -> End {
-        if error == JournalError::Disk(DiskError::Crashed) {
-            End::Crashed
-        } else {
-            End::Broken(format!("journal: {error:?}"))
+        match error {
+            JournalError::Disk(DiskError::Crashed | DiskError::Failed(_)) => End::Stopped,
+            error => End::Broken(format!("journal: {error:?}")),
         }
     }
 }
@@ -75,6 +77,15 @@ fn use_log(disk: &FaultyDisk, model: &mut Model, random: &mut Random) -> Result<
                 let mut payload = Vec::new();
                 for _ in 0..random.below(150) {
                     payload.push(random.next() as u8);
+                }
+                if random.below(3) == 0 {
+                    // The hardest payload: real bytes of this very log, which no client can know.
+                    let names = disk.list().map_err(LogError::Disk)?;
+                    let name = &names[random.below(names.len() as u64) as usize];
+                    let length = disk.length(name).map_err(LogError::Disk)?;
+                    let start = random.below(length + 1);
+                    let count = std::cmp::min(length - start, 700) as usize;
+                    payload.extend_from_slice(&disk.read_at(name, start, count).map_err(LogError::Disk)?);
                 }
                 let number = log.last() + 1;
                 model.payloads.insert(number, payload.clone());
@@ -158,6 +169,7 @@ pub fn run(seed: u64, crashes: u64, liar: Option<String>) -> Result<(), String> 
     let mut done = 0u64;
     let mut world = 0u64;
     let mut power_losses = 0u64;
+    let mut failures = 0u64;
     while done < crashes {
         world += 1;
         let log_disk = FaultyDisk::new(random.next());
@@ -183,14 +195,20 @@ pub fn run(seed: u64, crashes: u64, liar: Option<String>) -> Result<(), String> 
                 let disk = if is_log { &log_disk } else { &journal_disk };
                 // Every other time early, to crash in the recovery from the crash before.
                 let reach = if random.below(2) == 0 { 10 } else { REACH };
-                disk.crash_after(random.below(reach));
+                let fails = random.below(4) == 0;
+                if fails {
+                    disk.fail_after(random.below(reach));
+                    failures += 1;
+                } else {
+                    disk.crash_after(random.below(reach));
+                }
                 let end = if is_log {
                     use_log(disk, &mut model, &mut random)
                 } else {
                     use_journal(disk, &mut model, &mut random)
                 };
                 match end {
-                    Err(End::Crashed) => {}
+                    Err(End::Stopped) => {}
                     Err(End::Broken(problem)) => {
                         return Err(format!("{problem} (seed {seed}, world {world}, round {round})"));
                     }
@@ -207,7 +225,7 @@ pub fn run(seed: u64, crashes: u64, liar: Option<String>) -> Result<(), String> 
             }
         }
     }
-    println!("{done} crashes, {power_losses} of them power losses, in {world} worlds: every promise was kept");
+    println!("{done} ends, {power_losses} with a power loss and {failures} with a failed operation, in {world} worlds: every promise was kept");
     for (point, count) in points.iter() {
         println!("  at {point}: {count}");
     }

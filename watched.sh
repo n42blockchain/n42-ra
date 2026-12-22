@@ -4,8 +4,9 @@
 
 SLOT=${SLOT_LOCK:-/data/n42-build/perf/SLOT.lock}
 
-# A lock that can't be read as a build turn counts as a measurement.
-measuring() { [ -e "$SLOT" ] && ! grep -qsiE '\bBUILD\b' "$SLOT/info"; }
+# Any lock stops us, whatever it says. An earlier version looked for the word BUILD in it to go on in a build turn, and
+# took a path with `n42-build` in the lock of a measurement for that.
+measuring() { [ -e "$SLOT" ]; }
 
 # The work runs in a session of its own, which ends within seconds of a lock.
 # Its process group would not do: `timeout` puts each test in another group.

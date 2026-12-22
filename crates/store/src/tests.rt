@@ -7,6 +7,11 @@ use crypto::ed25519::{PublicKey, SecretKey};
 
 const OWNER: Owner = Owner { chain: 4242, key: [1; 32] };
 const LARGE: u64 = 1 << 20;
+/// Where the journal's second copy starts, and the sizes of the headers in the log.
+const COPY: u64 = 1 << 20;
+const SEGMENT_HEADER: u64 = 80;
+const RECORD_HEADER: u64 = 88;
+const FIRST: &str = "log-0000000000000001";
 
 fn is_corrupt<T>(result: Result<T, LogError>) -> bool {
     matches!(result, Err(LogError::Corrupt(_)))
@@ -43,7 +48,7 @@ fn an_unpromised_end_is_cut() {
     log.append(b"one").unwrap();
     log.append(b"two").unwrap();
     log.commit().unwrap();
-    let name = "log-0000000000000001";
+    let name = FIRST;
     let length = disk.length(name).unwrap();
     disk.write_at(name, length, &[0x6e; 100]).unwrap();
     disk.sync(name).unwrap();
@@ -63,7 +68,7 @@ fn damage_to_a_durable_record_is_refused() {
         log.append(&[5; 40]).unwrap();
         log.commit().unwrap();
     }
-    disk.flip("log-0000000000000001", 96 + 60);
+    disk.flip(FIRST, SEGMENT_HEADER + RECORD_HEADER + 40 + 100);
     assert!(is_corrupt(Log::open(disk, LARGE)));
 }
 
@@ -73,7 +78,7 @@ fn damage_to_a_closed_segment_is_refused() {
     let (mut log, _) = Log::open(disk.clone(), 1).unwrap();
     log.append(b"one").unwrap();
     log.append(b"two").unwrap();
-    disk.flip("log-0000000000000001", 58);
+    disk.flip(FIRST, SEGMENT_HEADER + RECORD_HEADER + 1);
     assert!(is_corrupt(log.read(1)));
     assert!(is_corrupt(Log::open(disk, 1)));
 }
@@ -182,7 +187,7 @@ fn a_journal_is_never_replaced_by_a_new_one() {
 
 #[test]
 fn either_copy_is_enough_and_none_is_refused() {
-    for damaged in [0u64, 4096] {
+    for damaged in [0u64, COPY] {
         let disk = FaultyDisk::new(1);
         let mut journal = Journal::create(disk.clone(), OWNER, 1).unwrap();
         journal.raise_and_record(VoteKind::SecondPhase, 8, [8; 32]).unwrap();
@@ -190,7 +195,7 @@ fn either_copy_is_enough_and_none_is_refused() {
         let journal = Journal::open(disk.clone(), OWNER, 0).unwrap();
         assert_eq!(journal.last(VoteKind::SecondPhase), Some((8, [8; 32])));
         disk.flip("votes", 70);
-        disk.flip("votes", 4096 + 70);
+        disk.flip("votes", COPY + 70);
         assert_eq!(Journal::open(disk, OWNER, 0).err(), Some(JournalError::Corrupt));
     }
 }
@@ -198,7 +203,7 @@ fn either_copy_is_enough_and_none_is_refused() {
 /// Found by the storm: opening used to write the first copy first, even if it was the only good one.
 #[test]
 fn a_crash_while_repairing_one_copy_spares_the_other() {
-    for damaged in [0u64, 4096] {
+    for damaged in [0u64, COPY] {
         for steps in 0..8u64 {
             for seed in 0..40u64 {
                 let disk = FaultyDisk::new(seed);
@@ -213,6 +218,162 @@ fn a_crash_while_repairing_one_copy_spares_the_other() {
             }
         }
     }
+}
+
+/// The review's first finding: a payload that holds a whole record, as a client could send.
+#[test]
+fn a_record_inside_a_torn_payload_proves_nothing() {
+    for seed in 0..60u64 {
+        let disk = FaultyDisk::new(seed);
+        let (mut log, _) = Log::open(disk.clone(), LARGE).unwrap();
+        log.append(b"kept").unwrap();
+        log.commit().unwrap();
+        // Another log's record, which says that everything was durable, and so has a checksum with another salt.
+        let mut hostile = prim::Writer::new();
+        hostile.fixed(b"n42r");
+        hostile.u32(0);
+        hostile.u64(3);
+        hostile.u64(u64::MAX);
+        hostile.fixed(&crypto::sha256(b""));
+        let fields = hostile.finish();
+        let mut payload = fields.clone();
+        payload.extend_from_slice(&crypto::sha256(&fields));
+        for _ in 0..3u32 {
+            let copy = payload.clone();
+            payload.extend_from_slice(&copy);
+        }
+        disk.crash_after(0);
+        assert!(log.append(&payload).is_err());
+        disk.restart_after_kill();
+        let (log, _) = Log::open(disk, LARGE).unwrap();
+        assert!(log.last() == 1 || log.last() == 2);
+    }
+}
+
+/// The third finding: this took hours, when each of these headers made recovery hash megabytes.
+#[test]
+fn recovery_from_a_hostile_payload_is_fast() {
+    let mut disk = FaultyDisk::new(1);
+    let (mut log, _) = Log::open(disk.clone(), LARGE).unwrap();
+    log.append(b"kept").unwrap();
+    log.commit().unwrap();
+    let mut tail = Vec::new();
+    while tail.len() < 1 << 18 {
+        tail.extend_from_slice(b"n42r");
+        tail.extend_from_slice(&(1u32 << 17).to_le_bytes());
+    }
+    disk.write_at(FIRST, disk.length(FIRST).unwrap(), &tail).unwrap();
+    let start = std::time::Instant::now();
+    let (log, recovered) = Log::open(disk, LARGE).unwrap();
+    assert_eq!((log.last(), recovered.cut), (1, 1 << 18));
+    assert!(start.elapsed().as_secs() < 20);
+}
+
+/// The second finding: what a failed sync lost can still be read, so opening has to write it again.
+#[test]
+fn opening_after_a_failed_sync_makes_durable_what_it_reports() {
+    for seed in 0..200u64 {
+        let disk = FaultyDisk::new(seed);
+        let (mut log, _) = Log::open(disk.clone(), LARGE).unwrap();
+        log.append(b"one").unwrap();
+        log.commit().unwrap();
+        log.append(b"two").unwrap();
+        disk.fail_after(0);
+        assert!(log.commit().is_err());
+        disk.restart_after_kill();
+        let (mut log, _) = Log::open(disk.clone(), LARGE).unwrap();
+        let reported = log.durable();
+        log.append(b"more").unwrap();
+        log.commit().unwrap();
+        disk.restart_after_power_loss();
+        let (log, _) = Log::open(disk, LARGE).unwrap();
+        assert_eq!(log.last(), reported + 1);
+
+        let disk = FaultyDisk::new(seed);
+        let mut journal = Journal::create(disk.clone(), OWNER, 1).unwrap();
+        disk.fail_after(1 + seed % 3);
+        let _ = journal.raise_and_record(VoteKind::Timeout, 5, [5; 32]);
+        disk.restart_after_kill();
+        let last = Journal::open(disk.clone(), OWNER, 0).unwrap().last(VoteKind::Timeout);
+        disk.restart_after_power_loss();
+        assert_eq!(Journal::open(disk, OWNER, 0).unwrap().last(VoteKind::Timeout), last);
+    }
+}
+
+/// The fourth finding: a damaged snapshot must not count as one that a later prune can rely on.
+#[test]
+fn a_damaged_snapshot_is_replaced() {
+    let disk = FaultyDisk::new(1);
+    let (mut log, _) = Log::open(disk.clone(), 1).unwrap();
+    for number in 1..=9u64 {
+        log.append(&[number as u8]).unwrap();
+        if number % 3 == 0 {
+            log.snapshot(&[number as u8; 3]).unwrap();
+        }
+    }
+    // The older one is checked too, though recovery doesn't need it.
+    disk.flip("snapshot-0000000000000006", 53);
+    let (mut log, recovered) = Log::open(disk.clone(), 1).unwrap();
+    assert_eq!((recovered.damaged_snapshots, recovered.snapshot.unwrap().number), (1, 9));
+    assert_eq!(log.prune(u64::MAX).unwrap(), 1);
+
+    disk.flip("snapshot-0000000000000009", 53);
+    let (mut log, recovered) = Log::open(disk.clone(), 1).unwrap();
+    assert!(recovered.snapshot.is_none());
+    assert_eq!(log.snapshot(b"new").unwrap(), 9);
+    let (_, recovered) = Log::open(disk, 1).unwrap();
+    assert_eq!(recovered.snapshot.unwrap().state, b"new".to_vec());
+}
+
+/// Whatever byte goes bad, no record changes, and what is missing is refused or reported.
+#[test]
+fn any_damaged_byte_is_noticed() {
+    let build = || {
+        let disk = FaultyDisk::new(1);
+        let (mut log, _) = Log::open(disk.clone(), LARGE).unwrap();
+        for number in 1..=4u8 {
+            log.append(&[number; 9]).unwrap();
+            if number >= 2 {
+                log.commit().unwrap();
+            }
+        }
+        disk
+    };
+    let length = build().length(FIRST).unwrap();
+    for at in 0..length {
+        let disk = build();
+        disk.flip(FIRST, at);
+        match Log::open(disk, LARGE) {
+            Err(LogError::Corrupt(_)) => {}
+            Err(error) => panic!("{error:?}"),
+            Ok((log, recovered)) => {
+                // Only the last commit's record can go without a proof that it was there.
+                assert!(log.last() == 3 && recovered.cut > 0);
+                for number in 1..=log.last() {
+                    assert_eq!(log.read(number).unwrap(), vec![number as u8; 9]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn records_behind_the_damage_are_suspicious() {
+    let disk = FaultyDisk::new(1);
+    let (mut log, _) = Log::open(disk.clone(), LARGE).unwrap();
+    for _ in 0..3u32 {
+        log.append(b"x").unwrap();
+    }
+    log.commit().unwrap();
+    disk.flip(FIRST, SEGMENT_HEADER + RECORD_HEADER);
+    let (log, recovered) = Log::open(disk, LARGE).unwrap();
+    assert!(log.last() == 0 && recovered.is_suspicious);
+}
+
+#[test]
+fn a_segment_takes_a_record_whatever_its_limit() {
+    let (mut log, _) = Log::open(FaultyDisk::new(1), 0).unwrap();
+    assert_eq!((log.append(b"one").unwrap(), log.append(b"two").unwrap()), (1, 2));
 }
 
 #[test]

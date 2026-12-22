@@ -39,12 +39,13 @@ done
 for job in "${jobs[@]}"; do wait "$job" || bad=1; done
 [ $bad = 0 ] || { grep -h . "$folder"/sim.* "$folder"/kills.* | grep -vE '^ |kept$| lives' >&2; echo "STORM FAILED" >&2; exit 1; }
 
-awk '/ crashes, /{ c += $1; p += $3 } /^  at /{ n = $NF; $NF = ""; at[$0] += n }
-  END { print c " simulated crashes, " p " of them power losses"; for (i in at) print "  " i at[i] | "sort" }' "$folder"/sim.*
+awk '/ ends, /{ c += $1; p += $3; f += $9 } /^  at /{ n = $NF; $NF = ""; at[$0] += n }
+  END { print c " simulated ends, " p " with a power loss and " f " with a failed operation"; for (i in at) print "  " i at[i] | "sort" }' "$folder"/sim.*
 awk '{ l += $1; p += $3 } END { print l " kills on a real disk, with " p " promises kept" }' "$folder"/kills.*
 
 # Without a sync, the storm has to notice. Otherwise it shows nothing.
 for liar in log votes names snapshot; do
   if "$storm" sim "$seed" 20000 $liar > "$folder/liar" 2>&1; then echo "STORM FAILED: it missed that syncs of $liar do nothing" >&2; exit 1; fi
+  grep -q '^BROKEN: ' "$folder/liar" || { echo "STORM FAILED: without syncs of $liar it ended without a verdict" >&2; exit 1; }
   echo "without syncs of $liar: $(tail -1 "$folder/liar")"
 done
