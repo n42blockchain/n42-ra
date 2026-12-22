@@ -57,7 +57,8 @@ Each member answers on its own port, to this machine only: `GET /height`, `/bloc
 | `prim` | The canonical encoding |
 | `crypto` | SHA-2, Keccak-256, BLAKE3 and Ed25519 |
 | `bls` | BLS signatures on BLS12-381 |
-| `profile` | The genesis file, headers and state tree of Profile 1 |
+| `secp` | ECDSA for the EVM: keys recovered on secp256k1, signatures verified on P-256 |
+| `profile` | The genesis file, headers, consensus messages and state tree of Profile 1 |
 | `store` | The log with its snapshots, and the journal of votes |
 | `consensus` | HotStuff-2 as a state machine without input or output, and catching up |
 | `state` | Accounts, transfers, their pool, and the state tree of ra's own chain |

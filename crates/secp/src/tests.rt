@@ -1,0 +1,293 @@
+//! Tests against Wycheproof and libsecp256k1, and of the arithmetic below them.
+
+use crate::curve::{digits, Curve, Point};
+use crate::number::{Number, Prime, Words};
+use crate::{is_low, is_signed_on_p256, recover, Koblitz, KoblitzBase, KoblitzOrder, Nist, NistBase, NistOrder};
+
+fn hex(text: &str) -> [u8; 32] {
+    let text = text.as_bytes();
+    assert_eq!(text.len(), 64);
+    let mut bytes = [0u8; 32];
+    for at in 0..32usize {
+        for digit in 0..2usize {
+            let value = (text[at * 2 + digit] as char).to_digit(16).unwrap() as u8;
+            bytes[at] = bytes[at] << 4 | value;
+        }
+    }
+    bytes
+}
+
+fn lines_of(file: &str) -> Vec<Vec<String>> {
+    let mut lines = Vec::new();
+    for line in std::fs::read_to_string(file).unwrap().lines() {
+        let mut words = Vec::new();
+        for word in line.split(' ') {
+            words.push(word.to_string());
+        }
+        lines.push(words);
+    }
+    lines
+}
+
+/// Numbers that look random, and the largest and smallest that there are.
+fn samples<M: Prime>() -> Vec<Number<M>> {
+    let mut samples = vec![Number::zero(), Number::one(), Number::one().negate(), Number::from_words([u64::MAX; 4])];
+    let mut word = 1u64;
+    for _ in 0..12 {
+        let mut words = [0u64; 4];
+        for each in &mut words {
+            word = word.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            *each = word ^ (word >> 31);
+        }
+        samples.push(Number::from_words(words));
+    }
+    samples
+}
+
+fn check_prime<M: Prime>() {
+    assert_eq!(M::PRIME[0].wrapping_mul(M::NEGATED_INVERSE), u64::MAX);
+    assert!(M::PRIME[3] >> 63 == 1);
+    let mut two_to_512 = Number::<M>::one();
+    for _ in 0..512 {
+        two_to_512 = two_to_512.double();
+    }
+    assert_eq!(two_to_512.to_words(), M::SQUARE);
+
+    // Montgomery's form of small numbers comes out right, which `SQUARE` decides.
+    for small in [0u64, 1, 2, 7, u64::MAX] {
+        assert_eq!(Number::<M>::from_words([small, 0, 0, 0]).to_words(), [small, 0, 0, 0]);
+    }
+    let six = Number::<M>::from_words([2, 0, 0, 0]).multiply(Number::from_words([3, 0, 0, 0]));
+    assert_eq!(six.to_words(), [6, 0, 0, 0]);
+
+    let samples = samples::<M>();
+    for &a in &samples {
+        assert!(a.add(a.negate()).is_zero());
+        assert!(a.is_zero() || a.multiply(a.invert()).equals(Number::one()));
+        assert!(Number::<M>::from_bytes(&a.to_bytes()).unwrap().equals(a));
+        for &b in &samples {
+            assert!(a.add(b).equals(b.add(a)));
+            assert!(a.subtract(b).add(b).equals(a));
+            assert!(a.multiply(b).equals(b.multiply(a)));
+            for &c in &samples {
+                assert!(a.add(b).multiply(c).equals(a.multiply(c).add(b.multiply(c))));
+            }
+        }
+    }
+}
+
+#[test]
+fn numbers_modulo_the_primes_obey_the_laws() {
+    check_prime::<KoblitzBase>();
+    check_prime::<KoblitzOrder>();
+    check_prime::<NistBase>();
+    check_prime::<NistOrder>();
+}
+
+#[test]
+fn numbers_from_the_prime_on_are_refused() {
+    fn check<M: Prime>() {
+        let mut bytes = Number::<M>::one().negate().to_bytes();
+        assert!(Number::<M>::from_bytes(&bytes).is_some());
+        // All four primes are odd, so this only changes the last bit.
+        bytes[31] += 1;
+        assert!(Number::<M>::from_bytes(&bytes).is_none());
+        assert!(Number::<M>::from_bytes(&[0xff; 32]).is_none());
+    }
+    check::<KoblitzBase>();
+    check::<KoblitzOrder>();
+    check::<NistBase>();
+    check::<NistOrder>();
+}
+
+fn check_curve<C: Curve>() {
+    let same = |a: Point<C>, b: Point<C>| match (a.affine(), b.affine()) {
+        (None, None) => true,
+        (Some((x, y)), Some((other_x, other_y))) => x.equals(other_x) && y.equals(other_y),
+        _ => false,
+    };
+    let generator = Point::<C>::generator();
+    let (x, y) = generator.affine().unwrap();
+    assert!(Point::<C>::new(x, y).is_some());
+    assert!(Point::<C>::new(y, x).is_none());
+    // Repeated additions: k G by the plain way, against sums of multiples that add up to k.
+    let of = generator.multiples();
+    let mut plain = Point::<C>::infinity();
+    for k in 0..40u64 {
+        for first in [0u64, 1, 5, 17, 33] {
+            // The second number may be below 0, so this also covers sums that end at infinity.
+            let first = Number::<C::Order>::from_words([first, 0, 0, 0]);
+            let second = Number::from_words([k, 0, 0, 0]).subtract(first);
+            assert!(same(Point::sum_of_multiples(first, &of, second, &of), plain));
+        }
+        if !plain.is_infinity() {
+            let (x, y) = plain.affine().unwrap();
+            assert!(Point::<C>::new(x, y).is_some());
+            assert!(same(Point::with_x(x, y.is_odd()).unwrap(), plain));
+            assert!(same(Point::with_x(x, !y.is_odd()).unwrap().add(&plain), Point::infinity()));
+        }
+        assert!(same(plain.double(), plain.add(&plain)));
+        plain = plain.add(&generator);
+    }
+    for &a in &samples::<C::Order>() {
+        for &b in &samples::<C::Order>()[..6] {
+            let sum = Point::sum_of_multiples(a, &of, b, &of);
+            assert!(same(sum, Point::sum_of_multiples(a.add(b), &of, Number::zero(), &of)));
+        }
+    }
+}
+
+#[test]
+fn points_of_secp256k1_are_a_group() {
+    check_curve::<Koblitz>();
+}
+
+#[test]
+fn points_of_p256_are_a_group() {
+    check_curve::<Nist>();
+}
+
+#[test]
+fn digits_add_up_to_the_number() {
+    let mut numbers: Vec<Words> = vec![[0; 4], [1, 0, 0, 0], [u64::MAX; 4], [0, 0, 0, 1 << 63], [0xaaaa_aaaa_aaaa_aaaa; 4]];
+    for sample in samples::<KoblitzOrder>() {
+        numbers.push(sample.to_words());
+    }
+    for number in numbers {
+        let digits = digits(number);
+        // From the highest digit on: twice the sum so far, and the digit, modulo another prime.
+        let mut total = Number::<NistBase>::zero();
+        for at in 0..digits.len() {
+            let digit = digits[digits.len() - 1 - at];
+            assert!(digit == 0 || (digit % 2 != 0 && digit.unsigned_abs() < 16));
+            let size = Number::from_words([digit.unsigned_abs() as u64, 0, 0, 0]);
+            total = total.double().add(if digit < 0 { size.negate() } else { size });
+        }
+        assert!(total.equals(Number::from_words(number)));
+    }
+}
+
+/// One of eight parts, which run at the same time, as a build without optimization is slow.
+fn compare_with_libsecp256k1(part: usize) {
+    let cases = lines_of("testdata/secp256k1.txt");
+    assert_eq!(cases.len(), 1968);
+    for (at, case) in cases.iter().enumerate() {
+        if at % 8 != part {
+            continue;
+        }
+        let key = recover(&hex(&case[0]), &hex(&case[1]), &hex(&case[2]), case[3] == "1");
+        let expected = if case[4] == "-" {
+            None
+        } else {
+            let mut key = [0u8; 64];
+            key[..32].copy_from_slice(&hex(&case[4][..64]));
+            key[32..].copy_from_slice(&hex(&case[4][64..]));
+            Some(key)
+        };
+        assert_eq!(key, expected, "line {}", at + 1);
+    }
+}
+
+/// One of eight parts, as above.
+fn compare_with_wycheproof(part: usize) {
+    let cases = lines_of("testdata/p256.txt");
+    assert_eq!(cases.len(), 781);
+    for (at, case) in cases.iter().enumerate() {
+        if at % 8 == part {
+            let verdict = is_signed_on_p256(&hex(&case[0]), &hex(&case[1]), &hex(&case[2]), &hex(&case[3]), &hex(&case[4]));
+            assert_eq!(verdict, case[5] == "1", "line {}", at + 1);
+        }
+    }
+}
+
+#[test]
+fn low_is_at_most_half_the_order() {
+    let half = hex("7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0");
+    assert!(is_low(&half) && is_low(&[0; 32]));
+    let mut above = half;
+    above[31] += 1;
+    assert!(!is_low(&above) && !is_low(&[0xff; 32]));
+    // half and half + 1 make the order.
+    let sum = Number::<KoblitzOrder>::from_bytes(&half).unwrap().add(Number::from_bytes(&above).unwrap());
+    assert!(sum.is_zero());
+}
+
+#[test]
+fn agrees_with_libsecp256k1_0() {
+    compare_with_libsecp256k1(0);
+}
+
+#[test]
+fn agrees_with_wycheproof_0() {
+    compare_with_wycheproof(0);
+}
+
+#[test]
+fn agrees_with_libsecp256k1_1() {
+    compare_with_libsecp256k1(1);
+}
+
+#[test]
+fn agrees_with_wycheproof_1() {
+    compare_with_wycheproof(1);
+}
+
+#[test]
+fn agrees_with_libsecp256k1_2() {
+    compare_with_libsecp256k1(2);
+}
+
+#[test]
+fn agrees_with_wycheproof_2() {
+    compare_with_wycheproof(2);
+}
+
+#[test]
+fn agrees_with_libsecp256k1_3() {
+    compare_with_libsecp256k1(3);
+}
+
+#[test]
+fn agrees_with_wycheproof_3() {
+    compare_with_wycheproof(3);
+}
+
+#[test]
+fn agrees_with_libsecp256k1_4() {
+    compare_with_libsecp256k1(4);
+}
+
+#[test]
+fn agrees_with_wycheproof_4() {
+    compare_with_wycheproof(4);
+}
+
+#[test]
+fn agrees_with_libsecp256k1_5() {
+    compare_with_libsecp256k1(5);
+}
+
+#[test]
+fn agrees_with_wycheproof_5() {
+    compare_with_wycheproof(5);
+}
+
+#[test]
+fn agrees_with_libsecp256k1_6() {
+    compare_with_libsecp256k1(6);
+}
+
+#[test]
+fn agrees_with_wycheproof_6() {
+    compare_with_wycheproof(6);
+}
+
+#[test]
+fn agrees_with_libsecp256k1_7() {
+    compare_with_libsecp256k1(7);
+}
+
+#[test]
+fn agrees_with_wycheproof_7() {
+    compare_with_wycheproof(7);
+}

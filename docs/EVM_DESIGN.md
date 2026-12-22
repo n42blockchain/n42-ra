@@ -1,6 +1,6 @@
 # Execution for Profile 1, and an EVM in Rattle
 
-A design for review; no code yet. It is step 3 of [PROFILE1.md](PROFILE1.md).
+A design, accepted by the coordinator on 2026-12-22. It is step 3 of [PROFILE1.md](PROFILE1.md).
 
 ## What blocks use
 
@@ -15,12 +15,16 @@ A design for review; no code yet. It is step 3 of [PROFILE1.md](PROFILE1.md).
 
 **A. A follower without an EVM.** It checks headers, certificates, transfers of types 0, 1 and 2, receipts, rewards and
 state roots. The effects of the four contracts are written natively. For EIP-4788 the standard allows this, and EIP-2935
-only stores one hash. The other two do nothing to the state while their queues are empty.
+only stores one hash. The other two do nothing to the state while their queues are empty. The follower reads their slots
+in each block to see that, and stops if a queue isn't empty.
 
 A block that does anything else, such as calling an account with code, a precompile, creation, or type 4, makes the
 follower stop with "not supported". It never guesses and never skips. This stage needs secp256k1 recovery, transaction
 decoding, gas for transfers, the transfer logs of EIP-7708, blooms and receipts. It can check most recorded blocks early,
 and it tests everything around an EVM before there is one.
+
+The order of the rewards comes from a vector, as it may decide the root. If a result differs, the follower stops, and saves
+the block, both roots and its write set.
 
 **B. The EVM.** It replaces the native effects and the refusal. The results of stage A stay as a test: both must agree on
 every block that A can do.
@@ -95,8 +99,8 @@ the interpreter and the pairing.
 
 ## Open questions
 
-1. **Blocks to follow.** Stage A needs an unbroken run from genesis with bodies. Is there an export (RLP or JSON) from a
-   rehearsal, one with plain load and one with contracts? The databases of the clients are no good for ra.
+1. **Blocks to follow.** Stage A needs an unbroken run from genesis with bodies, one with plain load and one with
+   contracts, as RLP or JSON. The coordinator has asked n42-rs for them. The databases of the clients are no good for ra.
 2. **Ethereum's complete tests for Amsterdam** would have to be downloaded, which the user has to allow.
 3. **Accounts whose storage alone changed.** V3's notes leave open whether their account entry is written again, which
-   changes the root. ra will do what gov5's vectors show.
+   changes the root. ra will do what gov5's vectors show, and the case gets written down for the standard.

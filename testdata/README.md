@@ -1,7 +1,7 @@
 # Test vectors
 
 `tools/make-testdata.sh` writes the files of Ed25519 and SHA-2, and `tools/make-profile-testdata.sh`
-and `tools/make-bls-testdata.sh` the others, except `bls-random.txt`.
+and `tools/make-bls-testdata.sh` the others, except those that name another source below.
 
 | File | From | Terms |
 |---|---|---|
@@ -15,6 +15,8 @@ and `tools/make-bls-testdata.sh` the others, except `bls-random.txt`.
 | `bls-points.txt` | Vectors for EIP-2537 from Ethereum's execution tests, as N42-gov5 has them | MIT, by the authors of execution-spec-tests |
 | `bls-signatures.txt` | The vectors V1 and V6 of N42's shared standard | As the next line |
 | `bls-random.txt` | Random keys, signatures and joined signatures, with what blst 0.3.17 says of them. A small Rust program made it, which isn't here | None |
+| `p256.txt` | `assets/eip-7951/test-vectors.json` of Ethereum's EIPs, which are from Project Wycheproof, by `tools/make-secp-testdata.sh` | CC0 for the EIPs, and Wycheproof's Apache-2.0 license |
+| `secp256k1.txt` | Random, changed and extreme signatures, with the keys that libsecp256k1 (the crate secp256k1 0.33.1) recovers. A small Rust program made it, which isn't here | None |
 | `profile-*.txt`, `genesis/` | The vectors V1, V3, V6, V8 and AM39 of N42's shared standard, and `lib/qmdb/testdata/cross_client_v1.json`, from N42-gov5 at 1259da274 | Of the same project, whose repository is under GPL-3.0. These are data, and no code of it is here |
 
 The expected verdict of an edge case is refusal if it has the flag `LowOrderA`, `LowOrderResidue`, `NonCanonicalA`
