@@ -1,0 +1,121 @@
+//! Keeps the chain on the disk, so that a start doesn't begin at genesis: all blocks that ran, and now and then all that
+//! came of them.
+//!
+//! Nobody relies on what a follower has, and it can get every block again. So a crash may take the last ones away. But
+//! what is left has to be right: a start runs all blocks after the last snapshot again, with every check.
+
+use store::disk::Disk;
+use store::log::{Log, LogError};
+
+use crate::body;
+use crate::chain::Chain;
+use crate::read::Recorded;
+
+/// The largest blocks are longer than a record may be.
+const PIECE: usize = 4 << 20;
+const SEGMENT: u64 = 64 << 20;
+const FIRST: u8 = 1;
+const LAST: u8 = 2;
+
+#[derive(Clone, Copy)]
+pub struct Sizes {
+    /// A record holds at most so many bytes of a block.
+    pub piece: usize,
+    /// A snapshot is due after so many blocks, or after so many bytes of them.
+    pub blocks: u64,
+    pub bytes: u64,
+}
+
+impl Sizes {
+    pub const USUAL: Sizes = Sizes { piece: PIECE, blocks: 1000, bytes: 256 << 20 };
+}
+
+pub struct Archive<D> {
+    log: Log<D>,
+    sizes: Sizes,
+    /// What came since the last one.
+    new_blocks: u64,
+    new_bytes: u64,
+}
+
+/// What a start found.
+pub struct Found {
+    /// The block of the snapshot that it began with, or 0.
+    pub snapshot: u64,
+    /// How many blocks it ran again.
+    pub again: u64,
+    /// Bytes at the end of the log that held no whole record.
+    pub cut: u64,
+}
+
+fn text(error: LogError) -> String {
+    format!("the archive: {error:?}")
+}
+
+impl<D: Disk> Archive<D> {
+    /// Opens the archive of this chain, or begins one. `chain` is at genesis, and comes back at the last block kept.
+    pub fn open(disk: D, chain: Chain, sizes: Sizes) -> Result<(Archive<D>, Chain, Found), String> {
+        let (log, recovered) = Log::open(disk, SEGMENT).map_err(text)?;
+        let mut archive = Archive { log, sizes, new_blocks: 0, new_bytes: 0 };
+        let mut found = Found { snapshot: 0, again: 0, cut: recovered.cut };
+        let (mut chain, mut next) = (chain, archive.log.first());
+        if let Some(snapshot) = recovered.snapshot {
+            chain = chain.restore(&snapshot.state).ok_or("the archive is of another chain, or its snapshot is wrong")?;
+            (found.snapshot, next) = (chain.head().number, snapshot.number + 1);
+        }
+        let mut block: Option<Vec<u8>> = None;
+        while next <= archive.log.last() {
+            let record = archive.log.read(next).map_err(text)?;
+            next += 1;
+            archive.new_bytes += record.len() as u64;
+            let Some((kind, piece)) = record.split_first() else { return Err("the archive has an empty record".to_string()) };
+            // A block whose end is missing was cut off by a crash. It came again after that.
+            let mut bytes = if kind & FIRST != 0 { Vec::new() } else { block.take().ok_or("a block has no start")? };
+            bytes.extend_from_slice(piece);
+            if kind & LAST == 0 {
+                block = Some(bytes);
+                continue;
+            }
+            let number = chain.head().number + 1;
+            let read = body::header(&bytes).and_then(|header| chain.read(&bytes, header));
+            let read = read.map_err(|error| format!("block {number} of the archive: {error}"))?;
+            chain.add(&read).map_err(|problem| format!("block {number} of the archive: {}", problem.what))?;
+            found.again += 1;
+            archive.new_blocks += 1;
+        }
+        Ok((archive, chain, found))
+    }
+
+    /// Keeps the last block of `chain`, which has just run.
+    pub fn add(&mut self, block: &Recorded, chain: &Chain) -> Result<(), String> {
+        let bytes = body::write(block);
+        let count = bytes.len().div_ceil(self.sizes.piece);
+        for (at, piece) in bytes.chunks(self.sizes.piece).enumerate() {
+            let mut record = Vec::with_capacity(piece.len() + 1);
+            record.push(if at == 0 { FIRST } else { 0 } | if at + 1 == count { LAST } else { 0 });
+            record.extend_from_slice(piece);
+            self.log.append(&record).map_err(text)?;
+        }
+        self.new_blocks += 1;
+        self.new_bytes += bytes.len() as u64;
+        if self.new_blocks >= self.sizes.blocks || self.new_bytes >= self.sizes.bytes {
+            self.snapshot(chain)?;
+        }
+        Ok(())
+    }
+
+    /// Makes all blocks so far durable.
+    pub fn commit(&mut self) -> Result<(), String> {
+        self.log.commit().map(|_| ()).map_err(text)
+    }
+
+    fn snapshot(&mut self, chain: &Chain) -> Result<(), String> {
+        (self.new_blocks, self.new_bytes) = (0, 0);
+        match self.log.snapshot(&chain.encode()) {
+            Ok(_) => Ok(()),
+            // Then a start takes longer, with an older one.
+            Err(LogError::TooLarge) => Ok(()),
+            Err(error) => Err(text(error)),
+        }
+    }
+}

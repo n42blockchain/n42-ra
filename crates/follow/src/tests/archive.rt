@@ -1,0 +1,130 @@
+//! A chain on a disk that fails.
+
+use std::fs::read_to_string;
+
+use profile::certificate::Certificate;
+use store::faulty::FaultyDisk;
+
+use crate::archive::{Archive, Found, Sizes};
+use crate::chain::Chain;
+use crate::read::{blocks, Recorded};
+
+/// The chain at genesis, and its blocks. No signature is checked, which would take most of the time.
+fn recorded(name: &str) -> (String, Vec<Recorded>) {
+    let genesis = read_to_string(format!("testdata/recorded/{name}-genesis.json")).unwrap();
+    (genesis, blocks(&read_to_string(format!("testdata/recorded/{name}.txt")).unwrap()).unwrap())
+}
+
+fn start(genesis: &str) -> Chain {
+    Chain::new(genesis).unwrap().with_signatures(|header, _| Ok(Certificate::decode(header.extra()?.certificate).ok()))
+}
+
+/// Snapshots after every third block, and several records for each block.
+fn open(disk: &FaultyDisk, genesis: &str) -> Result<(Archive<FaultyDisk>, Chain, Found), String> {
+    Archive::open(disk.clone(), start(genesis), Sizes { piece: 300, blocks: 3, bytes: u64::MAX })
+}
+
+/// Adds the blocks after the chain's last one.
+fn go_on(archive: &mut Archive<FaultyDisk>, chain: &mut Chain, blocks: &[Recorded]) -> Result<(), String> {
+    for block in &blocks[chain.head().number as usize..] {
+        chain.add(block).unwrap();
+        archive.add(block, chain)?;
+        archive.commit()?;
+    }
+    Ok(())
+}
+
+/// What the chain is after each number of blocks.
+fn states(genesis: &str, blocks: &[Recorded]) -> Vec<Vec<u8>> {
+    let mut chain = start(genesis);
+    let mut states = vec![chain.encode()];
+    for block in blocks {
+        chain.add(block).unwrap();
+        states.push(chain.encode());
+    }
+    states
+}
+
+#[test]
+fn a_chain_goes_on_where_it_was() {
+    for name in ["requests", "contracts"] {
+        let (genesis, blocks) = recorded(name);
+        let states = states(&genesis, &blocks);
+        let disk = FaultyDisk::new(1);
+        for end in 0..=blocks.len() {
+            let (mut archive, mut chain, found) = open(&disk, &genesis).unwrap();
+            let before = end.saturating_sub(1);
+            assert_eq!(chain.head().number as usize, before);
+            // It runs few blocks again.
+            assert_eq!((found.snapshot as usize, found.again as usize, found.cut), (before / 3 * 3, before % 3, 0));
+            assert!(chain.encode() == states[before]);
+            go_on(&mut archive, &mut chain, &blocks[..end]).unwrap();
+            assert!(chain.encode() == states[end]);
+        }
+    }
+}
+
+/// It stops before each write in turn, and the power goes off. What is durable then comes back, and nothing wrong.
+#[test]
+fn a_crash_at_any_time_leaves_a_right_chain() {
+    let (genesis, blocks) = recorded("requests");
+    let states = states(&genesis, &blocks);
+    let mut crashes = 0;
+    for steps in 0..1000u64 {
+        let disk = FaultyDisk::new(steps);
+        disk.crash_after(steps);
+        let mut durable = 0;
+        let result = open(&disk, &genesis).and_then(|(mut archive, mut chain, _)| {
+            for end in 1..=blocks.len() {
+                go_on(&mut archive, &mut chain, &blocks[..end])?;
+                durable = end;
+            }
+            Ok(())
+        });
+        if result.is_ok() {
+            break;
+        }
+        crashes += 1;
+        // The next start is cut off as well.
+        disk.restart_after_power_loss();
+        disk.crash_after(steps % 7);
+        let _ = open(&disk, &genesis);
+        disk.restart_after_power_loss();
+        let (mut archive, mut chain, _) = open(&disk, &genesis).unwrap();
+        let height = chain.head().number as usize;
+        assert!(height >= durable && chain.encode() == states[height], "{steps}");
+        go_on(&mut archive, &mut chain, &blocks).unwrap();
+        assert!(chain.encode() == states[blocks.len()], "{steps}");
+        drop(archive);
+        assert!(open(&disk, &genesis).unwrap().1.encode() == states[blocks.len()], "{steps}");
+    }
+    assert!(crashes > 40 && crashes < 1000, "{crashes}");
+}
+
+/// A folder of another chain, a damaged snapshot, and one that doesn't fit together.
+#[test]
+fn a_wrong_archive_is_refused() {
+    let (genesis, blocks) = recorded("requests");
+    let (other, _) = recorded("contracts");
+    let disk = FaultyDisk::new(3);
+    let (mut archive, mut chain, _) = open(&disk, &genesis).unwrap();
+    go_on(&mut archive, &mut chain, &blocks[..2]).unwrap();
+    drop(archive);
+    assert!(open(&disk, &other).err().unwrap().contains("block 1 of the archive"));
+    let (mut archive, mut chain, _) = open(&disk, &genesis).unwrap();
+    go_on(&mut archive, &mut chain, &blocks).unwrap();
+    drop(archive);
+    assert!(open(&disk, &other).err().unwrap().contains("another chain"));
+
+    let bytes = chain.encode();
+    for end in (0..bytes.len()).step_by(bytes.len() / 50) {
+        assert!(start(&genesis).restore(&bytes[..end]).is_none(), "{end}");
+    }
+    assert!(start(&genesis).restore(&bytes).is_some());
+    // The end holds the tree, and before it are the accounts and slots, which the root covers.
+    for at in (bytes.len() - 2000..bytes.len()).step_by(41) {
+        let mut wrong = bytes.clone();
+        wrong[at] ^= 1;
+        assert!(start(&genesis).restore(&wrong).is_none(), "{at}");
+    }
+}
