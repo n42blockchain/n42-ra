@@ -43,10 +43,18 @@ const UNWANTED_BEATS: u64 = 3;
 
 // Limits of this router.
 /// The longest RPC, which has one of the longest messages.
-pub const LONGEST_RPC: usize = longest_rpc();
-/// Messages that wait for their check.
-const MOST_PENDING: usize = 1024;
-const MOST_PENDING_BYTES: usize = 256 << 20;
+pub const LONGEST_RPC: usize = LONGEST_DATA + 4096;
+/// As `wire::snappy::longest`, which isn't constant. A test compares them.
+const LONGEST_DATA: usize = 32 + LONGEST + LONGEST / 6;
+/// Which messages wait for their check together: blocks, those of the consensus, and all others. So none of these can
+/// take the room of another.
+const POOLS: [Pool; 3] = [
+    Pool { all: Share { count: 64, bytes: 384 << 20 }, each: Share { count: 8, bytes: LONGEST_DATA } },
+    Pool { all: Share { count: 4096, bytes: 64 << 20 }, each: Share { count: 256, bytes: 4 << 20 } },
+    Pool { all: Share { count: 1024, bytes: 256 << 20 }, each: Share { count: 256, bytes: LONGEST_DATA } },
+];
+/// Whoever checks messages gives its verdict within this time, or the message is forgotten.
+const CHECK_TIME: Time = 30_000;
 const MOST_CACHED_BYTES: usize = 256 << 20;
 const MOST_SEEN: usize = 1 << 18;
 /// How many waits are kept for peers that are gone.
@@ -54,9 +62,40 @@ const MOST_WAITS: usize = 1 << 16;
 /// A peer that did so much that is wrong is dropped. One of them is forgiven with each ten beats.
 const MOST_FAULTS: u32 = 20;
 
-const fn longest_rpc() -> usize {
-    // As `wire::snappy::longest`, which isn't constant. A test compares them.
-    32 + LONGEST + LONGEST / 6 + 4096
+#[derive(Clone, Copy, Default)]
+struct Share {
+    count: usize,
+    bytes: usize,
+}
+
+struct Pool {
+    all: Share,
+    /// What one peer may take of it.
+    each: Share,
+}
+
+impl Share {
+    fn has_room(self, most: Share, bytes: usize) -> bool {
+        self.count < most.count && self.bytes + bytes <= most.bytes
+    }
+
+    fn add(&mut self, bytes: usize) {
+        self.count += 1;
+        self.bytes += bytes;
+    }
+
+    fn remove(&mut self, bytes: usize) {
+        self.count -= 1;
+        self.bytes -= bytes;
+    }
+}
+
+fn pool_of(topic: Topic) -> usize {
+    match topic {
+        Topic::Block => 0,
+        Topic::Consensus | Topic::Decisions => 1,
+        _ => 2,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -94,6 +133,9 @@ struct Pending {
     data: Arc<Vec<u8>>,
     /// Who sent it meanwhile, and needn't get it.
     from: Vec<Peer>,
+    /// Who sent it first, and has its share of the room taken for it. Nobody, if it is this node's own.
+    by: Option<PeerId>,
+    since: Time,
 }
 
 struct Cached {
@@ -114,10 +156,13 @@ pub struct Router {
     faults: BTreeMap<PeerId, u32>,
     /// How many bytes each peer has asked for in this beat, and got.
     answered: BTreeMap<PeerId, usize>,
-    seen: BTreeSet<Id>,
+    /// Since when.
+    seen: BTreeMap<Id, Time>,
     seen_order: VecDeque<(Time, Id)>,
     pending: BTreeMap<Id, Pending>,
-    pending_bytes: usize,
+    /// How much of each pool is taken, in all and by each peer.
+    taken: [Share; POOLS.len()],
+    taken_by: BTreeMap<(PeerId, usize), Share>,
     cache: BTreeMap<Id, Cached>,
     cached_bytes: usize,
     /// The names of the messages of each of the last beats, the newest first.
@@ -149,10 +194,11 @@ impl Router {
             waits: BTreeMap::new(),
             faults: BTreeMap::new(),
             answered: BTreeMap::new(),
-            seen: BTreeSet::new(),
+            seen: BTreeMap::new(),
             seen_order: VecDeque::new(),
             pending: BTreeMap::new(),
-            pending_bytes: 0,
+            taken: [Share::default(); POOLS.len()],
+            taken_by: BTreeMap::new(),
             cache: BTreeMap::new(),
             cached_bytes: 0,
             history,
@@ -320,7 +366,7 @@ impl Router {
             if known.asked >= MOST_ASKED {
                 return;
             }
-            if self.seen.contains(id) || self.wanted.get(id).is_some_and(|until| now < *until) {
+            if self.seen.contains_key(id) || self.wanted.get(id).is_some_and(|until| now < *until) {
                 continue;
             }
             known.asked += 1;
@@ -366,10 +412,13 @@ impl Router {
             }
             return;
         }
-        if self.seen.contains(&id) {
+        if self.seen.contains_key(&id) {
             return;
         }
-        if self.pending.len() >= MOST_PENDING || self.pending_bytes + message.data.len() > MOST_PENDING_BYTES {
+        let Some(who) = self.peers.get(&peer).map(|known| known.who) else { return };
+        let (pool, length) = (pool_of(TOPICS[at]), message.data.len());
+        let its_own = self.taken_by.get(&(who, pool)).copied().unwrap_or_default();
+        if !self.taken[pool].has_room(POOLS[pool].all, length) || !its_own.has_room(POOLS[pool].each, length) {
             // It isn't seen then, and may come again.
             return;
         }
@@ -382,26 +431,48 @@ impl Router {
                 }
             }
         }
-        self.pending_bytes += data.len();
-        self.pending.insert(id, Pending { topic: at, data: data.clone(), from: vec![peer] });
+        self.taken[pool].add(length);
+        self.taken_by.entry((who, pool)).or_default().add(length);
+        let pending = Pending { topic: at, data: data.clone(), from: vec![peer], by: Some(who), since: now };
+        self.pending.insert(id, pending);
         out.push(Action::Check { topic: TOPICS[at], id, data });
     }
 
     fn see(&mut self, now: Time, id: Id) {
-        if self.seen.insert(id) {
-            self.seen_order.push_back((now, id));
-        }
+        self.seen.insert(id, now);
+        self.seen_order.push_back((now, id));
         while self.seen_order.len() > MOST_SEEN {
-            if let Some((_, old)) = self.seen_order.pop_front() {
-                self.seen.remove(&old);
-            }
+            self.forget_first_seen();
         }
     }
 
-    /// The verdict on a message of `Action::Check`.
+    fn forget_first_seen(&mut self) {
+        let Some((since, id)) = self.seen_order.pop_front() else { return };
+        // It may have been forgotten, and seen again later.
+        if self.seen.get(&id) == Some(&since) {
+            self.seen.remove(&id);
+        }
+    }
+
+    /// The message is no longer waiting, and gives its room back.
+    fn take_pending(&mut self, id: &Id) -> Option<Pending> {
+        let pending = self.pending.remove(id)?;
+        let (pool, length) = (pool_of(TOPICS[pending.topic]), pending.data.len());
+        self.taken[pool].remove(length);
+        if let Some(key) = pending.by.map(|who| (who, pool)) {
+            if let Some(share) = self.taken_by.get_mut(&key) {
+                share.remove(length);
+                if share.count == 0 {
+                    self.taken_by.remove(&key);
+                }
+            }
+        }
+        Some(pending)
+    }
+
+    /// The verdict on a message of `Action::Check`. After 30 seconds it is too late, and the message may come again.
     pub fn judge(&mut self, id: &Id, verdict: Verdict, out: &mut Vec<Action>) {
-        let Some(pending) = self.pending.remove(id) else { return };
-        self.pending_bytes -= pending.data.len();
+        let Some(pending) = self.take_pending(id) else { return };
         match verdict {
             Verdict::Accept => {
                 let mesh: Vec<Peer> = self.meshes[pending.topic].iter().copied().collect();
@@ -421,7 +492,7 @@ impl Router {
     pub fn publish(&mut self, now: Time, topic: Topic, data: Vec<u8>, out: &mut Vec<Action>) -> bool {
         let at = place(topic);
         let id = message_id(&self.genesis, &self.names[at], &data);
-        if self.seen.contains(&id) {
+        if self.seen.contains_key(&id) {
             return false;
         }
         self.see(now, id);
@@ -431,7 +502,7 @@ impl Router {
                 peers.push(*peer);
             }
         }
-        let pending = Pending { topic: at, data: Arc::new(data), from: Vec::new() };
+        let pending = Pending { topic: at, data: Arc::new(data), from: Vec::new(), by: None, since: now };
         self.pass_on(id, &pending, &peers, out);
         true
     }
@@ -488,9 +559,12 @@ impl Router {
             });
         }
         while self.seen_order.front().is_some_and(|(since, _)| since + SEEN_TIME <= now) {
-            if let Some((_, old)) = self.seen_order.pop_front() {
-                self.seen.remove(&old);
-            }
+            self.forget_first_seen();
+        }
+        let late = self.pending.iter().filter(|(_, pending)| pending.since + CHECK_TIME <= now);
+        for id in late.map(|(id, _)| *id).collect::<Vec<Id>>() {
+            self.take_pending(&id);
+            self.seen.remove(&id);
         }
         self.wanted.retain(|_, until| *until > now);
         self.waits.retain(|_, until| *until > now);
