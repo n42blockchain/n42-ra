@@ -49,7 +49,9 @@ Each ends with the vectors named, the mutants or attacks that belong to it, and 
 4. **Network.** libp2p and its parts, GossipSub with the standard's parameters, SSZ, Snappy, range sync. V9, and a
    session with a running gov5 on this machine. *`crates/wire` has Snappy, the topics, and the names of messages.
    `crates/stream` has all below GossipSub: multistream-select, Noise, yamux and identify. It has talked to rust-libp2p
-   0.57.1 and go-libp2p 0.50.0, both ways. Neither is used by the node yet.*
+   0.57.1 and go-libp2p 0.50.0, both ways. `crates/gossip` has GossipSub 1.2, which has passed messages between
+   go-libp2p-pubsub 0.19.0 and libp2p-gossipsub 0.50.1. `crates/peers` keeps the connections, and has the requests for
+   the status and for blocks. No session with another N42 client yet, and the node uses none of this.*
 5. **Consensus rules of the profile.** Tenure, timers, view synchronisation, restarts. V7, AM33 to AM50, and the
    simulator with the new rules. *The numbers are in `views.rt` of `crates/profile`: leaders, the view after a timeout,
    timers, which votes are still allowed, and the view to restart in, with the vectors V7, AM33, AM36, AM46a and AM48.
