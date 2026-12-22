@@ -1,0 +1,323 @@
+//! Snappy: one block for a message, or a stream of frames with check sums. Written from Google's
+//! `format_description.txt` and `framing_format.txt`.
+//!
+//! What comes in is from strangers. So a caller says how long the result may be, and memory grows only with what is
+//! really there.
+
+use std::sync::OnceLock;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SnappyError {
+    /// The input ends too early, or has more than its length says, or that isn't a length.
+    Length,
+    /// The result would be longer than allowed.
+    TooLong,
+    /// A copy from before the start.
+    Offset,
+    /// A frame of an unknown kind, too many without data, or none at the start that names the format.
+    Frame,
+    /// The data has another check sum.
+    Sum,
+}
+
+/// Matches are only sought inside of parts of this size, so that offsets fit in two bytes.
+const PART: usize = 1 << 16;
+const TABLE_BITS: u32 = 14;
+
+/// The longest result of `compress` for so many bytes, which is also what the others allow.
+pub fn longest(length: usize) -> usize {
+    32 + length + length / 6
+}
+
+pub fn compress(bytes: &[u8]) -> Vec<u8> {
+    let mut result = Vec::new();
+    let mut length = bytes.len();
+    while length >= 0x80 {
+        result.push(length as u8 | 0x80);
+        length >>= 7;
+    }
+    result.push(length as u8);
+    let mut table = vec![0u32; 1 << TABLE_BITS];
+    for part in bytes.chunks(PART) {
+        table.fill(0);
+        compress_part(part, &mut table, &mut result);
+    }
+    result
+}
+
+/// Four bytes as a number.
+fn four(bytes: &[u8], at: usize) -> u32 {
+    let mut four = [0u8; 4];
+    four.copy_from_slice(&bytes[at..at + 4]);
+    u32::from_le_bytes(four)
+}
+
+fn compress_part(part: &[u8], table: &mut [u32], result: &mut Vec<u8>) {
+    let (mut at, mut written, mut misses) = (0usize, 0usize, 0usize);
+    while at + 4 <= part.len() {
+        let next = four(part, at);
+        let place = (next.wrapping_mul(0x9e37_79b1) >> (32 - TABLE_BITS)) as usize;
+        // One more than the place where these bytes were last, or 0.
+        let last = table[place] as usize;
+        table[place] = at as u32 + 1;
+        if last == 0 || four(part, last - 1) != next {
+            // Data that doesn't compress is passed over faster and faster.
+            misses += 1;
+            at += 1 + misses / 32;
+            continue;
+        }
+        misses = 0;
+        let from = last - 1;
+        let mut length = 4usize;
+        while at + length < part.len() && part[from + length] == part[at + length] {
+            length += 1;
+        }
+        put_literal(&part[written..at], result);
+        put_copy(at - from, length, result);
+        at += length;
+        written = at;
+    }
+    put_literal(&part[written..], result);
+}
+
+/// At most `PART` bytes.
+fn put_literal(bytes: &[u8], result: &mut Vec<u8>) {
+    if bytes.is_empty() {
+        return;
+    }
+    let less = bytes.len() - 1;
+    if less < 60 {
+        result.push((less << 2) as u8);
+    } else if less < 256 {
+        result.extend_from_slice(&[60 << 2, less as u8]);
+    } else {
+        result.extend_from_slice(&[61 << 2, less as u8, (less >> 8) as u8]);
+    }
+    result.extend_from_slice(bytes);
+}
+
+/// `offset` is below `PART`.
+fn put_copy(offset: usize, length: usize, result: &mut Vec<u8>) {
+    let mut length = length;
+    while length > 0 {
+        let now = length.min(64);
+        if (4..12).contains(&now) && offset < 2048 {
+            result.extend_from_slice(&[(1 | (now - 4) << 2 | (offset >> 8) << 5) as u8, offset as u8]);
+        } else {
+            result.extend_from_slice(&[(2 | (now - 1) << 2) as u8, offset as u8, (offset >> 8) as u8]);
+        }
+        length -= now;
+    }
+}
+
+/// Reads a block whose result may have up to `most` bytes.
+pub fn expand(bytes: &[u8], most: usize) -> Result<Vec<u8>, SnappyError> {
+    let mut rest = bytes;
+    let mut length = 0u64;
+    let mut shift = 0u32;
+    loop {
+        // The other clients take up to 10 bytes, though 5 are enough for any length.
+        let byte = take(&mut rest, 1)?[0];
+        if shift == 63 && byte > 1 {
+            return Err(SnappyError::Length);
+        }
+        length |= ((byte & 0x7f) as u64) << shift;
+        if byte < 0x80 {
+            break;
+        }
+        shift += 7;
+    }
+    if length > most.min(u32::MAX as usize) as u64 {
+        return Err(SnappyError::TooLong);
+    }
+    let length = length as usize;
+    let mut result = Vec::with_capacity(room(length, rest.len()));
+    while !rest.is_empty() {
+        let tag = take(&mut rest, 1)?[0];
+        let high = (tag >> 2) as usize;
+        if tag & 3 == 0 {
+            // A literal, whose length less one is here or in the next 1 to 4 bytes.
+            let less = if high < 60 { high } else { number(take(&mut rest, high - 59)?) };
+            if less >= length - result.len() {
+                return Err(SnappyError::Length);
+            }
+            result.extend_from_slice(take(&mut rest, less + 1)?);
+            continue;
+        }
+        let (offset, count) = match tag & 3 {
+            1 => ((high >> 3) << 8 | take(&mut rest, 1)?[0] as usize, (high & 7) + 4),
+            2 => (number(take(&mut rest, 2)?), high + 1),
+            _ => (number(take(&mut rest, 4)?), high + 1),
+        };
+        if offset == 0 || offset > result.len() {
+            return Err(SnappyError::Offset);
+        }
+        if count > length - result.len() {
+            return Err(SnappyError::Length);
+        }
+        // The copy may reach into itself, and then repeats.
+        let start = result.len() - offset;
+        let mut left = count;
+        while left > 0 {
+            let now = left.min(result.len() - start);
+            result.extend_from_within(start..start + now);
+            left -= now;
+        }
+    }
+    if result.len() == length { Ok(result) } else { Err(SnappyError::Length) }
+}
+
+/// How much memory to take for a result that is said to be so long. The densest element gives 64 bytes for 3.
+pub fn room(length: usize, input: usize) -> usize {
+    length.min(input.saturating_mul(22))
+}
+
+fn take<'a>(rest: &mut &'a [u8], count: usize) -> Result<&'a [u8], SnappyError> {
+    if rest.len() < count {
+        return Err(SnappyError::Length);
+    }
+    let (first, others) = rest.split_at(count);
+    *rest = others;
+    Ok(first)
+}
+
+/// Up to 4 bytes, the lowest first.
+fn number(bytes: &[u8]) -> usize {
+    let mut number = 0usize;
+    for (at, &byte) in bytes.iter().enumerate() {
+        number |= (byte as usize) << (8 * at);
+    }
+    number
+}
+
+const NAME: [u8; 10] = [0xff, 6, 0, 0, b's', b'N', b'a', b'P', b'p', b'Y'];
+const COMPRESSED: u8 = 0;
+const PLAIN: u8 = 1;
+const PADDING: u8 = 0xfe;
+/// The start of a stream. It may come again later.
+const START: u8 = 0xff;
+
+/// How many frames without data may come in one stream.
+const MOST_EMPTY: u32 = 16;
+
+/// A stream of frames, each with up to `PART` bytes. For no bytes it is empty, as with the other clients.
+pub fn frame(bytes: &[u8]) -> Vec<u8> {
+    let mut result = Vec::new();
+    if !bytes.is_empty() {
+        result.extend_from_slice(&NAME);
+    }
+    for part in bytes.chunks(PART) {
+        let short = compress(part);
+        let (kind, data) = if short.len() < part.len() { (COMPRESSED, &short[..]) } else { (PLAIN, part) };
+        let length = data.len() + 4;
+        result.extend_from_slice(&[kind, length as u8, (length >> 8) as u8, (length >> 16) as u8]);
+        result.extend_from_slice(&masked_sum(part).to_le_bytes());
+        result.extend_from_slice(data);
+    }
+    result
+}
+
+/// Reads a stream of frames as it comes in, until it has given as many bytes as wanted.
+pub struct Frames {
+    length: usize,
+    result: Vec<u8>,
+    is_started: bool,
+    empty: u32,
+}
+
+impl Frames {
+    /// The caller has checked that it wants so many bytes.
+    pub fn new(length: usize) -> Frames {
+        Frames { length, result: Vec::new(), is_started: false, empty: 0 }
+    }
+
+    /// Takes all whole frames that are at the start of `bytes`, but none after the last one needed. Returns how many
+    /// bytes that were. The caller gives the others again, with more behind them: less than 80,000 are kept back.
+    pub fn read(&mut self, bytes: &[u8]) -> Result<usize, SnappyError> {
+        let mut at = 0usize;
+        while !self.is_done() {
+            let Some(head) = bytes.get(at..at + 4) else { break };
+            let (kind, size) = (head[0], number(&head[1..]));
+            if !self.is_started && kind != START {
+                return Err(SnappyError::Frame);
+            }
+            let most = match kind {
+                COMPRESSED => 4 + longest(PART),
+                PLAIN => 4 + PART,
+                START => 6,
+                // Anything, but nobody sends any.
+                PADDING | 0x80..=0xfd => longest(PART),
+                _ => return Err(SnappyError::Frame),
+            };
+            // Known before the data has come.
+            if size > most {
+                return Err(SnappyError::TooLong);
+            }
+            let Some(data) = bytes.get(at + 4..at + 4 + size) else { break };
+            let before = self.result.len();
+            match kind {
+                COMPRESSED | PLAIN => self.add(kind, data)?,
+                START if *data != NAME[4..] => return Err(SnappyError::Frame),
+                _ => {}
+            }
+            if self.is_started && self.result.len() == before {
+                self.empty += 1;
+                if self.empty > MOST_EMPTY {
+                    return Err(SnappyError::Frame);
+                }
+            }
+            self.is_started = true;
+            at += 4 + size;
+        }
+        Ok(at)
+    }
+
+    fn add(&mut self, kind: u8, data: &[u8]) -> Result<(), SnappyError> {
+        let mut data = data;
+        let sum = number(take(&mut data, 4)?) as u32;
+        let left = PART.min(self.length - self.result.len());
+        let part = if kind == COMPRESSED { expand(data, left)? } else { data.to_vec() };
+        if part.len() > left {
+            return Err(SnappyError::TooLong);
+        }
+        if masked_sum(&part) != sum {
+            return Err(SnappyError::Sum);
+        }
+        self.result.extend_from_slice(&part);
+        Ok(())
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.result.len() == self.length
+    }
+
+    /// The bytes. Only complete if `is_done`.
+    pub fn finish(self) -> Vec<u8> {
+        self.result
+    }
+}
+
+/// CRC-32C, turned and shifted, as a check sum over data with check sums in it would be weak.
+fn masked_sum(bytes: &[u8]) -> u32 {
+    crc32c(bytes).rotate_right(15).wrapping_add(0xa282_ead8)
+}
+
+pub fn crc32c(bytes: &[u8]) -> u32 {
+    static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut table = [0u32; 256];
+        for byte in 0..256usize {
+            let mut value = byte as u32;
+            for _ in 0..8u32 {
+                value = if value & 1 == 1 { value >> 1 ^ 0x82f6_3b78 } else { value >> 1 };
+            }
+            table[byte] = value;
+        }
+        table
+    });
+    let mut sum = !0u32;
+    for &byte in bytes {
+        sum = sum >> 8 ^ table[((sum ^ byte as u32) & 0xff) as usize];
+    }
+    !sum
+}
