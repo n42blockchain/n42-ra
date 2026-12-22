@@ -80,6 +80,8 @@ struct Seat {
     /// It said that it stops for good.
     has_stopped: bool,
     durable: BTreeSet<Hash>,
+    /// Blocks that are on the disk, maybe without their results.
+    stored: BTreeSet<Hash>,
     /// All blocks that came here, durable or not.
     held: BTreeSet<Hash>,
     timer: Time,
@@ -119,6 +121,8 @@ pub struct World {
     is_good: bool,
     loss: u64,
     crashes: u64,
+    /// Crashes come often.
+    is_harsh: bool,
     fault: Fault,
     /// Of a run that breaks the rules on purpose, only the end counts.
     only_forks: bool,
@@ -157,6 +161,11 @@ pub fn run(seed: u64, members: usize, fault: Fault, total: &mut Totals) -> Resul
             }
         }
     }
+    let mut traitors = Traitors::new(members, liars, schedule);
+    traitors.is_silent = random.one_in(4);
+    traitors.withholds = random.one_in(4);
+    traitors.relays_within = [None, None, Some(50), Some(400)][random.below(4) as usize];
+    let is_harsh = fault == Fault::ForksOnly || random.one_in(4);
     let mut seats = Vec::new();
     for _ in 0..members {
         seats.push(Seat {
@@ -167,6 +176,7 @@ pub fn run(seed: u64, members: usize, fault: Fault, total: &mut Totals) -> Resul
             old_record: Record::new(),
             has_stopped: false,
             durable: BTreeSet::new(),
+            stored: BTreeSet::new(),
             held: BTreeSet::new(),
             timer: Time::MAX,
             height: 0,
@@ -180,7 +190,7 @@ pub fn run(seed: u64, members: usize, fault: Fault, total: &mut Totals) -> Resul
         config,
         members,
         seats,
-        traitors: Traitors::new(members, liars, schedule),
+        traitors,
         links: BTreeMap::new(),
         bad: BTreeSet::new(),
         refuser,
@@ -190,7 +200,8 @@ pub fn run(seed: u64, members: usize, fault: Fault, total: &mut Totals) -> Resul
         sides: vec![true; members],
         is_good: matches!(fault, Fault::OldStart | Fault::LostLocks),
         loss: random.below(30),
-        crashes: if fault == Fault::ForksOnly { 30 } else { random.below(4) },
+        is_harsh,
+        crashes: if is_harsh { 30 } else { random.below(4) },
         random,
         fault,
         only_forks: matches!(fault, Fault::ForksOnly | Fault::OldStart | Fault::LostLocks),
@@ -340,6 +351,7 @@ impl World {
                         self.start(seat, total);
                     }
                 }
+                Item::Attack if self.traitors.is_silent && self.is_good => {}
                 Item::Attack => {
                     let mut sent = Vec::new();
                     self.traitors.attack(&mut self.random, &mut self.links, &mut self.bad, &mut sent);
@@ -413,7 +425,7 @@ impl World {
         self.seats[seat].life += 1;
         self.seats[seat].timer = Time::MAX;
         self.seats[seat].written = 0;
-        self.seats[seat].held = self.seats[seat].durable.clone();
+        self.seats[seat].held = self.seats[seat].stored.clone();
         self.step(seat, Event::Start, total);
         for hash in self.seats[seat].durable.clone() {
             let block = self.links[&hash];
@@ -438,6 +450,10 @@ impl World {
         }
         if let Event::Ran { block, verdict: Verdict::Good } = &event {
             self.seats[seat].durable.insert(*block);
+            self.seats[seat].stored.insert(*block);
+        }
+        if let Event::Checked { block, verdict: Verdict::Good } = &event {
+            self.seats[seat].stored.insert(*block);
         }
         let now = self.now;
         let Some(member) = &mut self.seats[seat].member else { return };
@@ -449,7 +465,7 @@ impl World {
         }
         for action in actions {
             // A crash can come between any two of them.
-            if !self.is_good && self.crashes > 0 && self.random.one_in(if self.only_forks || self.loser == Some(seat) { 200 } else { 2000 }) {
+            if !self.is_good && self.crashes > 0 && self.random.one_in(if self.is_harsh || self.loser == Some(seat) { 200 } else { 2000 }) {
                 self.crashes -= 1;
                 total.restarts += 1;
                 self.stop(seat);
@@ -470,7 +486,11 @@ impl World {
             self.act(seat, action, total);
         }
         let Some(member) = &self.seats[seat].member else { return };
-        let next = member.next_deadline().max(self.now + 1);
+        let next = member.next_deadline();
+        if next <= self.now {
+            self.fail(format!("member {seat} wants to be asked again at once"));
+            return;
+        }
         if next != self.seats[seat].timer {
             self.seats[seat].timer = next;
             let life = self.seats[seat].life;
@@ -559,7 +579,7 @@ impl World {
                 } else if self.is_honest(from) {
                     self.can_reach(seat, from) && self.seats[from].member.is_some() && self.seats[from].held.contains(&block)
                 } else {
-                    self.random.one_in(2)
+                    !self.traitors.withholds && self.random.one_in(2)
                 };
                 if let (true, Some(link)) = (has_it, self.links.get(&block).copied()) {
                     total.fetched += 1;
@@ -569,6 +589,8 @@ impl World {
             Action::Undecided { .. } => total.undecided += 1,
             Action::Forget { blocks } => {
                 for block in blocks {
+                    self.seats[seat].held.remove(&block);
+                    self.seats[seat].stored.remove(&block);
                     if self.chain.values().any(|hash| *hash == block) {
                         self.fail(format!("member {seat} drops a final block"));
                     }
@@ -665,7 +687,15 @@ impl World {
                 }
                 self.seats[seat].signed[2] = *view;
             }
-            Message::NewView { .. } | Message::Proposal { .. } | Message::Prepared { .. } | Message::Decide { .. } => {}
+            Message::NewView { timeout, .. } => {
+                if let Certificate::Of { view, block, joined } = &timeout.highest {
+                    let is_right = |phase| crate::keys::is_valid(self.members, joined, phase, *view, block);
+                    if !is_right(Phase::Vote) && !is_right(Phase::Commit) {
+                        problem = Some(format!("signs a new view with a forged certificate of view {view}"));
+                    }
+                }
+            }
+            Message::Proposal { .. } | Message::Prepared { .. } | Message::Decide { .. } => {}
         }
         if let (Some(problem), true) = (problem, !self.only_forks) {
             self.fail(format!("member {seat} {problem}"));
@@ -679,6 +709,7 @@ impl World {
     fn send(&mut self, from: usize, to: usize, message: Message) {
         if self.traitors.has(to) {
             self.traitors.learn(&message);
+            self.relay(&message);
             return;
         }
         if !self.can_reach(from, to) || (!self.is_good && self.random.below(100) < self.loss) {
@@ -687,6 +718,26 @@ impl World {
         let most = if !self.is_good && self.random.one_in(10) { 20_000 } else { 400 };
         let after = self.random.below(most);
         self.deliver(to, after, Event::Received { message });
+    }
+
+    /// No signature covers the certificate of a proposal.
+    fn relay(&mut self, message: &Message) {
+        let Some(most) = self.traitors.relays_within else { return };
+        let Message::Proposal { view, block, justify, proposer, signature, .. } = message else { return };
+        let Some(older) = self.traitors.older(justify.view()) else { return };
+        for to in 0..self.members {
+            let message = Message::Proposal {
+                view: *view,
+                block: *block,
+                justify: older.clone(),
+                proposer: *proposer,
+                signature: *signature,
+                prepared: None,
+                transactions: [0; 32],
+            };
+            let after = self.random.below(most) + self.random.below(most);
+            self.deliver(to, after, Event::Received { message });
+        }
     }
 
     fn deliver(&mut self, to: usize, after: Time, event: Event) {
