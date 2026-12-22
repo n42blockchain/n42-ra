@@ -5,11 +5,11 @@ use std::fs::read_to_string;
 
 use crypto::keccak256;
 
-use crate::gas::{End, Exhausted, Gas};
+use crate::gas::{self, End, Exhausted, Gas};
 use crate::machine::address_of;
 use crate::power::power;
 use crate::precompile;
-use crate::run::{run, run_system, Block, Transaction};
+use crate::run::{run, run_system, Authorization, Block, Done, Transaction};
 use crate::state::{Account, Source};
 use crate::word::Word;
 use crate::{Address, Hash};
@@ -407,6 +407,123 @@ fn a_system_call_costs_nobody_anything() {
     let system = Word::from_bytes(&hex("fffffffffffffffffffffffffffffffffffffffe"));
     assert_eq!(changes.slots, vec![(to, Word::ONE.to_bytes(), system)]);
     assert!(changes.accounts.is_empty() && changes.logs.is_empty());
+}
+
+const SENDER: Address = [0x5e; 20];
+const SIGNER: Address = [0x51; 20];
+const DELEGATE: Address = [0xde; 20];
+
+/// Runs a transaction that owes nothing for itself, so that all gas is that of what it does.
+fn run_free(world: &mut World, to: Option<Address>, gas: u64, authorizations: Vec<Authorization>) -> Done {
+    world.accounts.insert(SENDER, (0, Word::from_u64(1 << 60), Vec::new()));
+    let block = Block {
+        chain: 1144,
+        number: 1_000,
+        time: 1,
+        maker: [0xbb; 20],
+        gas_limit: 480_000_000,
+        base_fee: Word::from_u64(7),
+        random: [0; 32],
+        slot: 1_000,
+    };
+    run(&*world, &block, &Transaction {
+        sender: SENDER,
+        nonce: 0,
+        to,
+        value: Word::ZERO,
+        data: Vec::new(),
+        access: Vec::new(),
+        authorizations,
+        gas,
+        due: 0,
+        floor: 0,
+        price: Word::from_u64(7),
+        tip: Word::ZERO,
+    })
+    .unwrap()
+}
+
+fn authorization(signer: Address, nonce: u64, address: Address) -> Authorization {
+    Authorization { chain: Word::ZERO, address, nonce, signer: Some(signer) }
+}
+
+/// The nonce and the length of the code of an account after a transaction. `None` if it is as before.
+fn changed(done: &Done, address: Address) -> Option<(u64, usize)> {
+    let (_, account) = done.changes.accounts.iter().find(|(at, _)| *at == address)?;
+    let code = done.changes.codes.iter().find(|(hash, _)| *hash == account.code_hash);
+    Some((account.nonce, code.map_or(0, |(_, code)| code.len())))
+}
+
+#[test]
+fn an_account_pays_once_for_its_delegation() {
+    let to = Some([0x70; 20]);
+    let new = gas::NEW_ACCOUNT + gas::NEW_DELEGATION;
+    // It delegates, ends that, and delegates again.
+    let thrice = || {
+        vec![
+            authorization(SIGNER, 0, DELEGATE),
+            authorization(SIGNER, 1, [0; 20]),
+            authorization(SIGNER, 2, DELEGATE),
+        ]
+    };
+    let done = run_free(&mut World::default(), to, 1_000_000, thrice());
+    assert_eq!((done.end, done.state, done.regular), (End::Good, new, gas::ACCOUNT_WRITE));
+    assert_eq!(changed(&done, SIGNER), Some((3, 23)));
+
+    // One that had a delegation before the transaction pays for no new state, even after it ended that.
+    let mut world = World::default();
+    let code = [&[0xef, 1, 0][..], &DELEGATE].concat();
+    world.accounts.insert(SIGNER, (0, Word::ZERO, code));
+    let done = run_free(&mut world, to, 1_000_000, thrice().split_off(1).into_iter().map(|mut one| {
+        one.nonce -= 1;
+        one
+    }).collect());
+    assert_eq!((done.end, done.state, done.regular), (End::Good, 0, gas::ACCOUNT_WRITE));
+    assert_eq!(changed(&done, SIGNER).map(|(nonce, _)| nonce), Some(2));
+}
+
+#[test]
+fn the_largest_nonce_authorizes_nothing() {
+    for (nonce, is_good) in [(u64::MAX, false), (u64::MAX - 1, true)] {
+        let mut world = World::default();
+        world.accounts.insert(SIGNER, (nonce, Word::ZERO, Vec::new()));
+        let done = run_free(&mut world, Some([0x70; 20]), 1_000_000, vec![authorization(SIGNER, nonce, DELEGATE)]);
+        assert_eq!(done.state, if is_good { gas::NEW_DELEGATION } else { 0 });
+        assert_eq!(changed(&done, SIGNER), is_good.then_some((u64::MAX, 23)));
+    }
+}
+
+#[test]
+fn authorizations_without_enough_gas_leave_only_the_nonce() {
+    let one = gas::NEW_ACCOUNT + gas::NEW_DELEGATION + gas::ACCOUNT_WRITE;
+    let both = || vec![authorization(SIGNER, 0, DELEGATE), authorization([0x52; 20], 0, DELEGATE)];
+    let done = run_free(&mut World::default(), Some([0x70; 20]), 2 * one, both());
+    assert_eq!((done.end, done.paid, changed(&done, SIGNER)), (End::Good, 2 * one, Some((1, 23))));
+    let done = run_free(&mut World::default(), Some([0x70; 20]), 2 * one - 1, both());
+    assert_eq!((done.end, done.paid, done.state), (End::Halt, 2 * one - 1, 0));
+    assert_eq!((changed(&done, SIGNER), changed(&done, SENDER)), (None, Some((1, 0))));
+}
+
+#[test]
+fn a_used_address_gets_no_contract() {
+    let place = address_of(&SENDER, 0);
+    for (nonce, end) in [(0, End::Good), (1, End::Halt)] {
+        let mut world = World::default();
+        // With ether alone the address is still free.
+        world.accounts.insert(place, (nonce, Word::ONE, Vec::new()));
+        let done = run_free(&mut world, None, 1_000_000, Vec::new());
+        assert_eq!((done.end, changed(&done, place).is_some()), (end, end == End::Good));
+    }
+}
+
+#[test]
+fn the_hashes_of_256_blocks_can_be_asked_for() {
+    let to = [0x70; 20];
+    let mut world = World::default();
+    // The blocks 744, 743 and 1000 go to the slots 0, 1 and 2. The block itself is 1000.
+    world.accounts.insert(to, (1, Word::ZERO, hex("6102e8405f556102e7406001556103e84060025500")));
+    let done = run_free(&mut world, Some(to), 1_000_000, Vec::new());
+    assert_eq!(done.changes.slots, vec![(to, [0; 32], Word::from_bytes(&keccak256(b"744")))]);
 }
 
 const PARTS: usize = 6;
