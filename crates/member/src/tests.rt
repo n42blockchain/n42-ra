@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 use profile::certificate::{Certificate, Joined, Phase, Relayed, TimeoutCertificate};
 use profile::message::{Message, Vote};
-use profile::report::Proof;
+use profile::json::{parse, Json};
+use profile::report::{Collection, Proof, Report};
 use profile::views::{Schedule, Timers};
 use profile::Hash;
 
@@ -1474,4 +1475,118 @@ fn a_block_that_ran_or_came_from_the_disk_stays() {
         }
         assert_eq!(lost.contains(&wanted.hash), way == 2, "{way}");
     }
+}
+
+fn field<'a>(object: &'a Json, name: &str) -> Option<&'a Json> {
+    let Json::Object(fields) = object else { panic!("{object:?}") };
+    fields.iter().find(|(key, _)| key == name).map(|(_, value)| value)
+}
+
+fn number(object: &Json, name: &str) -> Option<u64> {
+    match field(object, name) {
+        Some(Json::Number(number)) => Some(*number),
+        _ => None,
+    }
+}
+
+/// What a member that knows nothing says.
+fn knows_nothing(member: usize) -> Report {
+    Report { member, view: 1, proof: Proof::Vote(Certificate::Start), leads_to: 1 }
+}
+
+/// Whether it votes for the block of this name, which the leader of view 16 made on one of view 8.
+fn votes_for(one: &mut One, name: &str) -> bool {
+    let parent = block(GENESIS, 8, 1);
+    let lock = certify(Phase::Vote, 8, parent.hash);
+    let made = Link { hash: [name.as_bytes()[0]; 32], ..block(parent, 16, 2) };
+    one.step(Event::Arrived { block: parent });
+    one.steps(good(parent));
+    one.steps([new_view(2, 16, timeout(9, lock.clone())), Event::Arrived { block: made }]);
+    let mut actions = one.step(propose(2, 16, made, lock));
+    actions.extend(one.step(Event::Checked { block: made.hash, verdict: Verdict::Good }));
+    let is_vote = votes(&actions) == [(Phase::Vote, 16, made.hash)];
+    assert!(is_vote || votes(&actions).is_empty());
+    is_vote
+}
+
+/// The vectors that ra gave to the shared set: who lost its record must not say that it never signed.
+#[test]
+fn lost_records_give_no_second_vote() {
+    let vectors = parse(&std::fs::read_to_string("testdata/lost-records.json").unwrap()).unwrap();
+    let schedule = config(0, 4, 8).schedule;
+    let Some(Json::List(vectors)) = field(&vectors, "vectors") else { panic!() };
+    let mut asked = 0;
+    for vector in vectors {
+        let parent = block(GENESIS, 8, 1);
+        let lock = certify(Phase::Vote, 8, parent.hash);
+        let mut all: Vec<One> = (0..4usize).map(One::new).collect();
+        let Some(Json::List(steps)) = field(vector, "steps") else { panic!() };
+        for step in steps {
+            let what = format!("{step:?}");
+            if let Some(me) = number(step, "asks") {
+                let mut collection = Collection::new([1; 32]);
+                let (mut counted, mut floor, mut proofs) = (0, None, Vec::new());
+                for member in [0usize, 2, 3] {
+                    let expected = field(field(step, "answers").unwrap(), &member.to_string()).unwrap();
+                    // The second one lies.
+                    let report = match all[member].member.report() {
+                        _ if member == 2 => knows_nothing(2),
+                        None => {
+                            assert_eq!(*expected, Json::Null, "{what}");
+                            continue;
+                        }
+                        Some((view, proof)) => {
+                            Report { member, view, leads_to: proof.leads_to(&schedule).unwrap(), proof }
+                        }
+                    };
+                    let found = (Some(report.view), Some(report.leads_to));
+                    assert_eq!(found, (number(expected, "v_m"), number(expected, "enter")), "{what}");
+                    counted += 1;
+                    floor = collection.count(&report, 4, &schedule);
+                    proofs.push(report.proof);
+                }
+                assert_eq!((Some(counted), floor), (number(step, "counted"), number(step, "floor")), "{what}");
+                if let Some(without) = field(step, "without_the_rule") {
+                    let wrong = collection.count(&knows_nothing(0), 4, &schedule);
+                    assert_eq!(wrong, number(without, "floor"), "{what}");
+                    // With that floor it votes again.
+                    let mut again = One::new(1);
+                    again.member = start(1, 8, Record::lost(), GENESIS).expect("the record is right");
+                    again.steps([Event::Start, Event::Floor { view: wrong.unwrap() }]);
+                    assert!(votes_for(&mut again, "B"));
+                }
+                let one = &mut all[me as usize];
+                proofs.into_iter().for_each(|proof| drop(one.step(Event::Reported { proof })));
+                if let Some(view) = floor {
+                    one.step(Event::Floor { view });
+                }
+                asked += 1;
+                continue;
+            }
+            let me = number(step, "member").unwrap() as usize;
+            let one = &mut all[me];
+            if field(step, "loses_record").is_some() {
+                *one = One::new(me);
+                one.member = start(me, 8, Record::lost(), GENESIS).expect("the record is right");
+                one.step(Event::Start);
+            } else if let Some(view) = number(step, "operator_floor") {
+                one.step(Event::Floor { view });
+            } else if field(step, "signs").is_some() {
+                one.now += 100_000;
+                let given_up = timeouts(&one.step(Event::Tick)).last().map(|(view, _)| *view);
+                assert_eq!(given_up, number(step, "view"), "{what}");
+            } else if let Some(Json::Text(made)) = field(step, "offered") {
+                assert_eq!(field(step, "votes"), Some(&Json::Bool(votes_for(one, made))), "{what}");
+            } else {
+                let view = number(step, "view").unwrap();
+                if field(step, "receives") == Some(&Json::Text("TC".to_string())) {
+                    one.step(relay(3, view, Certificate::Start, &timeout(view, lock.clone())));
+                } else {
+                    one.step(prepared(view, parent.hash));
+                }
+                assert_eq!(Some(one.member.view()), number(step, "enters"), "{what}");
+            }
+        }
+    }
+    assert_eq!(asked, 4);
 }
