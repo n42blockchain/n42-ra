@@ -1,37 +1,90 @@
 # n42-ra
 
-An experimental N42 node, written from scratch in [Rattle](https://github.com/anthropics/rattle).
+An N42 blockchain node, written from scratch in [Rattle](https://github.com/anthropics/rattle), a language like Rust
+whose programs can be proved correct down to the machine code.
 
 > [!WARNING]
 > This is research. It isn't audited, nothing in it is proved yet, and the language is a research preview itself.
 > Never use it with real keys or real value. See [the known limits](docs/KNOWN_LIMITS.md).
 
-The first goal is a chain of its own with 7 validators and HotStuff-2 consensus. [The plan](docs/PLAN.md) (in Chinese) has
-the steps.
+It uses no library but Rattle's own: cryptography, storage, consensus and networking are all in this repository.
+
+## Where it stands
+
+- **A chain of its own works.** 4 to 31 members agree on blocks with HotStuff-2, move money between accounts, survive
+  kills and restarts, and catch up when they fall behind. Its formats are ra's own.
+- **Joining the other N42 clients is under way.** gov5 (Go), n42-rs and n42-26 (Rust) share a standard, Profile 1. ra
+  reads its genesis files, headers and state tree, and signs with BLS12-381, with the same bytes as the vectors that
+  gov5 publishes. The node doesn't use any of that yet. Transactions with the EVM and the network protocols come next.
+  [PROFILE1.md](docs/PROFILE1.md) has the steps.
+
+## Building
+
+You need x86-64 Linux and a Rattle compiler built from source, in `../rattle/rattle` or where `RATTLE_SOURCE` says.
+Bazel isn't needed.
+
+```sh
+./build.sh release  # the programs, optimized, in build/release
+./build.sh test     # all tests, or those of the crates named after it
+./ci.sh             # everything: builds, tests, and short runs of the checks below
+```
+
+## Trying it
+
+This makes a network of 4 members with new test keys, and runs it on this machine:
+
+```sh
+node=build/release/node
+$node init /tmp/net 4 27000
+for member in 0 1 2 3; do
+  $node run /tmp/net $member $((27040 + member)) > /tmp/net-$member.log 2>&1 &
+done
+
+curl -s localhost:27040/height        # the newest final block
+curl -s localhost:27040/block/1
+$node load /tmp/net 27040 5 20        # 20 transfers per second for 5 seconds
+
+kill $(jobs -p)
+$node replay /tmp/net 0               # execute all blocks of member 0 again, and check them
+```
+
+Each member answers on its own port, to this machine only: `GET /height`, `/block/N`, `/account/A` and `POST /transfer`.
+
+## What is here
 
 | Crate | Contents |
 |---|---|
 | `prim` | The canonical encoding |
-| `crypto` | SHA-2 and Ed25519 |
+| `crypto` | SHA-2, Keccak-256, BLAKE3 and Ed25519 |
+| `bls` | BLS signatures on BLS12-381 |
+| `profile` | The genesis file, headers and state tree of Profile 1 |
 | `store` | The log with its snapshots, and the journal of votes |
-| `storm` | Crashes the store again and again, and checks that it keeps its promises |
-| `bench` | Checks and times the optimized cryptography |
-| `node` | A placeholder |
+| `consensus` | HotStuff-2 as a state machine without input or output, and catching up |
+| `state` | Accounts, transfers, their pool, and the state tree of ra's own chain |
+| `net` | Links between members |
+| `node` | The program: genesis, member, HTTP interface, replay and load |
+| `sim`, `storm`, `bench` | The simulator, the crash test of the store, and the benchmark |
 
-## Building
+## How it is checked
 
-You need x86-64 Linux and a Rattle compiler built from source, in `../rattle` or where `RATTLE_SOURCE` says. Bazel isn't
-needed.
+| Script | What it does |
+|---|---|
+| `sim.sh` | Runs committees in simulated time with bad networks, crashes and traitors, and looks for forks |
+| `mutants.sh` | Takes one safety rule at a time out of the code, and checks that the simulator notices |
+| `storm.sh` | Crashes the store again and again, and checks that it keeps its promises |
+| `cluster.sh` | Runs 7 real members under load, kills them at random, and compares their blocks and accounts |
 
-```sh
-./build.sh          # build
-./build.sh test     # run the tests
-./build.sh release  # build at O3
-./ci.sh             # all of these, a short storm, and checks of the scripts' own guards
-```
+They need `./build.sh release` first. `storm.sh` and `cluster.sh` write to `/data2/n42-build/ra` unless `STORM_FOLDER`
+and `CLUSTER_FOLDER` name other folders. All scripts stop while the folder that `SLOT_LOCK` names exists, since we share
+a machine with benchmarks.
 
-`storm.sh` writes to `/data2/n42-build/ra` unless `STORM_FOLDER` names another folder. The scripts stop while the folder
-that `SLOT_LOCK` names exists, since we share a machine with benchmarks.
+## Documents
+
+- [PLAN.md](docs/PLAN.md) (in Chinese): the goals, choices and milestones
+- [PROFILE1.md](docs/PROFILE1.md): what joining the other clients takes
+- [HOTSTUFF2.md](docs/HOTSTUFF2.md): where each rule of the paper is in the code
+- [M5_DESIGN.md](docs/M5_DESIGN.md): the design of ra's own chain
+- [KNOWN_LIMITS.md](docs/KNOWN_LIMITS.md) and [RATTLE_ISSUES.md](docs/RATTLE_ISSUES.md)
 
 ## License
 
