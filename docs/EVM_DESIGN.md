@@ -94,6 +94,20 @@ Speed is measured from the first version on. The need is modest: rounds use 150 
 8 s. The largest block is another matter: 480 million gas has to fit into the slot, and that decides about optimizing
 the interpreter and the pairing.
 
+A block full of one operation has to run at 60 million gas per second to end within the slot. On one core, with an
+optimized build, most do. These don't, in the worst case of each (million gas per second, measured 2026-12-22):
+
+| Operation | Speed | Full block |
+|---|---|---|
+| Multiples on BLS12-381's second group (0x0e), one point | 42 | 11.4 s |
+| The same, 64 to 300 points | 47 to 53 | 10.2 s |
+| A multiple on BN254 (0x07) | 51 | 9.4 s |
+| Recovering a key (0x01) | 51 | 9.4 s |
+| One pairing on BN254 (0x08) | 55 | 8.7 s |
+
+KZG proofs (0x0a), long inputs of Keccak-256 and BLAKE2 are only just above 60. Nobody sends such blocks today, but
+somebody could. Until these are faster, or run on several cores, ra may fall behind for the length of such an attack.
+
 ## Order
 
 1. `secp`, transactions and receipts: V4, V5, V10.
