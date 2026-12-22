@@ -1,0 +1,28 @@
+#!/bin/bash
+# make-ethereum-tests.sh FIXTURES OUT: flattens Ethereum's state tests for Amsterdam into 16 files, OUT/0.txt to 15.txt.
+# FIXTURES is the unpacked fixtures.tar.gz of a release of github.com/ethereum/execution-specs, such as tests@v21.0.3.
+# They are too long for this repository. `ETHEREUM_TESTS=OUT ./build.sh test execute` runs them.
+#
+# All values are in hexadecimal, and "-" is an empty one. For each test: test NAME, block CHAIN NUMBER TIME MAKER
+# GAS_LIMIT BASE_FEE RANDOM SLOT, before ADDRESS NONCE BALANCE CODE [SLOT=VALUE ...] for each account, tx RAW, then
+# refused REASON, or result STATUS GAS with log ADDRESS TOPIC,..|- DATA for each log, and after ... for all accounts.
+set -euo pipefail
+fixtures=$(realpath "$1"); mkdir -p "$2"; out=$(realpath "$2")
+cat > "$out/flatten.jq" <<'JQ'
+def hex: ltrimstr("0x") | if . == "" then "-" else . end;
+def accounts($word): to_entries[] | "\($word) \(.key | hex) \(.value.nonce | hex) \(.value.balance | hex) \(.value.code | hex)"
+  + ([.value.storage | to_entries[] | " \(.key | hex)=\(.value | hex)"] | join(""));
+to_entries[] | .key as $name | .value as $test | $test.post.Amsterdam // [] | to_entries[] | .key as $at | .value as $post |
+  "test \($name | sub("^tests/"; "") | gsub(" "; "_"))/\($at)",
+  ($test.env | "block \($test.config.chainid | hex) \(.currentNumber | hex) \(.currentTimestamp | hex) \(.currentCoinbase | hex) \(.currentGasLimit | hex) \(.currentBaseFee | hex) \(.currentRandom | hex) \(.slotNumber // "0" | hex)"),
+  ($test.pre | accounts("before")),
+  "tx \($post.txbytes | hex)",
+  (if $post.expectException then "refused \($post.expectException | gsub("TransactionException."; ""))"
+   else ($post.receipt | "result \(if .status then 1 else 0 end) \(.cumulativeGasUsed | hex)",
+     (.logs[] | "log \(.address | hex) \([.topics[] | hex] | join(",") | if . == "" then "-" else . end) \(.data | hex)")) end),
+  ($post.state | accounts("after"))
+JQ
+flatten() { find "$fixtures/state_tests/for_amsterdam" -name '*.json' | LC_ALL=C sort | awk -v n="$1" 'NR % 16 == n' | tr '\n' '\0' |
+  xargs -0 jq -r -f "$out/flatten.jq" > "$out/$1.txt"; }
+for part in {0..15}; do flatten "$part" & done
+for part in {0..15}; do wait -n; done
