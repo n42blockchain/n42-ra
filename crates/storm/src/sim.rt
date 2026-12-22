@@ -1,0 +1,215 @@
+use std::collections::BTreeMap;
+use store::disk::DiskError;
+use store::faulty::{FaultyDisk, Random};
+use store::journal::{Journal, JournalError, Owner, KINDS};
+use store::log::{Log, LogError};
+
+const OWNER: Owner = Owner { chain: 4242, key: [1; 32] };
+/// More operations than one of the rounds below usually makes between two crashes.
+const REACH: u64 = 45;
+
+/// What the outside was told, and what was tried without an answer.
+struct Model {
+    payloads: BTreeMap<u64, Vec<u8>>,
+    states: BTreeMap<u64, Vec<u8>>,
+    durable: u64,
+    snapshot: u64,
+    first: u64,
+    created: bool,
+    floor: u64,
+    tried_floor: u64,
+    /// For each kind, the highest view with a permit, and the highest that was asked for.
+    voted: [u64; 4],
+    tried: [u64; 4],
+}
+
+/// Whether a step went on, or the disk crashed in it.
+enum End {
+    Crashed,
+    Broken(String),
+}
+
+impl From<LogError> for End {
+    fn from(error: LogError) -> End {
+        if error == LogError::Disk(DiskError::Crashed) { End::Crashed } else { End::Broken(format!("log: {error:?}")) }
+    }
+}
+
+impl From<JournalError> for End {
+    fn from(error: JournalError) -> End {
+        if error == JournalError::Disk(DiskError::Crashed) {
+            End::Crashed
+        } else {
+            End::Broken(format!("journal: {error:?}"))
+        }
+    }
+}
+
+fn check(holds: bool, claim: &str) -> Result<(), End> {
+    if holds { Ok(()) } else { Err(End::Broken(claim.to_string())) }
+}
+
+fn use_log(disk: &FaultyDisk, model: &mut Model, random: &mut Random) -> Result<(), End> {
+    let (mut log, recovered) = Log::open(disk.clone(), 600)?;
+    check(log.last() >= model.durable, "a durable record is gone")?;
+    check(log.first() <= std::cmp::max(model.first, 1), "a record was pruned that nobody asked to prune")?;
+    for number in log.first()..=log.last() {
+        let payload = log.read(number)?;
+        check(model.payloads.get(&number) == Some(&payload), "a record changed, or was never written")?;
+    }
+    match recovered.snapshot {
+        Some(snapshot) => {
+            check(snapshot.number >= model.snapshot, "a snapshot is gone")?;
+            check(model.states.get(&snapshot.number) == Some(&snapshot.state), "a snapshot changed")?;
+            check(log.first() <= snapshot.number + 1, "records after the snapshot are gone")?;
+        }
+        None => check(model.snapshot == 0, "every snapshot is gone")?,
+    }
+    check(recovered.damaged_snapshots == 0, "a crash damaged a snapshot")?;
+
+    // Opening made all of these durable. The rest is as if it never was, and its numbers are used again.
+    model.durable = log.last();
+    loop {
+        match random.below(12) {
+            0..=5 => {
+                let mut payload = Vec::new();
+                for _ in 0..random.below(150) {
+                    payload.push(random.next() as u8);
+                }
+                let number = log.last() + 1;
+                model.payloads.insert(number, payload.clone());
+                check(log.append(&payload)? == number, "a number was skipped")?;
+            }
+            6..=8 => {
+                model.durable = log.commit()?;
+                check(model.durable == log.last(), "a commit left something out")?;
+            }
+            9..=10 => {
+                let number = log.last();
+                let state = random.next().to_le_bytes().to_vec();
+                if !model.states.contains_key(&number) {
+                    model.states.insert(number, state.clone());
+                }
+                let state = model.states.get(&number).unwrap().clone();
+                model.snapshot = log.snapshot(&state)?;
+                model.durable = log.durable();
+            }
+            _ => {
+                let below = 1 + random.below(log.last() + 1);
+                model.first = std::cmp::max(model.first, below);
+                log.prune(below)?;
+            }
+        }
+    }
+}
+
+fn use_journal(disk: &FaultyDisk, model: &mut Model, random: &mut Random) -> Result<(), End> {
+    let floor = if random.below(4) == 0 { model.tried_floor + random.below(3) } else { 0 };
+    model.tried_floor = std::cmp::max(model.tried_floor, floor);
+    let mut journal = match Journal::open(disk.clone(), OWNER, floor) {
+        Err(JournalError::Missing) => {
+            check(!model.created, "the journal is gone")?;
+            Journal::create(disk.clone(), OWNER, floor)?
+        }
+        other => other?,
+    };
+    model.created = true;
+    check(journal.floor() >= model.floor && journal.floor() >= floor, "the floor went down")?;
+    check(journal.floor() <= model.tried_floor, "the floor rose by itself")?;
+    model.floor = journal.floor();
+    for kind in KINDS {
+        let at = kind.code() as usize - 1;
+        let last = match journal.last(kind) {
+            Some((view, block)) => {
+                check(block == [view as u8; 32], "a vote's block changed")?;
+                view
+            }
+            None => 0,
+        };
+        check(last >= model.voted[at], "a vote was forgotten")?;
+        check(last <= model.tried[at], "a vote was made up")?;
+        if model.voted[at] > 0 {
+            let again = journal.raise_and_record(kind, model.voted[at], [0; 32]);
+            check(matches!(again, Err(JournalError::Refused)), "a second vote was allowed")?;
+        }
+    }
+
+    loop {
+        let kind = KINDS[random.below(4) as usize];
+        let at = kind.code() as usize - 1;
+        if random.below(5) == 0 {
+            let floor = model.tried_floor + random.below(3);
+            model.tried_floor = floor;
+            journal.raise_floor(floor)?;
+            model.floor = floor;
+            continue;
+        }
+        let view = std::cmp::max(model.tried[at], model.floor) + 1 + random.below(3);
+        model.tried[at] = view;
+        let permit = journal.raise_and_record(kind, view, [view as u8; 32])?;
+        check(permit.view() == view && permit.view() > model.voted[at], "a permit is wrong")?;
+        model.voted[at] = view;
+    }
+}
+
+pub fn run(seed: u64, crashes: u64, liar: Option<String>) -> Result<(), String> {
+    let mut random = Random::new(seed);
+    let mut points: BTreeMap<String, u64> = BTreeMap::new();
+    let mut done = 0u64;
+    let mut world = 0u64;
+    let mut power_losses = 0u64;
+    while done < crashes {
+        world += 1;
+        let log_disk = FaultyDisk::new(random.next());
+        let journal_disk = FaultyDisk::new(random.next());
+        if let Some(prefix) = &liar {
+            log_disk.lie_about(prefix);
+            journal_disk.lie_about(prefix);
+        }
+        let mut model = Model {
+            payloads: BTreeMap::new(),
+            states: BTreeMap::new(),
+            durable: 0,
+            snapshot: 0,
+            first: 0,
+            created: false,
+            floor: 0,
+            tried_floor: 1,
+            voted: [0; 4],
+            tried: [0; 4],
+        };
+        for round in 0..24u32 {
+            for is_log in [true, false] {
+                let disk = if is_log { &log_disk } else { &journal_disk };
+                // Every other time early, to crash in the recovery from the crash before.
+                let reach = if random.below(2) == 0 { 10 } else { REACH };
+                disk.crash_after(random.below(reach));
+                let end = if is_log {
+                    use_log(disk, &mut model, &mut random)
+                } else {
+                    use_journal(disk, &mut model, &mut random)
+                };
+                match end {
+                    Err(End::Crashed) => {}
+                    Err(End::Broken(problem)) => {
+                        return Err(format!("{problem} (seed {seed}, world {world}, round {round})"));
+                    }
+                    Ok(()) => return Err("a round ended without a crash".to_string()),
+                }
+                *points.entry(disk.latest()).or_insert(0) += 1;
+                done += 1;
+                if random.below(3) == 0 {
+                    disk.restart_after_kill();
+                } else {
+                    disk.restart_after_power_loss();
+                    power_losses += 1;
+                }
+            }
+        }
+    }
+    println!("{done} crashes, {power_losses} of them power losses, in {world} worlds: every promise was kept");
+    for (point, count) in points.iter() {
+        println!("  at {point}: {count}");
+    }
+    Ok(())
+}

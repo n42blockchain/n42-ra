@@ -1,8 +1,11 @@
 //! The journal of votes, which keeps a member from ever signing twice in one view.
 //!
-//! It is one small file with two copies of the same record, in different sectors. Each change writes and syncs the
-//! first copy and then the second, and only then is it reported. So a crash tears at most one copy, and the other
-//! has everything that was reported. Damage to one copy later loses nothing either.
+//! It is one small file with two copies of the same record, in different sectors. Each change writes and syncs one
+//! copy and then the other, and only then is it reported. So a crash tears at most one copy, and the other has
+//! everything that was reported. Damage to one copy later loses nothing either.
+//!
+//! That needs care after a crash, when only one copy may be good. Opening first syncs that copy, which may be only in
+//! the kernel's memory, and then writes the other one before it. Otherwise a second crash could tear them both.
 //!
 //! Opening never makes a new journal: without the old one, nobody knows what this key has signed.
 
@@ -101,6 +104,8 @@ pub struct Journal<D> {
     disk: D,
     owner: Owner,
     votes: Votes,
+    /// The copy to write next, which is never the only good one.
+    next: u64,
     stopped: bool,
 }
 
@@ -145,6 +150,11 @@ fn decode(bytes: &[u8]) -> Option<(Owner, Votes)> {
     Some((owner, votes))
 }
 
+/// Where the other copy starts.
+fn other_copy(offset: u64) -> u64 {
+    if offset == 0 { COPY_BYTES } else { 0 }
+}
+
 /// The whole rule of what may be signed. It is a function of its own so that it can be proved.
 fn is_allowed(votes: &Votes, kind: VoteKind, view: u64) -> bool {
     view >= votes.floor && view > votes.last[kind.index()].0
@@ -162,7 +172,7 @@ impl<D: Disk> Journal<D> {
             }
         }
         let votes = Votes { change: 1, floor, last: [(0, [0; 32]); 4] };
-        let mut journal = Journal { disk, owner, votes, stopped: false };
+        let mut journal = Journal { disk, owner, votes, next: 0, stopped: false };
         journal.create_file().map_err(JournalError::Disk)?;
         Ok(journal)
     }
@@ -184,6 +194,7 @@ impl<D: Disk> Journal<D> {
             return Err(JournalError::Missing);
         }
         let mut newest: Option<(Owner, Votes)> = None;
+        let mut next = 0;
         for offset in [0, COPY_BYTES] {
             // A copy that can't be read counts as damaged, for the other may be fine.
             let copy = match disk.read_at(NAME, offset, RECORD_BYTES) {
@@ -197,6 +208,7 @@ impl<D: Disk> Journal<D> {
                 };
                 if is_newer {
                     newest = Some((owner, votes));
+                    next = other_copy(offset);
                 }
             }
         }
@@ -204,9 +216,10 @@ impl<D: Disk> Journal<D> {
         if found != owner {
             return Err(JournalError::WrongOwner);
         }
-        let mut journal = Journal { disk, owner, votes, stopped: false };
+        let mut journal = Journal { disk, owner, votes, next, stopped: false };
         // After a kill, neither the name nor the newest copy may be durable yet.
         journal.disk.sync_names().map_err(JournalError::Disk)?;
+        journal.disk.sync(NAME).map_err(JournalError::Disk)?;
         let raised = Votes { floor: std::cmp::max(votes.floor, floor), ..votes };
         journal.replace(raised)?;
         Ok(journal)
@@ -220,7 +233,7 @@ impl<D: Disk> Journal<D> {
         self.stopped = true;
         let votes = Votes { change: self.votes.change + 1, ..votes };
         let record = encode(&self.owner, &votes);
-        for offset in [0, COPY_BYTES] {
+        for offset in [self.next, other_copy(self.next)] {
             self.disk.write_at(NAME, offset, &record).map_err(JournalError::Disk)?;
             self.disk.sync(NAME).map_err(JournalError::Disk)?;
         }

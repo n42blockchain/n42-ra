@@ -9,10 +9,13 @@ fail() { echo "CI FAILED: $*" >&2; exit 1; }
 ./build.sh release
 [ "$(./build/build/node)" = "n42-ra chain 4242" ] || fail "node printed something else"
 
+# A short storm; `./storm.sh` alone is the long one.
+./storm.sh 32000 640
+
 # The guards run on copies, each with its own build folder, and against a lock of their own.
 scratch=$(mktemp -d); trap 'rm -rf "$scratch"' EXIT
 export RATTLE_SOURCE=${RATTLE_SOURCE:-$(realpath ../rattle/rattle)}
-copy() { mkdir "$scratch/$1"; cp -r build.sh crates.list crates "$scratch/$1/"; mkdir "$scratch/$1/build"; cp -r build/library-* "$scratch/$1/build/"; }
+copy() { mkdir "$scratch/$1"; cp -r build.sh watched.sh crates.list crates "$scratch/$1/"; mkdir "$scratch/$1/build"; cp -r build/library-* "$scratch/$1/build/"; }
 
 no_dialect() {
   copy dialect; sed -i 1d "$scratch/dialect/crates/prim/src/lib.rt"
