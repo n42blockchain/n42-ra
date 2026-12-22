@@ -38,6 +38,8 @@ Each ends with the vectors named, the mutants or attacks that belong to it, and 
    (roots), V8, AM39. *Written in `crates/profile`; not yet used by the node, not yet reviewed.*
 2. **BLS12-381.** Fields, both groups, pairing, hashing to the curve, aggregation, subgroup checks. Then seals,
    certificates and all signed messages. V1 (the 8 refusals that need signatures), V6.
+   *The signatures are written in `crates/bls`, and equal those of gov5 in V1 and V6. They verify at about 460 per second
+   on one core. Certificates, messages and the refusals are left, and a review.*
 3. **Execution.** secp256k1, transactions, the EVM with its precompiles, receipts, rewards, the committee's evidence.
    V2, V3 (from transactions), V4, V5, V10, V11, and the published Ethereum tests. This is the largest step.
 4. **Network.** libp2p and its parts, GossipSub with the standard's parameters, SSZ, Snappy, range sync. V9, and a

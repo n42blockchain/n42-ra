@@ -1,0 +1,388 @@
+//! testdata/README.md says where the vectors are from. Tests run in the repository's root.
+
+use crate::constants::{NEGATED_INVERSE, ONE, P, SQUARE_OF_ONE};
+use crate::curve::{first_generator, second_generator, Point, ORDER, X};
+use crate::field::{Field, Fp};
+use crate::hash::hash_to_group;
+use crate::pairing::{is_product_one, last_power, lines};
+use crate::tower::{Fp12, Fp2, Fp6};
+use crate::{join, verify_joined, PublicKey, SecretKey};
+
+fn hex(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if text == "-" {
+        return bytes;
+    }
+    for at in 0..text.len() / 2 {
+        bytes.push(u8::from_str_radix(&text[at * 2..at * 2 + 2], 16).unwrap());
+    }
+    bytes
+}
+
+fn array<const N: usize>(bytes: &[u8]) -> [u8; N] {
+    let mut array = [0u8; N];
+    array.copy_from_slice(bytes);
+    array
+}
+
+fn lines_of(file: &str) -> Vec<Vec<String>> {
+    let mut lines = Vec::new();
+    for line in std::fs::read_to_string(file).unwrap().lines() {
+        let mut words = Vec::new();
+        for word in line.split(' ') {
+            words.push(word.to_string());
+        }
+        lines.push(words);
+    }
+    lines
+}
+
+fn number(bytes: &[u8]) -> Fp {
+    Fp::from_bytes(&array(bytes)).unwrap()
+}
+
+/// Some number of the field that differs for each seed.
+fn some(seed: u64) -> Fp {
+    let mut wide = [0u8; 64];
+    wide[..32].copy_from_slice(&crypto::sha256(&seed.to_be_bytes()));
+    wide[32..].copy_from_slice(&crypto::sha256(&(!seed).to_be_bytes()));
+    Fp::from_wide_bytes(&wide)
+}
+
+fn some_pair(seed: u64) -> Fp2 {
+    Fp2(some(2 * seed), some(2 * seed + 1))
+}
+
+#[test]
+fn constants_are_what_they_say() {
+    assert_eq!(P[0].wrapping_mul(NEGATED_INVERSE), u64::MAX);
+    // 2^384 mod p, by doubling 1 in the form of plain numbers.
+    let mut power = Fp::from_u64(1);
+    for _ in 0..384u32 {
+        power = power.double();
+    }
+    let mut plain = [0u8; 48];
+    for at in 0..6usize {
+        plain[40 - at * 8..48 - at * 8].copy_from_slice(&ONE[at].to_be_bytes());
+    }
+    assert_eq!(power.to_bytes(), plain);
+    assert!(Fp::new([1, 0, 0, 0, 0, 0]).equals(Fp::one()));
+    for at in 0..6usize {
+        plain[40 - at * 8..48 - at * 8].copy_from_slice(&SQUARE_OF_ONE[at].to_be_bytes());
+    }
+    assert_eq!(power.square().to_bytes(), plain);
+    // p = (x - 1)^2 (x^4 - x^2 + 1) / 3 + x with x = -X, and p is 0.
+    let x = Fp::from_u64(X).negate();
+    let order = x.square().square().subtract(x.square()).add(Fp::one());
+    let less = x.subtract(Fp::one()).square();
+    assert!(less.multiply(order).multiply(Fp::from_u64(3).invert()).add(x).is_zero());
+    assert!(first_generator().is_on_curve() && second_generator().is_on_curve());
+}
+
+#[test]
+fn fields_obey_their_laws() {
+    for seed in 0..20u64 {
+        let (a, b, c) = (some_pair(3 * seed), some_pair(3 * seed + 1), some_pair(3 * seed + 2));
+        assert!(a.add(b).multiply(c).equals(a.multiply(c).add(b.multiply(c))));
+        assert!(a.multiply(b).equals(b.multiply(a)));
+        assert!(a.square().equals(a.multiply(a)));
+        assert!(a.multiply(a.invert()).equals(Fp2::one()));
+        assert!(a.subtract(b).add(b).equals(a));
+        let root = a.square().root().unwrap();
+        assert!(root.equals(a) || root.equals(a.negate()));
+        assert!(a.0.square().root().is_some() && a.0.is_large() != a.0.negate().is_large());
+
+        let whole = Fp12(Fp6(a, b, c), Fp6(b, c, a.square()));
+        assert!(whole.multiply(whole.invert()).is_one());
+        assert!(whole.square().equals(whole.multiply(whole)));
+        let line = Fp12(Fp6(a, b, Fp2::zero()), Fp6(Fp2::zero(), c, Fp2::zero()));
+        assert!(whole.times_line(a, b, c).equals(whole.multiply(line)));
+        // The power p is linear and multiplicative, and 12 of them do nothing.
+        let mut turned = whole;
+        for _ in 0..12u32 {
+            turned = turned.turn();
+        }
+        assert!(turned.equals(whole));
+        assert!(whole.multiply(line).turn().equals(whole.turn().multiply(line.turn())));
+        for _ in 0..6u32 {
+            turned = turned.turn();
+        }
+        assert!(turned.equals(whole.conjugate()));
+    }
+    // Numbers with one part, whose roots take a path of their own.
+    let single = Fp2(some(7), Fp::zero());
+    assert!(single.root().unwrap().square().equals(single));
+    assert!(single.negate().root().unwrap().square().equals(single.negate()));
+    assert!(Fp2::zero().root().unwrap().is_zero());
+}
+
+#[test]
+fn encodings_of_numbers_are_canonical() {
+    let mut prime = [0u8; 48];
+    for at in 0..6usize {
+        prime[40 - at * 8..48 - at * 8].copy_from_slice(&P[at].to_be_bytes());
+    }
+    assert!(Fp::from_bytes(&prime).is_none());
+    assert!(Fp::from_bytes(&[0xff; 48]).is_none());
+    prime[47] -= 1;
+    let largest = Fp::from_bytes(&prime).unwrap();
+    assert_eq!(largest.to_bytes(), prime);
+    assert!(largest.add(Fp::one()).is_zero() && Fp::zero().subtract(Fp::one()).equals(largest));
+    assert!(largest.is_large() && !Fp::one().is_large() && !Fp::zero().is_large());
+    // 2^512 - 1 mod p, against 2^256 (2^256 - 1) + 2^256 - 1.
+    let mut half = [0u8; 48];
+    half[16..].copy_from_slice(&[0xff; 32]);
+    let half = number(&half);
+    assert!(Fp::from_wide_bytes(&[0xff; 64]).equals(half.add(Fp::one()).multiply(half).add(half)));
+}
+
+#[test]
+fn points_obey_the_laws_of_a_group() {
+    let point = second_generator();
+    let other = point.times(&[5]);
+    assert!(point.double().equals(&point.add(&point)));
+    assert!(point.double().double().add(&point).equals(&other));
+    assert!(point.add(&point.negate()).is_infinity());
+    assert!(point.add(&Point::infinity()).equals(&point));
+    assert!(Point::<Fp2>::infinity().double().is_infinity());
+    assert!(point.times(&ORDER).is_infinity() && first_generator().times(&ORDER).is_infinity());
+    assert!(!point.equals(&other) && !point.equals(&Point::infinity()));
+    assert!(other.is_on_curve() && other.add(&point).is_on_curve());
+}
+
+/// The short checks of the groups must agree with the definition: that the order's multiple is infinity.
+#[test]
+fn checks_of_the_groups_agree_with_their_definition() {
+    assert!(first_generator().is_in_group() && second_generator().is_in_group());
+    let (mut first, mut second) = (0, 0);
+    for seed in 0..24u64 {
+        let x = some(seed);
+        if let Some(y) = x.square().multiply(x).add(Fp::from_u64(4)).root() {
+            let point = Point::new(x, y);
+            assert!(point.is_on_curve());
+            assert_eq!(point.is_in_group(), point.times(&ORDER).is_infinity());
+            // The part of the point that isn't in the group stays out of it.
+            assert!(!point.times(&ORDER).is_in_group() || point.times(&ORDER).is_infinity());
+            first += 1;
+        }
+        let x = some_pair(seed);
+        let four = Fp::from_u64(4);
+        if let Some(y) = x.square().multiply(x).add(Fp2(four, four)).root() {
+            let point = Point::new(x, y);
+            assert!(point.is_on_curve());
+            assert_eq!(point.is_in_group(), point.times(&ORDER).is_infinity());
+            assert!(!point.times(&ORDER).is_in_group());
+            assert!(point.into_group().is_in_group() && point.into_group().times(&ORDER).is_infinity());
+            second += 1;
+        }
+    }
+    assert!(first > 4 && second > 4);
+}
+
+#[test]
+fn hashes_to_the_curve_as_rfc_9380() {
+    let vectors = lines_of("testdata/bls-hash.txt");
+    assert_eq!(vectors.len(), 5);
+    for vector in &vectors {
+        let point = hash_to_group(&hex(&vector[0]), b"QUUX-V01-CS02-with-BLS12381G2_XMD:SHA-256_SSWU_RO_");
+        let (x, y) = point.affine().unwrap();
+        for (part, expected) in [(x.1, &vector[1]), (x.0, &vector[2]), (y.1, &vector[3]), (y.0, &vector[4])] {
+            assert_eq!(part.to_bytes()[..], hex(expected)[..]);
+        }
+        assert!(point.is_in_group());
+    }
+}
+
+#[test]
+fn pairings_are_bilinear() {
+    let (first, second) = (first_generator(), second_generator());
+    let pair = |a: &Point<Fp>, b: &Point<Fp2>| last_power(lines(&[(*a, *b)]));
+    let once = pair(&first, &second);
+    assert!(!once.is_one());
+    let both = pair(&first.times(&[3]), &second.times(&[5]));
+    assert!(both.equals(pair(&first.times(&[15]), &second)));
+    assert!(both.equals(pair(&first, &second.times(&[15]))));
+    let mut power = Fp12::one();
+    for _ in 0..15u32 {
+        power = power.multiply(once);
+    }
+    assert!(both.equals(power));
+}
+
+/// EIP-2537's encodings: 64 bytes for each number, and all zero for infinity. `None` for what it refuses.
+fn eip_number(bytes: &[u8]) -> Option<Fp> {
+    if bytes[..16] == [0u8; 16] { Fp::from_bytes(&array(&bytes[16..64])) } else { None }
+}
+
+fn eip_first(bytes: &[u8]) -> Option<Point<Fp>> {
+    let (x, y) = (eip_number(bytes)?, eip_number(&bytes[64..])?);
+    let point = if x.is_zero() && y.is_zero() { Point::infinity() } else { Point::new(x, y) };
+    if point.is_on_curve() && point.is_in_group() { Some(point) } else { None }
+}
+
+fn eip_second(bytes: &[u8]) -> Option<Point<Fp2>> {
+    let x = Fp2(eip_number(bytes)?, eip_number(&bytes[64..])?);
+    let y = Fp2(eip_number(&bytes[128..])?, eip_number(&bytes[192..])?);
+    let point = if x.is_zero() && y.is_zero() { Point::infinity() } else { Point::new(x, y) };
+    if point.is_on_curve() && point.is_in_group() { Some(point) } else { None }
+}
+
+fn eip_pairs(bytes: &[u8]) -> Option<Vec<(Point<Fp>, Point<Fp2>)>> {
+    let mut pairs = Vec::new();
+    for pair in bytes.chunks(384) {
+        pairs.push((eip_first(pair)?, eip_second(&pair[128..])?));
+    }
+    Some(pairs)
+}
+
+#[test]
+fn points_and_pairings_of_eip_2537() {
+    let vectors = lines_of("testdata/bls-points.txt");
+    let (mut pairings, mut refused, mut multiples) = (0, 0, 0);
+    for vector in &vectors {
+        let input = hex(&vector[1]);
+        match vector[0].as_str() {
+            "pairing" => match eip_pairs(&input) {
+                None => {
+                    assert_eq!(vector[2], "refused");
+                    refused += 1;
+                }
+                Some(pairs) => {
+                    assert_eq!(if is_product_one(&pairs) { "1" } else { "0" }, vector[2]);
+                    pairings += 1;
+                }
+            },
+            "first" => {
+                let expected = eip_first(&hex(&vector[2])).unwrap();
+                assert!(eip_first(&input).unwrap().times(&input[128..]).equals(&expected));
+                multiples += 1;
+            }
+            _ => {
+                let expected = eip_second(&hex(&vector[2])).unwrap();
+                assert!(eip_second(&input).unwrap().times(&input[256..]).equals(&expected));
+                multiples += 1;
+            }
+        }
+    }
+    assert_eq!((pairings, refused, multiples), (15, 20, 22));
+}
+
+#[test]
+fn signs_and_verifies_as_gov5() {
+    let (mut one, mut many) = (0, 0);
+    for vector in &lines_of("testdata/bls-signatures.txt") {
+        if vector[0] == "one" {
+            let secret = SecretKey::from_bytes(&array(&hex(&vector[1]))).unwrap();
+            assert_eq!(secret.public_key().to_bytes()[..], hex(&vector[2])[..]);
+            let public = PublicKey::from_bytes(&array(&hex(&vector[2]))).unwrap();
+            let (message, signature) = (hex(&vector[3]), array(&hex(&vector[4])));
+            assert_eq!(secret.sign(&message), signature);
+            assert!(public.verify(&message, &signature));
+            assert!(!public.verify(&message[1..], &signature));
+            one += 1;
+            continue;
+        }
+        let mut keys = Vec::new();
+        for key in vector[1].split(',') {
+            keys.push(PublicKey::from_bytes(&array(&hex(key))).unwrap());
+        }
+        let mut signers = Vec::new();
+        for key in &keys {
+            signers.push(key);
+        }
+        let (message, signature) = (hex(&vector[2]), array(&hex(&vector[3])));
+        assert!(verify_joined(&signers, &message, &signature));
+        // One fewer, or one twice.
+        assert!(!verify_joined(&signers[1..], &message, &signature));
+        signers.push(&keys[0]);
+        assert!(!verify_joined(&signers, &message, &signature));
+        many += 1;
+    }
+    assert_eq!((one, many), (7, 3));
+}
+
+#[test]
+fn joined_signatures_need_every_signer() {
+    let mut secrets = Vec::new();
+    let mut signatures = Vec::new();
+    for at in 1..4u8 {
+        let secret = SecretKey::from_bytes(&[at; 32]).unwrap();
+        signatures.push(secret.sign(b"a vote"));
+        secrets.push(secret);
+    }
+    let keys = [secrets[0].public_key(), secrets[1].public_key(), secrets[2].public_key()];
+    let joined = join(&signatures).unwrap();
+    assert!(verify_joined(&keys, b"a vote", &joined));
+    assert!(!verify_joined(&keys, b"another", &joined));
+    assert!(!verify_joined(&keys[..2], b"a vote", &joined));
+    assert!(!verify_joined(&[], b"a vote", &joined));
+    assert!(join(&[]).is_none());
+
+    // A key and its negative cancel, and so do their signatures. Neither side is accepted as infinity.
+    let mut negated = keys[0].to_bytes();
+    negated[0] ^= 0x20;
+    let negated = PublicKey::from_bytes(&negated).unwrap();
+    let mut negative = signatures[0];
+    negative[0] ^= 0x20;
+    assert!(negated.verify(b"a vote", &negative));
+    assert!(join(&[signatures[0], negative]).is_none());
+    let mut infinity = [0u8; 96];
+    infinity[0] = 0xc0;
+    assert!(!verify_joined(&[keys[0], &negated], b"a vote", &infinity));
+}
+
+#[test]
+fn bad_keys_and_signatures_are_refused() {
+    let secret = SecretKey::from_bytes(&[9; 32]).unwrap();
+    let key = secret.public_key().to_bytes();
+    let signature = secret.sign(b"m");
+    let mut infinity = [0u8; 48];
+    infinity[0] = 0xc0;
+    assert!(PublicKey::from_bytes(&infinity).is_none());
+    assert!(PublicKey::from_bytes(&[0; 48]).is_none());
+    assert!(PublicKey::from_bytes(&[0xff; 48]).is_none());
+    // Without the mark of a short encoding.
+    let mut long = key;
+    long[0] &= 0x7f;
+    assert!(PublicKey::from_bytes(&long).is_none());
+    // The same x plus p, which fits in 381 bits for a small x only, so take x = 0: y = 2 is on the curve, and
+    // outside the group.
+    let mut zero = [0u8; 48];
+    zero[0] = 0x80;
+    assert!(PublicKey::from_bytes(&zero).is_none());
+
+    for bit in 0..96usize {
+        let mut changed = signature;
+        changed[bit] ^= 1 << (bit % 8);
+        assert!(!secret.public_key().verify(b"m", &changed));
+    }
+    for bit in 0..48usize {
+        let mut changed = key;
+        changed[bit] ^= 1 << (bit % 8);
+        if let Some(other) = PublicKey::from_bytes(&changed) {
+            assert_eq!(other.to_bytes(), changed);
+            assert!(!other.verify(b"m", &signature));
+        }
+    }
+
+    assert!(SecretKey::from_bytes(&[0; 32]).is_none());
+    assert!(SecretKey::from_bytes(&ORDER).is_none());
+    assert!(SecretKey::from_bytes(&[0xff; 32]).is_none());
+    let mut largest = ORDER;
+    largest[31] = 0;
+    // The key r - 1 is the negative of the generator.
+    let mut expected = SecretKey::from_bytes(&array(&hex(&format!("{:064x}", 1u64)))).unwrap().public_key().to_bytes();
+    expected[0] ^= 0x20;
+    assert_eq!(SecretKey::from_bytes(&largest).unwrap().public_key().to_bytes(), expected);
+}
+
+#[test]
+fn a_proof_of_possession_is_for_one_key_and_no_signature() {
+    let secret = SecretKey::from_bytes(&[9; 32]).unwrap();
+    let other = SecretKey::from_bytes(&[8; 32]).unwrap();
+    let (key, proof) = (secret.public_key(), secret.prove_possession());
+    assert!(key.is_possessed(&proof));
+    assert!(!other.public_key().is_possessed(&proof));
+    assert!(!key.is_possessed(&secret.sign(&key.to_bytes())));
+    assert!(!key.verify(&key.to_bytes(), &proof));
+}

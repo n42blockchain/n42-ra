@@ -16,7 +16,7 @@ cat "$first/test" "$first/release"; rm -rf "$first"
 [ -z "$bad" ] || fail "$bad"
 
 # The tests use the baseline code generator, so this checks the optimized cryptography.
-[ "$(./build/release/bench check)" = "913 verdicts and 128 signatures hold" ] || fail "the optimized cryptography is wrong"
+[ "$(./build/release/bench check)" = "913 verdicts, 128 signatures and 10 of BLS hold" ] || fail "the optimized cryptography is wrong"
 
 ./table.sh
 # Short runs, all at once. `./storm.sh`, `./sim.sh`, `./mutants.sh` and `./cluster.sh 3600` alone are the long ones.

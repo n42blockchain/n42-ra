@@ -1,7 +1,7 @@
 # Known limits
 
 - **No proofs.** Every build is `--unproved`, so correctness rests on tests alone until M6.
-- **Signing may leak through timing.** The source of `crypto` takes the same steps for every secret, but nothing checks
+- **Signing may leak through timing.** The source of `crypto` and `bls` takes the same steps for every secret, but nothing checks
   the compiled code. Use throwaway test keys only.
 - **Secret keys stay in memory.** Nothing wipes them after use.
 - **The last commit can vanish silently if the disk damages it.** No later record says that it was durable. `Recovered`
@@ -22,4 +22,6 @@
 - **Evidence of double votes is incomplete.** Only the member that receives both votes can see them, it doesn't compare
   votes from a view before the voter's latest, and it keeps what it finds in a file, once for each member. Nothing acts
   on that.
+- **Profile 1's genesis files don't prove that members hold their BLS keys.** Without that one member can forge joined
+  signatures. The standard's draft 2 of `blsPop` fixes it; `bls` can make and check such proofs, `profile` can't read them.
 - **No real power loss was tested.** Only the simulated disk has them.
