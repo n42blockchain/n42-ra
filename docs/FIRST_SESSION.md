@@ -8,8 +8,11 @@ A plan. Nothing of it runs before the coordinator says so.
   in progress, and never chain 94.
 - ra has no consensus key. It signs nothing, sends no consensus message, block or transaction, and forwards nothing in
   steps 1 to 4. The only key that it has is a new one for its libp2p identity.
-- One gov5 node first, since the custom chain is defined by it, then n42-rs, then n42-26. Each alone with ra, before ra
-  sees a mixed fleet.
+- gov5 first, since the custom chain is defined by it, then n42-rs, then n42-26, before ra sees a mixed fleet. Steps 1 and 2
+  need one node. From step 3 on it is a small fleet that makes blocks, and ra dials exactly one of it.
+- The chain has transactions, contract calls, and at least one request of each of the contracts at 7002 and 7251.
+  Otherwise equal roots say little.
+- ra's own ports are 27100 to 27139 on 127.0.0.1, checked with `ss` before use.
 - ra dials. It doesn't listen in steps 1 to 4, and it knows no other address than the one that it is given.
 
 ## Steps
@@ -21,20 +24,24 @@ Each starts only when the one before passed. ra writes a log of all that it send
 | 1 | Noise, yamux, identify. ra stays connected for two minutes and answers pings. | Both know the right peer id, the other side offers the protocols of the standard, and nobody disconnects. |
 | 2 | `/rpc/status/1/ssz_snappy`, both ways. | 72 bytes. Genesis hash and fork are the same, and head and finalized block are those of the other's own RPC. |
 | 3 | One block by hash, a hash that nobody has, then a range of ten blocks from height 1. | The bytes hash to the block's hash, the miss has its code, and ra executes the ten blocks to the recorded roots. |
-| 4 | Subscribe to `block` and `consensus`, and only receive, for ten minutes. | Every message decodes and has the id of G3, every certificate verifies, and the peer doesn't penalise ra for its silence. |
-| 5 | Follow: ra gets the whole chain by ranges, then new blocks by gossip, for an hour. Then it is stopped, and started again ten minutes later. | Each block becomes final only with its certificate, all roots are the same as the peer's at each height, and ra reaches the head again after the break. |
-| 6 | The same in a mixed throwaway fleet of the three clients with tenure 8. In a gossip mesh a member has to forward, so ra now forwards what it has verified, and still makes nothing itself. | As in 5, and the fleet's views, rounds and timeouts are as they are without ra. |
+| 4 | Subscribe to blocks and decisions, as every node without a key does, and here to `consensus` too, from a member and only to decode it. Only receive, for ten minutes. | Every message decodes and has the id of G3, every certificate verifies, and the peer doesn't penalise ra for its silence. |
+| 5 | Follow: ra gets the whole chain by ranges, then new blocks by gossip, for an hour. Then it is stopped, and started again ten minutes later. | From here on ra subscribes to blocks and decisions only. Each block becomes final only with its certificate, all roots are the same as the peer's at each height, and ra reaches the head again after the break. |
+| 6 | The same in a mixed throwaway fleet of the three clients with tenure 8. In a gossip mesh a member has to forward, so ra now forwards blocks and decisions that it has verified, and still makes nothing itself. It isn't in the mesh of `consensus`, so no vote depends on it. | As in 5, and the fleet's views, rounds and timeouts are as they are without ra. |
 
 ## It stops at once if
 
 - a root, a hash or a certificate differs. The block, both results and the log are kept, and nobody guesses who is right.
 - the other node logs an error that names ra, restarts, or its views slow down.
 - ra would send anything that isn't in the step.
+- ra's memory passes 2 GiB, or the peer's memory or open streams grow because of ra.
+
+A gov5 node above its limit of peers, 5 if nobody sets it, sends those away every two minutes that aren't on its list. From
+step 4 on a disconnect is therefore no failure: ra dials again after a growing pause, and counts it.
 
 ## What is needed from the other side
 
-A node of the throwaway chain with a few hundred blocks, its genesis file, its listening address with peer id, its log, and
-an RPC to compare with. Ports as the coordinator assigns them.
+A fleet of the throwaway chain with a few hundred blocks, its genesis file, the listening address and peer id of one node,
+that node's log, and an RPC to compare with.
 
 ## Before step 1
 
