@@ -30,6 +30,7 @@ and `tools/make-bls-testdata.sh` the others, except those that name another sour
 | `noise.txt` | The vectors of Noise_XX_25519_ChaChaPoly_SHA256 in `cacophony.txt` and `snow.txt` of the crate snow 0.10.0, by the same tool | snow's license, MIT or Apache-2.0 |
 | `peers.txt` | Random keys and the peer ids that the crate libp2p-identity 0.3.1 gives them. The same program made it as `secp256k1-sign.txt` | None |
 | `gossip.txt` | The vector V9 of N42's shared standard, by `tools/make-wire-testdata.sh` | As `profile-*.txt` |
+| `status.txt` | Five requests and answers of `/rpc/status/1/ssz_snappy`, from `gov5_status_v1.json` of `h2-net` in n42-rs at 0f3cb36e7, which N42-gov5 made | MIT or Apache-2.0 |
 | `snappy/` | A part of Newton's Opticks, and what the C++ version of Snappy made of it, from golang/snappy v1.0.0, by the same tool. `plain.sz` has the frames that this module's `NewBufferedWriter` makes of the text | The text is in the public domain, and the module under a BSD license |
 | `profile-views.txt` | The vectors V7, AM33, AM36, AM46 and AM48 of N42's shared standard, from n42-rs at 1025d576e, by `tools/make-views-testdata.sh` | MIT or Apache-2.0. V7 and AM33 come from N42-gov5, as in the next line |
 | `profile-*.txt`, `genesis/` | The vectors V1, V3, V6, V8 and AM39 of N42's shared standard, and `lib/qmdb/testdata/cross_client_v1.json`, from N42-gov5 at 1259da274 | Of the same project, whose repository is under GPL-3.0. These are data, and no code of it is here |

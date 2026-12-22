@@ -1,0 +1,138 @@
+use super::Random;
+use crate::request::{Answer, Part, Request, Status, BLOCK, INVALID, MOST_BLOCKS, RANGE, STATUS, UNAVAILABLE};
+use stream::Error;
+
+const GENESIS: [u8; 32] = [0x11; 32];
+
+fn hex(text: &str) -> Vec<u8> {
+    let digit = |byte: u8| (byte as char).to_digit(16).unwrap() as u8;
+    text.as_bytes().chunks(2).map(|pair| digit(pair[0]) << 4 | digit(pair[1])).collect()
+}
+
+fn status(genesis: [u8; 32], height: u64) -> Status {
+    Status { genesis, height }
+}
+
+/// Reads an answer in pieces, and then its end.
+fn read(request: &Request, bytes: &[u8], piece: usize) -> Result<Vec<Part>, Error> {
+    let mut answer = Answer::new(request, GENESIS);
+    let mut parts = Vec::new();
+    for part in bytes.chunks(piece) {
+        answer.read(part, &mut parts)?;
+    }
+    parts.extend(answer.end()?);
+    Ok(parts)
+}
+
+#[test]
+fn a_status_is_as_gov5_writes_it() {
+    let mut count = 0;
+    for line in std::fs::read_to_string("testdata/status.txt").unwrap().lines().filter(|line| !line.starts_with('#')) {
+        let words: Vec<&str> = line.split(' ').collect();
+        let mut genesis = [0u8; 32];
+        genesis.copy_from_slice(&hex(words[0]));
+        let status = status(genesis, words[1].parse().unwrap());
+        let request = Request::Status(status);
+        let (asked, answered) = (hex(words[3]), hex(words[4]));
+        for end in 0..asked.len() {
+            assert_eq!(Request::read(STATUS, &asked[..end]), Ok(None));
+        }
+        assert_eq!(Request::read(STATUS, &asked), Ok(Some(request)));
+        // Snappy leaves some choice, so ra's bytes can differ.
+        assert_eq!(Request::read(STATUS, &request.encode()), Ok(Some(request)));
+        assert_eq!(read(&request, &answered, 7), Ok(vec![Part::Status(status)]));
+        assert_eq!(read(&request, &Part::Status(status).encode(&genesis), 7), Ok(vec![Part::Status(status)]));
+        count += 1;
+    }
+    assert_eq!(count, 5);
+}
+
+#[test]
+fn a_range_has_its_form() {
+    let request = Request::Range { start: 0x0102, count: 64 };
+    let bytes = request.encode();
+    // The length, the start of a stream, and one frame. Its data is the offset 20, the count, the step and the start.
+    assert_eq!(bytes[0], 52);
+    let mut frames = wire::snappy::Frames::new(52);
+    frames.read(&bytes[1..]).unwrap();
+    let mut ssz = vec![20u8, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+    ssz.extend_from_slice(&[0; 24]);
+    ssz.extend_from_slice(&[2, 1, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(frames.finish(), ssz);
+    assert_eq!(Request::read(RANGE, &bytes), Ok(Some(request)));
+    for count in [0, MOST_BLOCKS + 1] {
+        assert_eq!(Request::read(RANGE, &Request::Range { start: 1, count }.encode()), Err(Error::Form));
+    }
+    assert_eq!(Request::Block([5; 32]).encode(), [5; 32]);
+    assert_eq!(Request::read(BLOCK, &[5; 31]), Ok(None));
+    assert_eq!(Request::read(BLOCK, &[5; 32]), Ok(Some(Request::Block([5; 32]))));
+}
+
+#[test]
+fn blocks_follow_each_other() {
+    let mut random = Random(1);
+    let blocks = [vec![0xc4, 0xc0, 0xc0, 0xc0, 0xc0], random.bytes(200_000), vec![7; 300_000]];
+    let parts: Vec<Part> = blocks.iter().map(|block| Part::Block(block.clone())).collect();
+    let bytes: Vec<u8> = parts.iter().flat_map(|part| part.encode(&GENESIS)).collect();
+    let range = |count| Request::Range { start: 5, count };
+    for piece in [1usize, 1000, 1 << 20] {
+        assert_eq!(read(&range(3), &bytes, piece), Ok(parts.clone()));
+        // The other side may have fewer than were wanted, and more aren't looked at.
+        assert_eq!(read(&range(9), &bytes, piece), Ok(parts.clone()));
+        assert_eq!(read(&range(2), &bytes, piece), Ok(parts[..2].to_vec()));
+    }
+    assert_eq!(read(&range(3), &[], 1), Ok(Vec::new()));
+    assert_eq!(read(&Request::Block([1; 32]), &parts[1].encode(&GENESIS), 1000), Ok(parts[1..2].to_vec()));
+
+    let refused = Part::Refused { code: UNAVAILABLE, reason: "no such block".to_string() };
+    assert_eq!(read(&range(3), &refused.encode(&GENESIS), 3), Ok(vec![refused.clone()]));
+    let both = [parts[0].encode(&GENESIS), refused.encode(&GENESIS)].concat();
+    assert_eq!(read(&range(3), &both, 3), Ok(vec![parts[0].clone(), refused]));
+    // A code alone says enough.
+    let short = Part::Refused { code: INVALID, reason: String::new() };
+    assert_eq!(read(&range(3), &[INVALID], 1), Ok(vec![short]));
+    // What a peer writes isn't for the terminal as it is.
+    let strange = Part::Refused { code: 2, reason: "a\u{1b}[2J\n".to_string() + &"x".repeat(1000) };
+    let clean = Part::Refused { code: 2, reason: "a?[2J?".to_string() + &"x".repeat(250) };
+    assert_eq!(read(&range(3), &strange.encode(&GENESIS), 100), Ok(vec![clean]));
+}
+
+#[test]
+fn wrong_answers_are_refused() {
+    let one = Request::Block([1; 32]);
+    let good = Part::Block(vec![7; 1000]).encode(&GENESIS);
+    for end in 0..good.len() {
+        assert!(read(&one, &good[..end], 100).is_err(), "{end}");
+        // Several blocks can end early, but not in the middle of one.
+        assert_eq!(read(&Request::Range { start: 1, count: 2 }, &good[..end], 100).is_err(), end > 0);
+    }
+    assert_eq!(read(&one, &Part::Block(vec![7; 1000]).encode(&[0x12; 32]), 100), Err(Error::Form));
+    // 64 MiB and one byte, and a small chunk that says it is large.
+    let long = [0, 0x11, 0x11, 0x11, 0x11, 0x81, 0x80, 0x80, 0x20];
+    assert_eq!(read(&one, &long, 9), Err(Error::TooLong));
+    let status = Request::Status(status(GENESIS, 1));
+    assert_eq!(read(&status, &[0, 0x81, 0x80, 0x80, 0x20], 9), Err(Error::TooLong));
+    // A height that no block can have.
+    let mut ssz = vec![8u8, 0, 0, 0, 40, 0, 0, 0];
+    ssz.extend_from_slice(&[1; 64]);
+    let mut bytes = vec![72u8];
+    bytes.extend_from_slice(&wire::snappy::frame(&ssz));
+    assert_eq!(Request::read(STATUS, &bytes), Err(Error::Form));
+
+    let mut random = Random(2);
+    let range = Request::Range { start: 1, count: 3 };
+    let good = [&good[..], &Part::Block(random.bytes(500)).encode(&GENESIS)[..]].concat();
+    for _ in 0..5000 {
+        let mut changed = good.clone();
+        let at = random.below(changed.len());
+        changed[at] = random.next() as u8;
+        let _ = read(&range, &changed, 1 + random.below(2000));
+        let length = random.below(600);
+        let bytes = random.bytes(length);
+        for protocol in [STATUS, BLOCK, RANGE] {
+            let _ = Request::read(protocol, &bytes);
+        }
+        let _ = read(&status, &bytes, 100);
+        let _ = read(&range, &bytes, 100);
+    }
+}

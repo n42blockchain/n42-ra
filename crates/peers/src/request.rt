@@ -1,0 +1,302 @@
+//! What one node asks another on a stream of its own: its status, a block by its hash, and blocks by their numbers.
+//!
+//! The formats are those of the other clients (chapter 3 of the standard and AM30, and `h2-net` of n42-rs):
+//!
+//! - Whoever asks sends the request and ends its half of the stream. A hash goes as it is, all others as a chunk.
+//! - A chunk is the length of the SSZ or RLP, and then that in Snappy's frames.
+//! - An answer begins with a code. 0 is good, and with any other a reason follows as a chunk. A status is one chunk,
+//!   and a block is the first 4 bytes of the genesis hash and a chunk. Several blocks follow each other, each with its
+//!   code, until the stream ends.
+//! - In the SSZ, 32 bytes are four numbers, so each group of 8 bytes is turned around.
+
+use stream::{varint, Error};
+use wire::gossip::LONGEST;
+use wire::snappy::{frame, Frames};
+
+pub const STATUS: &str = "/rpc/status/1/ssz_snappy";
+pub const BLOCK: &str = "/rpc/block_by_hash/1/ssz_snappy";
+pub const RANGE: &str = "/rpc/bodies_by_range/1/ssz_snappy";
+
+/// The most blocks that one request may name.
+pub const MOST_BLOCKS: u64 = 1024;
+/// The code for a block that the other side doesn't have.
+pub const UNAVAILABLE: u8 = 3;
+pub const INVALID: u8 = 1;
+
+/// The longest chunk that isn't a block.
+const LONGEST_SMALL: usize = 1 << 20;
+/// How much of a reason is kept.
+const LONGEST_REASON: usize = 256;
+/// The longest request, with room for frames that others make less short.
+const LONGEST_REQUEST: usize = 512;
+
+const STATUS_LENGTH: usize = 72;
+const RANGE_LENGTH: usize = 52;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Status {
+    pub genesis: [u8; 32],
+    /// The number of the last block.
+    pub height: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Request {
+    /// The one who asks tells its own status.
+    Status(Status),
+    Block([u8; 32]),
+    /// Blocks that follow each other, up to `MOST_BLOCKS`. The other side may give fewer.
+    Range { start: u64, count: u64 },
+}
+
+/// A piece of an answer.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Part {
+    Status(Status),
+    /// The RLP of a block. Nothing in it was checked.
+    Block(Vec<u8>),
+    Refused { code: u8, reason: String },
+}
+
+/// Turns each group of 8 bytes around, there and back.
+fn turned(bytes: &[u8; 32]) -> [u8; 32] {
+    let mut result = [0u8; 32];
+    for at in 0..32 {
+        result[at] = bytes[at / 8 * 8 + 7 - at % 8];
+    }
+    result
+}
+
+fn wide(number: u64) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    bytes[24..].copy_from_slice(&number.to_le_bytes());
+    bytes
+}
+
+fn narrow(bytes: &[u8]) -> Result<u64, Error> {
+    if bytes[..24].iter().any(|byte| *byte != 0) {
+        return Err(Error::Form);
+    }
+    Ok(number(&bytes[24..32]))
+}
+
+fn number(bytes: &[u8]) -> u64 {
+    let mut array = [0u8; 8];
+    array[..bytes.len()].copy_from_slice(bytes);
+    u64::from_le_bytes(array)
+}
+
+impl Status {
+    fn encode(&self) -> Vec<u8> {
+        let mut ssz = vec![8, 0, 0, 0, 40, 0, 0, 0];
+        ssz.extend_from_slice(&turned(&self.genesis));
+        ssz.extend_from_slice(&wide(self.height));
+        ssz
+    }
+
+    fn decode(ssz: &[u8]) -> Result<Status, Error> {
+        if ssz.len() != STATUS_LENGTH || ssz[..8] != [8, 0, 0, 0, 40, 0, 0, 0] {
+            return Err(Error::Form);
+        }
+        let mut genesis = [0u8; 32];
+        genesis.copy_from_slice(&ssz[8..40]);
+        Ok(Status { genesis: turned(&genesis), height: narrow(&ssz[40..])? })
+    }
+}
+
+impl Request {
+    pub fn protocol(&self) -> &'static str {
+        match self {
+            Request::Status(_) => STATUS,
+            Request::Block(_) => BLOCK,
+            Request::Range { .. } => RANGE,
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            Request::Status(status) => chunk(&status.encode()),
+            Request::Block(hash) => hash.to_vec(),
+            Request::Range { start, count } => {
+                let mut ssz = vec![20, 0, 0, 0];
+                ssz.extend_from_slice(&count.to_le_bytes());
+                // The step.
+                ssz.extend_from_slice(&1u64.to_le_bytes());
+                ssz.extend_from_slice(&wide(*start));
+                chunk(&ssz)
+            }
+        }
+    }
+
+    /// The request on a stream of this protocol, or `None` if its end hasn't come yet.
+    pub fn read(protocol: &str, bytes: &[u8]) -> Result<Option<Request>, Error> {
+        if protocol == BLOCK {
+            let Some(start) = bytes.get(..32) else { return Ok(None) };
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(start);
+            return Ok(Some(Request::Block(hash)));
+        }
+        if bytes.len() > LONGEST_REQUEST {
+            return Err(Error::TooLong);
+        }
+        let wanted = if protocol == STATUS { STATUS_LENGTH } else { RANGE_LENGTH };
+        let Some((length, start)) = varint::read(bytes)? else { return Ok(None) };
+        if length != wanted as u64 {
+            return Err(Error::Form);
+        }
+        let mut frames = Frames::new(wanted);
+        frames.read(&bytes[start..]).map_err(|_| Error::Form)?;
+        if !frames.is_done() {
+            return Ok(None);
+        }
+        let ssz = frames.finish();
+        if protocol == STATUS {
+            return Ok(Some(Request::Status(Status::decode(&ssz)?)));
+        }
+        let (count, step, start) = (number(&ssz[4..12]), number(&ssz[12..20]), narrow(&ssz[20..])?);
+        if ssz[..4] != [20, 0, 0, 0] || count == 0 || count > MOST_BLOCKS || step != 1 {
+            return Err(Error::Form);
+        }
+        Ok(Some(Request::Range { start, count }))
+    }
+}
+
+fn chunk(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    varint::put(bytes.len() as u64, &mut out);
+    out.extend_from_slice(&frame(bytes));
+    out
+}
+
+impl Part {
+    pub fn encode(&self, genesis: &[u8; 32]) -> Vec<u8> {
+        match self {
+            Part::Status(status) => [&[0], &chunk(&status.encode())[..]].concat(),
+            Part::Block(block) => [&[0], &genesis[..4], &chunk(block)[..]].concat(),
+            Part::Refused { code, reason } => [&[*code], &chunk(reason.as_bytes())[..]].concat(),
+        }
+    }
+}
+
+enum Stage {
+    Code,
+    /// The start of the genesis hash.
+    Chain,
+    Length { code: u8 },
+    Chunk { code: u8, frames: Frames },
+    Done,
+}
+
+/// Reads an answer as it comes in.
+pub struct Answer {
+    genesis: [u8; 32],
+    is_status: bool,
+    is_range: bool,
+    /// How many parts may still come.
+    left: u64,
+    stage: Stage,
+    /// What came and is less than the next step needs.
+    waiting: Vec<u8>,
+}
+
+impl Answer {
+    pub fn new(request: &Request, genesis: [u8; 32]) -> Answer {
+        let left = if let Request::Range { count, .. } = request { *count } else { 1 };
+        let is_status = matches!(request, Request::Status(_));
+        let is_range = matches!(request, Request::Range { .. });
+        Answer { genesis, is_status, is_range, left, stage: Stage::Code, waiting: Vec::new() }
+    }
+
+    /// Whether nothing more is expected. What comes nevertheless isn't looked at.
+    pub fn is_done(&self) -> bool {
+        matches!(self.stage, Stage::Done)
+    }
+
+    /// Takes what came in, and adds the parts that are whole.
+    pub fn read(&mut self, bytes: &[u8], parts: &mut Vec<Part>) -> Result<(), Error> {
+        self.waiting.extend_from_slice(bytes);
+        let waiting = std::mem::take(&mut self.waiting);
+        let mut rest = &waiting[..];
+        while self.step(&mut rest, parts)? {}
+        self.waiting = rest.to_vec();
+        Ok(())
+    }
+
+    fn step(&mut self, rest: &mut &[u8], parts: &mut Vec<Part>) -> Result<bool, Error> {
+        let bytes = *rest;
+        match &mut self.stage {
+            Stage::Code => {
+                let Some(code) = bytes.first() else { return Ok(false) };
+                let has_chain = *code == 0 && !self.is_status;
+                self.stage = if has_chain { Stage::Chain } else { Stage::Length { code: *code } };
+                *rest = &bytes[1..];
+            }
+            Stage::Chain => {
+                let Some(chain) = bytes.get(..4) else { return Ok(false) };
+                if *chain != self.genesis[..4] {
+                    return Err(Error::Form);
+                }
+                self.stage = Stage::Length { code: 0 };
+                *rest = &bytes[4..];
+            }
+            Stage::Length { code } => {
+                let Some((length, size)) = varint::read(bytes)? else { return Ok(false) };
+                let longest = if *code == 0 && !self.is_status { LONGEST } else { LONGEST_SMALL };
+                if length > longest as u64 {
+                    return Err(Error::TooLong);
+                }
+                self.stage = Stage::Chunk { code: *code, frames: Frames::new(length as usize) };
+                *rest = &bytes[size..];
+            }
+            Stage::Chunk { code, frames } => {
+                let used = frames.read(bytes).map_err(|_| Error::Form)?;
+                *rest = &bytes[used..];
+                if !frames.is_done() {
+                    return Ok(false);
+                }
+                let code = *code;
+                let Stage::Chunk { frames, .. } = std::mem::replace(&mut self.stage, Stage::Code) else {
+                    return Ok(false);
+                };
+                let data = frames.finish();
+                self.left -= 1;
+                if self.left == 0 || code != 0 {
+                    self.stage = Stage::Done;
+                }
+                parts.push(match code {
+                    0 if self.is_status => Part::Status(Status::decode(&data)?),
+                    0 => Part::Block(data),
+                    _ => Part::Refused { code, reason: readable(&data) },
+                });
+            }
+            Stage::Done => {
+                *rest = &[];
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The stream has ended. That is right after a whole answer, or a refusal without its reason, which is then the
+    /// last part.
+    pub fn end(&mut self) -> Result<Option<Part>, Error> {
+        match std::mem::replace(&mut self.stage, Stage::Done) {
+            Stage::Done => Ok(None),
+            // Fewer blocks than wanted, or none.
+            Stage::Code if self.is_range && self.waiting.is_empty() => Ok(None),
+            Stage::Length { code } | Stage::Chunk { code, .. } if code != 0 => {
+                Ok(Some(Part::Refused { code, reason: String::new() }))
+            }
+            _ => Err(Error::Form),
+        }
+    }
+}
+
+/// The start of a text that anyone may have written, fit for a terminal.
+fn readable(bytes: &[u8]) -> String {
+    let mut text = String::new();
+    for byte in bytes.iter().take(LONGEST_REASON) {
+        text.push(if (0x20..0x7f).contains(byte) { *byte as char } else { '?' });
+    }
+    text
+}
