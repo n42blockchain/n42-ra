@@ -7,6 +7,11 @@
 //! Opening writes both copies to a new file, which then replaces the old one. After a crash only one copy may be good,
 //! and after a failed sync what can be read may not be on the disk, so the old file is never written again.
 //!
+//! All votes of a member go forward only: by view, and within a view in the order of the kinds. HotStuff-2's proof needs
+//! more than one vote of each kind in a view. A member that voted in view 8 must not give a second-phase vote in view 7
+//! any more, for it would claim a lock that its vote in view 8 didn't respect. With each vote the journal also keeps a
+//! note, in which consensus has the lock and the proof that its view began.
+//!
 //! Opening never makes a new journal: without the old one, nobody knows what this key has signed.
 
 use crate::disk::{Disk, DiskError};
@@ -20,7 +25,12 @@ const MAGIC: [u8; 8] = *b"n42vote1";
 /// The file has a hole between them, so it takes little room.
 const COPY_BYTES: u64 = 1 << 20;
 
-/// What a member may sign once in each view.
+/// The most that a note may have, which is enough for three certificates of 31 members.
+pub const MAX_NOTE_BYTES: usize = 6 << 10;
+/// The size of a copy, padded so that it can be read without knowing the note's length.
+const SLOT_BYTES: usize = 8 << 10;
+
+/// What a member may sign once in each view, in this order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum VoteKind {
     Proposal,
@@ -57,8 +67,9 @@ pub enum JournalError {
     Corrupt,
     /// The journal is of another key or another chain.
     WrongOwner,
-    /// This member already voted so in this view or a later one, or the view is below the floor.
+    /// This member already gave this vote or a later one, or the view is below the floor.
     Refused,
+    NoteTooLong,
     /// An earlier call failed, so this process may not go on.
     Stopped,
 }
@@ -70,7 +81,7 @@ pub struct Owner {
     pub key: [u8; 32],
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 struct Votes {
     /// Grows with each change, so that the newer copy is known.
     change: u64,
@@ -78,6 +89,7 @@ struct Votes {
     floor: u64,
     /// The highest view of each kind of vote, or 0, and what it was for.
     last: [(u64, [u8; 32]); 4],
+    note: Vec<u8>,
 }
 
 /// Shows that a vote is durable. Only the journal makes one, once for each vote, and `Signer` takes it to sign.
@@ -119,39 +131,56 @@ fn encode(owner: &Owner, votes: &Votes) -> Vec<u8> {
         out.u64(view);
         out.fixed(&block);
     }
+    out.bytes(&votes.note);
     let mut bytes = out.finish();
     let checksum = sha256(&bytes);
     bytes.extend_from_slice(&checksum);
+    bytes.resize(SLOT_BYTES, 0);
     bytes
 }
 
-/// Magic, chain, key, change, floor, four votes and the checksum.
-const RECORD_BYTES: usize = 8 + 8 + 32 + 8 + 8 + 4 * 40 + 32;
-
 fn decode(bytes: &[u8]) -> Option<(Owner, Votes)> {
-    if bytes.len() != RECORD_BYTES {
-        return None;
-    }
-    let (body, checksum) = bytes.split_at(RECORD_BYTES - 32);
-    if sha256(body).as_slice() != checksum {
-        return None;
-    }
-    let mut input = Reader::new(body);
+    let mut input = Reader::new(bytes);
     if input.array::<8>().ok()? != MAGIC {
         return None;
     }
     let owner = Owner { chain: input.u64().ok()?, key: input.array::<32>().ok()? };
-    let mut votes = Votes { change: input.u64().ok()?, floor: input.u64().ok()?, last: [(0, [0; 32]); 4] };
+    let change = input.u64().ok()?;
+    let floor = input.u64().ok()?;
+    let mut last = [(0u64, [0u8; 32]); 4];
     for at in 0..4usize {
-        votes.last[at] = (input.u64().ok()?, input.array::<32>().ok()?);
+        last[at] = (input.u64().ok()?, input.array::<32>().ok()?);
     }
-    input.finish().ok()?;
-    Some((owner, votes))
+    let note = input.bytes(MAX_NOTE_BYTES).ok()?.to_vec();
+    let body = bytes.len() - input.remaining();
+    let checksum = input.array::<32>().ok()?;
+    if sha256(&bytes[..body]) != checksum || bytes[body + 32..].iter().any(|&byte| byte != 0) {
+        return None;
+    }
+    Some((owner, Votes { change, floor, last, note }))
+}
+
+/// The view and the kind of the latest vote. Votes only go forward from here.
+fn position(votes: &Votes) -> (u64, u8) {
+    let mut latest = (0u64, 0u8);
+    for kind in KINDS {
+        let view = votes.last[kind.index()].0;
+        if view > latest.0 || (view == latest.0 && kind.code() > latest.1) {
+            latest = (view, kind.code());
+        }
+    }
+    latest
 }
 
 /// The whole rule of what may be signed. It is a function of its own so that it can be proved.
-fn is_allowed(votes: &Votes, kind: VoteKind, view: u64) -> bool {
-    view >= votes.floor && view > votes.last[kind.index()].0
+///
+/// The latest vote may be given again if it is a timeout, and the same. Its signature is the same too, and a member
+/// that starts again has to be able to repeat it, or else too few may be left to end the view.
+fn is_allowed(votes: &Votes, kind: VoteKind, view: u64, block: &[u8; 32]) -> bool {
+    let (last_view, last_kind) = position(votes);
+    let goes_forward = view > last_view || (view == last_view && kind.code() > last_kind);
+    let repeats_timeout = kind == VoteKind::Timeout && votes.last[kind.index()] == (view, *block) && view == last_view;
+    view > 0 && view >= votes.floor && (goes_forward || repeats_timeout)
 }
 
 impl<D: Disk> Journal<D> {
@@ -165,7 +194,7 @@ impl<D: Disk> Journal<D> {
                 return Err(JournalError::Disk(DiskError::Exists));
             }
         }
-        let votes = Votes { change: 1, floor, last: [(0, [0; 32]); 4] };
+        let votes = Votes { change: 1, floor, last: [(0, [0; 32]); 4], note: Vec::new() };
         let mut journal = Journal { disk, owner, votes, stopped: false };
         journal.write_file().map_err(JournalError::Disk)?;
         Ok(journal)
@@ -192,7 +221,7 @@ impl<D: Disk> Journal<D> {
         let mut newest: Option<(Owner, Votes)> = None;
         for offset in [0, COPY_BYTES] {
             // A copy that can't be read counts as damaged, for the other may be fine.
-            let copy = match disk.read_at(NAME, offset, RECORD_BYTES) {
+            let copy = match disk.read_at(NAME, offset, SLOT_BYTES) {
                 Ok(bytes) => decode(&bytes),
                 Err(_) => None,
             };
@@ -213,19 +242,21 @@ impl<D: Disk> Journal<D> {
         if names.contains(&TEMPORARY.to_string()) {
             disk.remove(TEMPORARY).map_err(JournalError::Disk)?;
         }
-        let votes = Votes { change: votes.change + 1, floor: std::cmp::max(votes.floor, floor), ..votes };
+        let mut votes = votes;
+        votes.change += 1;
+        votes.floor = std::cmp::max(votes.floor, floor);
         let mut journal = Journal { disk, owner, votes, stopped: false };
         journal.write_file().map_err(JournalError::Disk)?;
         Ok(journal)
     }
 
     /// Makes these votes durable in both copies. If it fails, the journal allows nothing more.
-    fn replace(&mut self, votes: Votes) -> Result<(), JournalError> {
+    fn replace(&mut self, mut votes: Votes) -> Result<(), JournalError> {
         if self.stopped {
             return Err(JournalError::Stopped);
         }
         self.stopped = true;
-        let votes = Votes { change: self.votes.change + 1, ..votes };
+        votes.change = self.votes.change + 1;
         let record = encode(&self.owner, &votes);
         for offset in [0, COPY_BYTES] {
             self.disk.write_at(NAME, offset, &record).map_err(JournalError::Disk)?;
@@ -236,17 +267,27 @@ impl<D: Disk> Journal<D> {
         Ok(())
     }
 
-    /// The only way to vote. It returns after the vote is durable, and refuses a second one of the same kind in
-    /// the same view, even for the same block.
-    pub fn raise_and_record(&mut self, kind: VoteKind, view: u64, block: [u8; 32]) -> Result<Permit, JournalError> {
+    /// The only way to vote. It returns after the vote and the note are durable. It refuses a vote that doesn't go
+    /// forward, even for the same block, but for a repeated timeout.
+    pub fn raise_and_record(
+        &mut self,
+        kind: VoteKind,
+        view: u64,
+        block: [u8; 32],
+        note: &[u8],
+    ) -> Result<Permit, JournalError> {
         if self.stopped {
             return Err(JournalError::Stopped);
         }
-        if !is_allowed(&self.votes, kind, view) {
+        if note.len() > MAX_NOTE_BYTES {
+            return Err(JournalError::NoteTooLong);
+        }
+        if !is_allowed(&self.votes, kind, view, &block) {
             return Err(JournalError::Refused);
         }
-        let mut votes = self.votes;
+        let mut votes = self.votes.clone();
         votes.last[kind.index()] = (view, block);
+        votes.note = note.to_vec();
         self.replace(votes)?;
         Ok(Permit { kind, view, block })
     }
@@ -257,7 +298,9 @@ impl<D: Disk> Journal<D> {
             return Err(JournalError::Stopped);
         }
         if floor > self.votes.floor {
-            self.replace(Votes { floor, ..self.votes })?;
+            let mut votes = self.votes.clone();
+            votes.floor = floor;
+            self.replace(votes)?;
         }
         Ok(())
     }
@@ -270,6 +313,16 @@ impl<D: Disk> Journal<D> {
     pub fn last(&self, kind: VoteKind) -> Option<(u64, [u8; 32])> {
         let (view, block) = self.votes.last[kind.index()];
         if view == 0 { None } else { Some((view, block)) }
+    }
+
+    /// The view of the latest vote of any kind, or 0.
+    pub fn latest_view(&self) -> u64 {
+        position(&self.votes).0
+    }
+
+    /// What was noted with the latest vote.
+    pub fn note(&self) -> &[u8] {
+        &self.votes.note
     }
 
     pub fn owner(&self) -> Owner {

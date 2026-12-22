@@ -12,4 +12,5 @@
   after such a failure, but nothing here checks that.
 - **Views from peers need a certificate before they reach the journal.** A vote at the highest possible view would block
   that kind of vote for good.
+- **A member that is over 8192 blocks or 512 MiB behind can't catch up,** and nothing removes old blocks from the disk yet.
 - **No real power loss was tested.** Only the simulated disk has them.

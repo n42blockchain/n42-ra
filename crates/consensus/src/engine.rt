@@ -1,0 +1,967 @@
+//! One member's part in HotStuff-2.
+//!
+//! The rules that safety rests on are few, and each is in one place:
+//! - `may_vote_first`: the lock rule of Figure 1, step 3.
+//! - `learn_lock`: the lock only rises, and only to a valid certificate.
+//! - The journal, which `Action::Sign` goes through: votes only go forward, and the lock is durable with each.
+//! - `commit`: only a double certificate commits, and only what extends the last commit.
+
+use crate::block::{Block, Hash};
+use crate::certificate::{Certificate, Committee, Note, Signature, Verifier, MAX_MEMBERS, NO_BLOCK};
+use crate::message::{Message, MAX_BLOCKS};
+use std::collections::BTreeMap;
+use store::journal::VoteKind;
+
+/// Milliseconds since any fixed moment.
+pub type Time = u64;
+
+/// How many blocks that aren't committed a member keeps. One that is further behind can't catch up yet.
+const MAX_PENDING_BLOCKS: usize = 8192;
+/// And how many bytes of payload they may have.
+const MAX_PENDING_BYTES: usize = 512 << 20;
+/// From how many blocks on it looks for some that nothing needs any more.
+const PRUNE_FROM: usize = 64;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    pub chain: u64,
+    pub me: usize,
+    pub committee: Committee,
+    /// The paper's Delta: how long a message should take at most.
+    pub delay: Time,
+    /// The least time between two proposals, which sets the pace of empty blocks.
+    pub interval: Time,
+    /// The longest that a view may last, however many failed before it.
+    pub longest_view: Time,
+}
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    Start,
+    /// It is time for `next_deadline`.
+    Tick,
+    Received { from: usize, message: Message },
+    /// The answer to `Action::Build`.
+    Built { view: u64, parent: Hash, payload: Vec<u8> },
+    /// The answer to `Action::Check`: the block is durable, and valid for the application.
+    Checked { block: Hash },
+    /// The answer to `Action::Sign`: the vote is durable. If the journal refuses, there is no answer.
+    Signed { kind: VoteKind, view: u64, block: Hash, signature: Signature },
+}
+
+/// What the node has to do, in this order.
+#[derive(Clone, Debug)]
+pub enum Action {
+    Send { to: usize, message: Message },
+    /// To every other member.
+    Broadcast { message: Message },
+    /// Make a payload for a block on this parent.
+    Build { view: u64, parent: Hash },
+    /// Check a block whose ancestors are here, and store it. An invalid one gets no answer.
+    Check { block: Block },
+    /// Store a block that a certificate leads to, so that a quorum has checked it. Its ancestors may be missing.
+    Store { block: Block },
+    /// Record the vote with the note, and then sign it.
+    Sign { kind: VoteKind, view: u64, block: Hash, note: Note },
+    /// These blocks are final, each the parent of the next.
+    Commit { blocks: Vec<Block>, proof: Certificate },
+    /// Answer with this block and its ancestors, if they are here, up to `MAX_BLOCKS` and `MAX_MESSAGE_BYTES`.
+    Serve { to: usize, block: Hash },
+    /// This member signed two different things. The signatures prove it.
+    Accuse { member: usize, kind: VoteKind, view: u64, first: (Hash, Signature), second: (Hash, Signature) },
+    /// Two commits contradict each other. More than t members are faulty, or there is a bug. The node has to stop.
+    Halt { reason: &'static str },
+}
+
+/// What a member that starts again finds on its disk.
+pub struct Recovered {
+    /// The last block that it executed, which is genesis at first.
+    pub committed: Block,
+    /// Every checked block above that one.
+    pub pending: Vec<Block>,
+    pub note: Option<Note>,
+    /// The view of its latest vote.
+    pub view: u64,
+}
+
+struct Proposal {
+    block: Block,
+    hash: Hash,
+    justify: Certificate,
+    signature: Signature,
+}
+
+/// Whether a block leads down to the committed one.
+enum Ancestry {
+    Whole,
+    /// This ancestor, or the block itself, isn't here.
+    Missing(Hash),
+    /// It leads past the committed block.
+    Conflict,
+}
+
+/// What blocks are fetched for. The two don't disturb each other: catching up may take many views, and what a view
+/// needs ends with it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Commit = 0,
+    View = 1,
+}
+
+struct Fetch {
+    /// The highest block that is missing. Its ancestors follow, until they meet the committed block.
+    block: Hash,
+    /// Whom to ask next, if there is no answer by then.
+    next: usize,
+    deadline: Time,
+}
+
+/// The latest vote of each kind from one member. That is enough, since an honest one only goes forward.
+#[derive(Clone)]
+struct Ballot {
+    latest: [Option<(u64, Hash, Signature)>; 4],
+}
+
+pub struct Engine<V> {
+    config: Config,
+    verifier: V,
+    genesis: Hash,
+
+    view: u64,
+    /// Figure 2, step 2: after the timer the member votes no more in this view.
+    timed_out: bool,
+    /// How many views in a row ended by timeouts, for longer timers.
+    failures: u32,
+    deadline: Time,
+
+    /// The highest certificate that this member knows. It is locked on its block.
+    lock: Certificate,
+    commit: Option<Certificate>,
+    timeout: Option<Certificate>,
+
+    committed: Hash,
+    committed_height: u64,
+    committed_view: u64,
+    /// Blocks above the committed one, by hash, each checked and durable.
+    blocks: BTreeMap<Hash, Block>,
+    pending_bytes: usize,
+
+    /// The first valid proposal of this view.
+    proposal: Option<Proposal>,
+    voted_first: bool,
+    voted_second: bool,
+
+    /// Only for the leader: when to propose, and what came of it.
+    propose_at: Option<Time>,
+    building: bool,
+    proposed: bool,
+    prepared: bool,
+    /// When this member last saw a proposal, or made one. It sets the pace.
+    last_proposal: Time,
+    /// Which members said in this view what they know.
+    heard: u64,
+
+    ballots: Vec<Ballot>,
+    /// By `Purpose`.
+    fetches: [Option<Fetch>; 2],
+    /// The commit that the fetch for `Purpose::Commit` leads to. Newer ones may come faster than their blocks, so this
+    /// one is made first.
+    catching_up: Option<Certificate>,
+    /// When each member may ask for blocks again, since an answer costs much more than a question.
+    serve_from: Vec<Time>,
+    /// The same for certificates that a member in an earlier view gets.
+    help_from: Vec<Time>,
+    /// Members that this one has accused already, as one proof is enough. Otherwise they could cause any number.
+    accused: u64,
+    halted: bool,
+}
+
+impl<V: Verifier> Engine<V> {
+    /// `Event::Start` has to come next.
+    pub fn new(config: Config, verifier: V, recovered: Recovered) -> Engine<V> {
+        let members = config.committee.members;
+        assert!(members >= 1 && members <= MAX_MEMBERS && config.me < members, "the committee is wrong");
+        let genesis = Block::genesis(config.chain).hash();
+        let mut blocks = BTreeMap::new();
+        let mut pending_bytes = 0usize;
+        for block in recovered.pending {
+            pending_bytes += block.payload.len();
+            blocks.insert(block.hash(), block);
+        }
+        let (lock, commit, timeout) = match recovered.note {
+            Some(note) => (note.lock, note.commit, note.timeout),
+            None => (Certificate::genesis(genesis), None, None),
+        };
+        let mut engine = Engine {
+            config,
+            verifier,
+            genesis,
+            view: std::cmp::max(recovered.view, 1),
+            // It may have voted in this view already. Then the journal refuses, and it waits for the next view.
+            timed_out: false,
+            failures: 0,
+            deadline: 0,
+            lock,
+            commit,
+            timeout,
+            committed: recovered.committed.hash(),
+            committed_height: recovered.committed.height,
+            committed_view: recovered.committed.view,
+            blocks,
+            pending_bytes,
+            proposal: None,
+            voted_first: false,
+            voted_second: false,
+            propose_at: None,
+            building: false,
+            proposed: false,
+            prepared: false,
+            last_proposal: 0,
+            heard: 0,
+            ballots: vec![Ballot { latest: [None, None, None, None] }; config.committee.members],
+            fetches: [None, None],
+            catching_up: None,
+            serve_from: vec![0; members],
+            help_from: vec![0; members],
+            accused: 0,
+            halted: false,
+        };
+        engine.view = std::cmp::max(engine.view, engine.proven_view());
+        engine
+    }
+
+    pub fn view(&self) -> u64 {
+        self.view
+    }
+
+    pub fn committed_height(&self) -> u64 {
+        self.committed_height
+    }
+
+    pub fn lock_view(&self) -> u64 {
+        self.lock.view
+    }
+
+    /// When the engine wants `Event::Tick`.
+    pub fn next_deadline(&self) -> Time {
+        let mut next = self.deadline;
+        if let Some(at) = self.propose_at {
+            next = std::cmp::min(next, at);
+        }
+        for fetch in &self.fetches {
+            if let Some(fetch) = fetch {
+                next = std::cmp::min(next, fetch.deadline);
+            }
+        }
+        next
+    }
+
+    pub fn step(&mut self, now: Time, event: Event) -> Vec<Action> {
+        let mut out = Vec::new();
+        if self.halted {
+            return out;
+        }
+        match event {
+            Event::Start => self.start(now, &mut out),
+            Event::Tick => {}
+            Event::Received { from, message } => {
+                if from < self.config.committee.members && from != self.config.me {
+                    self.receive(now, from, message, &mut out);
+                }
+            }
+            Event::Built { view, parent, payload } => self.built(now, view, parent, payload, &mut out),
+            Event::Checked { block } => self.checked(block, &mut out),
+            Event::Signed { kind, view, block, signature } => {
+                self.signed(now, kind, view, block, signature, &mut out);
+            }
+        }
+        self.vote_second(&mut out);
+        self.pass_time(now, &mut out);
+        out
+    }
+
+    fn note(&self) -> Note {
+        Note { lock: self.lock.clone(), commit: self.commit.clone(), timeout: self.timeout.clone() }
+    }
+
+    fn is_leader(&self) -> bool {
+        self.config.committee.leader(self.view) == self.config.me
+    }
+
+    /// The view that the certificates prove to have begun: the one after the highest that ended, or the one of the lock,
+    /// as a quorum voted there.
+    fn proven_view(&self) -> u64 {
+        let committed = self.commit.as_ref().map(|certificate| certificate.view).unwrap_or(0);
+        let timed_out = self.timeout.as_ref().map(|certificate| certificate.view).unwrap_or(0);
+        std::cmp::max(std::cmp::max(committed, timed_out).saturating_add(1), self.lock.view)
+    }
+
+    // Views.
+
+    fn start(&mut self, now: Time, out: &mut Vec<Action>) {
+        self.begin_view(now, out);
+        self.commit(now, out);
+    }
+
+    /// Figure 1, step 1, for the current view.
+    fn begin_view(&mut self, now: Time, out: &mut Vec<Action>) {
+        self.timed_out = false;
+        self.proposal = None;
+        self.voted_first = false;
+        self.voted_second = false;
+        self.building = false;
+        self.proposed = false;
+        self.prepared = false;
+        self.heard = 0;
+        self.fetches[Purpose::View as usize] = None;
+        self.deadline = now.saturating_add(self.view_length());
+        self.propose_at = None;
+
+        if self.is_leader() {
+            // Nobody can know a higher lock than one of the view before. If it isn't here, the leader gives all
+            // honest members the time to enter the view and to say theirs: the paper's P_pc + Delta. P_pc is one
+            // Delta here, since whoever enters by a timeout certificate sends it to everyone.
+            let wait = if self.knows_highest_lock() { 0 } else { 2 * self.config.delay };
+            let paced = self.last_proposal.saturating_add(self.config.interval);
+            self.propose_at = Some(std::cmp::max(now.saturating_add(wait), paced));
+        }
+        if self.entered_by_timeout() {
+            // The leader needs the lock, and the others need the certificate to enter soon after.
+            out.push(Action::Broadcast { message: Message::Known { view: self.view, known: self.note() } });
+        }
+    }
+
+    fn entered_by_timeout(&self) -> bool {
+        match &self.timeout {
+            Some(certificate) => certificate.view.saturating_add(1) == self.view,
+            None => false,
+        }
+    }
+
+    fn knows_highest_lock(&self) -> bool {
+        self.lock.view.saturating_add(1) == self.view
+    }
+
+    /// Long enough for the leader's wait and the five messages of a view, and doubled with each failure in a row,
+    /// since the real delay may be longer than the one configured.
+    fn view_length(&self) -> Time {
+        let first = self.config.delay.saturating_mul(8).saturating_add(self.config.interval);
+        let doubled = first.saturating_mul(1u64 << std::cmp::min(self.failures, 20));
+        std::cmp::min(doubled, self.config.longest_view)
+    }
+
+    /// Figure 2, step 3: enters the highest view that a certificate proves to have begun.
+    fn advance(&mut self, now: Time, out: &mut Vec<Action>) {
+        let view = self.proven_view();
+        if view <= self.view {
+            return;
+        }
+        let by_commit = match &self.commit {
+            Some(certificate) => certificate.view.saturating_add(1) == view,
+            None => false,
+        };
+        self.view = view;
+        if by_commit {
+            self.failures = 0;
+        } else if self.entered_by_timeout() {
+            self.failures = self.failures.saturating_add(1);
+        }
+        self.begin_view(now, out);
+        self.prune_blocks();
+    }
+
+    fn pass_time(&mut self, now: Time, out: &mut Vec<Action>) {
+        if now >= self.deadline {
+            self.time_out(now, out);
+        }
+        if let Some(at) = self.propose_at {
+            if now >= at || (self.heard_all() && now >= self.last_proposal.saturating_add(self.config.interval)) {
+                self.build(now, out);
+            }
+        }
+        for purpose in [Purpose::Commit, Purpose::View] {
+            let is_late = match &self.fetches[purpose as usize] {
+                Some(fetch) => now >= fetch.deadline,
+                None => false,
+            };
+            if is_late {
+                self.ask(now, purpose, out);
+            }
+        }
+    }
+
+    /// Figure 2, step 2. It is repeated until the view ends, since messages can be lost.
+    fn time_out(&mut self, now: Time, out: &mut Vec<Action>) {
+        self.timed_out = true;
+        self.propose_at = None;
+        self.deadline = now.saturating_add(self.config.delay.saturating_mul(4));
+        self.sign(VoteKind::Timeout, NO_BLOCK, out);
+    }
+
+    fn sign(&mut self, kind: VoteKind, block: Hash, out: &mut Vec<Action>) {
+        out.push(Action::Sign { kind, view: self.view, block, note: self.note() });
+    }
+
+    // Certificates.
+
+    /// Takes the certificates of a message that are higher than those here, if they are valid.
+    fn learn(&mut self, now: Time, known: &Note, out: &mut Vec<Action>) {
+        self.learn_lock(&known.lock);
+        if let Some(certificate) = &known.commit {
+            let is_higher = match &self.commit {
+                Some(mine) => certificate.view > mine.view,
+                None => true,
+            };
+            if is_higher && self.is_valid(certificate, VoteKind::SecondPhase) {
+                self.commit = Some(certificate.clone());
+                self.commit(now, out);
+            }
+        }
+        if let Some(certificate) = &known.timeout {
+            let is_higher = match &self.timeout {
+                Some(mine) => certificate.view > mine.view,
+                None => true,
+            };
+            if is_higher && self.is_valid(certificate, VoteKind::Timeout) {
+                self.timeout = Some(certificate.clone());
+            }
+        }
+        self.advance(now, out);
+    }
+
+    fn learn_lock(&mut self, certificate: &Certificate) {
+        if certificate.view > self.lock.view && self.is_valid(certificate, VoteKind::FirstPhase) {
+            self.lock = certificate.clone();
+        }
+    }
+
+    fn is_valid(&self, certificate: &Certificate, kind: VoteKind) -> bool {
+        certificate.is_valid(kind, self.config.committee, &self.genesis, &self.verifier)
+    }
+
+    // Messages.
+
+    fn receive(&mut self, now: Time, from: usize, message: Message, out: &mut Vec<Action>) {
+        match message {
+            Message::Propose { block, justify, signature, known } => {
+                self.learn(now, &known, out);
+                self.receive_proposal(now, from, block, justify, signature, out);
+            }
+            Message::Vote { kind, view, block, signature, known } => {
+                self.learn(now, &known, out);
+                self.help(now, from, view, out);
+                self.receive_vote(now, from, kind, view, block, signature, out);
+            }
+            Message::Known { view, known } => {
+                self.learn(now, &known, out);
+                self.help(now, from, view, out);
+                if view == self.view {
+                    self.heard |= 1u64 << from as u32;
+                }
+            }
+            Message::Want { block } => {
+                if now >= self.serve_from[from] {
+                    self.serve_from[from] = now.saturating_add(self.config.delay / 2);
+                    out.push(Action::Serve { to: from, block });
+                }
+            }
+            Message::Blocks { blocks } => self.receive_blocks(now, blocks, out),
+        }
+    }
+
+    /// Someone in an earlier view missed the certificate that ended it. What is in the later view can't help there.
+    fn help(&mut self, now: Time, from: usize, view: u64, out: &mut Vec<Action>) {
+        if view < self.view && self.proven_view() > view && now >= self.help_from[from] {
+            self.help_from[from] = now.saturating_add(self.config.delay / 2);
+            out.push(Action::Send { to: from, message: Message::Known { view: self.view, known: self.note() } });
+        }
+    }
+
+    fn heard_all(&self) -> bool {
+        self.heard.count_ones() as usize + 1 >= self.config.committee.members
+    }
+
+    /// Figure 1, step 3, up to the vote.
+    fn receive_proposal(
+        &mut self,
+        now: Time,
+        from: usize,
+        block: Block,
+        justify: Certificate,
+        signature: Signature,
+        out: &mut Vec<Action>,
+    ) {
+        let leader = self.config.committee.leader(block.view);
+        if block.view != self.view || from != leader {
+            return;
+        }
+        let hash = block.hash();
+        if !self.verifier.verify(leader, VoteKind::Proposal, block.view, &hash, &signature) {
+            return;
+        }
+        if let Some(first) = &self.proposal {
+            if first.hash != hash {
+                let first = (first.hash, first.signature);
+                self.accuse(leader, VoteKind::Proposal, block.view, first, (hash, signature), out);
+            }
+            return;
+        }
+        // The certificate has to be the parent's, and it can't be from this view or a later one.
+        if justify.block != block.parent
+            || justify.view >= block.view
+            || !self.is_valid(&justify, VoteKind::FirstPhase)
+        {
+            return;
+        }
+        self.learn_lock(&justify);
+        self.last_proposal = now;
+        self.proposal = Some(Proposal { block, hash, justify, signature });
+        self.consider_proposal(now, out);
+    }
+
+    /// The block with this hash, unless it is the committed one or isn't here.
+    fn height_and_view(&self, hash: &Hash) -> Option<(u64, u64)> {
+        if *hash == self.committed {
+            return Some((self.committed_height, self.committed_view));
+        }
+        self.blocks.get(hash).map(|block| (block.height, block.view))
+    }
+
+    fn ancestry(&self, block: &Hash) -> Ancestry {
+        let mut hash = *block;
+        while hash != self.committed {
+            let Some(block) = self.blocks.get(&hash) else { return Ancestry::Missing(hash) };
+            if block.height <= self.committed_height {
+                return Ancestry::Conflict;
+            }
+            hash = block.parent;
+        }
+        Ancestry::Whole
+    }
+
+    /// Has the proposal checked once all its ancestors are here.
+    fn consider_proposal(&mut self, now: Time, out: &mut Vec<Action>) {
+        let Some(proposal) = &self.proposal else { return };
+        if self.voted_first || self.timed_out || !self.may_vote_first(&proposal.justify) {
+            return;
+        }
+        let parent = proposal.block.parent;
+        match self.ancestry(&parent) {
+            Ancestry::Whole => {
+                let Some((height, view)) = self.height_and_view(&parent) else { return };
+                // A certificate is from the view in which its block was proposed.
+                if proposal.block.height == height.saturating_add(1) && proposal.justify.view == view {
+                    out.push(Action::Check { block: proposal.block.clone() });
+                }
+            }
+            Ancestry::Missing(block) => self.want(now, Purpose::View, block, out),
+            Ancestry::Conflict => {}
+        }
+    }
+
+    /// The lock rule. The lock may have risen since the proposal came. A certificate from before the last commit
+    /// can't lead to anything either, even if this member never saw the certificate of the committed block.
+    fn may_vote_first(&self, justify: &Certificate) -> bool {
+        justify.view >= self.lock.view && justify.view >= self.committed_view
+    }
+
+    fn checked(&mut self, block: Hash, out: &mut Vec<Action>) {
+        let Some(proposal) = &self.proposal else { return };
+        if proposal.hash != block {
+            return;
+        }
+        let proposed = proposal.block.clone();
+        let may_vote = self.may_vote_first(&proposal.justify);
+        self.keep(block, proposed);
+        if self.timed_out || self.voted_first || self.voted_second || !may_vote {
+            return;
+        }
+        self.voted_first = true;
+        self.sign(VoteKind::FirstPhase, block, out);
+    }
+
+    /// Figure 1, step 5: the lock is of this view, so the second vote says that this member holds it.
+    fn vote_second(&mut self, out: &mut Vec<Action>) {
+        if self.lock.view != self.view || self.timed_out || self.voted_second {
+            return;
+        }
+        self.voted_second = true;
+        let block = self.lock.block;
+        self.sign(VoteKind::SecondPhase, block, out);
+    }
+
+    fn receive_vote(
+        &mut self,
+        now: Time,
+        from: usize,
+        kind: VoteKind,
+        view: u64,
+        block: Hash,
+        signature: Signature,
+        out: &mut Vec<Action>,
+    ) {
+        if kind == VoteKind::Proposal || view == 0 || (kind == VoteKind::Timeout && block != NO_BLOCK) {
+            return;
+        }
+        let at = kind.code() as usize - 1;
+        if let Some((latest, for_block, _)) = &self.ballots[from].latest[at] {
+            if view < *latest || (view == *latest && block == *for_block) {
+                return;
+            }
+        }
+        if !self.verifier.verify(from, kind, view, &block, &signature) {
+            return;
+        }
+        if let Some((latest, for_block, first)) = self.ballots[from].latest[at] {
+            if view == latest {
+                // The first one counts. Which one that is doesn't matter, as each member counts once.
+                self.accuse(from, kind, view, (for_block, first), (block, signature), out);
+                return;
+            }
+        }
+        self.ballots[from].latest[at] = Some((view, block, signature));
+        self.count(now, kind, view, block, out);
+    }
+
+    fn accuse(
+        &mut self,
+        member: usize,
+        kind: VoteKind,
+        view: u64,
+        first: (Hash, Signature),
+        second: (Hash, Signature),
+        out: &mut Vec<Action>,
+    ) {
+        let bit = 1u64 << member as u32;
+        if self.accused & bit == 0 {
+            self.accused |= bit;
+            out.push(Action::Accuse { member, kind, view, first, second });
+        }
+    }
+
+    /// Forms a certificate if there is a quorum for this vote.
+    fn count(&mut self, now: Time, kind: VoteKind, view: u64, block: Hash, out: &mut Vec<Action>) {
+        let at = kind.code() as usize - 1;
+        let quorum = self.config.committee.quorum();
+        let mut votes: Vec<(u8, Signature)> = Vec::new();
+        for (member, ballot) in self.ballots.iter().enumerate() {
+            if let Some((latest, for_block, signature)) = &ballot.latest[at] {
+                if *latest == view && *for_block == block && votes.len() < quorum {
+                    votes.push((member as u8, *signature));
+                }
+            }
+        }
+        // One honest member gave up, so the view can't be sure to succeed. This also brings those together that
+        // entered the view at different times.
+        if kind == VoteKind::Timeout
+            && view == self.view
+            && !self.timed_out
+            && votes.len() > self.config.committee.faulty()
+        {
+            self.time_out(now, out);
+        }
+        if votes.len() < quorum {
+            return;
+        }
+
+        let certificate = Certificate { kind, view, block, votes };
+        let mut known = self.note();
+        match kind {
+            // Figure 1, step 4.
+            VoteKind::FirstPhase => {
+                if view != self.view || !self.is_leader() || self.timed_out || self.prepared {
+                    return;
+                }
+                self.prepared = true;
+                // The lock may be higher already, if this view is over elsewhere.
+                if certificate.view <= self.lock.view {
+                    return;
+                }
+                self.lock = certificate;
+                out.push(Action::Broadcast { message: Message::Known { view: self.view, known: self.note() } });
+            }
+            VoteKind::SecondPhase => {
+                known.commit = Some(certificate);
+                self.learn(now, &known, out);
+            }
+            VoteKind::Timeout => {
+                known.timeout = Some(certificate);
+                self.learn(now, &known, out);
+            }
+            VoteKind::Proposal => {}
+        }
+    }
+
+    /// Sends a vote that is durable now, and counts it here too if this member would receive it.
+    fn signed(
+        &mut self,
+        now: Time,
+        kind: VoteKind,
+        view: u64,
+        block: Hash,
+        signature: Signature,
+        out: &mut Vec<Action>,
+    ) {
+        let committee = self.config.committee;
+        if kind == VoteKind::Proposal {
+            self.send_proposal(now, view, block, signature, out);
+            return;
+        }
+        let message = Message::Vote { kind, view, block, signature, known: self.note() };
+        let to = match kind {
+            VoteKind::FirstPhase => committee.leader(view),
+            VoteKind::SecondPhase => committee.leader(view.saturating_add(1)),
+            _ => {
+                out.push(Action::Broadcast { message });
+                self.receive_vote(now, self.config.me, kind, view, block, signature, out);
+                return;
+            }
+        };
+        if to == self.config.me {
+            self.receive_vote(now, to, kind, view, block, signature, out);
+        } else {
+            out.push(Action::Send { to, message });
+        }
+    }
+
+    // Leading a view.
+
+    fn build(&mut self, now: Time, out: &mut Vec<Action>) {
+        self.propose_at = None;
+        if self.timed_out || self.building || self.proposed || self.proposal.is_some() {
+            return;
+        }
+        let parent = self.lock.block;
+        match self.ancestry(&parent) {
+            Ancestry::Whole => {}
+            Ancestry::Missing(block) => {
+                self.want(now, Purpose::View, block, out);
+                self.propose_at = Some(now.saturating_add(self.config.delay));
+                return;
+            }
+            // The lock is from before the last commit, whose certificate this member never saw.
+            Ancestry::Conflict => return,
+        }
+        self.building = true;
+        out.push(Action::Build { view: self.view, parent });
+    }
+
+    /// Figure 1, step 2. The block extends the highest certified one.
+    fn built(&mut self, now: Time, view: u64, parent: Hash, payload: Vec<u8>, out: &mut Vec<Action>) {
+        if view != self.view || !self.building || self.proposed || self.timed_out {
+            return;
+        }
+        self.building = false;
+        if parent != self.lock.block {
+            // The lock rose in the meantime, and a proposal on the old one would get no votes.
+            self.build(now, out);
+            return;
+        }
+        let Some((height, _)) = self.height_and_view(&parent) else { return };
+        let block = Block { view, height: height.saturating_add(1), parent, payload };
+        let hash = block.hash();
+        self.proposed = true;
+        self.proposal = Some(Proposal { block, hash, justify: self.lock.clone(), signature: [0; 64] });
+        self.sign(VoteKind::Proposal, hash, out);
+    }
+
+    fn send_proposal(&mut self, now: Time, view: u64, hash: Hash, signature: Signature, out: &mut Vec<Action>) {
+        if view != self.view {
+            return;
+        }
+        let known = self.note();
+        let Some(proposal) = &mut self.proposal else { return };
+        if proposal.hash != hash {
+            return;
+        }
+        proposal.signature = signature;
+        self.last_proposal = now;
+        let message = Message::Propose {
+            block: proposal.block.clone(),
+            justify: proposal.justify.clone(),
+            signature,
+            known,
+        };
+        out.push(Action::Broadcast { message });
+        self.consider_proposal(now, out);
+    }
+
+    // Blocks.
+
+    /// Commits the block of the highest double certificate and its ancestors, once all of them are here.
+    fn commit(&mut self, now: Time, out: &mut Vec<Action>) {
+        if let Some(proof) = self.commit.clone() {
+            self.commit_to(now, proof, out);
+        }
+    }
+
+    fn commit_to(&mut self, now: Time, proof: Certificate, out: &mut Vec<Action>) {
+        if proof.view <= self.committed_view {
+            return;
+        }
+        let mut path: Vec<Hash> = Vec::new();
+        let mut hash = proof.block;
+        while hash != self.committed {
+            let Some(block) = self.blocks.get(&hash) else {
+                if self.fetches[Purpose::Commit as usize].is_none() {
+                    self.catching_up = Some(proof);
+                    self.want(now, Purpose::Commit, hash, out);
+                }
+                return;
+            };
+            if block.height <= self.committed_height {
+                self.halted = true;
+                out.push(Action::Halt { reason: "a double certificate contradicts a commit" });
+                return;
+            }
+            path.push(hash);
+            hash = block.parent;
+        }
+        let mut chain: Vec<Block> = Vec::new();
+        for hash in path.iter().rev() {
+            if let Some(block) = self.blocks.remove(hash) {
+                chain.push(block);
+            }
+        }
+        if let Some(last) = chain.last() {
+            self.committed = proof.block;
+            self.committed_height = last.height;
+            self.committed_view = last.view;
+            out.push(Action::Commit { blocks: chain, proof });
+            let height = self.committed_height;
+            self.blocks.retain(|_, block| block.height > height);
+            self.count_bytes();
+        }
+    }
+
+    fn keep(&mut self, hash: Hash, block: Block) {
+        let bytes = block.payload.len();
+        if self.blocks.insert(hash, block).is_none() {
+            self.pending_bytes += bytes;
+        }
+    }
+
+    fn count_bytes(&mut self) {
+        self.pending_bytes = 0;
+        for block in self.blocks.values() {
+            self.pending_bytes += block.payload.len();
+        }
+    }
+
+    /// Drops blocks that no certificate here leads to, if there are many. Views that fail leave them behind.
+    fn prune_blocks(&mut self) {
+        if self.blocks.len() < PRUNE_FROM || self.fetches[Purpose::Commit as usize].is_some() {
+            return;
+        }
+        let mut starts = Vec::new();
+        if self.lock.view > self.committed_view {
+            starts.push(self.lock.block);
+        }
+        if let Some(certificate) = &self.commit {
+            if certificate.view > self.committed_view {
+                starts.push(certificate.block);
+            }
+        }
+        // While there is a gap, nobody can say which blocks below it are needed.
+        for start in &starts {
+            if matches!(self.ancestry(start), Ancestry::Missing(_)) {
+                return;
+            }
+        }
+        if let Some(proposal) = &self.proposal {
+            starts.push(proposal.hash);
+            starts.push(proposal.block.parent);
+        }
+        let mut kept: BTreeMap<Hash, Block> = BTreeMap::new();
+        for start in starts {
+            let mut hash = start;
+            while let Some(block) = self.blocks.remove(&hash) {
+                let parent = block.parent;
+                kept.insert(hash, block);
+                hash = parent;
+            }
+        }
+        self.blocks = kept;
+        self.count_bytes();
+    }
+
+    /// Asks for a block. While the member catches up it goes on with that, from where it is: a newer block at the top
+    /// can wait, and a view can't use its proposal before.
+    fn want(&mut self, now: Time, purpose: Purpose, block: Hash, out: &mut Vec<Action>) {
+        if self.fetches[Purpose::Commit as usize].is_some() {
+            return;
+        }
+        if let Some(fetch) = &self.fetches[purpose as usize] {
+            if fetch.block == block {
+                return;
+            }
+        }
+        // Whoever leads this view has the parent of its own proposal, most likely.
+        let next = self.config.committee.leader(self.view);
+        self.fetches[purpose as usize] = Some(Fetch { block, next, deadline: now });
+        self.ask(now, purpose, out);
+    }
+
+    /// Asks the members in turn, so that no single one can hold it up.
+    fn ask(&mut self, now: Time, purpose: Purpose, out: &mut Vec<Action>) {
+        let members = self.config.committee.members;
+        let me = self.config.me;
+        let delay = self.config.delay;
+        let Some(fetch) = &mut self.fetches[purpose as usize] else { return };
+        if fetch.next == me {
+            fetch.next = (fetch.next + 1) % members;
+        }
+        out.push(Action::Send { to: fetch.next, message: Message::Want { block: fetch.block } });
+        fetch.next = (fetch.next + 1) % members;
+        fetch.deadline = now.saturating_add(delay.saturating_mul(2));
+    }
+
+    /// Takes blocks that were asked for. Each hash proves its block, from the certified one downwards.
+    fn receive_blocks(&mut self, now: Time, blocks: Vec<Block>, out: &mut Vec<Action>) {
+        let Some(top) = blocks.first().map(|block| block.hash()) else { return };
+        let mut found: Option<Purpose> = None;
+        for purpose in [Purpose::View, Purpose::Commit] {
+            if let Some(fetch) = &self.fetches[purpose as usize] {
+                if fetch.block == top {
+                    found = Some(purpose);
+                }
+            }
+        }
+        let Some(purpose) = found else { return };
+        let mut wanted = top;
+        for block in blocks.into_iter().take(MAX_BLOCKS) {
+            let is_full = self.blocks.len() >= MAX_PENDING_BLOCKS
+                || self.pending_bytes.saturating_add(block.payload.len()) > MAX_PENDING_BYTES;
+            if wanted == self.committed || is_full || block.hash() != wanted {
+                break;
+            }
+            let parent = block.parent;
+            out.push(Action::Store { block: block.clone() });
+            self.keep(wanted, block);
+            wanted = parent;
+        }
+        match self.ancestry(&top) {
+            Ancestry::Missing(next) => {
+                let mut is_new = false;
+                if let Some(fetch) = &mut self.fetches[purpose as usize] {
+                    is_new = fetch.block != next;
+                    fetch.block = next;
+                }
+                // If there is no room for more, it only asks again after a while.
+                if is_new {
+                    self.ask(now, purpose, out);
+                }
+            }
+            _ => {
+                self.fetches[purpose as usize] = None;
+                if purpose == Purpose::Commit {
+                    if let Some(proof) = self.catching_up.take() {
+                        self.commit_to(now, proof, out);
+                    }
+                }
+                self.commit(now, out);
+                self.consider_proposal(now, out);
+            }
+        }
+    }
+}

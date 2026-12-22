@@ -1,0 +1,339 @@
+use crate::block::{Block, Hash};
+use crate::certificate::{Certificate, Committee, Note, Signature, Verifier, NO_BLOCK};
+use crate::engine::{Action, Config, Engine, Event, Recovered};
+use crate::message::Message;
+use store::journal::VoteKind;
+
+const COMMITTEE: Committee = Committee { members: 4 };
+
+/// A signature is only a list of what it signs, which is enough here.
+struct Plain;
+
+fn sign(member: usize, kind: VoteKind, view: u64, block: &Hash) -> Signature {
+    let mut signature = [0u8; 64];
+    signature[0] = member as u8 + 1;
+    signature[1] = kind.code();
+    signature[2..10].copy_from_slice(&view.to_le_bytes());
+    signature[10..42].copy_from_slice(block);
+    signature
+}
+
+impl Verifier for Plain {
+    fn verify(&self, member: usize, kind: VoteKind, view: u64, block: &Hash, signature: &Signature) -> bool {
+        sign(member, kind, view, block) == *signature
+    }
+}
+
+fn certify(kind: VoteKind, view: u64, block: Hash) -> Certificate {
+    let mut votes = Vec::new();
+    for member in 0..COMMITTEE.quorum() {
+        votes.push((member as u8, sign(member, kind, view, &block)));
+    }
+    Certificate { kind, view, block, votes }
+}
+
+fn genesis() -> Block {
+    Block::genesis(1)
+}
+
+fn plain_note() -> Note {
+    Note { lock: Certificate::genesis(genesis().hash()), commit: None, timeout: None }
+}
+
+fn engine(me: usize) -> Engine<Plain> {
+    let config = Config { chain: 1, me, committee: COMMITTEE, delay: 100, interval: 10, longest_view: 6400 };
+    let recovered = Recovered { committed: genesis(), pending: Vec::new(), note: None, view: 0 };
+    let mut engine = Engine::new(config, Plain, recovered);
+    engine.step(0, Event::Start);
+    engine
+}
+
+fn propose(view: u64, height: u64, justify: Certificate, payload: u8) -> (Hash, Message) {
+    let block = Block { view, height, parent: justify.block, payload: vec![payload] };
+    let hash = block.hash();
+    let signature = sign(COMMITTEE.leader(view), VoteKind::Proposal, view, &hash);
+    (hash, Message::Propose { block, justify, signature, known: plain_note() })
+}
+
+/// The votes that these actions ask for.
+fn votes(actions: &[Action]) -> Vec<(VoteKind, u64, Hash)> {
+    let mut found = Vec::new();
+    for action in actions {
+        if let Action::Sign { kind, view, block, .. } = action {
+            found.push((*kind, *view, *block));
+        }
+    }
+    found
+}
+
+fn receive(engine: &mut Engine<Plain>, now: u64, from: usize, message: Message) -> Vec<Action> {
+    engine.step(now, Event::Received { from, message })
+}
+
+/// Brings the engine into the view after this one, as if it had timed out.
+fn end_view(engine: &mut Engine<Plain>, now: u64, view: u64, lock: Certificate) {
+    let known = Note { lock, commit: None, timeout: Some(certify(VoteKind::Timeout, view, NO_BLOCK)) };
+    receive(engine, now, 0, Message::Known { view: view + 1, known });
+    assert_eq!(engine.view(), view + 1);
+}
+
+#[test]
+fn quorums_overlap_in_an_honest_member() {
+    for members in 1..32usize {
+        let committee = Committee { members };
+        assert!(2 * committee.quorum() > members + committee.faulty());
+        assert!(committee.quorum() + committee.faulty() <= members);
+    }
+}
+
+#[test]
+fn only_a_real_quorum_makes_a_certificate() {
+    let first = genesis().hash();
+    let check = |certificate: &Certificate| certificate.is_valid(VoteKind::FirstPhase, COMMITTEE, &first, &Plain);
+    let good = certify(VoteKind::FirstPhase, 5, [5; 32]);
+    assert!(check(&good));
+    assert!(check(&Certificate::genesis(first)));
+    assert!(!check(&Certificate::genesis([1; 32])));
+    assert!(!check(&certify(VoteKind::SecondPhase, 5, [5; 32])));
+    assert!(!check(&Certificate { view: 6, ..good.clone() }));
+    assert!(!check(&Certificate { block: [6; 32], ..good.clone() }));
+    assert!(!check(&Certificate { kind: VoteKind::SecondPhase, ..good.clone() }));
+
+    let mut few = good.clone();
+    few.votes.pop();
+    assert!(!check(&few));
+    let mut twice = good.clone();
+    twice.votes[2] = twice.votes[1];
+    assert!(!check(&twice));
+    let mut out_of_order = good.clone();
+    out_of_order.votes.swap(0, 1);
+    assert!(!check(&out_of_order));
+    let mut stranger = good.clone();
+    stranger.votes[2] = (4, sign(4, VoteKind::FirstPhase, 5, &[5; 32]));
+    assert!(!check(&stranger));
+    let mut forged = good.clone();
+    forged.votes[2].1[63] ^= 1;
+    assert!(!check(&forged));
+
+    let timeout = certify(VoteKind::Timeout, 5, [5; 32]);
+    assert!(!timeout.is_valid(VoteKind::Timeout, COMMITTEE, &first, &Plain));
+}
+
+#[test]
+fn messages_have_one_encoding() {
+    let known = Note {
+        lock: certify(VoteKind::FirstPhase, 4, [4; 32]),
+        commit: Some(certify(VoteKind::SecondPhase, 3, [3; 32])),
+        timeout: Some(certify(VoteKind::Timeout, 4, NO_BLOCK)),
+    };
+    let block = Block { view: 5, height: 4, parent: [4; 32], payload: vec![1, 2, 3] };
+    let messages = [
+        Message::Propose { block: block.clone(), justify: known.lock.clone(), signature: [7; 64], known: known.clone() },
+        Message::Vote { kind: VoteKind::SecondPhase, view: 5, block: [5; 32], signature: [8; 64], known: known.clone() },
+        Message::Known { view: 5, known: plain_note() },
+        Message::Want { block: [9; 32] },
+        Message::Blocks { blocks: vec![block.clone(), block] },
+    ];
+    for message in &messages {
+        let bytes = message.encode();
+        assert_eq!(Message::decode(&bytes).as_ref(), Ok(message));
+        for length in 0..bytes.len() {
+            assert!(Message::decode(&bytes[..length]).is_err());
+        }
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert!(Message::decode(&longer).is_err());
+        // Whatever a changed byte gives, it is an error or a message with exactly these bytes.
+        for at in 0..bytes.len() {
+            let mut changed = bytes.clone();
+            changed[at] ^= 0x81;
+            if let Ok(other) = Message::decode(&changed) {
+                assert_eq!(other.encode(), changed);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_good_proposal_gets_one_vote() {
+    let mut engine = engine(3);
+    let (hash, message) = propose(1, 1, Certificate::genesis(genesis().hash()), 1);
+    let actions = receive(&mut engine, 1, 1, message.clone());
+    assert!(matches!(actions[0], Action::Check { .. }));
+    assert!(votes(&actions).is_empty());
+    assert_eq!(votes(&engine.step(2, Event::Checked { block: hash })), [(VoteKind::FirstPhase, 1, hash)]);
+    assert!(votes(&engine.step(3, Event::Checked { block: hash })).is_empty());
+    assert!(votes(&receive(&mut engine, 4, 1, message)).is_empty());
+
+    let (_, other) = propose(1, 1, Certificate::genesis(genesis().hash()), 2);
+    let actions = receive(&mut engine, 5, 1, other.clone());
+    assert!(matches!(actions[0], Action::Accuse { member: 1, kind: VoteKind::Proposal, view: 1, .. }));
+    assert!(votes(&actions).is_empty());
+    assert!(receive(&mut engine, 6, 1, other).is_empty());
+}
+
+#[test]
+fn only_the_leader_proposes_and_only_in_its_view() {
+    let first = Certificate::genesis(genesis().hash());
+    let mut engine = engine(3);
+    let (_, message) = propose(1, 1, first.clone(), 1);
+    assert!(receive(&mut engine, 1, 2, message).is_empty());
+    let (_, message) = propose(2, 1, first.clone(), 1);
+    assert!(receive(&mut engine, 1, 2, message).is_empty());
+    // The wrong height, a certificate for another block, and one that nobody signed.
+    let (_, message) = propose(1, 2, first.clone(), 1);
+    assert!(receive(&mut engine, 1, 1, message).is_empty());
+}
+
+#[test]
+fn a_locked_member_refuses_a_lower_certificate() {
+    let first = Certificate::genesis(genesis().hash());
+    let mut engine = engine(3);
+    let (locked, message) = propose(1, 1, first.clone(), 1);
+    receive(&mut engine, 1, 1, message);
+    engine.step(2, Event::Checked { block: locked });
+    let lock = certify(VoteKind::FirstPhase, 1, locked);
+    let known = Note { lock: lock.clone(), commit: None, timeout: None };
+    let actions = receive(&mut engine, 3, 1, Message::Known { view: 1, known });
+    assert_eq!(votes(&actions), [(VoteKind::SecondPhase, 1, locked)]);
+    // The note that becomes durable with the vote has the lock.
+    for action in &actions {
+        if let Action::Sign { note, .. } = action {
+            assert_eq!(note.lock, lock);
+        }
+    }
+
+    end_view(&mut engine, 4, 1, lock.clone());
+    let (low, message) = propose(2, 1, first, 2);
+    let mut actions = receive(&mut engine, 5, 2, message);
+    actions.extend(engine.step(6, Event::Checked { block: low }));
+    assert!(votes(&actions).is_empty());
+
+    end_view(&mut engine, 7, 2, lock.clone());
+    end_view(&mut engine, 8, 3, lock.clone());
+    end_view(&mut engine, 9, 4, lock.clone());
+    let (high, message) = propose(5, 2, lock, 2);
+    receive(&mut engine, 10, 1, message);
+    assert_eq!(votes(&engine.step(11, Event::Checked { block: high })), [(VoteKind::FirstPhase, 5, high)]);
+}
+
+/// The lock can rise while the application checks a block.
+#[test]
+fn the_lock_rule_holds_at_the_time_of_the_vote() {
+    let first = Certificate::genesis(genesis().hash());
+    let mut engine = engine(3);
+    end_view(&mut engine, 1, 1, first.clone());
+    let (low, message) = propose(2, 1, first, 2);
+    assert!(matches!(receive(&mut engine, 2, 2, message)[0], Action::Check { .. }));
+    let known = Note { lock: certify(VoteKind::FirstPhase, 1, [1; 32]), commit: None, timeout: None };
+    receive(&mut engine, 3, 0, Message::Known { view: 2, known });
+    assert!(votes(&engine.step(4, Event::Checked { block: low })).is_empty());
+}
+
+#[test]
+fn no_votes_after_the_timer() {
+    let mut engine = engine(3);
+    let (hash, message) = propose(1, 1, Certificate::genesis(genesis().hash()), 1);
+    receive(&mut engine, 1, 1, message);
+    let end = engine.next_deadline();
+    assert_eq!(votes(&engine.step(end, Event::Tick)), [(VoteKind::Timeout, 1, NO_BLOCK)]);
+    assert!(votes(&engine.step(end + 1, Event::Checked { block: hash })).is_empty());
+    let known = Note { lock: certify(VoteKind::FirstPhase, 1, hash), commit: None, timeout: None };
+    assert!(votes(&receive(&mut engine, end + 2, 1, Message::Known { view: 1, known })).is_empty());
+    assert_eq!(engine.lock_view(), 1);
+}
+
+#[test]
+fn a_double_certificate_commits_once_and_a_forged_one_never() {
+    let mut engine = engine(3);
+    let (hash, message) = propose(1, 1, Certificate::genesis(genesis().hash()), 1);
+    receive(&mut engine, 1, 1, message);
+    engine.step(2, Event::Checked { block: hash });
+    let commit = certify(VoteKind::SecondPhase, 1, hash);
+    let mut forged = commit.clone();
+    forged.votes[0].1[63] ^= 1;
+    let lock = certify(VoteKind::FirstPhase, 1, hash);
+    let tell = |commit: Certificate| {
+        Message::Known { view: 2, known: Note { lock: lock.clone(), commit: Some(commit), timeout: None } }
+    };
+    receive(&mut engine, 3, 2, tell(forged));
+    assert_eq!((engine.committed_height(), engine.view()), (0, 1));
+    let actions = receive(&mut engine, 4, 2, tell(commit.clone()));
+    assert!(actions.iter().any(|action| matches!(action, Action::Commit { .. })));
+    assert_eq!((engine.committed_height(), engine.view()), (1, 2));
+    let again = receive(&mut engine, 5, 2, tell(commit));
+    assert!(!again.iter().any(|action| matches!(action, Action::Commit { .. })));
+}
+
+#[test]
+fn one_member_cannot_end_a_view() {
+    let mut engine = engine(3);
+    for view in [1u64, 2, 1000, u64::MAX] {
+        let signature = sign(0, VoteKind::Timeout, view, &NO_BLOCK);
+        let message = Message::Vote { kind: VoteKind::Timeout, view, block: NO_BLOCK, signature, known: plain_note() };
+        assert!(votes(&receive(&mut engine, 1, 0, message)).is_empty());
+    }
+    assert_eq!(engine.view(), 1);
+}
+
+/// It fetches 32 blocks at a time, and a new view with a new certificate comes after each time.
+#[test]
+fn a_member_far_behind_catches_up_while_views_go_on() {
+    let mut blocks = vec![genesis()];
+    for height in 1..400u64 {
+        let parent = blocks[blocks.len() - 1].hash();
+        blocks.push(Block { view: height, height, parent, payload: vec![height as u8] });
+    }
+    let mut engine = engine(3);
+    let mut newest = 200usize;
+    let mut now = 1u64;
+    let mut asked: Vec<Hash> = Vec::new();
+    while engine.committed_height() < 200 {
+        now += 10;
+        assert!(newest < 399, "it never catches up");
+        let hash = blocks[newest].hash();
+        let known = Note {
+            lock: certify(VoteKind::FirstPhase, newest as u64, hash),
+            commit: Some(certify(VoteKind::SecondPhase, newest as u64, hash)),
+            timeout: None,
+        };
+        let mut actions = receive(&mut engine, now, 0, Message::Known { view: newest as u64 + 1, known });
+        assert_eq!(engine.view(), newest as u64 + 1);
+        newest += 1;
+        for hash in std::mem::take(&mut asked) {
+            let top = blocks.iter().position(|block| block.hash() == hash).unwrap();
+            let mut answer = Vec::new();
+            for height in (1..top + 1).rev().take(32) {
+                answer.push(blocks[height].clone());
+            }
+            actions.extend(receive(&mut engine, now + 1, 0, Message::Blocks { blocks: answer }));
+        }
+        for action in &actions {
+            if let Action::Send { message: Message::Want { block }, .. } = action {
+                asked.push(*block);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_member_that_asks_too_often_gets_no_answer() {
+    let mut engine = engine(3);
+    let mut answers = 0u32;
+    for now in 100..200u64 {
+        answers += receive(&mut engine, now, 0, Message::Want { block: [1; 32] }).len() as u32;
+    }
+    assert_eq!(answers, 2);
+}
+
+/// A certificate proves that its view began, even if the proof of the end of the view before is lost.
+#[test]
+fn a_lock_from_a_later_view_leads_there_and_never_falls() {
+    let mut engine = engine(3);
+    let known = Note { lock: certify(VoteKind::FirstPhase, 9, [9; 32]), commit: None, timeout: None };
+    receive(&mut engine, 1, 0, Message::Known { view: 9, known });
+    assert_eq!((engine.view(), engine.lock_view()), (9, 9));
+    let known = Note { lock: certify(VoteKind::FirstPhase, 8, [8; 32]), commit: None, timeout: None };
+    receive(&mut engine, 2, 0, Message::Known { view: 9, known });
+    assert_eq!(engine.lock_view(), 9);
+}

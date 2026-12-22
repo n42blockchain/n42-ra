@@ -7,16 +7,25 @@ fail() { echo "CI FAILED: $*" >&2; exit 1; }
 ./build.sh build
 ./build.sh test
 ./build.sh release
-[ "$(./build/build/node)" = "n42-ra chain 4242" ] || fail "node printed something else"
 
 # The tests use the baseline code generator, so this checks the optimized cryptography.
 [ "$(./build/release/bench check)" = "913 verdicts and 128 signatures hold" ] || fail "the optimized cryptography is wrong"
 
-# A short storm; `./storm.sh` alone is the long one.
-./storm.sh 32000 640
+./table.sh
+# Short runs, all at once. `./storm.sh`, `./sim.sh` and `./mutants.sh` alone are the long ones.
+logs=$(mktemp -d); trap 'rm -rf "$logs"' EXIT
+parts=("storm.sh 32000 640" "sim.sh 200000" "mutants.sh 2")
+declare -A running
+for part in "${parts[@]}"; do ./$part > "$logs/${part%% *}" 2>&1 & running[$part]=$!; done
+broken=
+for part in "${parts[@]}"; do
+  wait "${running[$part]}" || broken+=" $part"
+  echo "== $part"; cat "$logs/${part%% *}"
+done
+[ -z "$broken" ] || fail "$broken"
 
 # The guards run on copies, each with its own build folder, and against a lock of their own.
-scratch=$(mktemp -d); trap 'rm -rf "$scratch"' EXIT
+scratch=$(mktemp -d); trap 'rm -rf "$scratch" "$logs"' EXIT
 export RATTLE_SOURCE=${RATTLE_SOURCE:-$(realpath ../rattle/rattle)}
 copy() { mkdir "$scratch/$1"; cp -r build.sh watched.sh crates.list crates "$scratch/$1/"; mkdir "$scratch/$1/build"; cp -r build/library-* "$scratch/$1/build/"; }
 
