@@ -4,37 +4,9 @@ set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
 fail() { echo "CI FAILED: $*" >&2; exit 1; }
 
-./build.sh build
-# Each has a folder of its own, so they don't disturb each other.
-first=$(mktemp -d); trap 'rm -rf "$first"' EXIT
-./build.sh test > "$first/test" 2>&1 & testing=$!
-./build.sh release > "$first/release" 2>&1 & releasing=$!
-bad=
-wait $testing || bad+=" test"
-wait $releasing || bad+=" release"
-cat "$first/test" "$first/release"; rm -rf "$first"
-[ -z "$bad" ] || fail "$bad"
-
-# The tests use the baseline code generator, so this checks the optimized cryptography.
-[ "$(./build/release/bench check)" = "913 verdicts, 128 signatures and 10 of BLS hold" ] || fail "the optimized cryptography is wrong"
-
-./table.sh
-# Short runs, all at once. `./storm.sh`, `./sim.sh`, `./mutants.sh` and `./cluster.sh 3600` alone are the long ones.
-logs=$(mktemp -d); trap 'rm -rf "$logs"' EXIT
-parts=("storm.sh 32000 640" "sim.sh 200000" "mutants.sh 2" "cluster.sh 10")
-# Fast blocks, so that a member gets far behind within seconds.
-export INTERVAL=50
-declare -A running
-for part in "${parts[@]}"; do ./$part > "$logs/${part%% *}" 2>&1 & running[$part]=$!; done
-broken=
-for part in "${parts[@]}"; do
-  wait "${running[$part]}" || broken+=" $part"
-  echo "== $part"; cat "$logs/${part%% *}"
-done
-[ -z "$broken" ] || fail "$broken"
+scratch=$(mktemp -d); trap 'rm -rf "$scratch"' EXIT
 
 # The guards run on copies, each with its own build folder, and against a lock of their own.
-scratch=$(mktemp -d); trap 'rm -rf "$scratch" "$logs"' EXIT
 export RATTLE_SOURCE=${RATTLE_SOURCE:-$(realpath ../rattle/rattle)}
 copy() { mkdir "$scratch/$1"; cp -r build.sh watched.sh crates.list crates "$scratch/$1/"; mkdir "$scratch/$1/build"; cp -r build/library-* "$scratch/$1/build/"; }
 
@@ -72,12 +44,41 @@ taken_slot() {
   [ $status = 75 ] && [ $((SECONDS - started)) -le 10 ] && ! pgrep -f "$scratch/taken/build" > /dev/null
 }
 
-guards=(no_dialect leaves_dialect failing_test upward_dependency held_slot taken_slot)
-declare -A jobs
-for guard in "${guards[@]}"; do $guard & jobs[$guard]=$!; done
-bad=0
-for guard in "${guards[@]}"; do
-  if wait "${jobs[$guard]}"; then echo "guard ok   $guard"; else echo "guard FAIL $guard"; cat "$scratch/"*.log >&2; bad=1; fi
+check_guards() {
+  local guards=(no_dialect leaves_dialect failing_test upward_dependency held_slot taken_slot) guard bad=0
+  local -A jobs
+  for guard in "${guards[@]}"; do $guard & jobs[$guard]=$!; done
+  for guard in "${guards[@]}"; do
+    if wait "${jobs[$guard]}"; then echo "guard ok   $guard"; else echo "guard FAIL $guard"; cat "$scratch/"*.log; bad=1; fi
+  done
+  return $bad
+}
+
+./build.sh build
+# Each has a folder of its own, so they don't disturb each other.
+./build.sh test > "$scratch/test" 2>&1 & testing=$!
+./build.sh release > "$scratch/release" 2>&1 & releasing=$!
+check_guards > "$scratch/guards" 2>&1 & guarding=$!
+wait $releasing || { cat "$scratch/release"; fail "the release build"; }
+
+# The tests use the baseline code generator, so this checks the optimized cryptography.
+[ "$(./build/release/bench check)" = "913 verdicts, 128 signatures and 10 of BLS hold" ] || fail "the optimized cryptography is wrong"
+
+./table.sh
+# Short runs, all at once. `./storm.sh`, `./sim.sh`, `./mutants.sh` and `./cluster.sh 3600` alone are the long ones.
+logs=$scratch/logs; mkdir "$logs"
+parts=("storm.sh 32000 640" "sim.sh 200000" "mutants.sh 2" "cluster.sh 10")
+# Fast blocks, so that a member gets far behind within seconds.
+export INTERVAL=50
+declare -A running
+for part in "${parts[@]}"; do ./$part > "$logs/${part%% *}" 2>&1 & running[$part]=$!; done
+broken=
+for part in "${parts[@]}"; do
+  wait "${running[$part]}" || broken+=" $part"
+  echo "== $part"; cat "$logs/${part%% *}"
 done
-[ $bad = 0 ] || fail "a guard does not hold"
+wait $testing || broken+=" test"
+wait $guarding || broken+=" guards"
+cat "$scratch/test" "$scratch/guards"
+[ -z "$broken" ] || fail "$broken"
 echo "CI passed"
