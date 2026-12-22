@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,8 @@ use stream::yamux::Limits;
 use wire::gossip::Topic;
 
 use super::Random;
-use crate::request::{Part, Request, UNAVAILABLE};
+use crate::request::{Answer, Part, Request, Status, STATUS, UNAVAILABLE};
+use crate::session::PING;
 use crate::{Event, Node, PeerInfo, Settings, Target};
 
 pub const GENESIS: [u8; 32] = [0x42; 32];
@@ -98,15 +99,18 @@ fn stranger(number: u8, port: u16) -> Link {
 }
 
 fn call(number: u8, port: u16) -> std::io::Result<Link> {
-    let local = Arc::new(Local {
+    Ok(Link::dial(at(port), &local(number), None, soon())?.0)
+}
+
+fn local(number: u8) -> Arc<Local> {
+    Arc::new(Local {
         identity: Arc::new(Identity::new(&key(number), [number; 32])),
-        protocols: PROTOCOLS.iter().map(|name| name.to_string()).collect(),
+        protocols: PROTOCOLS.iter().chain(&[STATUS]).map(|name| name.to_string()).collect(),
         protocol_version: String::new(),
         agent_version: String::new(),
         addresses: Vec::new(),
         limits: Limits::DEFAULT,
-    });
-    Ok(Link::dial(at(port), &local, None, soon())?.0)
+    })
 }
 
 /// A stranger's gossip stream, on which it has sent this.
@@ -336,6 +340,89 @@ fn another_chain_is_no_company() {
     came(&other);
     let (one, two) = (went(&node).1, went(&other).1);
     assert!([one, two].contains(&"it is on another chain".to_string()));
+}
+
+/// Waits for the other side's question about the status, and answers with this one.
+fn tell_status(link: &mut Link, status: Status) {
+    let (mut asked, mut question) = (None, Vec::new());
+    loop {
+        match link.next(soon()).unwrap().unwrap() {
+            Happened::Opened { stream, protocol, is_ours: false } if protocol == STATUS => asked = Some(stream),
+            Happened::Readable(stream) if asked == Some(stream) => question.extend(link.read(stream, usize::MAX)),
+            _ => {}
+        }
+        let Some(stream) = asked else { continue };
+        if let Some(request) = Request::read(STATUS, &question).unwrap() {
+            assert_eq!(request, Request::Status(Status { genesis: GENESIS, height: 5 }));
+            link.write_all(stream, &Part::Status(status).encode(&status.genesis), soon()).unwrap();
+            link.close(stream);
+            return;
+        }
+    }
+}
+
+/// Asks on a new stream, and returns so many bytes of the answer, or all until its end.
+fn ask(link: &mut Link, protocol: &str, question: &[u8], most: usize) -> Vec<u8> {
+    let stream = link.open(&[protocol]).unwrap();
+    let mut answer = Vec::new();
+    loop {
+        match link.next(soon()).unwrap().unwrap() {
+            Happened::Opened { stream: other, .. } if other == stream => {
+                link.write_all(stream, question, soon()).unwrap();
+            }
+            Happened::Readable(other) if other == stream => answer.extend(link.read(stream, usize::MAX)),
+            Happened::Ended(other) if other == stream => return answer,
+            Happened::Reset(other) | Happened::Refused(other) if other == stream => panic!("no answer"),
+            _ => {}
+        }
+        if answer.len() >= most {
+            link.close(stream);
+            return answer;
+        }
+    }
+}
+
+/// gov5 sends a caller away that doesn't ask for its status within 10 s. Later it asks for ours, and sends a ping. A
+/// status with another genesis hash ends the connection, whoever called.
+#[test]
+fn the_status_comes_first() {
+    let listener = TcpListener::bind(at(27077)).unwrap();
+    let node = Node::start(Settings { listen: None, ..settings(27077, &[27077]) }).unwrap();
+    node.set_height(5);
+    let since = Instant::now();
+    let (mut link, id) = Link::accept(listener.accept().unwrap().0, &local(131), soon()).unwrap();
+    assert_eq!(id, node.id());
+    tell_status(&mut link, Status { genesis: GENESIS, height: 9 });
+    assert!(since.elapsed() < Duration::from_secs(5));
+    until("the height is known", || node.peers().first().is_some_and(|peer| peer.height == Some(9)));
+
+    let request = Request::Status(Status { genesis: GENESIS, height: 9 });
+    let mut answer = Answer::new(&request, GENESIS);
+    let mut parts = Vec::new();
+    answer.read(&ask(&mut link, STATUS, &request.encode(), usize::MAX), &mut parts).unwrap();
+    assert_eq!(parts, [Part::Status(Status { genesis: GENESIS, height: 5 })]);
+    let ping: Vec<u8> = (0..32).collect();
+    assert_eq!(ask(&mut link, PING, &ping, 32), ping);
+    came(&node);
+    drop(link);
+    went(&node);
+
+    // It calls again, and now the other side is on another chain.
+    let (mut link, _) = Link::accept(listener.accept().unwrap().0, &local(131), soon()).unwrap();
+    tell_status(&mut link, Status { genesis: [0x43; 32], height: 9 });
+    came(&node);
+    assert_eq!(went(&node).1, "it is on another chain");
+}
+
+/// The same for one that calls.
+#[test]
+fn a_caller_from_another_chain_has_to_go() {
+    let node = Node::start(settings(27078, &[])).unwrap();
+    node.set_height(5);
+    let mut link = stranger(132, 27078);
+    tell_status(&mut link, Status { genesis: [0x43; 32], height: 9 });
+    came(&node);
+    assert_eq!(went(&node).1, "it is on another chain");
 }
 
 #[test]
