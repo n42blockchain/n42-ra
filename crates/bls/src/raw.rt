@@ -1,0 +1,188 @@
+//! What Ethereum's precompiles compute on the curve, from their input's bytes to their output's (EIP-2537 and
+//! EIP-4844). All of it is public. `None` means that the input isn't allowed.
+
+use crypto::sha256;
+
+use crate::curve::{first_generator, second_generator, sum_of_multiples, Point, ORDER};
+use crate::field::{Field, Fp};
+use crate::hash::{map_to_curve, map_to_first};
+use crate::pairing::is_product_one;
+use crate::tower::Fp2;
+use crate::{decode_signature, PublicKey, INFINITY, SHORT};
+
+/// The bytes of a number, and of a point of each group.
+const NUMBER: usize = 64;
+const FIRST: usize = 2 * NUMBER;
+const SECOND: usize = 4 * NUMBER;
+
+/// The secret number of Ethereum's ceremony times the second generator, in the short encoding.
+const CEREMONY: [u8; 96] = [
+    0xb5, 0xbf, 0xd7, 0xdd, 0x8c, 0xde, 0xb1, 0x28, 0x84, 0x3b, 0xc2, 0x87, 0x23, 0x0a, 0xf3, 0x89,
+    0x26, 0x18, 0x70, 0x75, 0xcb, 0xfb, 0xef, 0xa8, 0x10, 0x09, 0xa2, 0xce, 0x61, 0x5a, 0xc5, 0x3d,
+    0x29, 0x14, 0xe5, 0x87, 0x0c, 0xb4, 0x52, 0xd2, 0xaf, 0xaa, 0xab, 0x24, 0xf3, 0x49, 0x9f, 0x72,
+    0x18, 0x5c, 0xbf, 0xee, 0x53, 0x49, 0x27, 0x14, 0x73, 0x44, 0x29, 0xb7, 0xb3, 0x86, 0x08, 0xe2,
+    0x39, 0x26, 0xc9, 0x11, 0xcc, 0xec, 0xea, 0xc9, 0xa3, 0x68, 0x51, 0x47, 0x7b, 0xa4, 0xc6, 0x0b,
+    0x08, 0x70, 0x41, 0xde, 0x62, 0x10, 0x00, 0xed, 0xc9, 0x8e, 0xda, 0xda, 0x20, 0xc1, 0xde, 0xf2,
+];
+
+/// A field whose points have an encoding here: 64 bytes for each part of a number, and all zero for infinity.
+trait Encoded: Field {
+    const PARTS: usize;
+    fn read(bytes: &[u8]) -> Option<Self>;
+    fn write(self, bytes: &mut Vec<u8>);
+}
+
+impl Encoded for Fp {
+    const PARTS: usize = 1;
+
+    fn read(bytes: &[u8]) -> Option<Fp> {
+        if bytes[..16] != [0u8; 16] {
+            return None;
+        }
+        let mut number = [0u8; 48];
+        number.copy_from_slice(&bytes[16..NUMBER]);
+        Fp::from_bytes(&number)
+    }
+
+    fn write(self, bytes: &mut Vec<u8>) {
+        bytes.extend_from_slice(&[0; 16]);
+        bytes.extend_from_slice(&self.to_bytes());
+    }
+}
+
+impl Encoded for Fp2 {
+    const PARTS: usize = 2;
+
+    fn read(bytes: &[u8]) -> Option<Fp2> {
+        Some(Fp2(Fp::read(bytes)?, Fp::read(&bytes[NUMBER..])?))
+    }
+
+    fn write(self, bytes: &mut Vec<u8>) {
+        self.0.write(bytes);
+        self.1.write(bytes);
+    }
+}
+
+/// A point of the curve, which may be outside the group.
+fn read_point<F: Encoded>(bytes: &[u8]) -> Option<Point<F>> {
+    let (x, y) = (F::read(bytes)?, F::read(&bytes[NUMBER * F::PARTS..])?);
+    let point = if x.is_zero() && y.is_zero() { Point::infinity() } else { Point::new(x, y) };
+    if point.is_on_curve() { Some(point) } else { None }
+}
+
+fn write_point<F: Encoded>(point: &Point<F>) -> Vec<u8> {
+    let (x, y) = point.affine().unwrap_or((F::zero(), F::zero()));
+    let mut bytes = Vec::new();
+    x.write(&mut bytes);
+    y.write(&mut bytes);
+    bytes
+}
+
+fn add<F: Encoded>(input: &[u8]) -> Option<Vec<u8>> {
+    let size = 2 * NUMBER * F::PARTS;
+    if input.len() != 2 * size {
+        return None;
+    }
+    // The group doesn't matter here: no point of either curve has an even order, so `add` holds for all.
+    Some(write_point(&read_point::<F>(input)?.add(&read_point::<F>(&input[size..])?)))
+}
+
+pub fn add_first(input: &[u8]) -> Option<Vec<u8>> {
+    add::<Fp>(input)
+}
+
+pub fn add_second(input: &[u8]) -> Option<Vec<u8>> {
+    add::<Fp2>(input)
+}
+
+fn multiply<F: Encoded>(input: &[u8], is_in_group: impl Fn(&Point<F>) -> bool) -> Option<Vec<u8>> {
+    let size = 2 * NUMBER * F::PARTS;
+    if input.is_empty() || input.len() % (size + 32) != 0 {
+        return None;
+    }
+    let mut terms = Vec::new();
+    for term in input.chunks(size + 32) {
+        let point = read_point::<F>(term)?;
+        if !is_in_group(&point) {
+            return None;
+        }
+        let mut number = [0u8; 32];
+        number.copy_from_slice(&term[size..]);
+        terms.push((point, number));
+    }
+    Some(write_point(&sum_of_multiples(&terms)))
+}
+
+/// The sum of multiples: each term is a point with a number of 32 bytes.
+pub fn multiply_first(input: &[u8]) -> Option<Vec<u8>> {
+    multiply::<Fp>(input, |point| point.is_in_group())
+}
+
+pub fn multiply_second(input: &[u8]) -> Option<Vec<u8>> {
+    multiply::<Fp2>(input, |point| point.is_in_group())
+}
+
+/// Whether the product of the pairings is 1, for pairs of points of the two groups.
+pub fn check_pairs(input: &[u8]) -> Option<bool> {
+    if input.is_empty() || input.len() % (FIRST + SECOND) != 0 {
+        return None;
+    }
+    let mut pairs = Vec::new();
+    for pair in input.chunks(FIRST + SECOND) {
+        let (first, second) = (read_point::<Fp>(pair)?, read_point::<Fp2>(&pair[FIRST..])?);
+        if !first.is_in_group() || !second.is_in_group() {
+            return None;
+        }
+        pairs.push((first, second));
+    }
+    Some(is_product_one(&pairs))
+}
+
+pub fn map_first(input: &[u8]) -> Option<Vec<u8>> {
+    if input.len() != NUMBER {
+        return None;
+    }
+    Some(write_point(&map_to_first(Fp::read(input)?).into_group()))
+}
+
+pub fn map_second(input: &[u8]) -> Option<Vec<u8>> {
+    if input.len() != 2 * NUMBER {
+        return None;
+    }
+    Some(write_point(&map_to_curve(Fp2::read(input)?).into_group()))
+}
+
+/// EIP-4844: whether a polynomial has the value y at z. The input is the hash of the polynomial's commitment, z, y, the
+/// commitment, and a proof.
+pub fn is_value_proved(input: &[u8]) -> bool {
+    prove(input).unwrap_or(false)
+}
+
+fn prove(input: &[u8]) -> Option<bool> {
+    if input.len() != 192 {
+        return None;
+    }
+    let mut hash = sha256(&input[96..144]);
+    hash[0] = 1;
+    let (mut z, mut y) = ([0u8; 32], [0u8; 32]);
+    z.copy_from_slice(&input[32..64]);
+    y.copy_from_slice(&input[64..96]);
+    if hash[..] != input[..32] || !(z < ORDER) || !(y < ORDER) {
+        return None;
+    }
+    let (commitment, proof) = (read_short(&input[96..144])?, read_short(&input[144..])?);
+    // e(commitment - y, 1) = e(proof, secret - z)
+    let value = commitment.add(&first_generator().times(&y).negate());
+    let place = decode_signature(&CEREMONY)?.add(&second_generator().times(&z).negate());
+    Some(is_product_one(&[(value, second_generator().negate()), (proof, place)]))
+}
+
+/// The short encoding, in which infinity is allowed here.
+fn read_short(bytes: &[u8]) -> Option<Point<Fp>> {
+    let mut short = [0u8; 48];
+    short.copy_from_slice(bytes);
+    if short[0] == (SHORT | INFINITY) && short[1..] == [0u8; 47] {
+        return Some(Point::infinity());
+    }
+    Some(PublicKey::from_bytes(&short)?.point)
+}
