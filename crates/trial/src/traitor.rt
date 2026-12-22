@@ -1,0 +1,223 @@
+//! Members that lie together. They see every message that is sent to one of them, sign anything with their own keys, and
+//! tell each honest member something else.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use member::keys::Signature;
+use member::member::{Event, Link};
+use profile::certificate::{Certificate, Phase, Relayed, TimeoutCertificate};
+use profile::message::{Message, Vote};
+use profile::views::Schedule;
+use profile::Hash;
+
+use crate::keys::{is_valid, join, quorum, sign};
+use crate::world::{make_block, Random, GENESIS};
+
+pub struct Traitors {
+    members: usize,
+    seats: Vec<usize>,
+    schedule: Schedule,
+    /// Votes of the honest, by round, view and block.
+    votes: BTreeMap<(u8, u64, Hash), BTreeMap<usize, Signature>>,
+    certificates: Vec<(Phase, Certificate)>,
+    timeouts: Vec<TimeoutCertificate>,
+    old: Vec<Message>,
+    top: u64,
+}
+
+impl Traitors {
+    pub fn new(members: usize, seats: Vec<usize>, schedule: Schedule) -> Traitors {
+        Traitors { members, seats, schedule, votes: BTreeMap::new(), certificates: Vec::new(), timeouts: Vec::new(), old: Vec::new(), top: 1 }
+    }
+
+    pub fn has(&self, seat: usize) -> bool {
+        self.seats.contains(&seat)
+    }
+
+    pub fn learn(&mut self, message: &Message) {
+        match message {
+            Message::Vote(vote) => self.take_vote(Phase::Vote, vote.view, vote.block, vote.voter, vote.signature),
+            Message::Commit(vote) => self.take_vote(Phase::Commit, vote.view, vote.block, vote.voter, vote.signature),
+            Message::Timeout { view, highest, sender, signature, .. } => {
+                self.keep(highest);
+                self.take_vote(Phase::Timeout, *view, [0; 32], *sender, *signature);
+            }
+            Message::Proposal { view, justify, .. } => {
+                self.top = self.top.max(*view);
+                self.keep(justify);
+            }
+            Message::Prepared { certificate, .. } | Message::Decide { certificate, .. } => self.keep(certificate),
+            Message::NewView { view, timeout, .. } => {
+                self.top = self.top.max(*view);
+                self.keep(&timeout.highest);
+                self.timeouts.push(timeout.clone());
+            }
+        }
+        if self.old.len() < 300 {
+            self.old.push(message.clone());
+        }
+    }
+
+    fn keep(&mut self, certificate: &Certificate) {
+        let Certificate::Of { view, block, joined } = certificate else { return };
+        for phase in [Phase::Vote, Phase::Commit] {
+            let is_known = self.certificates.iter().any(|(other, known)| *other == phase && known.view() == *view);
+            if !is_known && is_valid(self.members, joined, phase, *view, block) {
+                self.certificates.push((phase, certificate.clone()));
+                self.top = self.top.max(view + 1);
+            }
+        }
+    }
+
+    /// Adds the traitors' own votes, and makes a certificate if that is enough.
+    fn take_vote(&mut self, phase: Phase, view: u64, block: Hash, voter: u32, signature: Signature) {
+        let votes = self.votes.entry((phase as u8, view, block)).or_default();
+        votes.insert(voter as usize, signature);
+        for seat in &self.seats {
+            votes.insert(*seat, sign(*seat, phase, view, &block));
+        }
+        if votes.len() != quorum(self.members) {
+            return;
+        }
+        let list: Vec<(usize, Signature)> = votes.iter().map(|(seat, signature)| (*seat, *signature)).collect();
+        let Some(joined) = join(self.members, &list) else { return };
+        if phase == Phase::Timeout {
+            self.timeouts.push(TimeoutCertificate { view, joined, highest: Certificate::Start });
+        } else {
+            self.keep(&Certificate::Of { view, block, joined });
+        }
+    }
+
+    /// One of the last few, or now and then any.
+    fn some_certificate(&self, random: &mut Random) -> Option<(Phase, Certificate)> {
+        if self.certificates.is_empty() {
+            return None;
+        }
+        let count = self.certificates.len() as u64;
+        let back = if random.one_in(5) { random.below(count) } else { random.below(count.min(3)) };
+        Some(self.certificates[(count - 1 - back) as usize].clone())
+    }
+
+    pub fn attack(
+        &mut self,
+        random: &mut Random,
+        links: &mut BTreeMap<Hash, Link>,
+        bad: &mut BTreeSet<Hash>,
+        out: &mut Vec<(usize, Event)>,
+    ) {
+        if self.seats.is_empty() {
+            return;
+        }
+        let me = self.seats[random.below(self.seats.len() as u64) as usize];
+        let some = |random: &mut Random, members: usize| -> Vec<usize> {
+            (0..members).filter(|_| random.below(3) != 0).collect()
+        };
+        for _ in 0..1 + random.below(4) {
+            match random.below(6) {
+                // Proposals in a view that one of them leads, soon or now, and often two.
+                0 | 1 => {
+                    let Some(view) = (self.top.saturating_sub(1)..self.top + 12).find(|view| self.has(self.schedule.leader(*view) as usize)) else {
+                        continue;
+                    };
+                    let leader = self.schedule.leader(view) as usize;
+                    for _ in 0..1 + random.below(2) {
+                        let justify = self.some_certificate(random).map(|(_, known)| known).unwrap_or(Certificate::Start);
+                        if justify.view() >= view {
+                            continue;
+                        }
+                        let parent = match &justify {
+                            Certificate::Of { block, .. } if !random.one_in(20) => links[block],
+                            _ => GENESIS,
+                        };
+                        let made = make_block(parent, view, leader as u64, random.next());
+                        links.insert(made.hash, made);
+                        if random.one_in(4) {
+                            bad.insert(made.hash);
+                        }
+                        let signature = sign(leader, Phase::Proposal, view, &made.hash);
+                        for to in some(random, self.members) {
+                            let message = Message::Proposal {
+                                view,
+                                block: made.hash,
+                                justify: justify.clone(),
+                                proposer: leader as u32,
+                                signature,
+                                prepared: None,
+                                transactions: [0; 32],
+                            };
+                            out.push((to, Event::Received { message }));
+                            if !random.one_in(5) {
+                                out.push((to, Event::Arrived { block: made }));
+                            }
+                        }
+                    }
+                }
+                // A certificate for only some of them.
+                2 => {
+                    let Some((phase, certificate)) = self.some_certificate(random) else { continue };
+                    let Certificate::Of { view, block, .. } = &certificate else { continue };
+                    let (view, block) = (*view, *block);
+                    for to in some(random, self.members) {
+                        let certificate = certificate.clone();
+                        let is_right = (phase == Phase::Vote) != random.one_in(20);
+                        let message = if is_right {
+                            Message::Prepared { view, block, certificate }
+                        } else {
+                            Message::Decide { view, block, certificate }
+                        };
+                        out.push((to, Event::Received { message }));
+                    }
+                }
+                // Timeouts for near views, with any certificates.
+                3 => {
+                    let view = (self.top + random.below(4)).saturating_sub(2).max(1);
+                    let highest = self.some_certificate(random).map(|(_, known)| known).unwrap_or(Certificate::Start);
+                    let timeout = if self.timeouts.is_empty() || random.one_in(2) {
+                        None
+                    } else {
+                        let mut some = self.timeouts[random.below(self.timeouts.len() as u64) as usize].clone();
+                        some.highest = self.some_certificate(random).map(|(_, known)| known).unwrap_or(Certificate::Start);
+                        Some(Relayed::new(&some))
+                    };
+                    let signature = sign(me, Phase::Timeout, view, &[0; 32]);
+                    for to in some(random, self.members) {
+                        let (highest, timeout) = (highest.clone(), timeout.clone());
+                        let message = Message::Timeout { view, highest, sender: me as u32, signature, timeout };
+                        out.push((to, Event::Received { message }));
+                    }
+                }
+                // Votes for everything that is open, both ways.
+                4 => {
+                    let keys: Vec<(u8, u64, Hash)> = self.votes.keys().rev().take(6).copied().collect();
+                    for (phase, view, block) in keys {
+                        let leader = self.schedule.leader(view) as usize;
+                        let kind = if phase == Phase::Vote as u8 { Phase::Vote } else { Phase::Commit };
+                        let signature = sign(me, kind, view, &block);
+                        let vote = Vote { view, block, voter: me as u32, signature, timeout: None };
+                        let message = if kind == Phase::Vote { Message::Vote(vote) } else { Message::Commit(vote) };
+                        out.push((leader, Event::Received { message }));
+                    }
+                }
+                // Something old, or a new view that starts from less than is known.
+                _ => {
+                    if !self.old.is_empty() {
+                        let message = self.old[random.below(self.old.len() as u64) as usize].clone();
+                        for to in some(random, self.members) {
+                            out.push((to, Event::Received { message: message.clone() }));
+                        }
+                    }
+                    let Some(timeout) = self.timeouts.last().cloned() else { continue };
+                    let Some(view) = self.schedule.after_timeout(timeout.view) else { continue };
+                    let leader = self.schedule.leader(view) as usize;
+                    if self.has(leader) {
+                        let signature = sign(leader, Phase::NewView, view, &[0; 32]);
+                        for to in some(random, self.members) {
+                            let message = Message::NewView { view, timeout: timeout.clone(), leader: leader as u32, signature };
+                            out.push((to, Event::Received { message }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,67 @@
+#!/bin/bash
+# trial-mutants.sh: takes one rule at a time out of `crates/member`, and checks that its tests or the simulator notice. It
+# says which of them did, and in how many worlds. It needs `./build.sh release`.
+set -euo pipefail
+cd "$(dirname "$(realpath "$0")")"
+source ./watched.sh "$@"
+
+worlds=${WORLDS:-20000} at_once=${AT_ONCE:-8}
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/n42-ra-mutants.XXXXXX"); trap 'rm -rf "$scratch"' EXIT
+export RATTLE_SOURCE=${RATTLE_SOURCE:-$(realpath ../rattle/rattle)}
+
+# mutant NAME SED [FILE]
+mutant() {
+  local there=$scratch/$1.d by= file=${3:-member.rt} members
+  mkdir -p "$there/build"; cp -r build.sh watched.sh crates.list crates "$there/"; cp -r build/library-* "$there/build/"
+  sed -i -E '/^(prim|crypto|bls|profile|member|trial) /!d' "$there/crates.list"
+  sed -i "$2" "$there/crates/member/src/$file"
+  ! cmp -s "crates/member/src/$file" "$there/crates/member/src/$file" || { echo "$1: the rule is no longer where it was"; return 1; }
+  "$there/build.sh" release trial > "$scratch/$1.build" 2>&1 || { echo "$1 doesn't compile"; cat "$scratch/$1.build"; return 1; }
+  timeout 120 "$there/build.sh" test member > "$scratch/$1.test" 2>&1 || by+=" tests($(grep -c '^FAILED' "$scratch/$1.test"))"
+  for members in 4 7; do
+    timeout 60 "$there/build/release/trial" 1 "$worlds" $members > "$scratch/$1.$members" 2>&1 ||
+      by+=" trial-$members($(grep -o 'world [0-9]*:' "$scratch/$1.$members" | head -n 1 | tr -dc 0-9))"
+  done
+  [ -n "$by" ] || { echo "$1: MISSED"; return 1; }
+  echo "$1: caught by$by"
+}
+
+jobs=() bad=0
+start() {
+  while [ "$(jobs -rp | wc -l)" -ge "$at_once" ]; do sleep 0.2; done
+  mutant "$@" & jobs+=($!)
+}
+start no-vote-rule 's/^        is_safe$/        true/'
+start any-parent 's/&& block\.link\.parent == parent$//'
+start any-header-view 's/^            && self\.config\.schedule\.is_in_order(justify\.view(), block\.link\.view, \*view)$//'
+start vote-without-the-parent 's/^            && self\.has_run(&parent)$//'
+start vote-before-the-check 's/^        if block\.checked == Progress::Good {$/        if true {/'
+start no-second-look 's/if self\.is_in(view) \&\& is_same \&\& self\.may_vote_for() {/if self.is_in(view) {/'
+start commit-before-it-ran 's/^        if !self\.has_run(&block) || !matches/        if !matches/'
+start commit-after-giving-up 's/if self\.view == view \&\& self\.record\.marks\.timed_out < view {/if self.view == view {/'
+start no-marks-for-votes 's/^            self\.record\.marks\.voted = self\.view;$//'
+start no-marks-for-commits 's/^        self\.record\.marks\.committed = view;$//'
+start no-marks-for-timeouts 's/^        self\.record\.marks\.timed_out = .*$//'
+start sign-before-the-record 's/^        self\.after\.push((self\.tickets + 1, then));$/        self.after.push((0, then));/'
+start lock-not-in-the-record 's/^                self\.record\.lock = self\.lock\.clone();$//'
+start lock-of-a-block-not-here 's/self\.lock\.view() > self\.record\.lock\.view() \&\& self\.has_run.*{$/self.lock.view() > self.record.lock.view() {/'
+start two-blocks-in-a-view 's/ || is_taken || / || /'
+start commit-anything 's/^            Ancestry::Conflict => {$/            Ancestry::Conflict => { return;/'
+start unchecked-prepared 's/if view > self\.lock\.view() \&\& self\.keys\.is_valid(&certificate, Phase::Vote) {/if view > self.lock.view() {/'
+start unchecked-decide 's/if view > self\.last_commit() \&\& self\.keys\.is_valid(&certificate, Phase::Commit) {/if view > self.last_commit() {/'
+start first-round-commits 's/self\.keys\.is_valid(&certificate, Phase::Commit) {/(self.keys.is_valid(\&certificate, Phase::Commit) || self.keys.is_valid(\&certificate, Phase::Vote)) {/'
+start unchecked-timeout-certificate 's/^        if self\.keys\.is_timeout(&certificate) {$/        if true {/'
+start unchecked-votes 's/^        if self\.keys\.has_signed(voter, phase, .*{$/        if true {/'
+start propose-again-after-a-start 's/ \&\& self\.saved\.may_propose(view) {/ {/'
+start no-join 's/^        } else if view == self\.view {$/        } else if false {/'
+start no-hold 's/^        let owes = .*$/        let owes = false;/'
+start hold-forever 's/^        if (has_given_up \&\& !is_waiting) || /        if /'
+start no-lock-from-timeouts 's/^                if highest\.view() > self\.lock\.view() {$/                if false {/'
+start no-retry-of-records 's/^        if now >= self\.record_again {$/        if false {/'
+start no-second-timeout 's/^            self\.send_timeout(now, out);$//'
+start no-fetch 's/^        self\.fetch(now, out);$//'
+start no-announcement 's/^        if is_start \&\& self\.saved\.view > 0 {$/        if false {/'
+start start-on-any-chain 's/^        if !is_halted \&\& (.*$/        if false {/'
+for job in "${jobs[@]}"; do wait "$job" || bad=1; done
+[ $bad = 0 ] || { echo "MUTANTS FAILED: something was missed" >&2; exit 1; }
+echo "all mutants caught"
