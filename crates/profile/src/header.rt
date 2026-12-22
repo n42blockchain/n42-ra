@@ -1,0 +1,292 @@
+//! Block headers: Ethereum's 23 fields, and N42's own as the 24th.
+//!
+//! The standard fixes many of the fields. They aren't in `Header`; reading refuses other values, and writing puts them in.
+
+use crypto::{keccak256, sha256};
+
+use crate::number::U256;
+use crate::rlp::{Reader, RlpError, Writer};
+use crate::{Address, Hash};
+
+/// `extra` is these letters, the view, the certificate if the leader holds one, and the seal.
+const EXTRA_MARK: &[u8] = b"N42H";
+pub const LONGEST_EXTRA: usize = 4096;
+pub const SEAL_BYTES: usize = 96;
+const LEAST_EXTRA: usize = 4 + 8 + SEAL_BYTES;
+
+/// How much of the parent's gas limit is the target of the fee, and how fast the fee moves (EIP-1559).
+const ELASTICITY: u64 = 2;
+const FEE_CHANGE: u64 = 8;
+
+/// The root of an empty Merkle Patricia tree: `keccak256` of the empty string's RLP.
+pub fn empty_root() -> Hash {
+    keccak256(&[0x80])
+}
+
+/// EIP-7685's hash of no requests.
+pub fn no_requests() -> Hash {
+    sha256(&[])
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Header {
+    pub parent: Hash,
+    /// The leader's address, "coinbase".
+    pub maker: Address,
+    /// The state after the parent, as are `receipts_root`, `bloom`, `gas_used` and `requests_hash`.
+    pub state_root: Hash,
+    pub transactions_root: Hash,
+    pub receipts_root: Hash,
+    pub bloom: [u8; 256],
+    pub number: u64,
+    pub gas_limit: u64,
+    pub gas_used: u64,
+    pub time: u64,
+    pub extra: Vec<u8>,
+    pub base_fee: U256,
+    /// "withdrawalsRoot": the block's rewards.
+    pub rewards_root: Hash,
+    /// "parentBeaconRoot": the evidence of the committee for the parent.
+    pub evidence_root: Hash,
+    pub requests_hash: Hash,
+    /// "mobileRegistryRoot".
+    pub registry_root: Hash,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HeaderError {
+    Rlp(RlpError),
+    /// A field that must be zero, or empty as element 22.
+    Ommers,
+    Difficulty,
+    MixHash,
+    Nonce,
+    BlobGas,
+    AccessList,
+    /// Element 23 isn't the block's number.
+    Slot,
+    /// `extra` is too long, too short, or lacks its mark.
+    Extra,
+    Parent,
+    Number,
+    GasLimit,
+    GasUsed,
+    Maker,
+    TimeBeforeParent,
+    TimeOffGrid,
+    BaseFee,
+}
+
+impl From<RlpError> for HeaderError {
+    fn from(error: RlpError) -> HeaderError {
+        HeaderError::Rlp(error)
+    }
+}
+
+/// The parts of `extra`. The certificate isn't checked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Extra<'a> {
+    pub view: u64,
+    /// Empty while nothing is final yet.
+    pub certificate: &'a [u8],
+    pub seal: &'a [u8],
+}
+
+/// What a header is checked against, from the genesis file.
+pub struct Rules {
+    pub genesis_time: u64,
+    pub interval_ms: u64,
+    pub gas_limit: u64,
+    pub leader_tenure: u64,
+    /// In the order of the genesis file. At least one.
+    pub makers: Vec<Address>,
+}
+
+impl Rules {
+    pub fn leader(&self, view: u64) -> Address {
+        self.makers[((view / self.leader_tenure) % self.makers.len() as u64) as usize]
+    }
+}
+
+impl Header {
+    pub fn encode(&self) -> Vec<u8> {
+        self.encode_with(&self.extra)
+    }
+
+    pub fn hash(&self) -> Hash {
+        keccak256(&self.encode())
+    }
+
+    /// What the leader's seal signs: the hash without the seal. `None` if `extra` can't hold one.
+    pub fn seal_hash(&self) -> Option<Hash> {
+        let length = self.extra.len().checked_sub(SEAL_BYTES)?;
+        Some(keccak256(&self.encode_with(&self.extra[..length])))
+    }
+
+    fn encode_with(&self, extra: &[u8]) -> Vec<u8> {
+        let mut fields = Writer::new();
+        fields.string(&self.parent);
+        // All zero, and not the hash of an empty list as in Ethereum.
+        fields.string(&[0; 32]);
+        fields.string(&self.maker);
+        fields.string(&self.state_root);
+        fields.string(&self.transactions_root);
+        fields.string(&self.receipts_root);
+        fields.string(&self.bloom);
+        // The difficulty.
+        fields.u64(0);
+        fields.u64(self.number);
+        fields.u64(self.gas_limit);
+        fields.u64(self.gas_used);
+        fields.u64(self.time);
+        fields.string(extra);
+        // The mix hash and the nonce.
+        fields.string(&[0; 32]);
+        fields.string(&[0; 8]);
+        fields.u256(self.base_fee);
+        fields.string(&self.rewards_root);
+        // The blob gas used, and the excess.
+        fields.u64(0);
+        fields.u64(0);
+        fields.string(&self.evidence_root);
+        fields.string(&self.requests_hash);
+        // The block access list, which this profile doesn't have.
+        fields.string(&[]);
+        // The slot.
+        fields.u64(self.number);
+        fields.string(&self.registry_root);
+        let mut header = Writer::new();
+        header.list(fields);
+        header.finish()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Header, HeaderError> {
+        let mut outer = Reader::new(bytes);
+        let mut fields = outer.list()?;
+        outer.finish()?;
+
+        let parent = fields.array::<32>()?;
+        if fields.array::<32>()? != [0; 32] {
+            return Err(HeaderError::Ommers);
+        }
+        let maker = fields.array::<20>()?;
+        let state_root = fields.array::<32>()?;
+        let transactions_root = fields.array::<32>()?;
+        let receipts_root = fields.array::<32>()?;
+        let bloom = fields.array::<256>()?;
+        if !fields.u256()?.is_zero() {
+            return Err(HeaderError::Difficulty);
+        }
+        let number = fields.u64()?;
+        let gas_limit = fields.u64()?;
+        let gas_used = fields.u64()?;
+        let time = fields.u64()?;
+        let extra = fields.string()?;
+        if extra.len() > LONGEST_EXTRA {
+            return Err(HeaderError::Extra);
+        }
+        if fields.array::<32>()? != [0; 32] {
+            return Err(HeaderError::MixHash);
+        }
+        if fields.array::<8>()? != [0; 8] {
+            return Err(HeaderError::Nonce);
+        }
+        let base_fee = fields.u256()?;
+        let rewards_root = fields.array::<32>()?;
+        if fields.u64()? != 0 || fields.u64()? != 0 {
+            return Err(HeaderError::BlobGas);
+        }
+        let evidence_root = fields.array::<32>()?;
+        let requests_hash = fields.array::<32>()?;
+        if !fields.string()?.is_empty() {
+            return Err(HeaderError::AccessList);
+        }
+        if fields.u64()? != number {
+            return Err(HeaderError::Slot);
+        }
+        let registry_root = fields.array::<32>()?;
+        fields.finish()?;
+        Ok(Header {
+            parent,
+            maker,
+            state_root,
+            transactions_root,
+            receipts_root,
+            bloom,
+            number,
+            gas_limit,
+            gas_used,
+            time,
+            extra: extra.to_vec(),
+            base_fee,
+            rewards_root,
+            evidence_root,
+            requests_hash,
+            registry_root,
+        })
+    }
+
+    pub fn extra(&self) -> Result<Extra<'_>, HeaderError> {
+        let extra = &self.extra;
+        if extra.len() > LONGEST_EXTRA || extra.len() < LEAST_EXTRA || !extra.starts_with(EXTRA_MARK) {
+            return Err(HeaderError::Extra);
+        }
+        let mut view = [0u8; 8];
+        view.copy_from_slice(&extra[4..12]);
+        let seal = extra.len() - SEAL_BYTES;
+        Ok(Extra { view: u64::from_le_bytes(view), certificate: &extra[12..seal], seal: &extra[seal..] })
+    }
+
+    /// Checks what follows from the parent and the genesis file. It does NOT check the seal, the certificate, the
+    /// clock, or what only execution tells: the state, the receipts, the rewards and the evidence.
+    pub fn check(&self, parent: &Header, rules: &Rules) -> Result<(), HeaderError> {
+        if self.parent != parent.hash() {
+            return Err(HeaderError::Parent);
+        }
+        if parent.number.checked_add(1) != Some(self.number) {
+            return Err(HeaderError::Number);
+        }
+        if self.gas_limit != rules.gas_limit {
+            return Err(HeaderError::GasLimit);
+        }
+        if self.gas_used > parent.gas_limit {
+            return Err(HeaderError::GasUsed);
+        }
+        if self.maker != rules.leader(self.extra()?.view) {
+            return Err(HeaderError::Maker);
+        }
+        if self.time < parent.time {
+            return Err(HeaderError::TimeBeforeParent);
+        }
+        // Blocks sit on a grid from genesis on. Only a grid of whole seconds shows in the header.
+        if rules.interval_ms % 1000 == 0 {
+            let interval = rules.interval_ms / 1000;
+            if self.time - parent.time < interval {
+                return Err(HeaderError::TimeBeforeParent);
+            }
+            // The parent isn't before genesis, and this block isn't before its parent.
+            if (self.time - rules.genesis_time) % interval != 0 {
+                return Err(HeaderError::TimeOffGrid);
+            }
+        }
+        if parent.next_base_fee() != Some(self.base_fee) {
+            return Err(HeaderError::BaseFee);
+        }
+        Ok(())
+    }
+
+    /// The base fee of the next block, by EIP-1559. `gas_used` counts as written, though it is that of an earlier block.
+    pub fn next_base_fee(&self) -> Option<U256> {
+        let target = self.gas_limit / ELASTICITY;
+        if self.gas_used == target {
+            return Some(self.base_fee);
+        }
+        let distance = if self.gas_used > target { self.gas_used - target } else { target - self.gas_used };
+        let (share, _) = self.base_fee.multiply(distance)?.divide(target)?;
+        let (change, _) = share.divide(FEE_CHANGE)?;
+        if self.gas_used < target {
+            return self.base_fee.subtract(change);
+        }
+        self.base_fee.add(if change.is_zero() { U256::from_u64(1) } else { change })
+    }
+}

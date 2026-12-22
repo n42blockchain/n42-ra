@@ -1,0 +1,352 @@
+//! The vectors are those that gov5 publishes; testdata/README.md says how they got here.
+
+use std::fs::{read_dir, read_to_string};
+
+use crypto::keccak256;
+
+use crate::account::{account_key, slot_key, Account};
+use crate::genesis::Genesis;
+use crate::header::{Header, HeaderError};
+use crate::json::{parse, Json};
+use crate::number::{hex_digit, U256};
+use crate::rlp::{Reader, RlpError, Writer};
+use crate::twigs::{Change, Twigs};
+
+fn hex(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if text == "-" {
+        return bytes;
+    }
+    for pair in text.as_bytes().chunks(2) {
+        bytes.push(hex_digit(pair[0]).unwrap() * 16 + hex_digit(pair[1]).unwrap());
+    }
+    bytes
+}
+
+fn array<const N: usize>(text: &str) -> [u8; N] {
+    let mut array = [0u8; N];
+    array.copy_from_slice(&hex(text));
+    array
+}
+
+fn lines(file: &str) -> Vec<Vec<String>> {
+    let mut lines = Vec::new();
+    for line in read_to_string(file).unwrap().lines() {
+        let mut words = Vec::new();
+        for word in line.split(' ') {
+            words.push(word.to_string());
+        }
+        lines.push(words);
+    }
+    lines
+}
+
+fn unbound() -> Genesis {
+    Genesis::read_unbound(&read_to_string("testdata/genesis/unbound.json").unwrap()).unwrap()
+}
+
+#[test]
+fn genesis_has_the_hash_of_gov5() {
+    let vectors = lines("testdata/profile-headers.txt");
+    let genesis = unbound();
+    assert_eq!(genesis.header.encode(), hex(&vectors[0][4]));
+    assert_eq!(genesis.header.hash()[..], hex(&vectors[0][2])[..]);
+}
+
+#[test]
+fn headers_of_gov5_are_read_written_and_accepted() {
+    let vectors = lines("testdata/profile-headers.txt");
+    let rules = unbound().rules();
+    let mut parent: Option<Header> = None;
+    for vector in &vectors[..3] {
+        let header = Header::decode(&hex(&vector[4])).unwrap();
+        assert_eq!(header.encode(), hex(&vector[4]));
+        assert_eq!(header.hash()[..], hex(&vector[2])[..]);
+        if let Some(parent) = parent {
+            assert_eq!(header.seal_hash().unwrap()[..], hex(&vector[3])[..]);
+            assert_eq!(header.check(&parent, &rules), Ok(()));
+            assert_eq!(header.extra().unwrap().view, header.number);
+            assert_eq!(header.extra().unwrap().certificate.is_empty(), header.number == 1);
+        }
+        parent = Some(header);
+    }
+}
+
+#[test]
+fn headers_that_break_a_rule_are_refused() {
+    let vectors = lines("testdata/profile-headers.txt");
+    let rules = unbound().rules();
+    let parent = Header::decode(&hex(&vectors[1][4])).unwrap();
+    let (mut refused, mut left) = (0, 0);
+    for vector in &vectors[3..] {
+        let expected = match vector[1].as_str() {
+            "extra-over-4096-bytes" => HeaderError::Extra,
+            "coinbase-not-the-leader" => HeaderError::Maker,
+            "difficulty-1" => HeaderError::Difficulty,
+            "nonce-1" => HeaderError::Nonce,
+            "mixHash-non-zero" => HeaderError::MixHash,
+            "ommersHash-=-empty-list-hash" => HeaderError::Ommers,
+            "timestamp-before-parent" | "timestamp-equal-to-parent" => HeaderError::TimeBeforeParent,
+            "timestamp-off-the-slot-grid" => HeaderError::TimeOffGrid,
+            // gov5 writes a missing field as an empty string when later ones are there.
+            "withdrawalsRoot-absent" => HeaderError::Rlp(RlpError::Size),
+            "requestsHash-absent" => HeaderError::Rlp(RlpError::Size),
+            "blobGasUsed-1" | "excessBlobGas-1" => HeaderError::BlobGas,
+            "element-22-present" => HeaderError::AccessList,
+            "baseFee-off-by-one" => HeaderError::BaseFee,
+            "gasLimit-not-hotstuff.gasLimit" => HeaderError::GasLimit,
+            // These need the seal, the certificate, the clock or the body, which `check` leaves to others.
+            _ => {
+                assert!(["B1", "B1/E13", "E13", "B2", "B4", "B6"].contains(&vector[0].as_str()));
+                left += 1;
+                continue;
+            }
+        };
+        let result = match Header::decode(&hex(&vector[4])) {
+            Ok(header) => header.check(&parent, &rules),
+            Err(error) => Err(error),
+        };
+        assert_eq!(result, Err(expected), "{}", vector[1]);
+        refused += 1;
+    }
+    assert_eq!((refused, left), (16, 10));
+}
+
+#[test]
+fn a_header_with_any_byte_changed_is_another_or_refused() {
+    let bytes = hex(&lines("testdata/profile-headers.txt")[2][4]);
+    for at in 0..bytes.len() {
+        let mut changed = bytes.clone();
+        changed[at] ^= 1 << (at % 8);
+        if let Ok(header) = Header::decode(&changed) {
+            assert_eq!(header.encode(), changed);
+        }
+        assert!(Header::decode(&bytes[..at]).is_err());
+    }
+}
+
+#[test]
+fn the_base_fee_follows_eip_1559() {
+    let mut header = unbound().header;
+    let mut next = |fee: u64, used: u64, limit: u64| {
+        header.base_fee = U256::from_u64(fee);
+        header.gas_used = used;
+        header.gas_limit = limit;
+        header.next_base_fee().unwrap().to_u64().unwrap()
+    };
+    assert_eq!(next(1_000_000_000, 10_000_000, 20_000_000), 1_000_000_000);
+    assert_eq!(next(1_000_000_000, 20_000_000, 20_000_000), 1_125_000_000);
+    assert_eq!(next(1_000_000_000, 0, 20_000_000), 875_000_000);
+    assert_eq!(next(1_000_000_000, 9_000_000, 20_000_000), 987_500_000);
+    // It rises by at least 1, and doesn't fall below 7.
+    assert_eq!(next(1, 10_000_001, 20_000_000), 2);
+    assert_eq!(next(7, 0, 20_000_000), 7);
+    assert_eq!(next(0, 0, 20_000_000), 0);
+}
+
+#[test]
+fn settings_have_the_digest_of_the_standard() {
+    let vectors = lines("testdata/genesis/digests.txt");
+    assert_eq!(vectors.len(), 3);
+    for vector in &vectors {
+        let text = read_to_string(&format!("testdata/genesis/{}", vector[0])).unwrap();
+        let genesis = Genesis::read_unbound(&text).unwrap();
+        assert_eq!(genesis.settings.encode().len(), 779);
+        assert_eq!(genesis.settings.digest()[..], hex(&vector[1])[..]);
+        // No chain starts from a file without its digest.
+        assert!(Genesis::read(&text).is_err());
+    }
+    let text = read_to_string("testdata/genesis/accepted/genesis-mxa1-am39.json").unwrap();
+    assert_eq!(Genesis::read(&text).unwrap().header.extra[..], hex(&vectors[0][1])[..]);
+}
+
+#[test]
+fn files_that_the_standard_refuses_are_refused() {
+    // Each gives the reason that the file is there for, and not another.
+    let reasons = [
+        ("plain-committee_pool_enabled", "enabled"), ("plain-deferred_depth_2", "deferredExecutionDepth"),
+        ("plain-extra_data", "digest"), ("plain-gas_limit_mismatch", "gasLimit differs"),
+        ("plain-json_number_reward", "2^53"), ("plain-legacy_activation_field", "mobileAnchorTime"),
+        ("plain-legacy_alt_sig_tx", "altSigTx"), ("plain-legacy_deferred_execution_time", "deferredExecutionTime"),
+        ("plain-legacy_eof_time", "eofTime"), ("plain-legacy_field_period", "period"),
+        ("plain-legacy_frame_blocks", "frameBlocks"), ("plain-legacy_rotate_on_timeout_view", "rotateOnTimeoutView"),
+        ("plain-max_timeout_below_base", "below baseTimeoutMs"), ("plain-missing_amsterdam_time", "lacks the field amsterdamTime"),
+        ("plain-missing_deferred_depth", "lacks the field deferredExecutionDepth"),
+        ("plain-missing_epoch_length", "lacks the field epochLength"),
+        ("plain-missing_mandatory_field", "lacks the field leaderTenure"),
+        ("plain-missing_max_block_bytes", "lacks the field maxBlockBytes"),
+        ("plain-missing_state_scheme", "lacks the field stateScheme"), ("plain-nonzero_fork", "cancunTime"),
+        ("plain-profile_2", "n42Profile"), ("plain-profile_string", "n42Profile"),
+        ("plain-reward_not_whole_gwei", "gwei"), ("plain-reward_over_u64_gwei", "gwei"),
+        ("plain-storage_only_alloc_entry", "nothing but storage"), ("plain-three_validators", "3 validators"),
+        ("plain-unknown_config_key", "someNewRuleTime"), ("plain-unknown_key", "leaderTenureMs"),
+        ("plain-unknown_validator_key", "peerId"), ("plain-zero_epoch_length", "epochLength is 0"),
+        ("plain-zero_faucet", "devFaucetAddress"), ("plain-zero_leader_tenure", "leaderTenure is 0"),
+        ("plain-zero_value_storage", "has the value 0"),
+        ("bound-alloc_address_case_variant", "twice"), ("bound-alloc_address_without_0x", "twice"),
+        ("bound-blob_schedule_extra_key", "bpo1"), ("bound-case_variant_key", "EpochLength"),
+        ("bound-case_variant_key_alongside", "ChainId"), ("bound-duplicate_alloc_key", "second time"),
+        ("bound-duplicate_key", "epochLength a second time"), ("bound-empty_extra_data", "digest"),
+        ("bound-epoch_length_changed", "digest"), ("bound-extra_data_31_bytes", "digest"),
+        ("bound-extra_data_33_bytes", "digest"), ("bound-int_double_zero", "devBlockReward"),
+        ("bound-int_upper_hex_prefix", "devBlockReward"), ("bound-missing_blob_schedule", "blobSchedule"),
+        ("bound-missing_osaka_time", "osakaTime"), ("bound-number_literal_2_53", "2^53"),
+        ("bound-other_config_digest", "digest"), ("bound-storage_slot_short_long", "twice"),
+    ];
+    let mut files = 0;
+    for _ in read_dir("testdata/genesis/refused").unwrap() {
+        files += 1;
+    }
+    assert_eq!(files, reasons.len());
+    for (name, reason) in reasons {
+        let text = read_to_string(&format!("testdata/genesis/refused/{name}.json")).unwrap();
+        match Genesis::read(&text) {
+            Ok(_) => panic!("{name} was accepted"),
+            Err(error) => assert!(error.contains(reason), "{name}: {error}"),
+        }
+    }
+}
+
+#[test]
+fn blocks_of_gov5_give_its_state_roots() {
+    let vectors = lines("testdata/profile-state.txt");
+    let text = read_to_string("testdata/genesis/state.json").unwrap();
+    let genesis = Genesis::read_unbound(&text).unwrap();
+    assert_eq!(genesis.header.state_root[..], hex(&vectors[0][1])[..]);
+    let mut state = genesis.state();
+    let mut changes = Vec::new();
+    let mut root = genesis.header.state_root;
+    let mut blocks = 0;
+    for vector in &vectors[1..] {
+        if vector[0] == "block" {
+            assert_eq!(state.apply(changes), root);
+            changes = Vec::new();
+            root = array(&vector[1]);
+            blocks += 1;
+            continue;
+        }
+        let address = array(&vector[3]);
+        let value = if vector[2] == "-" { None } else { Some(hex(&vector[2])) };
+        let key = if vector[0] == "slot" { slot_key(&address, &array(&vector[4])) } else { account_key(&address) };
+        assert_eq!(key[..], hex(&vector[1])[..]);
+        if vector[0] == "account" && value.is_some() {
+            let account = Account {
+                nonce: vector[4].parse().unwrap(),
+                balance: U256::from_hex(&vector[5]).unwrap(),
+                code_hash: array(&vector[6]),
+            };
+            assert_eq!(Some(account.encode()), value);
+        }
+        changes.push(Change { key, value });
+    }
+    assert_eq!(state.apply(changes), root);
+    assert_eq!(blocks, 7);
+}
+
+#[test]
+fn the_tree_has_the_roots_of_gov5_over_more_than_a_twig() {
+    fn key(number: u64) -> [u8; 32] {
+        let mut key = [0u8; 32];
+        key[..8].copy_from_slice(&number.to_le_bytes());
+        key
+    }
+    let vector = &lines("testdata/profile-tree.txt")[0];
+    let mut tree = Twigs::new();
+    assert_eq!(tree.root(), [0; 32]);
+    for number in 0..2050u64 {
+        tree.set(key(number), number.to_le_bytes().to_vec());
+    }
+    assert_eq!(tree.root()[..], hex(&vector[0])[..]);
+    tree.set(key(7), 1_000_007u64.to_le_bytes().to_vec());
+    tree.set(key(2048), 1_002_048u64.to_le_bytes().to_vec());
+    assert_eq!(tree.root()[..], hex(&vector[1])[..]);
+    tree.remove(&key(9));
+    tree.remove(&key(2049));
+    tree.remove(&key(9));
+    assert_eq!(tree.root()[..], hex(&vector[2])[..]);
+    assert_eq!(tree.next_slot().to_string(), vector[3]);
+    assert_eq!(tree.live_count().to_string(), vector[4]);
+    assert_eq!(tree.get(&key(7)), Some(&1_000_007u64.to_le_bytes()[..]));
+    assert_eq!(tree.get(&key(9)), None);
+}
+
+#[test]
+fn accounts_with_long_nonces_are_encoded_in_groups_of_seven_bits() {
+    let account = Account { nonce: 300, balance: U256::ZERO, code_hash: keccak256(&[]) };
+    assert_eq!(account.encode(), vec![1u8, 0xac, 0x02]);
+    assert!(!account.is_empty());
+    assert!(Account { nonce: 0, ..account }.is_empty());
+}
+
+#[test]
+fn rlp_has_one_encoding_for_each_value() {
+    let mut writer = Writer::new();
+    writer.string(b"dog");
+    writer.u64(0);
+    writer.u64(15);
+    writer.u64(1024);
+    writer.string(&[7; 56]);
+    writer.list(Writer::new());
+    let bytes = writer.finish();
+    assert_eq!(bytes[..12], [0x83, b'd', b'o', b'g', 0x80, 0x0f, 0x82, 4, 0, 0xb8, 56, 7]);
+    let mut reader = Reader::new(&bytes);
+    assert_eq!(reader.string(), Ok(&b"dog"[..]));
+    assert_eq!(reader.u64(), Ok(0));
+    assert_eq!(reader.u64(), Ok(15));
+    assert_eq!(reader.u64(), Ok(1024));
+    assert_eq!(reader.string(), Ok(&[7u8; 56][..]));
+    assert!(reader.list().unwrap().finish().is_ok());
+    assert!(reader.finish().is_ok());
+
+    let refused = [
+        ("8105", RlpError::NotShortest), ("b80161", RlpError::NotShortest), ("b90038", RlpError::NotShortest),
+        ("bfffffffffffffffff", RlpError::Truncated), ("83646f", RlpError::Truncated), ("-", RlpError::Truncated),
+        ("c0", RlpError::Kind),
+    ];
+    for (bytes, error) in refused {
+        assert_eq!(Reader::new(&hex(bytes)).string(), Err(error), "{bytes}");
+    }
+    assert_eq!(Reader::new(&[0x00]).u64(), Err(RlpError::NotShortest));
+    assert_eq!(Reader::new(&hex("89010000000000000000")).u64(), Err(RlpError::Size));
+}
+
+#[test]
+fn numbers_of_256_bits_do_not_wrap() {
+    let largest = U256::from_bytes(&[0xff; 32]).unwrap();
+    let one = U256::from_u64(1);
+    assert_eq!(largest.add(one), None);
+    assert_eq!(U256::ZERO.subtract(one), None);
+    assert_eq!(largest.multiply(2), None);
+    assert_eq!(largest.divide(0), None);
+    let decimal = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+    assert_eq!(U256::from_decimal(decimal), Some(largest));
+    assert_eq!(U256::from_decimal(&format!("{decimal}0")), None);
+    let (tenth, rest) = largest.divide(10).unwrap();
+    assert_eq!((tenth.multiply(10).unwrap().add(U256::from_u64(rest)), rest), (Some(largest), 5));
+    let high = U256::from_hex("0x10000000000000000").unwrap();
+    assert_eq!(high.subtract(one).unwrap().to_u64(), Some(u64::MAX));
+    assert_eq!(high.to_u64(), None);
+    for text in ["", "00", "007", "+1", " 1", "1.5", "1e3"] {
+        assert_eq!(U256::from_decimal(text), None);
+    }
+    for text in ["0x", "0x00", "0X1f", "1f", "0x1g"] {
+        assert_eq!(U256::from_hex(text), None);
+    }
+}
+
+#[test]
+fn json_that_clients_might_read_differently_is_refused() {
+    let value = parse(" { \"a\" : [ 1 , true , null , \"x\" ] , \"b\" : { } } ").unwrap();
+    let list = vec![Json::Number(1), Json::Bool(true), Json::Null, Json::Text("x".to_string())];
+    let members = vec![("a".to_string(), Json::List(list)), ("b".to_string(), Json::Object(Vec::new()))];
+    assert_eq!(value, Json::Object(members));
+    let refused = [
+        "", "{", "[1,]", "{\"a\":1,}", "{\"a\":1,\"a\":1}", "01", "-1", "1.0", "1e3", "9007199254740992", "\"\\u0061\"",
+        "\"a", "tru", "1 2", "{a:1}", "\"\u{e9}\"",
+    ];
+    for text in refused {
+        assert!(parse(text).is_err(), "{text}");
+    }
+    assert_eq!(parse("9007199254740991"), Ok(Json::Number(9_007_199_254_740_991)));
+    assert!(parse(&"[".repeat(100_000)).is_err());
+}

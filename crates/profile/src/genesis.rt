@@ -1,0 +1,460 @@
+//! The genesis file: its settings, its accounts, and block 0.
+//!
+//! The file is refused if anything in it is unknown, missing or outside of what this client implements. Block 0 carries
+//! a digest of the settings, so members with other settings have another genesis hash, and none of their signatures hold.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crypto::keccak256;
+
+use crate::account::{account_key, slot_key, Account};
+use crate::header::{empty_root, no_requests, Header, Rules};
+use crate::json::{parse, Json};
+use crate::number::{hex_digit, U256};
+use crate::twigs::{Change, Twigs};
+use crate::{Address, Hash};
+
+const PROFILE: u64 = 1;
+const DIGEST_MARK: &[u8] = b"N42P1CFG";
+const DIGEST_VERSION: u8 = 1;
+const LEAST_MEMBERS: usize = 4;
+const LEAST_GAS_LIMIT: u64 = 5000;
+/// The only values that the standard has so far.
+const BLOCK_BYTES: u64 = 64 << 20;
+const EXECUTION_DEPTH: u64 = 1;
+const GWEI: u64 = 1_000_000_000;
+
+static FORK_BLOCKS: [&str; 11] = [
+    "homesteadBlock", "eip150Block", "eip155Block", "eip158Block", "byzantiumBlock", "constantinopleBlock",
+    "petersburgBlock", "istanbulBlock", "berlinBlock", "londonBlock", "mergeNetsplitBlock",
+];
+static FORK_TIMES: [&str; 5] = ["shanghaiTime", "cancunTime", "pragueTime", "osakaTime", "amsterdamTime"];
+static BLOBS: [&str; 3] = ["cancun", "prague", "osaka"];
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Member {
+    pub address: Address,
+    /// A compressed point of BLS12-381's first group. This module doesn't check that it is one.
+    pub key: [u8; 48],
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Settings {
+    pub chain: u64,
+    /// For each of `BLOBS`: the target, the most, and the fraction of the fee's update. Blobs aren't allowed, so these
+    /// only enter the digest.
+    pub blobs: [[u64; 3]; 3],
+    pub members: Vec<Member>,
+    pub leader_tenure: u64,
+    pub base_timeout_ms: u64,
+    pub max_timeout_ms: u64,
+    pub interval_ms: u64,
+    pub epoch_length: u64,
+    pub gas_limit: u64,
+    pub committee_seed: Hash,
+    pub pool_size: u64,
+    pub committee_size: u64,
+    pub ramp_blocks: u64,
+    /// For each block, to its maker and as much to the faucet. A whole number of gwei.
+    pub reward: U256,
+    pub faucet: Address,
+}
+
+/// An account of the file, with its code and storage.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Funded {
+    pub account: Account,
+    pub code: Vec<u8>,
+    pub storage: BTreeMap<Hash, U256>,
+}
+
+pub struct Genesis {
+    pub settings: Settings,
+    pub accounts: BTreeMap<Address, Funded>,
+    pub header: Header,
+}
+
+impl Settings {
+    /// The canonical bytes under the digest.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = DIGEST_MARK.to_vec();
+        bytes.push(DIGEST_VERSION);
+        bytes.extend_from_slice(&self.chain.to_be_bytes());
+        bytes.push(PROFILE as u8);
+        // Every fork is active from block 0 on, and `terminalTotalDifficulty` is 0 and passed.
+        bytes.extend_from_slice(&[0; 11 * 8]);
+        bytes.extend_from_slice(&[0; 32]);
+        bytes.push(1);
+        bytes.extend_from_slice(&[0; 5 * 8]);
+        for blob in &self.blobs {
+            for value in blob {
+                bytes.extend_from_slice(&value.to_be_bytes());
+            }
+        }
+        for name in ["hotstuff", "qmdb"] {
+            bytes.push(name.len() as u8);
+            bytes.extend_from_slice(name.as_bytes());
+        }
+        bytes.extend_from_slice(&(self.members.len() as u16).to_be_bytes());
+        for member in &self.members {
+            bytes.extend_from_slice(&member.address);
+            bytes.extend_from_slice(&member.key);
+        }
+        let numbers = [
+            self.leader_tenure, self.base_timeout_ms, self.max_timeout_ms, self.interval_ms, self.epoch_length,
+            EXECUTION_DEPTH, self.gas_limit, BLOCK_BYTES,
+        ];
+        for number in numbers {
+            bytes.extend_from_slice(&number.to_be_bytes());
+        }
+        bytes.extend_from_slice(&self.committee_seed);
+        for number in [self.pool_size, self.committee_size, self.ramp_blocks] {
+            bytes.extend_from_slice(&number.to_be_bytes());
+        }
+        bytes.extend_from_slice(&self.reward.to_bytes());
+        bytes.extend_from_slice(&self.faucet);
+        bytes
+    }
+
+    pub fn digest(&self) -> Hash {
+        keccak256(&self.encode())
+    }
+
+    fn read(config: &Json) -> Result<Settings, String> {
+        let mut names = vec!["chainId", "n42Profile", "terminalTotalDifficulty", "terminalTotalDifficultyPassed"];
+        names.extend_from_slice(&FORK_BLOCKS);
+        names.extend_from_slice(&FORK_TIMES);
+        names.extend_from_slice(&["blobSchedule", "consensus", "stateScheme", "hotstuff"]);
+        let config = Fields::read(config, "config", &names, &[])?;
+        if config.number("n42Profile")? != PROFILE {
+            return Err("only n42Profile 1 is implemented".to_string());
+        }
+        for name in FORK_BLOCKS.iter().chain(FORK_TIMES.iter()) {
+            config.must_be(name, &Json::Number(0))?;
+        }
+        config.must_be("terminalTotalDifficulty", &Json::Number(0))?;
+        config.must_be("terminalTotalDifficultyPassed", &Json::Bool(true))?;
+        config.must_be("consensus", &Json::Text("hotstuff".to_string()))?;
+        config.must_be("stateScheme", &Json::Text("qmdb".to_string()))?;
+        let chain = config.number("chainId")?;
+        if chain == 0 {
+            return Err("chainId is 0".to_string());
+        }
+
+        let schedule = Fields::read(config.get("blobSchedule")?, "blobSchedule", &BLOBS, &[])?;
+        let mut blobs = [[0u64; 3]; 3];
+        for at in 0..BLOBS.len() {
+            let blob = Fields::read(schedule.get(BLOBS[at])?, BLOBS[at], &["target", "max", "baseFeeUpdateFraction"], &[])?;
+            blobs[at] = [blob.number("target")?, blob.number("max")?, blob.number("baseFeeUpdateFraction")?];
+        }
+
+        let hotstuff = Fields::read(config.get("hotstuff")?, "hotstuff", &[
+            "validators", "leaderTenure", "baseTimeoutMs", "maxTimeoutMs", "blockIntervalMs", "epochLength",
+            "deferredExecutionDepth", "gasLimit", "maxBlockBytes", "committeePool", "devBlockReward", "devFaucetAddress",
+        ], &[])?;
+        let pool = Fields::read(
+            hotstuff.get("committeePool")?, "committeePool", &["seedHex", "poolSize", "committeeSize", "rampBlocks"], &[],
+        )?;
+        let settings = Settings {
+            chain,
+            blobs,
+            members: read_members(hotstuff.get("validators")?)?,
+            leader_tenure: hotstuff.positive("leaderTenure")?,
+            base_timeout_ms: hotstuff.positive("baseTimeoutMs")?,
+            max_timeout_ms: hotstuff.positive("maxTimeoutMs")?,
+            interval_ms: hotstuff.positive("blockIntervalMs")?,
+            epoch_length: hotstuff.positive("epochLength")?,
+            gas_limit: hotstuff.number("gasLimit")?,
+            committee_seed: pool.bytes::<32>("seedHex")?,
+            pool_size: pool.number("poolSize")?,
+            committee_size: pool.positive("committeeSize")?,
+            ramp_blocks: pool.number("rampBlocks")?,
+            reward: read_reward(hotstuff.text("devBlockReward")?)?,
+            faucet: hotstuff.bytes::<20>("devFaucetAddress")?,
+        };
+        hotstuff.must_be("deferredExecutionDepth", &Json::Number(EXECUTION_DEPTH))?;
+        hotstuff.must_be("maxBlockBytes", &Json::Number(BLOCK_BYTES))?;
+        if settings.max_timeout_ms < settings.base_timeout_ms {
+            return Err("maxTimeoutMs is below baseTimeoutMs".to_string());
+        }
+        if settings.gas_limit < LEAST_GAS_LIMIT {
+            return Err("gasLimit is too low".to_string());
+        }
+        if settings.pool_size < settings.committee_size {
+            return Err("poolSize is below committeeSize".to_string());
+        }
+        if settings.faucet == [0; 20] {
+            return Err("devFaucetAddress is zero".to_string());
+        }
+        Ok(settings)
+    }
+}
+
+impl Genesis {
+    /// Reads a file for a chain to start from: block 0 has to carry the digest of the settings.
+    pub fn read(text: &str) -> Result<Genesis, String> {
+        let genesis = Genesis::read_unbound(text)?;
+        if genesis.header.extra != genesis.settings.digest() {
+            return Err("extraData isn't the digest of the settings".to_string());
+        }
+        Ok(genesis)
+    }
+
+    /// Reads a file whose `extraData` may be empty, as it was before the standard had the digest. Only its older vectors
+    /// need this; no chain may start from such a file.
+    pub fn read_unbound(text: &str) -> Result<Genesis, String> {
+        let file = parse(text)?;
+        let file = Fields::read(&file, "genesis", &[
+            "config", "alloc", "nonce", "timestamp", "extraData", "gasLimit", "difficulty", "mixHash", "coinbase",
+            "baseFeePerGas",
+        ], &[])?;
+        let settings = Settings::read(file.get("config")?)?;
+        let accounts = read_accounts(file.get("alloc")?)?;
+        let extra = read_hex(file.text("extraData")?)?;
+        if !extra.is_empty() && extra != settings.digest() {
+            return Err("extraData isn't the digest of the settings".to_string());
+        }
+        if file.integer("gasLimit")? != U256::from_u64(settings.gas_limit) {
+            return Err("gasLimit differs from that of the settings".to_string());
+        }
+        if !file.integer("nonce")?.is_zero() || !file.integer("difficulty")?.is_zero() {
+            return Err("nonce or difficulty isn't 0".to_string());
+        }
+        if file.bytes::<32>("mixHash")? != [0; 32] || file.bytes::<20>("coinbase")? != [0; 20] {
+            return Err("mixHash or coinbase isn't 0".to_string());
+        }
+        let time = file.integer("timestamp")?.to_u64().ok_or("timestamp is too large")?;
+        let base_fee = file.integer("baseFeePerGas")?;
+
+        let header = Header {
+            parent: [0; 32],
+            maker: [0; 20],
+            state_root: state_of(&accounts).root(),
+            transactions_root: empty_root(),
+            receipts_root: empty_root(),
+            bloom: [0; 256],
+            number: 0,
+            gas_limit: settings.gas_limit,
+            gas_used: 0,
+            time,
+            extra,
+            base_fee,
+            rewards_root: empty_root(),
+            evidence_root: [0; 32],
+            requests_hash: no_requests(),
+            registry_root: [0; 32],
+        };
+        Ok(Genesis { settings, accounts, header })
+    }
+
+    pub fn state(&self) -> Twigs {
+        state_of(&self.accounts)
+    }
+
+    pub fn rules(&self) -> Rules {
+        let mut makers = Vec::new();
+        for member in &self.settings.members {
+            makers.push(member.address);
+        }
+        Rules {
+            genesis_time: self.header.time,
+            interval_ms: self.settings.interval_ms,
+            gas_limit: self.settings.gas_limit,
+            leader_tenure: self.settings.leader_tenure,
+            makers,
+        }
+    }
+}
+
+fn state_of(accounts: &BTreeMap<Address, Funded>) -> Twigs {
+    let mut changes = Vec::new();
+    for (address, funded) in accounts {
+        changes.push(Change { key: account_key(address), value: Some(funded.account.encode()) });
+        for (slot, value) in &funded.storage {
+            changes.push(Change { key: slot_key(address, slot), value: Some(value.to_bytes().to_vec()) });
+        }
+    }
+    let mut state = Twigs::new();
+    state.apply(changes);
+    state
+}
+
+fn read_members(list: &Json) -> Result<Vec<Member>, String> {
+    let Json::List(list) = list else { return Err("validators isn't a list".to_string()) };
+    let mut members = Vec::new();
+    let mut addresses = BTreeSet::new();
+    let mut keys = BTreeSet::new();
+    for item in list {
+        let item = Fields::read(item, "validator", &["address", "blsKey"], &[])?;
+        let member = Member { address: item.bytes::<20>("address")?, key: item.bytes::<48>("blsKey")? };
+        if !addresses.insert(member.address) || !keys.insert(member.key) {
+            return Err("a validator is there twice".to_string());
+        }
+        members.push(member);
+    }
+    if members.len() < LEAST_MEMBERS || members.len() > u16::MAX as usize {
+        return Err(format!("{} validators, where at least {LEAST_MEMBERS} are needed", members.len()));
+    }
+    Ok(members)
+}
+
+/// The reward is paid as a withdrawal, whose amount is a number of gwei in 64 bits.
+fn read_reward(text: &str) -> Result<U256, String> {
+    let reward = U256::from_decimal(text).ok_or("devBlockReward isn't a plain decimal number")?;
+    match reward.divide(GWEI) {
+        Some((gwei, 0)) if gwei.to_u64().is_some() => Ok(reward),
+        _ => Err("devBlockReward isn't a number of gwei in 64 bits".to_string()),
+    }
+}
+
+fn read_accounts(alloc: &Json) -> Result<BTreeMap<Address, Funded>, String> {
+    let Json::Object(alloc) = alloc else { return Err("alloc isn't an object".to_string()) };
+    let mut seen = BTreeSet::new();
+    let mut accounts = BTreeMap::new();
+    for (key, value) in alloc {
+        // The prefix is optional here, and nowhere else.
+        let address: Address = if key.starts_with("0x") { read_array(key)? } else { read_array(&format!("0x{key}"))? };
+        if !seen.insert(address) {
+            return Err(format!("the account {key} is there twice"));
+        }
+        let fields = Fields::read(value, key, &[], &["balance", "nonce", "code", "storage"])?;
+        let balance = if fields.has("balance") { fields.integer("balance")? } else { U256::ZERO };
+        let nonce = if fields.has("nonce") { fields.integer("nonce")? } else { U256::ZERO };
+        let code = if fields.has("code") { read_hex(fields.text("code")?)? } else { Vec::new() };
+        let storage = if fields.has("storage") { read_storage(fields.get("storage")?)? } else { BTreeMap::new() };
+        let nonce = nonce.to_u64().ok_or("a nonce is too large")?;
+        let account = Account { nonce, balance, code_hash: keccak256(&code) };
+        if !account.is_empty() {
+            accounts.insert(address, Funded { account, code, storage });
+        } else if !storage.is_empty() {
+            return Err(format!("the account {key} has nothing but storage"));
+        }
+    }
+    Ok(accounts)
+}
+
+/// Slots and values may leave out leading zeros.
+fn read_storage(storage: &Json) -> Result<BTreeMap<Hash, U256>, String> {
+    let Json::Object(storage) = storage else { return Err("storage isn't an object".to_string()) };
+    let mut slots = BTreeMap::new();
+    for (slot, value) in storage {
+        let Json::Text(value) = value else { return Err("a value in storage isn't text".to_string()) };
+        let value = read_word(value)?;
+        if value.is_zero() {
+            return Err(format!("the slot {slot} has the value 0"));
+        }
+        if slots.insert(read_word(slot)?.to_bytes(), value).is_some() {
+            return Err(format!("the slot {slot} is there twice"));
+        }
+    }
+    Ok(slots)
+}
+
+fn read_word(text: &str) -> Result<U256, String> {
+    let digits = text.len().saturating_sub(2);
+    if !text.starts_with("0x") || digits == 0 || digits > 64 {
+        return Err(format!("{text} isn't a word"));
+    }
+    U256::from_bytes(&read_hex(&format!("0x{}{}", "0".repeat(64 - digits), &text[2..]))?)
+        .ok_or(format!("{text} isn't a word"))
+}
+
+fn read_hex(text: &str) -> Result<Vec<u8>, String> {
+    let digits = text.as_bytes();
+    if !text.starts_with("0x") || digits.len() % 2 != 0 {
+        return Err(format!("{text} isn't hexadecimal"));
+    }
+    let mut bytes = Vec::with_capacity(digits.len() / 2);
+    for at in 1..digits.len() / 2 {
+        match (hex_digit(digits[2 * at]), hex_digit(digits[2 * at + 1])) {
+            (Some(high), Some(low)) => bytes.push(high * 16 + low),
+            _ => return Err(format!("{text} isn't hexadecimal")),
+        }
+    }
+    Ok(bytes)
+}
+
+fn read_array<const N: usize>(text: &str) -> Result<[u8; N], String> {
+    let bytes = read_hex(text)?;
+    if bytes.len() != N {
+        return Err(format!("{text} hasn't {N} bytes"));
+    }
+    let mut array = [0u8; N];
+    array.copy_from_slice(&bytes);
+    Ok(array)
+}
+
+/// The members of an object, all of which are known.
+struct Fields<'a> {
+    place: &'a str,
+    members: &'a [(String, Json)],
+}
+
+impl<'a> Fields<'a> {
+    fn read(value: &'a Json, place: &'a str, needed: &[&str], optional: &[&str]) -> Result<Fields<'a>, String> {
+        let Json::Object(members) = value else { return Err(format!("{place} isn't an object")) };
+        for (name, _) in members {
+            if !needed.contains(&name.as_str()) && !optional.contains(&name.as_str()) {
+                return Err(format!("{place} has the unknown field {name}"));
+            }
+        }
+        let fields = Fields { place, members };
+        for name in needed {
+            fields.get(name)?;
+        }
+        Ok(fields)
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.get(name).is_ok()
+    }
+
+    fn get(&self, name: &str) -> Result<&'a Json, String> {
+        for (other, value) in self.members {
+            if other == name {
+                return Ok(value);
+            }
+        }
+        Err(format!("{} lacks the field {name}", self.place))
+    }
+
+    fn must_be(&self, name: &str, value: &Json) -> Result<(), String> {
+        if self.get(name)? == value { Ok(()) } else { Err(format!("{}.{name} isn't {value:?}", self.place)) }
+    }
+
+    fn number(&self, name: &str) -> Result<u64, String> {
+        match self.get(name)? {
+            Json::Number(value) => Ok(*value),
+            _ => Err(format!("{}.{name} isn't a number", self.place)),
+        }
+    }
+
+    fn positive(&self, name: &str) -> Result<u64, String> {
+        match self.number(name)? {
+            0 => Err(format!("{}.{name} is 0", self.place)),
+            value => Ok(value),
+        }
+    }
+
+    fn text(&self, name: &str) -> Result<&'a str, String> {
+        match self.get(name)? {
+            Json::Text(text) => Ok(text),
+            _ => Err(format!("{}.{name} isn't text", self.place)),
+        }
+    }
+
+    fn bytes<const N: usize>(&self, name: &str) -> Result<[u8; N], String> {
+        read_array(self.text(name)?)
+    }
+
+    /// A number, or text in decimal or hexadecimal digits.
+    fn integer(&self, name: &str) -> Result<U256, String> {
+        let value = match self.get(name)? {
+            Json::Number(value) => Some(U256::from_u64(*value)),
+            Json::Text(text) if text.starts_with("0x") => U256::from_hex(text),
+            Json::Text(text) => U256::from_decimal(text),
+            _ => None,
+        };
+        value.ok_or(format!("{}.{name} isn't a plain integer", self.place))
+    }
+}

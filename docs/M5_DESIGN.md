@@ -119,20 +119,9 @@ Fees, new coins, time in blocks and changes of the members. The code has none of
 
 Also left out: removal of old blocks, and snapshots from others.
 
-## Rules to come: those of gov5
+## Rules to come
 
-Read from N42-gov5 at 641d51530, with the settings of its chain of 7 nodes, `mainnet_qmdb_staggered`. Its other chains
-have other rewards: `mainnet_qmdb` gives no fixed one. None of this is written here yet.
-
-| What | Rule of gov5 | What changes here |
-|---|---|---|
-| Fee | EIP-1559. A plain transfer takes 21,000 gas. The base fee starts at 1 gwei and moves by at most 1/8 for each block, around half of the gas limit. The base fee is burned, and the tip goes to whoever made the block | A transfer gets a highest fee and a tip, a block the base fee and its maker's account, and genesis a gas limit |
-| New coins | 1 coin (10^18 units) for each block to its maker, and as much to one test account. gov5 marks this as for test chains only | Balances take 128 bits, as 64 hold only 18 coins. `replay` checks the sum with rewards and burned fees |
-| Time | That of the parent and a fixed period of 3 s, never the clock | A block gets a time that every member can work out |
-| Members | 7 at genesis. A change is final first and counts from the next epoch on, each of 200 views. Never fewer than 4 | Certificates are checked against the members of their epoch, also in ranges and in `replay`. This touches safety, so it needs its own design, simulator attacks and review |
-| Old blocks | All are kept | Nothing |
-
-This changes the format of blocks and transfers, so it needs a new network.
+The formats and rules here are ra's own. Those of N42's shared standard replace them: see `PROFILE1.md`.
 
 ## Acceptance
 

@@ -1,0 +1,71 @@
+# Joining the network of gov5, n42-rs and n42-26
+
+The user's decision of 2026-12-22: ra's chain has to be the same as gov5's custom chain, with its genesis block and
+headers, and ra will join a network with the other clients, so its messages have to be the same too. Where ra finds a
+better format it may propose it, for all clients to adopt.
+
+gov5's custom chain is defined by a standard that the clients share: `docs/MIXED_PRODUCTION_STANDARD.md` in n42-rs
+("profile 1", read at 1025d576e, with amendments up to AM50). gov5 publishes test vectors for it, and its bytes are the
+reference. ra is written from the standard and the vectors, and takes no code from gov5, whose license is the GPL.
+
+## What changes
+
+| | ra's own chain (M5) | Profile 1 |
+|---|---|---|
+| Genesis | A file of ra's | Ethereum's genesis JSON with a `hotstuff` section. Block 0 carries a digest of all settings |
+| Header | 4 fields, SHA-256 | RLP of 24 fields (Ethereum's 23, and the root of the phones' registry), Keccak-256 |
+| Results of a block | In the block itself | In the next block: state, receipts, gas used, requests |
+| State | Merkle tree over accounts | QMDB: a forest of twigs, BLAKE3, in the order of writing |
+| Accounts | Ed25519, 64 bits | Ethereum's: secp256k1, 256 bits, with code and storage |
+| Transactions | Transfers | Ethereum's types 0, 1, 2 and 4, on the EVM of Amsterdam |
+| Fees | None | EIP-1559, with a base fee that moves by up to 1/8 |
+| New coins | None | `devBlockReward` for the maker, and as much for a faucet. The genesis file sets it |
+| Time | None | A grid from genesis on: 8 s in the standard's test genesis |
+| Certificates | A list of Ed25519 signatures | One aggregated BLS12-381 signature and a bitmap |
+| Leader | Another in each view | `leaderTenure` views each, and the next one after a timeout |
+| Members | Fixed | Fixed as well. Changes wait for Profile 2 |
+| Network | TCP with ra's own frames | libp2p: Noise, yamux, GossipSub, and requests in SSZ and Snappy |
+| Phones | None | Each member serves the phones that check blocks |
+
+ra's consensus engine, simulator, vote journal and storage stay useful: the rules of voting are the same HotStuff-2.
+The standard's amendments on timers, locks and restarts must be compared with the engine one by one.
+
+## Steps
+
+Each ends with the vectors named, the mutants or attacks that belong to it, and an independent review.
+
+1. **Formats.** Keccak-256, BLAKE3, RLP, 256-bit integers, the genesis file, headers, the state tree. Vectors V1, V3
+   (roots), V8, AM39. *Written in `crates/profile`; not yet used by the node, not yet reviewed.*
+2. **BLS12-381.** Fields, both groups, pairing, hashing to the curve, aggregation, subgroup checks. Then seals,
+   certificates and all signed messages. V1 (the 8 refusals that need signatures), V6.
+3. **Execution.** secp256k1, transactions, the EVM with its precompiles, receipts, rewards, the committee's evidence.
+   V2, V3 (from transactions), V4, V5, V10, V11, and the published Ethereum tests. This is the largest step.
+4. **Network.** libp2p and its parts, GossipSub with the standard's parameters, SSZ, Snappy, range sync. V9, and a
+   session with a running gov5 on this machine.
+5. **Consensus rules of the profile.** Tenure, timers, view synchronisation, restarts. V7, AM33 to AM50, and the
+   simulator with the new rules.
+6. **Phones.** The registry and the service for them, which each member must run.
+7. **A mixed round** on a new test genesis with throwaway keys: first ra follows, then it votes, then it leads.
+
+ra must not vote in a network with others before step 7, and no real key may ever be given to it: Rattle is a research
+preview, and `--unproved` builds carry no guarantee.
+
+## What `crates/profile` refuses beyond the standard
+
+A genesis file with escapes or bytes outside ASCII in a string, with an unknown field in `alloc` or at the top level,
+with a nonce, difficulty, `mixHash` or `coinbase` other than 0, or with settings written as text where the published
+files have numbers. Refusing is safe: such a member doesn't start, and never starts on another chain.
+
+## Changes to propose
+
+Candidates only. Each would change every genesis hash, so they fit Profile 2, or the next time that all chains restart.
+Until the others agree, ra does what the standard says.
+
+1. **`ommersHash`.** The standard wants zero. Ethereum has the hash of the empty list there, and AM24 rules that N42
+   takes Ethereum's value wherever there is one. A tool of Ethereum that checks the field refuses ours.
+2. **Empty roots.** B6 and B7 give `keccak("")` for a block with no rewards or receipts, but genesis and block 1 carry
+   the root of an empty tree for the same thing. One value would do.
+3. **`receiptsRoot` as a tree.** It is a hash over all receipts in a row, so to prove one receipt to a phone or another
+   chain one must send all of them. Ethereum's tree, or a binary one, needs a few hundred bytes.
+
+Better messages and sync come after step 4, with measurements.

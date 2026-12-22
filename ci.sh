@@ -5,8 +5,15 @@ cd "$(dirname "$(realpath "$0")")"
 fail() { echo "CI FAILED: $*" >&2; exit 1; }
 
 ./build.sh build
-./build.sh test
-./build.sh release
+# Each has a folder of its own, so they don't disturb each other.
+first=$(mktemp -d); trap 'rm -rf "$first"' EXIT
+./build.sh test > "$first/test" 2>&1 & testing=$!
+./build.sh release > "$first/release" 2>&1 & releasing=$!
+bad=
+wait $testing || bad+=" test"
+wait $releasing || bad+=" release"
+cat "$first/test" "$first/release"; rm -rf "$first"
+[ -z "$bad" ] || fail "$bad"
 
 # The tests use the baseline code generator, so this checks the optimized cryptography.
 [ "$(./build/release/bench check)" = "913 verdicts and 128 signatures hold" ] || fail "the optimized cryptography is wrong"

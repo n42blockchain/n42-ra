@@ -1,6 +1,6 @@
 # Test vectors
 
-`tools/make-testdata.sh` writes all of these files.
+`tools/make-testdata.sh` writes the files of Ed25519 and SHA-2, and `tools/make-profile-testdata.sh` the others.
 
 | File | From | Terms |
 |---|---|---|
@@ -8,6 +8,9 @@
 | `ed25519-wycheproof.txt` | `eddsa_test.json.gz` of curve25519-voi 2ab5a27a1729, which is Project Wycheproof 0.8rc16 | Wycheproof's Apache-2.0 license, whose text is in `../LICENSE-APACHE` |
 | `ed25519-edge.txt` | `ed25519vectors.json.gz` of the same, from C2SP's ed25519vectors. The verdicts are ours, from its flags and our rule | `LICENSE-CURVE25519-VOI` (BSD-3-Clause) |
 | `sha2.txt` | GNU coreutils' digests of random messages | None |
+| `keccak.txt` | OpenSSL's Keccak-256 digests of random messages | None |
+| `blake3.txt` | `testdata/vectors.json` of the Go module lukechampine.com/blake3: the lengths and the first 32 bytes of each digest | MIT |
+| `profile-*.txt`, `genesis/` | The vectors V1, V3, V8 and AM39 of N42's shared standard, and `lib/qmdb/testdata/cross_client_v1.json`, from N42-gov5 at 1259da274 | Of the same project, whose repository is under GPL-3.0. These are data, and no code of it is here |
 
 The expected verdict of an edge case is refusal if it has the flag `LowOrderA`, `LowOrderResidue`, `NonCanonicalA`
 or `NonCanonicalR`. A small-order R alone is allowed.
