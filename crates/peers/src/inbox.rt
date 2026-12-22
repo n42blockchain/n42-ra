@@ -1,0 +1,91 @@
+//! What waits for the program.
+
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
+
+use gossip::router::Peer;
+use gossip::rpc::Id;
+use stream::identity::PeerId;
+use wire::gossip::Topic;
+
+use crate::request::{Part, Request};
+
+/// While more waits, nobody new gets in and no peer can ask for blocks.
+const MOST_EVENTS: usize = 4096;
+/// While so much of answers waits, no more of them is read.
+const MOST_BYTES: usize = 128 << 20;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Event {
+    /// A connection with a peer is there. Its number is never used again.
+    Came { peer: Peer, id: PeerId, address: SocketAddr, is_outbound: bool },
+    Went { peer: Peer, why: String },
+    /// The number of the last block that the peer has, or says so. This comes for each peer from time to time.
+    Height { peer: Peer, height: u64 },
+    /// A message to check. The program gives `Node::judge` its verdict, without which the message goes to nobody.
+    Check { topic: Topic, id: Id, data: Arc<Vec<u8>> },
+    /// A part of what the peer answers.
+    Part { ticket: u64, peer: Peer, part: Part },
+    /// The end of the answer, once for each ticket. `Err` says why there won't be more.
+    Done { ticket: u64, peer: Peer, result: Result<(), String> },
+    /// A peer asks for blocks. The program gives `Node::answer` what it has, or refuses. It should not wait long.
+    Asked { ticket: u64, peer: Peer, request: Request },
+}
+
+struct State {
+    events: VecDeque<Event>,
+    bytes: usize,
+}
+
+pub struct Inbox {
+    state: Mutex<State>,
+    arrived: Condvar,
+}
+
+fn size(event: &Event) -> usize {
+    match event {
+        Event::Part { part: Part::Block(block), .. } => block.len(),
+        _ => 0,
+    }
+}
+
+impl Inbox {
+    pub fn new() -> Inbox {
+        Inbox { state: Mutex::new(State { events: VecDeque::new(), bytes: 0 }), arrived: Condvar::new() }
+    }
+
+    pub fn push(&self, event: Event) {
+        let mut state = self.state.lock().unwrap();
+        state.bytes += size(&event);
+        state.events.push_back(event);
+        drop(state);
+        self.arrived.notify_one();
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.state.lock().unwrap().events.len() >= MOST_EVENTS
+    }
+
+    pub fn has_room_for_blocks(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.bytes < MOST_BYTES && state.events.len() < 2 * MOST_EVENTS
+    }
+
+    pub fn pop(&self, deadline: Instant) -> Option<Event> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(event) = state.events.pop_front() {
+                state.bytes -= size(&event);
+                return Some(event);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            let (again, _) = self.arrived.wait_timeout(state, left).unwrap();
+            state = again;
+        }
+    }
+}

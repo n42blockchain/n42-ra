@@ -1,0 +1,384 @@
+//! What all connections share: the router, who is connected, and whom to call when.
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gossip::router::{Action, Peer, Router, Time, Verdict};
+use gossip::rpc::Id;
+use stream::connection::Local;
+use stream::identity::PeerId;
+use wire::gossip::Topic;
+
+use crate::inbox::{Event, Inbox};
+use crate::line::{Command, Line};
+use crate::request::Status;
+use crate::{PeerInfo, Target};
+
+/// How long to wait before calling again. It doubles each time, up to the most.
+const FIRST_WAIT: Duration = Duration::from_millis(1000);
+const MOST_WAIT: Duration = Duration::from_secs(60);
+/// A connection that lasted so long was a good one, and the wait starts again.
+const GOOD: Duration = Duration::from_secs(30);
+/// Whoever broke the rules doesn't get in for so long.
+const BAN: Duration = Duration::from_secs(60);
+const MOST_BANS: usize = 1024;
+/// How much of long messages that aren't whole yet is kept for all peers together.
+const MOST_PARTIAL: usize = 1 << 30;
+/// Nobody has to give way before it had so much time.
+const PARTIAL_TIME: Duration = Duration::from_secs(10);
+
+struct Entry {
+    id: PeerId,
+    address: SocketAddr,
+    is_outbound: bool,
+    height: Option<u64>,
+    line: Arc<Line>,
+}
+
+struct Call {
+    target: Target,
+    /// Whom it reached the last time.
+    reached: Option<PeerId>,
+    is_busy: bool,
+    next: Instant,
+    wait: Duration,
+}
+
+struct Partial {
+    bytes: usize,
+    since: Instant,
+    line: Arc<Line>,
+}
+
+struct State {
+    router: Router,
+    peers: BTreeMap<Peer, Entry>,
+    /// How many callers there are from each address, including those that haven't shown who they are.
+    callers: BTreeMap<IpAddr, usize>,
+    bans: Vec<(PeerId, Instant)>,
+    calls: Vec<Call>,
+    next_peer: Peer,
+}
+
+pub struct Hub {
+    pub local: Arc<Local>,
+    pub genesis: [u8; 32],
+    pub inbox: Inbox,
+    pub height: AtomicU64,
+    pub tickets: AtomicU64,
+    started: Instant,
+    most_callers: usize,
+    most_callers_per_address: usize,
+    state: Mutex<State>,
+    partials: Mutex<BTreeMap<Peer, Partial>>,
+}
+
+pub struct Limits {
+    pub callers: usize,
+    pub callers_per_address: usize,
+}
+
+impl Hub {
+    pub fn new(
+        local: Arc<Local>,
+        genesis: [u8; 32],
+        topics: &[Topic],
+        targets: Vec<Target>,
+        limits: Limits,
+        seed: u64,
+    ) -> Hub {
+        let now = Instant::now();
+        let mut calls = Vec::new();
+        for target in targets {
+            calls.push(Call { target, reached: None, is_busy: false, next: now, wait: FIRST_WAIT });
+        }
+        let state = State {
+            router: Router::new(genesis, topics, seed, 0),
+            peers: BTreeMap::new(),
+            callers: BTreeMap::new(),
+            bans: Vec::new(),
+            calls,
+            next_peer: 1,
+        };
+        Hub {
+            local,
+            genesis,
+            inbox: Inbox::new(),
+            height: AtomicU64::new(0),
+            tickets: AtomicU64::new(1),
+            started: now,
+            most_callers: limits.callers,
+            most_callers_per_address: limits.callers_per_address,
+            state: Mutex::new(state),
+            partials: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn now(&self) -> Time {
+        self.started.elapsed().as_millis() as Time
+    }
+
+    pub fn status(&self) -> Status {
+        Status { genesis: self.genesis, height: self.height.load(Ordering::SeqCst) }
+    }
+
+    pub fn ticket(&self) -> u64 {
+        self.tickets.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// A number for a caller, if there is room for one.
+    pub fn admit_caller(&self, address: IpAddr) -> Option<Peer> {
+        if self.inbox.is_full() {
+            return None;
+        }
+        let mut state = self.state.lock().unwrap();
+        let (all, same) = (state.callers.values().sum::<usize>(), state.callers.get(&address).copied().unwrap_or(0));
+        if all >= self.most_callers || same >= self.most_callers_per_address {
+            return None;
+        }
+        state.callers.insert(address, same + 1);
+        Some(state.take_number())
+    }
+
+    pub fn caller_left(&self, address: IpAddr) {
+        let mut state = self.state.lock().unwrap();
+        let count = state.callers.get(&address).copied().unwrap_or(0);
+        if count > 1 {
+            state.callers.insert(address, count - 1);
+        } else {
+            state.callers.remove(&address);
+        }
+    }
+
+    /// Whom to call now, with the number of the call and one for the connection.
+    pub fn due_calls(&self) -> Vec<(usize, Peer, Target)> {
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        let mut due = Vec::new();
+        for at in 0..state.calls.len() {
+            let call = &state.calls[at];
+            if call.is_busy || now < call.next {
+                continue;
+            }
+            let id = call.target.id.or(call.reached);
+            // It may have called us.
+            if id.is_some_and(|id| id == self.local.identity.peer() || state.has(&id)) {
+                continue;
+            }
+            let target = call.target;
+            state.calls[at].is_busy = true;
+            let number = state.take_number();
+            due.push((at, number, target));
+        }
+        due
+    }
+
+    /// The connection of a call has ended after so long, or there was none. `random` keeps two nodes from calling each
+    /// other at the same moment again and again.
+    pub fn call_ended(&self, at: usize, lasted: Duration, random: u8) {
+        let mut state = self.state.lock().unwrap();
+        let call = &mut state.calls[at];
+        call.is_busy = false;
+        if lasted >= GOOD {
+            call.wait = FIRST_WAIT;
+        }
+        call.next = Instant::now() + call.wait * (192 + random as u32 / 2) / 256;
+        call.wait = (call.wait * 2).min(MOST_WAIT);
+    }
+
+    /// The other side has shown who it is. From here on it is a peer, or the error says why not.
+    pub fn enter(
+        &self,
+        peer: Peer,
+        id: PeerId,
+        address: SocketAddr,
+        call: Option<usize>,
+        line: &Arc<Line>,
+    ) -> Result<(), String> {
+        let is_outbound = call.is_some();
+        let own = self.local.identity.peer();
+        let mut state = self.state.lock().unwrap();
+        if let Some(at) = call {
+            state.calls[at].reached = Some(id);
+        }
+        if id == own {
+            return Err("it is this node itself".to_string());
+        }
+        let now = Instant::now();
+        state.bans.retain(|(_, until)| *until > now);
+        if state.bans.iter().any(|(banned, _)| *banned == id) {
+            return Err("it broke the rules a short time ago".to_string());
+        }
+        let old = state.peers.iter().find(|(_, entry)| entry.id == id).map(|(old, entry)| (*old, entry.is_outbound));
+        if let Some((old, was_outbound)) = old {
+            // If both have called each other, both keep the call of the same one. If one calls again, it has lost the
+            // old connection.
+            let keeps_outbound = own.to_bytes() < id.to_bytes();
+            if was_outbound != is_outbound && is_outbound != keeps_outbound {
+                return Err("there is another connection with it".to_string());
+            }
+            if let Some(entry) = state.peers.get(&old) {
+                entry.line.stop("a newer connection takes its place");
+            }
+            self.remove(&mut state, old, "a newer connection takes its place");
+        }
+        state.peers.insert(peer, Entry { id, address, is_outbound, height: None, line: line.clone() });
+        self.inbox.push(Event::Came { peer, id, address, is_outbound });
+        let mut actions = Vec::new();
+        state.router.add_peer(peer, id, is_outbound, &mut actions);
+        self.act(&mut state, actions);
+        Ok(())
+    }
+
+    fn remove(&self, state: &mut State, peer: Peer, why: &str) {
+        state.router.remove_peer(peer);
+        if state.peers.remove(&peer).is_some() {
+            self.inbox.push(Event::Went { peer, why: why.to_string() });
+        }
+    }
+
+    pub fn leave(&self, peer: Peer, why: &str) {
+        self.remove(&mut self.state.lock().unwrap(), peer, why);
+        self.partials.lock().unwrap().remove(&peer);
+    }
+
+    /// The peer has no GossipSub. It can still be asked.
+    pub fn leave_gossip(&self, peer: Peer) {
+        self.state.lock().unwrap().router.remove_peer(peer);
+    }
+
+    /// Who has to answer a call.
+    pub fn expected(&self, at: usize) -> Option<PeerId> {
+        self.state.lock().unwrap().calls[at].target.id
+    }
+
+    fn act(&self, state: &mut State, actions: Vec<Action>) {
+        for action in actions {
+            match action {
+                Action::Send { peer, bytes } => {
+                    if let Some(entry) = state.peers.get(&peer) {
+                        entry.line.push(bytes);
+                    }
+                }
+                Action::Check { topic, id, data } => self.inbox.push(Event::Check { topic, id, data }),
+                Action::Drop { peer } => {
+                    if let Some(entry) = state.peers.get(&peer) {
+                        let id = entry.id;
+                        entry.line.stop("it broke the rules of GossipSub");
+                        state.ban(id);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn receive(&self, peer: Peer, rpc: &[u8]) {
+        let mut actions = Vec::new();
+        let mut state = self.state.lock().unwrap();
+        state.router.receive(self.now(), peer, rpc, &mut actions);
+        self.act(&mut state, actions);
+    }
+
+    /// Does what the time asks for, and returns how long until the next.
+    pub fn beat(&self) -> Duration {
+        let mut actions = Vec::new();
+        let mut state = self.state.lock().unwrap();
+        state.router.tick(self.now(), &mut actions);
+        self.act(&mut state, actions);
+        Duration::from_millis(state.router.next_beat().saturating_sub(self.now()))
+    }
+
+    pub fn judge(&self, id: &Id, verdict: Verdict) {
+        let mut actions = Vec::new();
+        let mut state = self.state.lock().unwrap();
+        state.router.judge(id, verdict, &mut actions);
+        self.act(&mut state, actions);
+    }
+
+    pub fn publish(&self, topic: Topic, data: Vec<u8>) -> bool {
+        let mut actions = Vec::new();
+        let mut state = self.state.lock().unwrap();
+        let is_new = state.router.publish(self.now(), topic, data, &mut actions);
+        self.act(&mut state, actions);
+        is_new
+    }
+
+    pub fn command(&self, peer: Peer, command: Command) -> bool {
+        let line = self.state.lock().unwrap().peers.get(&peer).map(|entry| entry.line.clone());
+        line.is_some_and(|line| line.command(command))
+    }
+
+    pub fn expel(&self, peer: Peer, why: &str) {
+        let mut state = self.state.lock().unwrap();
+        let Some(entry) = state.peers.get(&peer) else { return };
+        let id = entry.id;
+        entry.line.stop(why);
+        state.ban(id);
+    }
+
+    pub fn set_height(&self, peer: Peer, height: u64) {
+        let mut state = self.state.lock().unwrap();
+        let Some(entry) = state.peers.get_mut(&peer) else { return };
+        entry.height = Some(height);
+        if !self.inbox.is_full() {
+            self.inbox.push(Event::Height { peer, height });
+        }
+    }
+
+    pub fn peers(&self) -> Vec<PeerInfo> {
+        let state = self.state.lock().unwrap();
+        let mut peers = Vec::new();
+        for (peer, entry) in &state.peers {
+            let Entry { id, address, is_outbound, height, line } = entry;
+            let (id, address, is_outbound, height) = (*id, *address, *is_outbound, *height);
+            peers.push(PeerInfo { peer: *peer, id, address, is_outbound, height, lost: line.lost() });
+        }
+        peers
+    }
+
+    pub fn mesh(&self, topic: Topic) -> Vec<Peer> {
+        self.state.lock().unwrap().router.mesh(topic)
+    }
+
+    /// Whether this peer may send more of a message of which `bytes` are here. If too much is kept for all together,
+    /// the one that has taken the longest has to go. As long as that hasn't had its time, the others wait.
+    pub fn may_keep(&self, peer: Peer, bytes: usize, since: Instant, line: &Arc<Line>) -> bool {
+        let mut partials = self.partials.lock().unwrap();
+        let others = partials.iter().filter(|(other, _)| **other != peer);
+        let others: usize = others.map(|(_, partial)| partial.bytes).sum();
+        if others + bytes <= MOST_PARTIAL {
+            partials.insert(peer, Partial { bytes, since, line: line.clone() });
+            return true;
+        }
+        let oldest = partials.values().min_by_key(|partial| partial.since);
+        if let Some(oldest) = oldest.filter(|oldest| oldest.since.elapsed() >= PARTIAL_TIME) {
+            oldest.line.stop("its long message took too long");
+        }
+        false
+    }
+
+    pub fn keeps_nothing(&self, peer: Peer) {
+        self.partials.lock().unwrap().remove(&peer);
+    }
+}
+
+impl State {
+    fn take_number(&mut self) -> Peer {
+        self.next_peer += 1;
+        self.next_peer - 1
+    }
+
+    fn has(&self, id: &PeerId) -> bool {
+        self.peers.values().any(|entry| entry.id == *id)
+    }
+
+    fn ban(&mut self, id: PeerId) {
+        if self.bans.len() >= MOST_BANS {
+            self.bans.remove(0);
+        }
+        self.bans.push((id, Instant::now() + BAN));
+    }
+}

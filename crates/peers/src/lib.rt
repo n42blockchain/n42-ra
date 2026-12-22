@@ -1,8 +1,307 @@
 #![dialect(Rust)]
 
 //! A node among many peers over TCP: it keeps the connections, passes messages on by GossipSub, and asks and answers.
+//!
+//! `Node::start` calls the given peers, again and again if it has to, and takes callers. The program takes the events
+//! with `Node::next`, checks messages, and may ask peers for blocks. Each connection has a thread, and one more thread
+//! takes callers, calls, and keeps the router's time. What peers can make this side keep is limited everywhere, and a
+//! peer that takes its messages slowly loses some, but doesn't hold up the others.
 
+mod hub;
+mod inbox;
+mod line;
 pub mod request;
+mod session;
+mod wake;
 
 #[cfg(test)]
 mod tests;
+
+use std::net::{SocketAddr, TcpListener};
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{Builder, JoinHandle};
+use std::time::{Duration, Instant};
+
+use gossip::router::{Peer, Verdict, PROTOCOLS};
+use gossip::rpc::Id;
+use secp::SecretKey;
+use stream::connection::Local;
+use stream::identify::multiaddr;
+use stream::identity::{Identity, PeerId};
+use stream::link::random;
+use stream::yamux;
+use wire::gossip::Topic;
+
+use crate::hub::Hub;
+use crate::line::{Command, Line};
+use crate::request::{Part, Request, BLOCK, RANGE, STATUS};
+
+pub use crate::inbox::Event;
+
+/// How much of a stream may be on its way. A stream brings at most this much in each round trip, and half of it in the
+/// worst case. With 16 MiB, which go-libp2p has as well, a block of 64 MiB needs about 8 round trips.
+pub const WINDOW: u32 = 16 << 20;
+/// The streams that a peer may have open: one for gossip, and some requests and pings.
+const MOST_STREAMS: usize = 32;
+/// How often the thread for all looks whether there is something to do.
+const LOOK: Duration = Duration::from_millis(100);
+
+/// A peer to call.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Target {
+    pub address: SocketAddr,
+    /// Who has to answer. Without it, anyone may.
+    pub id: Option<PeerId>,
+}
+
+pub struct Settings {
+    pub key: SecretKey,
+    pub genesis: [u8; 32],
+    /// The topics to get, to check and to pass on.
+    pub topics: Vec<Topic>,
+    /// Where to take callers. With port 0 the system chooses one.
+    pub listen: Option<SocketAddr>,
+    pub targets: Vec<Target>,
+    /// How many callers there may be, and from one address. Targets come on top.
+    pub most_callers: usize,
+    pub most_callers_per_address: usize,
+    /// Whether peers may ask for blocks, which then come as `Event::Asked`.
+    pub serves_blocks: bool,
+    pub agent: String,
+    pub window: u32,
+}
+
+impl Settings {
+    pub fn new(key: SecretKey, genesis: [u8; 32]) -> Settings {
+        Settings {
+            key,
+            genesis,
+            topics: Vec::new(),
+            listen: None,
+            targets: Vec::new(),
+            most_callers: 64,
+            most_callers_per_address: 8,
+            serves_blocks: false,
+            agent: "n42-ra".to_string(),
+            window: WINDOW,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PeerInfo {
+    pub peer: Peer,
+    pub id: PeerId,
+    pub address: SocketAddr,
+    /// Whether this side called.
+    pub is_outbound: bool,
+    /// The number of its last block, if it has told.
+    pub height: Option<u64>,
+    /// How many messages it didn't get because it was too slow.
+    pub lost: u64,
+}
+
+pub struct Node {
+    hub: Arc<Hub>,
+    address: Option<SocketAddr>,
+    is_ending: Arc<AtomicBool>,
+    keeper: Option<JoinHandle<()>>,
+}
+
+impl Node {
+    pub fn start(settings: Settings) -> std::io::Result<Node> {
+        let listener = match settings.listen {
+            Some(address) => Some(TcpListener::bind(address)?),
+            None => None,
+        };
+        let address = match &listener {
+            Some(listener) => {
+                listener.set_nonblocking(true)?;
+                Some(listener.local_addr()?)
+            }
+            None => None,
+        };
+        let mut protocols: Vec<&str> = PROTOCOLS.to_vec();
+        protocols.extend_from_slice(&[session::PING, STATUS]);
+        if settings.serves_blocks {
+            protocols.extend_from_slice(&[BLOCK, RANGE]);
+        }
+        let local = Arc::new(Local {
+            identity: Arc::new(Identity::new(&settings.key, random()?)),
+            protocols: protocols.iter().map(|name| name.to_string()).collect(),
+            protocol_version: "/n42/1.0.0".to_string(),
+            agent_version: settings.agent,
+            addresses: address.iter().map(multiaddr).collect(),
+            limits: yamux::Limits { theirs: MOST_STREAMS, ours: 1024, window: settings.window },
+        });
+        let limits = hub::Limits {
+            callers: settings.most_callers,
+            callers_per_address: settings.most_callers_per_address,
+        };
+        let mut seed = [0u8; 8];
+        seed.copy_from_slice(&random()?[..8]);
+        let hub = Arc::new(Hub::new(
+            local,
+            settings.genesis,
+            &settings.topics,
+            settings.targets,
+            limits,
+            u64::from_le_bytes(seed),
+        ));
+        let is_ending = Arc::new(AtomicBool::new(false));
+        let (its_hub, its_end) = (hub.clone(), is_ending.clone());
+        let keeper = Builder::new().spawn(move || keep(&its_hub, listener, &its_end))?;
+        Ok(Node { hub, address, is_ending, keeper: Some(keeper) })
+    }
+
+    pub fn id(&self) -> PeerId {
+        self.hub.local.identity.peer()
+    }
+
+    /// Where it takes callers.
+    pub fn address(&self) -> Option<SocketAddr> {
+        self.address
+    }
+
+    /// The next event, or `None` at the deadline.
+    pub fn next(&self, deadline: Instant) -> Option<Event> {
+        self.hub.inbox.pop(deadline)
+    }
+
+    /// The verdict on a message of `Event::Check`.
+    pub fn judge(&self, id: &Id, verdict: Verdict) {
+        self.hub.judge(id, verdict);
+    }
+
+    /// Publishes to all peers that want this topic. The data is as `Topic::pack` makes it. False if it is out already.
+    pub fn publish(&self, topic: Topic, data: Vec<u8>) -> bool {
+        self.hub.publish(topic, data)
+    }
+
+    /// Asks a peer. `Event::Part` and then `Event::Done` follow with the ticket. `None` if the peer is gone.
+    pub fn ask(&self, peer: Peer, request: Request) -> Option<u64> {
+        let ticket = self.hub.ticket();
+        self.hub.command(peer, Command::Ask { ticket, request }).then_some(ticket)
+    }
+
+    /// Answers `Event::Asked`: with blocks in their order, or with one refusal.
+    pub fn answer(&self, peer: Peer, ticket: u64, parts: &[Part]) {
+        let bytes = parts.iter().flat_map(|part| part.encode(&self.hub.genesis)).collect();
+        self.hub.command(peer, Command::Answer { ticket, bytes });
+    }
+
+    /// The number of this node's last block, which it tells the peers that ask.
+    pub fn set_height(&self, height: u64) {
+        self.hub.height.store(height, Ordering::SeqCst);
+    }
+
+    /// Ends the connection with a peer that gave something wrong, and doesn't let it in again for a while.
+    pub fn expel(&self, peer: Peer, why: &str) {
+        self.hub.expel(peer, why);
+    }
+
+    pub fn peers(&self) -> Vec<PeerInfo> {
+        self.hub.peers()
+    }
+
+    /// The peers that get the messages of a topic at once.
+    pub fn mesh(&self, topic: Topic) -> Vec<Peer> {
+        self.hub.mesh(topic)
+    }
+}
+
+impl Drop for Node {
+    /// Says goodbye to all peers and waits until the threads have ended.
+    fn drop(&mut self) {
+        self.is_ending.store(true, Ordering::SeqCst);
+        if let Some(keeper) = self.keeper.take() {
+            let _ = keeper.join();
+        }
+    }
+}
+
+struct Running {
+    peer: Peer,
+    line: Arc<Line>,
+    thread: JoinHandle<()>,
+}
+
+/// Takes callers, calls, and keeps the router's time.
+fn keep(hub: &Arc<Hub>, listener: Option<TcpListener>, is_ending: &AtomicBool) {
+    let mut running: Vec<Running> = Vec::new();
+    let mut left = Duration::ZERO;
+    while !is_ending.load(Ordering::SeqCst) {
+        wait(&listener, left.min(LOOK));
+        if let Some(listener) = &listener {
+            // The others in the queue wait for the next turn.
+            for _ in 0..16 {
+                let Ok((socket, address)) = listener.accept() else { break };
+                let Some(peer) = hub.admit_caller(address.ip()) else { continue };
+                let started = start(peer, &mut running, {
+                    let hub = hub.clone();
+                    move |line| {
+                        session::answer(&hub, peer, address, socket, line);
+                        hub.caller_left(address.ip());
+                    }
+                });
+                if !started {
+                    hub.caller_left(address.ip());
+                }
+            }
+        }
+        left = hub.beat();
+        for (at, peer, target) in hub.due_calls() {
+            let started = start(peer, &mut running, {
+                let hub = hub.clone();
+                move |line| {
+                    let started = Instant::now();
+                    session::call(&hub, peer, at, target.address, line);
+                    hub.call_ended(at, started.elapsed(), random().map_or(0, |bytes| bytes[0]));
+                }
+            });
+            if !started {
+                hub.call_ended(at, Duration::ZERO, 0);
+            }
+        }
+        let (ended, others) = running.into_iter().partition(|one| one.thread.is_finished());
+        running = others;
+        join(hub, ended);
+    }
+    for one in &running {
+        one.line.stop("this node ends");
+    }
+    join(hub, running);
+}
+
+/// Waits for a caller, but not longer than this. Without a listener it only waits.
+fn wait(listener: &Option<TcpListener>, most: Duration) {
+    let Some(listener) = listener else {
+        std::thread::sleep(most);
+        return;
+    };
+    let mut request = [0u8; 8];
+    request[..4].copy_from_slice(&listener.as_raw_fd().to_le_bytes());
+    request[4] = wake::READABLE;
+    std::os::linux::poll(&mut request, 1, most.as_millis() as u32);
+}
+
+/// Whether the system gave a thread.
+fn start(peer: Peer, running: &mut Vec<Running>, run: impl FnOnce(Arc<Line>) + Send + 'static) -> bool {
+    let Ok(line) = Line::new() else { return false };
+    let line = Arc::new(line);
+    let its_line = line.clone();
+    let Ok(thread) = Builder::new().spawn(move || run(its_line)) else { return false };
+    running.push(Running { peer, line, thread });
+    true
+}
+
+fn join(hub: &Hub, ended: Vec<Running>) {
+    for one in ended {
+        if one.thread.join().is_err() {
+            // A fault of this program, which the other connections survive.
+            hub.leave(one.peer, "its thread failed");
+        }
+    }
+}

@@ -69,6 +69,8 @@ Each member answers on its own port, to this machine only: `GET /height`, `/bloc
 | `net` | Links between members |
 | `wire` | Snappy, and the topics and names of messages on the network of Profile 1 |
 | `stream` | Connections as libp2p has them: Noise, yamux and identify over TCP |
+| `gossip` | GossipSub as the network of Profile 1 has it, as a state machine without input or output |
+| `peers` | A node among many peers: connections, gossip, and requests for blocks |
 | `node` | The program: genesis, member, HTTP interface, replay and load |
 | `sim`, `storm`, `bench` | The simulator, the crash test of the store, and the benchmark |
 

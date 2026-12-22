@@ -1,0 +1,377 @@
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gossip::router::{Peer, Verdict, PROTOCOLS};
+use gossip::rpc::{Publication, Rpc};
+use secp::SecretKey;
+use stream::connection::{Event as Happened, Local};
+use stream::identity::Identity;
+use stream::link::Link;
+use stream::protobuf::put_bytes;
+use stream::varint::put_message;
+use stream::yamux::Limits;
+use wire::gossip::Topic;
+
+use super::Random;
+use crate::request::{Part, Request, UNAVAILABLE};
+use crate::{Event, Node, PeerInfo, Settings, Target};
+
+const GENESIS: [u8; 32] = [0x42; 32];
+
+/// The ports of one test run from its first to its last. All tests may run at once.
+fn at(port: u16) -> SocketAddr {
+    format!("127.0.0.1:{port}").parse().unwrap()
+}
+
+fn key(number: u8) -> SecretKey {
+    SecretKey::from_bytes(&[number; 32]).unwrap()
+}
+
+/// Listens on a port, and calls these. The key belongs to the port.
+fn settings(port: u16, targets: &[u16]) -> Settings {
+    let mut settings = Settings::new(key((port - 27000) as u8), GENESIS);
+    settings.topics = vec![Topic::Block, Topic::Consensus];
+    settings.listen = Some(at(port));
+    settings.targets = targets.iter().map(|port| Target { address: at(*port), id: None }).collect();
+    settings
+}
+
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(20)
+}
+
+/// The next event that isn't only news.
+fn next(node: &Node) -> Event {
+    let deadline = soon();
+    loop {
+        match node.next(deadline).expect("something happens") {
+            Event::Height { .. } => {}
+            event => return event,
+        }
+    }
+}
+
+fn came(node: &Node) -> Peer {
+    match next(node) {
+        Event::Came { peer, .. } => peer,
+        event => panic!("{event:?}"),
+    }
+}
+
+fn went(node: &Node) -> (Peer, String) {
+    match next(node) {
+        Event::Went { peer, why } => (peer, why),
+        event => panic!("{event:?}"),
+    }
+}
+
+/// Waits until this is so.
+fn until(what: &str, is_so: impl Fn() -> bool) {
+    let deadline = soon();
+    while !is_so() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The next message to check, which is good.
+fn message(node: &Node) -> Vec<u8> {
+    match next(node) {
+        Event::Check { topic, id, data } => {
+            node.judge(&id, Verdict::Accept);
+            topic.unpack(&data).unwrap()
+        }
+        event => panic!("{event:?}"),
+    }
+}
+
+fn pack(message: &[u8]) -> Vec<u8> {
+    Topic::Block.pack(message).unwrap()
+}
+
+/// A peer of the lowest layer, which does what no node does.
+fn stranger(number: u8, port: u16) -> Link {
+    call(number, port).unwrap()
+}
+
+fn call(number: u8, port: u16) -> std::io::Result<Link> {
+    let local = Arc::new(Local {
+        identity: Arc::new(Identity::new(&key(number), [number; 32])),
+        protocols: PROTOCOLS.iter().map(|name| name.to_string()).collect(),
+        protocol_version: String::new(),
+        agent_version: String::new(),
+        addresses: Vec::new(),
+        limits: Limits::DEFAULT,
+    });
+    Ok(Link::dial(at(port), &local, None, soon())?.0)
+}
+
+/// A stranger's gossip stream, on which it has sent this.
+fn say(link: &mut Link, bytes: &[u8]) -> u32 {
+    let stream = link.open(&PROTOCOLS).unwrap();
+    loop {
+        match link.next(soon()).unwrap().unwrap() {
+            Happened::Opened { stream: other, .. } if other == stream => break,
+            _ => {}
+        }
+    }
+    link.write_all(stream, bytes, soon()).unwrap();
+    stream
+}
+
+fn framed(rpc: &Rpc) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    put_message(&rpc.encode(), &mut bytes);
+    bytes
+}
+
+fn wants_blocks() -> Rpc {
+    Rpc { subscriptions: vec![(true, Topic::Block.name(&GENESIS))], ..Rpc::default() }
+}
+
+#[test]
+fn messages_reach_everybody() {
+    // In a row, so that the one in the middle has to pass everything on.
+    let middle = Node::start(settings(27060, &[])).unwrap();
+    let left = Node::start(settings(27061, &[27060])).unwrap();
+    let right = Node::start(settings(27062, &[27060])).unwrap();
+    middle.set_height(7);
+    came(&left);
+    came(&right);
+    let peers = [came(&middle), came(&middle)];
+    until("all are in the mesh", || {
+        middle.mesh(Topic::Block).len() == 2 && left.mesh(Topic::Block).len() + right.mesh(Topic::Block).len() == 2
+    });
+    let mut random = Random(1);
+    for length in [5usize, 3000, 3 << 20] {
+        let block = random.bytes(length);
+        assert!(left.publish(Topic::Block, pack(&block)));
+        assert!(!left.publish(Topic::Block, pack(&block)));
+        assert!(message(&middle) == block);
+        assert!(message(&right) == block);
+    }
+    until("they know the height", || right.peers()[0].height == Some(7));
+    let info: Vec<PeerInfo> = middle.peers();
+    assert_eq!(info.iter().map(|peer| peer.peer).collect::<Vec<Peer>>(), peers);
+    assert!(info.iter().any(|peer| peer.id == left.id()) && info.iter().any(|peer| peer.id == right.id()));
+    assert!(info.iter().all(|peer| !peer.is_outbound && peer.lost == 0));
+
+    drop(middle);
+    assert_eq!(went(&left).1, "it ended the connection");
+    assert!(left.peers().is_empty());
+    // It is called again when it is back.
+    let _middle = Node::start(settings(27060, &[])).unwrap();
+    came(&left);
+}
+
+#[test]
+fn blocks_are_asked_for() {
+    let mut server = settings(27063, &[]);
+    server.serves_blocks = true;
+    let server = Node::start(server).unwrap();
+    let node = Node::start(settings(27064, &[27063])).unwrap();
+    let (peer, asker) = (came(&node), came(&server));
+    let mut random = Random(2);
+    let blocks: Vec<Part> = [10usize, 1 << 20, 100_000].iter().map(|size| Part::Block(random.bytes(*size))).collect();
+    let refusal = Part::Refused { code: UNAVAILABLE, reason: "no such block".to_string() };
+
+    let range = Request::Range { start: 3, count: 5 };
+    let single = Request::Block([9; 32]);
+    for (request, parts) in [(range, &blocks[..]), (single, &blocks[1..2]), (single, &[refusal][..]), (range, &[])] {
+        let ticket = node.ask(peer, request).unwrap();
+        let Event::Asked { ticket: theirs, peer, request: heard } = next(&server) else { panic!() };
+        assert_eq!((peer, heard), (asker, request));
+        server.answer(peer, theirs, parts);
+        for wanted in parts {
+            let Event::Part { ticket: other, part, .. } = next(&node) else { panic!() };
+            assert!(other == ticket && part == *wanted);
+        }
+        assert_eq!(next(&node), Event::Done { ticket, peer, result: Ok(()) });
+    }
+
+    // The other way, nobody answers.
+    let ticket = server.ask(asker, single).unwrap();
+    let Event::Done { ticket: other, result, .. } = next(&server) else { panic!() };
+    assert_eq!((other, result), (ticket, Err("it doesn't know this request".to_string())));
+    // And here the peer goes away instead.
+    let ticket = node.ask(peer, single).unwrap();
+    let Event::Asked { .. } = next(&server) else { panic!() };
+    drop(server);
+    let Event::Done { ticket: other, result, .. } = next(&node) else { panic!() };
+    assert!(other == ticket && result.is_err());
+    assert_eq!(went(&node).0, peer);
+    assert_eq!(node.ask(peer, single), None);
+}
+
+#[test]
+fn two_that_call_each_other_have_one_connection() {
+    let (one, two) = (Node::start(settings(27065, &[27066])).unwrap(), Node::start(settings(27066, &[27065])).unwrap());
+    let settled = |node: &Node| node.peers().len() == 1;
+    until("they are connected", || settled(&one) && settled(&two));
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(settled(&one) && settled(&two));
+    assert!(one.peers()[0].is_outbound != two.peers()[0].is_outbound);
+
+    // One that calls itself notices that.
+    let own = Node::start(settings(27067, &[27067])).unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(own.peers().is_empty() && own.next(Instant::now()).is_none());
+}
+
+#[test]
+fn callers_are_limited() {
+    let mut limited = settings(27068, &[]);
+    limited.most_callers_per_address = 2;
+    let node = Node::start(limited).unwrap();
+    let mut first = stranger(101, 27068);
+    let _second = stranger(102, 27068);
+    came(&node);
+    came(&node);
+    let mut third = TcpStream::connect(at(27068)).unwrap();
+    third.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    // It gets nothing, not even the start of a handshake.
+    assert!(matches!(third.read(&mut [0; 10]), Ok(0) | Err(_)));
+    first.ping(1);
+    while first.next(soon()).unwrap().unwrap() != Happened::Pong(1) {}
+    first.finish(soon()).unwrap();
+    went(&node);
+    until("there is room again", || node.peers().len() == 1);
+    // The place is free a moment after the peer has gone.
+    std::thread::sleep(Duration::from_millis(200));
+    let _fourth = stranger(104, 27068);
+    came(&node);
+}
+
+#[test]
+fn a_slow_peer_holds_nobody_up() {
+    let node = Node::start(settings(27069, &[])).unwrap();
+    let mut slow = stranger(110, 27069);
+    let slow_peer = came(&node);
+    say(&mut slow, &framed(&wants_blocks()));
+    let quick = Node::start(settings(27070, &[27069])).unwrap();
+    came(&node);
+    came(&quick);
+    until("both want blocks", || node.mesh(Topic::Block).len() == 2);
+    // More than can wait for the slow one, which reads nothing from here on.
+    let mut random = Random(3);
+    let block = random.bytes(17 << 10);
+    for number in 0..700u32 {
+        let mut block = block.clone();
+        block[..4].copy_from_slice(&number.to_le_bytes());
+        assert!(node.publish(Topic::Block, pack(&block)));
+        assert!(message(&quick) == block);
+    }
+    let lost: BTreeMap<Peer, u64> = node.peers().iter().map(|peer| (peer.peer, peer.lost)).collect();
+    assert_eq!(lost.len(), 2);
+    for (peer, lost) in lost {
+        assert_eq!(lost > 0, peer == slow_peer, "{peer} lost {lost}");
+    }
+}
+
+#[test]
+fn whoever_breaks_the_rules_has_to_go() {
+    let node = Node::start(settings(27071, &[])).unwrap();
+    // Something else than libp2p, and nothing at all.
+    let mut web = TcpStream::connect(at(27071)).unwrap();
+    web.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+    let _silent = TcpStream::connect(at(27071)).unwrap();
+
+    let reason = |number: u8, bytes: &[u8]| {
+        let mut link = stranger(number, 27071);
+        let peer = came(&node);
+        say(&mut link, bytes);
+        let (gone, why) = went(&node);
+        assert_eq!(gone, peer);
+        why
+    };
+    let rules = "it broke the rules of GossipSub";
+    assert_eq!(reason(120, &[3, 0xff, 0xff, 0xff]), rules);
+    // 128 MiB.
+    assert_eq!(reason(121, &[0x80, 0x80, 0x80, 0x40]), "its message is too long");
+    // Four messages with an author, field 1.
+    let mut signed = Vec::new();
+    put_bytes(1, b"me", &mut signed);
+    put_bytes(4, Topic::Block.name(&GENESIS).as_bytes(), &mut signed);
+    let (mut rpc, mut bytes) = (Vec::new(), Vec::new());
+    for _ in 0..4 {
+        put_bytes(2, &signed, &mut rpc);
+    }
+    put_message(&rpc, &mut bytes);
+    assert_eq!(reason(122, &bytes), rules);
+
+    // The first one doesn't get in again.
+    if let Ok(mut again) = call(120, 27071) {
+        while let Ok(event) = again.next(soon()) {
+            assert!(event.is_some());
+        }
+    }
+    assert!(node.peers().is_empty());
+
+    // Messages that the program refuses count as well.
+    let mut link = stranger(123, 27071);
+    came(&node);
+    let messages = (0..4u8).map(|number| Publication {
+        topic: Topic::Block.name(&GENESIS),
+        data: vec![number],
+        is_signed: false,
+    });
+    say(&mut link, &framed(&Rpc { messages: messages.collect(), ..Rpc::default() }));
+    for _ in 0..4 {
+        let Event::Check { id, .. } = next(&node) else { panic!() };
+        node.judge(&id, Verdict::Reject);
+    }
+    assert_eq!(went(&node).1, rules);
+}
+
+#[test]
+fn another_chain_is_no_company() {
+    let node = Node::start(settings(27072, &[])).unwrap();
+    let mut other = settings(27073, &[27072]);
+    other.genesis = [0x43; 32];
+    let other = Node::start(other).unwrap();
+    came(&node);
+    came(&other);
+    let (one, two) = (went(&node).1, went(&other).1);
+    assert!([one, two].contains(&"it is on another chain".to_string()));
+}
+
+#[test]
+fn a_named_peer_has_to_answer() {
+    let _node = Node::start(settings(27074, &[])).unwrap();
+    let mut wrong = settings(27075, &[]);
+    let id = Identity::new(&key(99), [1; 32]).peer();
+    wrong.targets = vec![Target { address: at(27074), id: Some(id) }];
+    let wrong = Node::start(wrong).unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(wrong.peers().is_empty() && wrong.next(Instant::now()).is_none());
+}
+
+#[test]
+fn a_second_gossip_stream_takes_the_place_of_the_first() {
+    let node = Node::start(settings(27076, &[])).unwrap();
+    let mut link = stranger(130, 27076);
+    came(&node);
+    let publish = |text: &[u8]| {
+        let message = Publication { topic: Topic::Block.name(&GENESIS), data: pack(text), is_signed: false };
+        framed(&Rpc { messages: vec![message], ..Rpc::default() })
+    };
+    let first = say(&mut link, &publish(b"one"));
+    assert_eq!(message(&node), b"one");
+    let second = say(&mut link, &publish(b"two"));
+    assert_eq!(message(&node), b"two");
+    // The first one isn't ended from here, but what comes there is lost.
+    link.write_all(first, &publish(b"three"), soon()).unwrap();
+    link.write_all(second, &publish(b"four"), soon()).unwrap();
+    assert_eq!(message(&node), b"four");
+    link.ping(1);
+    loop {
+        match link.next(soon()).unwrap().unwrap() {
+            Happened::Pong(_) => break,
+            Happened::Ended(stream) | Happened::Reset(stream) => assert!(stream != first && stream != second),
+            _ => {}
+        }
+    }
+}

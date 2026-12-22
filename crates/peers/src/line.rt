@@ -1,0 +1,140 @@
+//! What waits for one peer. Other threads put it there and never wait, however slow the peer is.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use gossip::router::LONGEST_RPC;
+
+use crate::request::Request;
+use crate::wake::Waker;
+
+/// Up to this length an RPC goes before the longer ones, so that votes don't wait for blocks.
+const SMALL: usize = 16 << 10;
+const MOST_SMALL: usize = 4096;
+/// But then a longer one gets its turn.
+const MOST_IN_A_ROW: u32 = 16;
+/// For the longer ones. Two of the longest fit in. The same bytes often wait for several peers, but are there once.
+const MOST_BYTES: usize = 2 * LONGEST_RPC;
+const MOST_LARGE: usize = 512;
+
+pub enum Command {
+    Ask { ticket: u64, request: Request },
+    /// The bytes of the whole answer.
+    Answer { ticket: u64, bytes: Vec<u8> },
+}
+
+struct State {
+    small: VecDeque<Arc<Vec<u8>>>,
+    large: VecDeque<Arc<Vec<u8>>>,
+    large_bytes: usize,
+    in_a_row: u32,
+    lost: u64,
+    commands: VecDeque<Command>,
+    /// Why the connection has to end.
+    stop: Option<String>,
+    is_closed: bool,
+}
+
+pub struct Line {
+    state: Mutex<State>,
+    pub waker: Waker,
+}
+
+impl Line {
+    pub fn new() -> std::io::Result<Line> {
+        let state = State {
+            small: VecDeque::new(),
+            large: VecDeque::new(),
+            large_bytes: 0,
+            in_a_row: 0,
+            lost: 0,
+            commands: VecDeque::new(),
+            stop: None,
+            is_closed: false,
+        };
+        Ok(Line { state: Mutex::new(state), waker: Waker::new()? })
+    }
+
+    /// Adds an RPC. If the peer takes them too slowly, this one is lost, as GossipSub allows.
+    pub fn push(&self, rpc: Arc<Vec<u8>>) {
+        let mut state = self.state.lock().unwrap();
+        if state.is_closed {
+            return;
+        }
+        if rpc.len() <= SMALL {
+            if state.small.len() >= MOST_SMALL {
+                state.lost += 1;
+                return;
+            }
+            state.small.push_back(rpc);
+        } else {
+            if state.large.len() >= MOST_LARGE || state.large_bytes + rpc.len() > MOST_BYTES {
+                state.lost += 1;
+                return;
+            }
+            state.large_bytes += rpc.len();
+            state.large.push_back(rpc);
+        }
+        drop(state);
+        self.waker.wake();
+    }
+
+    pub fn pop(&self) -> Option<Arc<Vec<u8>>> {
+        let mut state = self.state.lock().unwrap();
+        if state.large.is_empty() || state.in_a_row < MOST_IN_A_ROW {
+            if let Some(rpc) = state.small.pop_front() {
+                state.in_a_row = (state.in_a_row + 1).min(MOST_IN_A_ROW);
+                return Some(rpc);
+            }
+        }
+        state.in_a_row = 0;
+        let rpc = state.large.pop_front()?;
+        state.large_bytes -= rpc.len();
+        Some(rpc)
+    }
+
+    /// Whether the peer is still there to get it.
+    pub fn command(&self, command: Command) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.is_closed {
+            return false;
+        }
+        state.commands.push_back(command);
+        drop(state);
+        self.waker.wake();
+        true
+    }
+
+    pub fn commands(&self) -> VecDeque<Command> {
+        std::mem::take(&mut self.state.lock().unwrap().commands)
+    }
+
+    /// Ends the connection. The first reason counts.
+    pub fn stop(&self, why: &str) {
+        let mut state = self.state.lock().unwrap();
+        if state.stop.is_none() {
+            state.stop = Some(why.to_string());
+        }
+        drop(state);
+        self.waker.wake();
+    }
+
+    pub fn stopped(&self) -> Option<String> {
+        self.state.lock().unwrap().stop.clone()
+    }
+
+    /// How many RPCs the peer didn't get.
+    pub fn lost(&self) -> u64 {
+        self.state.lock().unwrap().lost
+    }
+
+    /// Takes nothing more. Returns the commands that nobody has seen.
+    pub fn close(&self) -> VecDeque<Command> {
+        let mut state = self.state.lock().unwrap();
+        state.is_closed = true;
+        state.small.clear();
+        state.large.clear();
+        state.large_bytes = 0;
+        std::mem::take(&mut state.commands)
+    }
+}

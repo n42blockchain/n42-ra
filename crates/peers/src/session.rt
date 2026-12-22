@@ -1,0 +1,698 @@
+//! One connection, on a thread of its own: the gossip stream each way, and one for each request.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gossip::router::{Peer, LONGEST_RPC, PROTOCOLS};
+use stream::connection::{Connection, Event as Happened};
+use stream::identify::multiaddr;
+use stream::link::random;
+use stream::varint;
+
+use crate::hub::Hub;
+use crate::inbox::Event;
+use crate::line::{Command, Line};
+use crate::request::{Answer, Part, Request, BLOCK, RANGE, STATUS};
+use crate::wake::{READABLE, WRITABLE};
+
+pub const PING: &str = "/ipfs/ping/1.0.0";
+
+const CONNECT_TIME: Duration = Duration::from_secs(5);
+const HANDSHAKE_TIME: Duration = Duration::from_secs(10);
+/// After so much silence the other side is asked for a sign of life, and after so much more it is gone.
+const SILENCE: Duration = Duration::from_secs(15);
+const MOST_SILENCE: Duration = Duration::from_secs(40);
+/// The other side has to take something in this time, if there is something for it.
+const STUCK: Duration = Duration::from_secs(40);
+const STATUS_TIME: Duration = Duration::from_secs(10);
+/// An answer has to go on within this time.
+const ANSWER_TIME: Duration = Duration::from_secs(15);
+/// After its answer, the other side ends the stream within this time.
+const END_TIME: Duration = Duration::from_secs(5);
+/// How long to say goodbye.
+const LAST_TIME: Duration = Duration::from_millis(500);
+/// When this side waits for room, it looks again after so long.
+const PAUSE: Duration = Duration::from_millis(20);
+
+/// How much is read or written at once.
+const PIECE: usize = 64 << 10;
+/// How much one stream sends before another gets its turn.
+const TURN: usize = 32 << 10;
+/// Messages that aren't whole count for the limit of all peers from this length on.
+const LONG: usize = 1 << 20;
+/// How many requests of the other side may be open.
+const MOST_SERVED: usize = 8;
+const MOST_ASKED: usize = 64;
+const MOST_PINGS: usize = 2;
+const MOST_OLD_GOSSIP: usize = 8;
+/// How much of an answer to pings may wait.
+const MOST_PONGS: usize = 1024;
+
+/// The ticket of the requests that this module makes itself.
+const OWN: u64 = 0;
+
+struct Sending {
+    bytes: Arc<Vec<u8>>,
+    sent: usize,
+}
+
+struct Asked {
+    ticket: u64,
+    request: Vec<u8>,
+    sent: usize,
+    is_agreed: bool,
+    has_ended: bool,
+    answer: Answer,
+    since: Instant,
+}
+
+enum Served {
+    Reading(&'static str, Vec<u8>),
+    Waiting { ticket: u64 },
+    Answering { bytes: Vec<u8>, sent: usize },
+}
+
+pub struct Session {
+    hub: Arc<Hub>,
+    line: Arc<Line>,
+    peer: Peer,
+    address: SocketAddr,
+    /// The number of the call, if this side called.
+    call: Option<usize>,
+    socket: TcpStream,
+    connection: Connection,
+    /// What the socket hasn't taken yet, from `sent` on.
+    output: Vec<u8>,
+    sent: usize,
+    buffer: Vec<u8>,
+    is_peer: bool,
+    /// Streams with something to read.
+    ready: BTreeSet<u32>,
+    gossip_out: Option<u32>,
+    has_gossip: bool,
+    sending: Option<Sending>,
+    gossip_in: Option<u32>,
+    /// Those that the other side had before. What comes there isn't looked at.
+    old_gossip: BTreeSet<u32>,
+    /// The start of an RPC, and since when.
+    partial: Vec<u8>,
+    partial_since: Instant,
+    asked: BTreeMap<u32, Asked>,
+    /// Requests whose answer is whole. The other side has until then to end the stream.
+    answered: BTreeMap<u32, Instant>,
+    served: BTreeMap<u32, Served>,
+    pings: BTreeMap<u32, Vec<u8>>,
+    /// Which stream sends first.
+    turn: usize,
+    heard: Instant,
+    has_pinged: bool,
+    /// When the socket and the gossip stream last took something, or had nothing to take.
+    socket_moved: Instant,
+    gossip_moved: Instant,
+    next_status: Instant,
+}
+
+/// Connects, and then does the same as `serve`.
+pub fn call(hub: &Arc<Hub>, peer: Peer, at: usize, address: SocketAddr, line: Arc<Line>) {
+    let id = hub.expected(at);
+    let Ok(socket) = TcpStream::connect_timeout(&address, CONNECT_TIME) else { return };
+    let Ok(secret) = random() else { return };
+    let connection = Connection::dial(hub.local.clone(), secret, id, multiaddr(&address));
+    serve(hub, peer, Some(at), address, socket, connection, line);
+}
+
+pub fn answer(hub: &Arc<Hub>, peer: Peer, address: SocketAddr, socket: TcpStream, line: Arc<Line>) {
+    let Ok(secret) = random() else { return };
+    let connection = Connection::listen(hub.local.clone(), secret, multiaddr(&address));
+    serve(hub, peer, None, address, socket, connection, line);
+}
+
+/// Runs until the connection ends.
+fn serve(
+    hub: &Arc<Hub>,
+    peer: Peer,
+    call: Option<usize>,
+    address: SocketAddr,
+    socket: TcpStream,
+    connection: Connection,
+    line: Arc<Line>,
+) {
+    if socket.set_nodelay(true).is_err() || socket.set_nonblocking(true).is_err() {
+        return;
+    }
+    let now = Instant::now();
+    let mut session = Session {
+        hub: hub.clone(),
+        line,
+        peer,
+        address,
+        call,
+        socket,
+        connection,
+        output: Vec::new(),
+        sent: 0,
+        buffer: vec![0; PIECE],
+        is_peer: false,
+        ready: BTreeSet::new(),
+        gossip_out: None,
+        has_gossip: false,
+        sending: None,
+        gossip_in: None,
+        old_gossip: BTreeSet::new(),
+        partial: Vec::new(),
+        partial_since: now,
+        asked: BTreeMap::new(),
+        answered: BTreeMap::new(),
+        served: BTreeMap::new(),
+        pings: BTreeMap::new(),
+        turn: 0,
+        heard: now,
+        has_pinged: false,
+        socket_moved: now,
+        gossip_moved: now,
+        next_status: now,
+    };
+    let why = match session.run(now) {
+        Ok(()) => String::new(),
+        Err(why) => why,
+    };
+    session.finish(&why);
+}
+
+impl Session {
+    /// Returns with the reason for the end.
+    fn run(&mut self, started: Instant) -> Result<(), String> {
+        loop {
+            if let Some(why) = self.line.stopped() {
+                self.say_goodbye();
+                return Err(why);
+            }
+            let now = Instant::now();
+            self.check_time(now, started)?;
+            for command in self.line.commands() {
+                self.obey(command, now);
+            }
+            let is_waiting = self.read_streams(now)?;
+            self.write_streams(now);
+            let has_sent = self.send_some(now)?;
+            if self.receive_some(now)? || has_sent {
+                continue;
+            }
+            let wanted = READABLE | if self.output.is_empty() { 0 } else { WRITABLE };
+            self.line.waker.wait(&self.socket, wanted, if is_waiting { PAUSE } else { Duration::from_secs(1) });
+        }
+    }
+
+    fn check_time(&mut self, now: Instant, started: Instant) -> Result<(), String> {
+        if !self.is_peer {
+            let is_late = now.duration_since(started) >= HANDSHAKE_TIME;
+            return if is_late { Err("the handshake took too long".to_string()) } else { Ok(()) };
+        }
+        let silence = now.duration_since(self.heard);
+        if silence >= MOST_SILENCE {
+            return Err("it is silent".to_string());
+        }
+        if silence >= SILENCE && !self.has_pinged {
+            self.has_pinged = true;
+            self.connection.ping(1);
+        }
+        if now.duration_since(self.socket_moved) >= STUCK || now.duration_since(self.gossip_moved) >= STUCK {
+            return Err("it doesn't take what it gets".to_string());
+        }
+        if now >= self.next_status && self.asked.len() < MOST_ASKED {
+            self.next_status = now + STATUS_TIME;
+            self.ask(OWN, Request::Status(self.hub.status()), now);
+        }
+        let late = self.asked.iter().filter(|(_, asked)| now.duration_since(asked.since) >= ANSWER_TIME);
+        for stream in late.map(|(stream, _)| *stream).collect::<Vec<u32>>() {
+            self.connection.reset(stream);
+            self.end_asked(stream, Err("the answer took too long".to_string()));
+        }
+        let late = self.answered.iter().filter(|(_, until)| now >= **until);
+        for stream in late.map(|(stream, _)| *stream).collect::<Vec<u32>>() {
+            self.connection.reset(stream);
+            self.answered.remove(&stream);
+        }
+        Ok(())
+    }
+
+    fn obey(&mut self, command: Command, now: Instant) {
+        match command {
+            Command::Ask { ticket, request } => self.ask(ticket, request, now),
+            Command::Answer { ticket, bytes } => {
+                for served in self.served.values_mut() {
+                    if matches!(served, Served::Waiting { ticket: other } if *other == ticket) {
+                        *served = Served::Answering { bytes, sent: 0 };
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn ask(&mut self, ticket: u64, request: Request, now: Instant) {
+        let stream = if self.asked.len() < MOST_ASKED { self.connection.open(&[request.protocol()]) } else { None };
+        let Some(stream) = stream else {
+            self.done(ticket, Err("there are too many requests".to_string()));
+            return;
+        };
+        let asked = Asked {
+            ticket,
+            request: request.encode(),
+            sent: 0,
+            is_agreed: false,
+            has_ended: false,
+            answer: Answer::new(&request, self.hub.genesis),
+            since: now,
+        };
+        self.asked.insert(stream, asked);
+    }
+
+    fn done(&self, ticket: u64, result: Result<(), String>) {
+        if ticket != OWN {
+            self.hub.inbox.push(Event::Done { ticket, peer: self.peer, result });
+        }
+    }
+
+    fn end_asked(&mut self, stream: u32, result: Result<(), String>) {
+        self.ready.remove(&stream);
+        if let Some(asked) = self.asked.remove(&stream) {
+            self.done(asked.ticket, result);
+        }
+    }
+
+    /// Whether anything came.
+    fn receive_some(&mut self, now: Instant) -> Result<bool, String> {
+        let count = match self.socket.read(&mut self.buffer) {
+            Ok(0) => return Err("it ended the connection".to_string()),
+            Ok(count) => count,
+            Err(error) if is_later(&error) => return Ok(false),
+            Err(error) => return Err(error.to_string()),
+        };
+        self.heard = now;
+        self.has_pinged = false;
+        let result = self.connection.receive(&self.buffer[..count]);
+        for event in self.connection.take_events() {
+            self.take_event(event, now)?;
+        }
+        if let Err(error) = result {
+            // It may still learn that, if there is room.
+            let _ = self.send_some(now);
+            let _ = self.send_some(now);
+            return Err(format!("it broke the protocol: {error:?}"));
+        }
+        Ok(true)
+    }
+
+    fn take_event(&mut self, event: Happened, now: Instant) -> Result<(), String> {
+        match event {
+            Happened::Connected(id) => {
+                self.hub.enter(self.peer, id, self.address, self.call, &self.line)?;
+                self.is_peer = true;
+                (self.gossip_moved, self.next_status) = (now, now);
+                self.gossip_out = self.connection.open(&PROTOCOLS);
+            }
+            Happened::Opened { stream, is_ours: true, .. } => {
+                if self.gossip_out == Some(stream) {
+                    self.has_gossip = true;
+                } else if let Some(asked) = self.asked.get_mut(&stream) {
+                    asked.is_agreed = true;
+                }
+            }
+            Happened::Opened { stream, protocol, .. } => self.take_stream(stream, &protocol)?,
+            Happened::Refused(stream) => {
+                if self.gossip_out == Some(stream) {
+                    self.gossip_out = None;
+                    self.hub.leave_gossip(self.peer);
+                }
+                self.end_asked(stream, Err("it doesn't know this request".to_string()));
+            }
+            Happened::Readable(stream) => {
+                self.ready.insert(stream);
+            }
+            Happened::Ended(stream) => {
+                if let Some(asked) = self.asked.get_mut(&stream) {
+                    asked.has_ended = true;
+                    self.ready.insert(stream);
+                } else if self.answered.remove(&stream).is_some() {
+                    // Both halves are at their end.
+                } else {
+                    // Of its gossip streams, only those that it has ended itself are closed.
+                    let is_gossip = self.old_gossip.remove(&stream) || self.gossip_in == Some(stream);
+                    if is_gossip || self.pings.contains_key(&stream) {
+                        self.connection.close(stream);
+                    }
+                }
+            }
+            Happened::Reset(stream) => {
+                self.ready.remove(&stream);
+                self.served.remove(&stream);
+                self.answered.remove(&stream);
+                self.pings.remove(&stream);
+                self.old_gossip.remove(&stream);
+                if self.gossip_out == Some(stream) {
+                    return Err("it gave its gossip up".to_string());
+                }
+                if self.gossip_in == Some(stream) {
+                    self.forget_partial();
+                    self.gossip_in = None;
+                }
+                self.end_asked(stream, Err("it gave the answer up".to_string()));
+            }
+            // It takes no more streams, but those that are open go on.
+            Happened::GoneAway(_) | Happened::Identified(_) | Happened::Writable(_) | Happened::Pong(_) => {}
+        }
+        Ok(())
+    }
+
+    fn take_stream(&mut self, stream: u32, protocol: &str) -> Result<(), String> {
+        if PROTOCOLS.contains(&protocol) {
+            // It has started again. The old stream stays open, as go-libp2p takes its end for that of the peer.
+            if let Some(old) = self.gossip_in.replace(stream) {
+                self.old_gossip.insert(old);
+                self.forget_partial();
+            }
+            if self.old_gossip.len() > MOST_OLD_GOSSIP {
+                return Err("it opens too many streams for gossip".to_string());
+            }
+            return Ok(());
+        }
+        if protocol == PING && self.pings.len() < MOST_PINGS {
+            self.pings.insert(stream, Vec::new());
+            return Ok(());
+        }
+        let protocol = [STATUS, BLOCK, RANGE].into_iter().find(|known| *known == protocol);
+        match protocol {
+            Some(protocol) if self.served.len() < MOST_SERVED => {
+                self.served.insert(stream, Served::Reading(protocol, Vec::new()));
+            }
+            _ => self.connection.reset(stream),
+        }
+        Ok(())
+    }
+
+    fn forget_partial(&mut self) {
+        self.partial = Vec::new();
+        self.hub.keeps_nothing(self.peer);
+    }
+
+    /// Whether something is left that has to wait for room.
+    fn read_streams(&mut self, now: Instant) -> Result<bool, String> {
+        let mut is_waiting = false;
+        for stream in std::mem::take(&mut self.ready) {
+            let has_rest = if self.gossip_in == Some(stream) {
+                self.read_gossip(stream, now)?
+            } else if self.asked.contains_key(&stream) {
+                self.read_answer(stream, now)
+            } else if self.served.contains_key(&stream) {
+                self.read_request(stream);
+                false
+            } else if self.pings.contains_key(&stream) {
+                self.read_ping(stream)
+            } else {
+                // Such as an old gossip stream.
+                self.connection.read(stream, usize::MAX);
+                false
+            };
+            if has_rest {
+                self.ready.insert(stream);
+                is_waiting = true;
+            }
+        }
+        Ok(is_waiting)
+    }
+
+    fn read_gossip(&mut self, stream: u32, now: Instant) -> Result<bool, String> {
+        loop {
+            if self.partial.len() >= LONG {
+                let bytes = self.partial.len() + PIECE;
+                if !self.hub.may_keep(self.peer, bytes, self.partial_since, &self.line) {
+                    return Ok(true);
+                }
+            }
+            let bytes = self.connection.read(stream, usize::MAX);
+            if bytes.is_empty() {
+                return Ok(false);
+            }
+            if self.partial.is_empty() {
+                self.partial_since = now;
+            }
+            self.partial.extend_from_slice(&bytes);
+            let mut at = 0usize;
+            loop {
+                let message = varint::read_message(&self.partial[at..], LONGEST_RPC);
+                let message = message.map_err(|_| "its message is too long".to_string())?;
+                let Some((rpc, length)) = message else { break };
+                self.hub.receive(self.peer, rpc);
+                at += length;
+            }
+            if at > 0 {
+                if self.partial.len() >= LONG {
+                    self.hub.keeps_nothing(self.peer);
+                }
+                // A new one, as this one may have room for a long message.
+                self.partial = self.partial[at..].to_vec();
+                self.partial_since = now;
+            }
+        }
+    }
+
+    fn read_answer(&mut self, stream: u32, now: Instant) -> bool {
+        loop {
+            let Some(asked) = self.asked.get_mut(&stream) else { return false };
+            if !self.hub.inbox.has_room_for_blocks() {
+                // That isn't the other side's fault.
+                asked.since = now;
+                return true;
+            }
+            let bytes = self.connection.read(stream, 4 * PIECE);
+            let mut parts = Vec::new();
+            let mut result = Ok(());
+            let is_end = bytes.is_empty();
+            if !is_end {
+                asked.since = now;
+                result = asked.answer.read(&bytes, &mut parts);
+            } else if asked.has_ended {
+                match asked.answer.end() {
+                    Ok(part) => parts.extend(part),
+                    Err(error) => result = Err(error),
+                }
+            } else {
+                return false;
+            }
+            let (ticket, is_done) = (asked.ticket, is_end || asked.answer.is_done());
+            let asked_has_ended = asked.has_ended;
+            for part in parts {
+                self.take_part(ticket, part);
+            }
+            if let Err(error) = result {
+                self.connection.reset(stream);
+                self.end_asked(stream, Err(format!("its answer is wrong: {error:?}")));
+                return false;
+            }
+            if is_done {
+                if !is_end && !asked_has_ended {
+                    self.answered.insert(stream, now + END_TIME);
+                }
+                self.end_asked(stream, Ok(()));
+                return false;
+            }
+        }
+    }
+
+    fn take_part(&mut self, ticket: u64, part: Part) {
+        if let Part::Status(status) = &part {
+            if status.genesis != self.hub.genesis {
+                self.line.stop("it is on another chain");
+                return;
+            }
+            self.hub.set_height(self.peer, status.height);
+        }
+        if ticket != OWN {
+            self.hub.inbox.push(Event::Part { ticket, peer: self.peer, part });
+        }
+    }
+
+    fn read_request(&mut self, stream: u32) {
+        let Some(Served::Reading(protocol, bytes)) = self.served.get_mut(&stream) else {
+            // It has asked already, and more is of no use.
+            self.connection.read(stream, usize::MAX);
+            return;
+        };
+        bytes.extend_from_slice(&self.connection.read(stream, usize::MAX));
+        let request = match Request::read(protocol, bytes) {
+            Ok(None) => return,
+            Ok(Some(request)) => request,
+            Err(_) => {
+                self.connection.reset(stream);
+                self.served.remove(&stream);
+                return;
+            }
+        };
+        let next = if let Request::Status(_) = request {
+            // Its own status is of no use here, as this side asks for it.
+            let bytes = Part::Status(self.hub.status()).encode(&self.hub.genesis);
+            Served::Answering { bytes, sent: 0 }
+        } else if self.hub.inbox.is_full() {
+            let refusal = Part::Refused { code: crate::request::UNAVAILABLE, reason: "too busy".to_string() };
+            Served::Answering { bytes: refusal.encode(&self.hub.genesis), sent: 0 }
+        } else {
+            let ticket = self.hub.ticket();
+            self.hub.inbox.push(Event::Asked { ticket, peer: self.peer, request });
+            Served::Waiting { ticket }
+        };
+        self.served.insert(stream, next);
+    }
+
+    /// Whether some is left, because the other side doesn't take the answers.
+    fn read_ping(&mut self, stream: u32) -> bool {
+        let Some(pongs) = self.pings.get_mut(&stream) else { return false };
+        let room = MOST_PONGS.saturating_sub(pongs.len());
+        if room == 0 {
+            return true;
+        }
+        let bytes = self.connection.read(stream, room);
+        pongs.extend_from_slice(&bytes);
+        bytes.len() == room
+    }
+
+    /// Fills the output, in turns.
+    fn write_streams(&mut self, now: Instant) {
+        if !self.is_peer {
+            return;
+        }
+        let mut streams: Vec<Option<u32>> = vec![None];
+        streams.extend(self.asked.keys().map(|stream| Some(*stream)));
+        streams.extend(self.served.keys().map(|stream| Some(*stream)));
+        streams.extend(self.pings.keys().map(|stream| Some(*stream)));
+        self.turn = (self.turn + 1) % streams.len();
+        streams.rotate_left(self.turn);
+        let mut is_moving = true;
+        while is_moving {
+            is_moving = false;
+            for stream in &streams {
+                is_moving |= match stream {
+                    None => self.write_gossip(now),
+                    Some(stream) => self.write_stream(*stream, now),
+                };
+            }
+        }
+    }
+
+    fn write_gossip(&mut self, now: Instant) -> bool {
+        let Some(stream) = self.gossip_out.filter(|_| self.has_gossip) else {
+            self.gossip_moved = now;
+            return false;
+        };
+        if self.sending.is_none() {
+            self.sending = self.line.pop().map(|bytes| Sending { bytes, sent: 0 });
+        }
+        let Some(sending) = &mut self.sending else {
+            self.gossip_moved = now;
+            return false;
+        };
+        let end = sending.bytes.len().min(sending.sent + TURN);
+        let count = self.connection.write(stream, &sending.bytes[sending.sent..end]);
+        sending.sent += count;
+        if sending.sent == sending.bytes.len() {
+            self.sending = None;
+        }
+        if count > 0 {
+            self.gossip_moved = now;
+        }
+        count > 0
+    }
+
+    fn write_stream(&mut self, stream: u32, now: Instant) -> bool {
+        if let Some(asked) = self.asked.get_mut(&stream) {
+            if !asked.is_agreed || asked.sent == asked.request.len() {
+                return false;
+            }
+            let count = self.connection.write(stream, &asked.request[asked.sent..]);
+            asked.sent += count;
+            if asked.sent == asked.request.len() {
+                asked.since = now;
+                self.connection.close(stream);
+            }
+            return count > 0;
+        }
+        if let Some(Served::Answering { bytes, sent }) = self.served.get_mut(&stream) {
+            let end = bytes.len().min(*sent + TURN);
+            let count = self.connection.write(stream, &bytes[*sent..end]);
+            *sent += count;
+            if *sent == bytes.len() {
+                self.connection.close(stream);
+                self.served.remove(&stream);
+            }
+            return count > 0;
+        }
+        if let Some(pongs) = self.pings.get_mut(&stream) {
+            let count = self.connection.write(stream, pongs);
+            pongs.drain(..count);
+            return count > 0;
+        }
+        false
+    }
+
+    /// Whether the socket took anything.
+    fn send_some(&mut self, now: Instant) -> Result<bool, String> {
+        if self.output.is_empty() {
+            self.output = self.connection.take_output().map_err(|error| format!("it can't be sent more: {error:?}"))?;
+            self.sent = 0;
+        }
+        if self.output.is_empty() {
+            self.socket_moved = now;
+            return Ok(false);
+        }
+        match self.socket.write(&self.output[self.sent..]) {
+            Ok(count) => {
+                self.sent += count;
+                if self.sent == self.output.len() {
+                    self.output = Vec::new();
+                }
+                self.socket_moved = now;
+                Ok(count > 0)
+            }
+            Err(error) if is_later(&error) => Ok(false),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    /// Sends what is on its way, and that this is the end.
+    fn say_goodbye(&mut self) {
+        self.connection.go_away();
+        let deadline = Instant::now() + LAST_TIME;
+        loop {
+            let now = Instant::now();
+            match self.send_some(now) {
+                Ok(true) => continue,
+                Ok(false) if !self.output.is_empty() && now < deadline => {}
+                _ => return,
+            }
+            self.line.waker.wait(&self.socket, WRITABLE, PAUSE);
+        }
+    }
+
+    fn finish(&mut self, why: &str) {
+        let _ = self.socket.shutdown(Shutdown::Both);
+        // The answers end before the peer is gone, but a request that comes now is refused by the line.
+        let commands = self.line.close();
+        let mut tickets: Vec<u64> = self.asked.values().map(|asked| asked.ticket).collect();
+        for command in commands {
+            if let Command::Ask { ticket, .. } = command {
+                tickets.push(ticket);
+            }
+        }
+        for ticket in tickets {
+            self.done(ticket, Err(format!("the connection ended: {why}")));
+        }
+        self.hub.leave(self.peer, why);
+    }
+}
+
+fn is_later(error: &std::io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
+}
