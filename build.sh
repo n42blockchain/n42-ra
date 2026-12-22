@@ -11,6 +11,8 @@ SOURCE=${RATTLE_SOURCE:-$(realpath ../rattle/rattle)}
 RATTLE=${RATTLE:-$SOURCE/build/rattle}
 JOBS=${JOBS:-8}
 TEST_SECONDS=${TEST_SECONDS:-60}
+# How many tests of a crate run at the same time. The six are for all crates at once: name more for one crate alone.
+PARTS=${PARTS:-6}
 library=(core os access heap global alloc std)
 export LC_ALL=C
 
@@ -117,16 +119,16 @@ test_crate() {
   done
   echo "== $name"
   # Tests of these crates share ports or folders, so they run one by one. Others are dealt out to a few runners.
-  local parts=6 part failed=0 runners=()
+  local parts=$PARTS part failed=0 runners=()
   case $name in net|node|store) parts=1 ;; esac
   rm -f "$out/$name.harness/part."*
-  split -n "r/$parts" -a 1 -d "$out/$name.tests" "$out/$name.harness/part."
-  for part in "$out/$name.harness/part."?; do
+  split -n "r/$parts" -a 2 -d "$out/$name.tests" "$out/$name.harness/part."
+  for part in "$out/$name.harness/part."??; do
     [ -s "$part" ] || continue
     bash "$SOURCE/bazel/run_tests.sh" "$out/$name.harness/"{plain,with_io} "$part" "$TEST_SECONDS" > "$part.log" 2>&1 & runners+=($!)
   done
   for part in "${runners[@]}"; do wait "$part" || failed=1; done
-  cat "$out/$name.harness/part."?.log | awk '/^[0-9]+ passed, [0-9]+ failed$/ { passed += $1; failed += $3; next } { print }
+  cat "$out/$name.harness/part."??.log | awk '/^[0-9]+ passed, [0-9]+ failed$/ { passed += $1; failed += $3; next } { print }
     END { print passed + 0 " passed, " failed + 0 " failed" }'
   return $failed
 }
