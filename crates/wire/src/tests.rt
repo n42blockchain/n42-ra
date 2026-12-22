@@ -3,7 +3,7 @@
 use std::fs::{read, read_to_string};
 
 use crate::gossip::{message_id, Topic, LONGEST, TOPICS};
-use crate::snappy::{compress, crc32c, expand, frame, longest, unframe, SnappyError};
+use crate::snappy::{compress, crc32c, expand, frame, longest, room, Frames, SnappyError};
 
 fn hex(text: &str) -> Vec<u8> {
     let digit = |digit: u8| if digit <= b'9' { digit - b'0' } else { digit - b'a' + 10 };
@@ -14,6 +14,13 @@ fn hex(text: &str) -> Vec<u8> {
         }
     }
     bytes
+}
+
+/// Reads a stream that is there at once. `None` if it isn't complete.
+fn unframe(bytes: &[u8], length: usize) -> Result<Option<(Vec<u8>, usize)>, SnappyError> {
+    let mut frames = Frames::new(length);
+    let used = frames.read(bytes)?;
+    Ok(if frames.is_done() { Some((frames.finish(), used)) } else { None })
 }
 
 fn next(state: &mut u64) -> u64 {
@@ -82,10 +89,11 @@ fn everything_comes_back() {
 #[test]
 fn elements_are_as_described() {
     let read = |bytes: &[u8]| expand(bytes, 100_000);
-    let good: [(&[u8], &[u8]); 10] = [
+    let good: [(&[u8], &[u8]); 11] = [
         (&[0], &[]),
         // A length may take more bytes than it needs.
         (&[0x80, 0], &[]),
+        (&[0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 0, 7], &[7]),
         (&[3, 2 << 2, 1, 2, 3], &[1, 2, 3]),
         (&[3, 60 << 2, 2, 1, 2, 3], &[1, 2, 3]),
         (&[3, 61 << 2, 2, 0, 1, 2, 3], &[1, 2, 3]),
@@ -102,7 +110,7 @@ fn elements_are_as_described() {
     let bad: [(&[u8], SnappyError); 14] = [
         (&[], SnappyError::Length),
         (&[0x80], SnappyError::Length),
-        (&[0x80, 0x80, 0x80, 0x80, 0x80, 0], SnappyError::Length),
+        (&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 2], SnappyError::Length),
         (&[0xff, 0xff, 0xff, 0xff, 0x1f], SnappyError::TooLong),
         (&[1], SnappyError::Length),
         (&[0, 0, 1], SnappyError::Length),
@@ -117,6 +125,53 @@ fn elements_are_as_described() {
     ];
     for (bytes, expected) in bad {
         assert_eq!(read(bytes), Err(expected), "{bytes:?}");
+    }
+    // An offset that needs more than two bytes.
+    let mut long = vec![0xf4, 0xa2, 4, 62 << 2, 0x6f, 0x11, 1];
+    let mut plain = Vec::new();
+    for at in 0..70_000usize {
+        plain.push((at / 250) as u8);
+    }
+    long.extend_from_slice(&plain);
+    long.extend_from_slice(&[3 | 3 << 2, 0x70, 0x11, 1, 0]);
+    plain.extend_from_slice(&[0; 4]);
+    assert!(read(&long) == Ok(plain));
+}
+
+/// A few bytes that claim to be large don't get the memory for it.
+#[test]
+fn memory_grows_with_the_input() {
+    assert_eq!((room(1 << 26, 10), room(100, 10), room(5, usize::MAX)), (220, 100, 5));
+    // A result is never longer than that.
+    assert!(compress(&[0; 60_000]).len() * 22 > 60_000);
+}
+
+/// Go's version made the frames, so the mask of the check sums is that of the others.
+#[test]
+fn reads_the_frames_of_the_go_version() {
+    let (plain, framed) = (read("testdata/snappy/plain.txt").unwrap(), read("testdata/snappy/plain.sz").unwrap());
+    assert!(unframe(&framed, plain.len()) == Ok(Some((plain.clone(), framed.len()))));
+}
+
+/// However the stream is cut, each frame is read once.
+#[test]
+fn frames_can_come_in_any_parts() {
+    for sample in samples() {
+        let framed = frame(&sample);
+        for step in [1_000usize, 65_536, 100_000] {
+            let mut frames = Frames::new(sample.len());
+            let mut waiting = Vec::new();
+            let mut used = 0;
+            for part in framed.chunks(step) {
+                assert!(!frames.is_done() || sample.is_empty());
+                waiting.extend_from_slice(part);
+                let taken = frames.read(&waiting).unwrap();
+                waiting.drain(..taken);
+                used += taken;
+                assert!(waiting.len() < 80_000);
+            }
+            assert!(frames.is_done() && used == framed.len() && frames.finish() == sample);
+        }
     }
 }
 
@@ -147,7 +202,9 @@ fn damaged_data_does_no_harm() {
 fn frames_are_as_described() {
     assert_eq!(crc32c(b"123456789"), 0xe306_9283);
     let start = b"\xff\x06\x00\x00sNaPpY";
-    assert_eq!(frame(&[]), start);
+    // Nothing has no frames at all, and what comes after it isn't touched.
+    assert_eq!(frame(&[]), Vec::<u8>::new());
+    assert_eq!(unframe(&[0, 5, 1, 2, 3], 0), Ok(Some((Vec::new(), 0))));
     let framed = frame(&[1, 2, 3]);
     assert_eq!(framed[..14], [&start[..], &[1, 7, 0, 0]].concat()[..]);
     for end in 0..framed.len() {
@@ -158,6 +215,21 @@ fn frames_are_as_described() {
     let result = |used: usize| Ok(Some((vec![1, 2, 3], used)));
     // Padding, frames that may be passed over, and another start.
     assert_eq!(with(&[&[0xfe, 2, 0, 0, 9, 9], &[0x80, 0, 0, 0], start, data], 3), result(10 + 6 + 4 + 10 + 11));
+    for kind in 0x80..=0xfeu8 {
+        assert_eq!(with(&[&[kind, 1, 0, 0, 9], data], 3), result(10 + 5 + 11));
+    }
+    // 16 frames without data may come, and no more. Data of no length is none.
+    for empty in [&[0x80u8, 0, 0, 0][..], &[1, 4, 0, 0, 0xd8, 0xea, 0x82, 0xa2]] {
+        assert_eq!(with(&[&empty.repeat(16), data], 3), result(10 + 16 * empty.len() + 11));
+        assert_eq!(with(&[&empty.repeat(17), data], 3), Err(SnappyError::Frame));
+    }
+    // A frame has 65,536 bytes at most, and little more if it is compressed.
+    let large = compress(&[0; 65_537]);
+    let length = large.len() + 4;
+    let head = [0, length as u8, (length >> 8) as u8, 0, 0, 0, 0, 0];
+    assert_eq!(with(&[&head, &large], 100_000), Err(SnappyError::TooLong));
+    let length = longest(65_536) + 5;
+    assert_eq!(with(&[&[0, length as u8, (length >> 8) as u8, 1]], 100_000), Err(SnappyError::TooLong));
     // Two frames make one result, which may not be longer than wanted.
     assert_eq!(with(&[data, data], 6), Ok(Some((vec![1, 2, 3, 1, 2, 3], 32))));
     assert_eq!(with(&[data, data], 5), Err(SnappyError::TooLong));
@@ -208,6 +280,10 @@ fn messages_have_their_limits() {
     let packed = Topic::Block.pack(&long).unwrap();
     assert_eq!(Topic::Consensus.unpack(&packed), Err(SnappyError::TooLong));
     assert_eq!(Topic::Block.unpack(&packed), Ok(long));
-    // Refused before anything is read.
-    assert_eq!(Topic::Consensus.unpack(&vec![0; longest(64 << 10) + 1]), Err(SnappyError::TooLong));
+    // One element for each byte is a waste, but no reason to refuse a vote.
+    let mut wasteful = vec![0x80, 0x80, 4];
+    for _ in 0..vote.len() {
+        wasteful.extend_from_slice(&[0, 1]);
+    }
+    assert!(wasteful.len() > longest(vote.len()) && Topic::Consensus.unpack(&wasteful) == Ok(vote));
 }
