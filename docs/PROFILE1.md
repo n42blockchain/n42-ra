@@ -47,7 +47,9 @@ Each ends with the vectors named, the mutants or attacks that belong to it, and 
    is in [EVM_DESIGN.md](EVM_DESIGN.md). *`crates/secp` and `crates/execute` run blocks that only move ether, with the
    verdicts of V4 and the roots of V3 and V10 up to the first contract. Not yet reviewed.*
 4. **Network.** libp2p and its parts, GossipSub with the standard's parameters, SSZ, Snappy, range sync. V9, and a
-   session with a running gov5 on this machine. *`crates/wire` has Snappy, the topics, and the names of messages.*
+   session with a running gov5 on this machine. *`crates/wire` has Snappy, the topics, and the names of messages.
+   `crates/stream` has all below GossipSub: multistream-select, Noise, yamux and identify. It has talked to rust-libp2p
+   0.57.1 and go-libp2p 0.50.0, both ways. Neither is used by the node yet.*
 5. **Consensus rules of the profile.** Tenure, timers, view synchronisation, restarts. V7, AM33 to AM50, and the
    simulator with the new rules. *The numbers are in `views.rt` of `crates/profile`: leaders, the view after a timeout,
    timers, which votes are still allowed, and the view to restart in, with the vectors V7, AM33, AM36, AM46a and AM48.
