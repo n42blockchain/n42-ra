@@ -23,6 +23,11 @@ follower stop with "not supported". It never guesses and never skips. This stage
 decoding, gas for transfers, the transfer logs of EIP-7708, blooms and receipts. It can check most recorded blocks early,
 and it tests everything around an EVM before there is one.
 
+`execute` is the rule for importing a block. Before a member votes for a block in the first round, the standard asks for
+a second check (AM19), which the consensus of step 5 still needs: whether all transactions can be included, judged by the
+state before the block. It refuses more: legacy transactions without a chain, declared gas above the block's limit in
+sum, and senders that spend what they get in the same block.
+
 The order of the rewards comes from a vector, as it may decide the root. If a result differs, the follower stops, and saves
 the block, both roots and its write set.
 
