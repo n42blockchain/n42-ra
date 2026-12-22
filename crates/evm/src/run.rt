@@ -1,0 +1,234 @@
+//! One transaction, from its gas to its fee.
+
+use std::collections::BTreeMap;
+
+use crate::gas::{self, End, Exhausted, Gas};
+use crate::machine::{address_of, Call, Context, Creation, Input, Machine};
+use crate::precompile;
+use crate::state::{delegation, Changes, Source, State};
+use crate::word::Word;
+use crate::{Address, Hash, NotSupported};
+
+pub struct Block {
+    pub chain: u64,
+    pub number: u64,
+    pub time: u64,
+    pub maker: Address,
+    pub gas_limit: u64,
+    pub base_fee: Word,
+    pub random: Hash,
+    pub slot: u64,
+}
+
+pub struct Authorization {
+    pub chain: Word,
+    pub address: Address,
+    pub nonce: u64,
+    /// `None` if the signature is wrong.
+    pub signer: Option<Address>,
+}
+
+/// The caller has checked what is needed of it: the signature, the nonce, that the sender can pay the highest price and
+/// the value, that its account may send, and that the gas isn't below `due` and `floor`, nor above 2^32.
+pub struct Transaction {
+    pub sender: Address,
+    pub nonce: u64,
+    pub to: Option<Address>,
+    pub value: Word,
+    pub data: Vec<u8>,
+    pub access: Vec<(Address, Vec<Hash>)>,
+    pub authorizations: Vec<Authorization>,
+    pub gas: u64,
+    /// What is owed before anything runs, and the least that is paid in the end.
+    pub due: u64,
+    pub floor: u64,
+    /// What each unit of gas costs, and how much of that is for the maker of the block.
+    pub price: Word,
+    pub tip: Word,
+}
+
+pub struct Done {
+    pub end: End,
+    pub output: Vec<u8>,
+    /// What the sender pays for.
+    pub paid: u64,
+    /// What counts for the block (EIP-8037), where refunds don't.
+    pub regular: u64,
+    pub state: u64,
+    pub changes: Changes,
+}
+
+pub fn run<S: Source>(source: &S, block: &Block, transaction: &Transaction) -> Result<Done, NotSupported> {
+    let mut state = State::new(source);
+    let sender = &transaction.sender;
+    let cost = transaction.price.multiply(Word::from_u64(transaction.gas));
+    let balance = state.account(sender).balance;
+    state.set_balance(sender, balance.subtract(cost));
+    if transaction.to.is_some() {
+        state.raise_nonce(sender);
+    }
+
+    state.warm(sender);
+    state.warm(&block.maker);
+    for number in precompile::NUMBERS {
+        state.warm(&precompile::address(number));
+    }
+    for (address, keys) in &transaction.access {
+        state.warm(address);
+        for key in keys {
+            state.warm_slot(address, key);
+        }
+    }
+
+    let regular = transaction.gas.min(gas::MOST_REGULAR).saturating_sub(transaction.due);
+    let first = Gas::new(regular, transaction.gas.saturating_sub(transaction.due + regular));
+    let context = Context { block, transaction, price: transaction.price };
+    let mut machine = Machine::new(state, context);
+    let mark = machine.state.mark();
+    let mut gas = first;
+    let begun = match begin(&mut machine.state, block, transaction, &mut gas) {
+        Ok(begun) => begun,
+        // It ran out of gas before its first opcode: only the nonce changes.
+        Err(Exhausted) => {
+            machine.state.undo(mark);
+            if transaction.to.is_none() {
+                machine.state.raise_nonce(sender);
+            }
+            let gas = Gas::new(0, first.reservoir);
+            return Ok(finish(machine.state, block, transaction, gas, End::Halt, Vec::new()));
+        }
+    };
+    let ended = match begun {
+        Begun::Call(call) => machine.call(call)?,
+        Begun::Creation(creation) => machine.create(creation)?,
+    };
+    gas.left = 0;
+    gas.merge(ended.gas, ended.end);
+    if ended.is_account_paid && ended.end != End::Good {
+        gas.give_back(gas::NEW_ACCOUNT);
+        if ended.end == End::Halt {
+            gas.left = 0;
+        }
+    }
+    Ok(finish(machine.state, block, transaction, gas, ended.end, ended.output))
+}
+
+enum Begun {
+    Call(Call),
+    Creation(Creation),
+}
+
+/// What happens after the checks and before the first opcode.
+fn begin<S: Source>(
+    state: &mut State<'_, S>,
+    block: &Block,
+    transaction: &Transaction,
+    gas: &mut Gas,
+) -> Result<Begun, Exhausted> {
+    authorize(state, block, transaction, gas)?;
+    let caller = transaction.sender;
+    let value = transaction.value;
+    let Some(to) = transaction.to else {
+        let account = address_of(&caller, transaction.nonce);
+        let is_account_paid = state.is_empty(&account);
+        if is_account_paid {
+            gas.pay_state(gas::NEW_ACCOUNT)?;
+        }
+        let code = transaction.data.clone();
+        let own = Gas::new(gas.left, gas.reservoir);
+        return Ok(Begun::Creation(Creation { caller, account, code, value, gas: own, is_account_paid }));
+    };
+    state.warm(&to);
+    let is_account_paid = !value.is_zero() && state.is_empty(&to);
+    if is_account_paid {
+        gas.pay_state(gas::NEW_ACCOUNT)?;
+    }
+    let mut code = state.code_of(&to);
+    if let Some(delegate) = code.delegate() {
+        gas.pay(gas::WARM)?;
+        if state.warm(&delegate) {
+            gas.pay(gas::COLD_ACCOUNT_MORE)?;
+        }
+        code = state.code_of(&delegate);
+    }
+    Ok(Begun::Call(Call {
+        caller,
+        account: to,
+        code_at: to,
+        code,
+        moved: Some(value),
+        value,
+        input: Input::Transaction,
+        is_static: false,
+        gas: Gas::new(gas.left, gas.reservoir),
+        is_account_paid,
+        output: (0, 0),
+    }))
+}
+
+/// EIP-7702. An authorization that doesn't hold has no effect, except that its account is warm.
+fn authorize<S: Source>(
+    state: &mut State<'_, S>,
+    block: &Block,
+    transaction: &Transaction,
+    gas: &mut Gas,
+) -> Result<(), Exhausted> {
+    // The accounts that are written anyway, for which the transaction has paid already.
+    let mut written: BTreeMap<Address, ()> = BTreeMap::new();
+    written.insert(transaction.sender, ());
+    if let Some(to) = transaction.to {
+        if !transaction.value.is_zero() {
+            written.insert(to, ());
+        }
+    }
+    let mut paid: BTreeMap<Address, ()> = BTreeMap::new();
+    for authorization in &transaction.authorizations {
+        let is_for_here = authorization.chain.is_zero() || authorization.chain == Word::from_u64(block.chain);
+        if !is_for_here || authorization.nonce == u64::MAX {
+            continue;
+        }
+        let Some(signer) = authorization.signer else { continue };
+        state.warm(&signer);
+        let code = state.code_of(&signer);
+        let has_code = !code.bytes.is_empty();
+        if (has_code && code.delegate().is_none()) || state.account(&signer).nonce != authorization.nonce {
+            continue;
+        }
+        if state.is_empty(&signer) {
+            gas.pay_state(gas::NEW_ACCOUNT)?;
+        }
+        if written.insert(signer, ()).is_none() {
+            gas.pay(gas::ACCOUNT_WRITE)?;
+        }
+        let ends = authorization.address == [0; 20];
+        let had_code = state.source.account(&signer).code_hash != state.no_code;
+        if !ends && !has_code && !had_code && paid.insert(signer, ()).is_none() {
+            gas.pay_state(gas::NEW_DELEGATION)?;
+        }
+        state.set_code(&signer, if ends { Vec::new() } else { delegation(&authorization.address) });
+        state.raise_nonce(&signer);
+    }
+    Ok(())
+}
+
+fn finish<S: Source>(
+    mut state: State<'_, S>,
+    block: &Block,
+    transaction: &Transaction,
+    gas: Gas,
+    end: End,
+    output: Vec<u8>,
+) -> Done {
+    let used = transaction.gas.saturating_sub(gas.left + gas.reservoir);
+    let refund = (gas.refund.max(0) as u64).min(used / 5);
+    let paid = (used - refund).max(transaction.floor);
+    let new_state = gas.state.max(0) as u64;
+    let regular = used.saturating_sub(new_state).max(transaction.floor);
+
+    let rest = transaction.price.multiply(Word::from_u64(transaction.gas.saturating_sub(paid)));
+    let balance = state.account(&transaction.sender).balance;
+    state.set_balance(&transaction.sender, balance.add(rest));
+    let balance = state.account(&block.maker).balance;
+    state.set_balance(&block.maker, balance.add(transaction.tip.multiply(Word::from_u64(paid))));
+    Done { end, output, paid, regular, state: new_state, changes: state.finish() }
+}
