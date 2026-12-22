@@ -106,7 +106,10 @@ replaces a lost record has to be durable before the member votes again.
 7. The engine in a node, by [NODE_DESIGN.md](NODE_DESIGN.md). The node owes the member this:
    - the hash, the form and the maker's seal of a block are checked before `Arrived`;
    - without a record it starts with `Record::lost`, or with `Record::with_floor` if its operator gives a floor, which is 0
-     if its key never signed anything on this genesis block. For that it looks up the highest view of all headers and certificates that are on the disk;
+     if its key never signed anything on this genesis block. For that it looks up
+     the highest view of all headers and certificates that are on the disk. This finds many mistakes of the operator, and
+     not all: a block that was proposed again has the older view in its header, and a Timeout alone leaves no trace outside
+     of the record. The operator is still the one who has to know;
    - after a start it gives all blocks that are on the disk, above the last final one, as `Stored`;
    - it limits how many messages each peer may send, and drops a peer whose certificates are forged. The member checks two
      pairings for each copy of a proposal or timeout with another forged certificate, and doesn't know who sent it.
