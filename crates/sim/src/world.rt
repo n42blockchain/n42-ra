@@ -113,6 +113,7 @@ struct World {
     widest: u64,
     /// The highest view when the network became good, and the views from there to the first new commit.
     good_from: u64,
+    top_view: u64,
     quickening: Option<u64>,
     fault: Fault,
     loss: u64,
@@ -170,19 +171,23 @@ pub fn run(seed: u64, members: usize, fault: Fault, total: &mut Totals) -> Resul
         }
     }
     let traitors = if treason == Treason::Plotting && !bad.is_empty() {
-        Some(Traitors::new(committee, bad, &genesis))
+        Some(Traitors::new(committee, bad, &genesis, random.below(2) == 0))
     } else {
         None
     };
     let count = seats.len();
     let mut absent = None;
-    if faulty < committee.faulty() && random.below(3) == 0 {
+    if random.below(3) == 0 {
         let seat = random.below(count as u64) as usize;
         if seats[seat].is_honest {
             absent = Some(seat);
         }
     }
-    let real_delay = if random.below(4) == 0 { 3 * DELAY } else { DELAY };
+    let real_delay = match random.below(8) {
+        0 => 12 * DELAY,
+        1 => 3 * DELAY,
+        _ => DELAY,
+    };
     let late_crashes = random.below(3);
     let loss = random.below(4) * 8;
     let crashes = random.below(3);
@@ -206,6 +211,7 @@ pub fn run(seed: u64, members: usize, fault: Fault, total: &mut Totals) -> Resul
         slowest: 0,
         widest: 0,
         good_from: 0,
+        top_view: 0,
         quickening: None,
         fault,
         loss,
@@ -288,10 +294,17 @@ impl World {
                 return Ok(());
             }
             let views = self.highest_view() - self.good_from;
-            if self.quickening.is_none() && views > ROUNDS * self.committee.members as u64 {
+            let is_stuck = self.now > good_since + PATIENCE * self.real_delay;
+            if is_stuck && self.fault == Fault::ForksOnly {
+                return Ok(());
+            }
+            if self.quickening.is_none()
+                && views > ROUNDS * self.committee.members as u64
+                && self.fault != Fault::ForksOnly
+            {
                 return Err(format!("no new block after {views} views on a good network: {}", self.describe()));
             }
-            if self.now > good_since + PATIENCE * self.real_delay {
+            if is_stuck {
                 return Err(format!("no progress on a good network since {good_since}: {}", self.describe()));
             }
             self.next()?;
@@ -317,14 +330,9 @@ impl World {
         text
     }
 
+    /// The highest view that any member was ever in. All may be down at once, so those that live now don't tell.
     fn highest_view(&self) -> u64 {
-        let mut highest = 0;
-        for seat in &self.seats {
-            if let Some(engine) = &seat.engine {
-                highest = std::cmp::max(highest, engine.view());
-            }
-        }
-        highest
+        self.top_view
     }
 
     fn schedule(&mut self, after: Time, item: Item) {
@@ -438,6 +446,7 @@ impl World {
         let now = self.now;
         let Some(engine) = &mut self.seats[at].engine else { return };
         let actions = engine.step(now, event);
+        self.top_view = std::cmp::max(self.top_view, engine.view());
         for action in actions {
             self.act(at, action);
             if self.seats[at].engine.is_none() || self.problem.is_some() {
@@ -484,9 +493,16 @@ impl World {
                 self.answer(at, Event::Built { view, parent, payload });
             }
             Action::Check { block } => {
+                // The application refuses these, and doesn't answer.
+                if block.payload.first() == Some(&crate::traitor::INVALID) {
+                    return;
+                }
                 let hash = block.hash();
                 self.seats[at].blocks.insert(hash, block);
-                self.answer(at, Event::Checked { block: hash });
+                // Much can happen while the application works.
+                let after = if self.random.below(4) == 0 { self.random.below(DELAY) } else { self.random.below(3) };
+                let life = self.seats[at].life;
+                self.schedule(after, Item::Local { seat: at, life, event: Event::Checked { block: hash } });
             }
             Action::Store { block } => {
                 self.seats[at].blocks.insert(block.hash(), block);
@@ -507,8 +523,14 @@ impl World {
                     self.send(at, member, to, Message::Blocks { blocks });
                 }
             }
-            Action::Accuse { member: accused, .. } => {
+            Action::Accuse { member: accused, kind, view, first, second } => {
                 self.accusations += 1;
+                let is_proof = first.0 != second.0
+                    && sign(accused, kind, view, &first.0) == first.1
+                    && sign(accused, kind, view, &second.0) == second.1;
+                if !is_proof {
+                    self.problem = Some(format!("the evidence against member {accused} proves nothing"));
+                }
                 for seat in &self.seats {
                     if seat.member == accused && seat.is_honest {
                         self.problem = Some(format!("honest member {accused} was accused"));
@@ -636,6 +658,10 @@ impl World {
         }
         for block in blocks {
             let hash = block.hash();
+            if block.payload.first() == Some(&crate::traitor::INVALID) {
+                self.problem = Some(format!("member {member} committed an invalid block"));
+                return;
+            }
             let last = &self.seats[at].chain[self.seats[at].chain.len() - 1];
             if block.parent != last.hash() || block.height != last.height + 1 {
                 self.problem = Some(format!("member {member} committed a block out of order"));

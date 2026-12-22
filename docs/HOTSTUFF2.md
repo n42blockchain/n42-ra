@@ -60,4 +60,10 @@ block is committed with a later one. That is as in the paper.
 
 Once the network is good, an honest member commits a new block within 2n views. In any n views there are two honest
 leaders in a row, which is what a commit takes; the other n are for members to come together, and for the timers to grow
-to the real delay. The simulator enforces this, with real delays of up to 3 times the configured one.
+to the real delay. The simulator enforces this, with real delays of up to 12 times the configured one.
+
+A member may give a second vote for a block that it does not have. A quorum gave the first vote, so at least t+1 honest
+members have the block and can hand it on.
+
+What no test shows: that the leader's wait for the locks of others is needed. Without it the simulator still sees new
+blocks within the bound.

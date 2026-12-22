@@ -11,14 +11,17 @@ export RATTLE_SOURCE=${RATTLE_SOURCE:-$(realpath ../rattle/rattle)}
 
 # hunt NAME PROGRAM FAULT PATTERN: half of the seeds have 4 members, and half 7.
 hunt() {
-  local name=$1 program=$2 fault=$3 pattern=$4 seed caught=0 text= line jobs=()
+  local name=$1 program=$2 fault=$3 pattern=$4 status seed caught=0 text= line jobs=()
   for ((seed = 1; seed <= seeds; seed++)); do
-    "$program" $seed "$views" $((seed % 2 == 0 ? 7 : 4)) $fault > "$scratch/$name.$seed" 2>&1 & jobs+=($!)
+    # A run of all views takes a few seconds. A mutant that is still at it after 40 s hangs in an endless loop.
+    { timeout -s KILL 40 "$program" $seed "$views" $((seed % 2 == 0 ? 7 : 4)) $fault > "$scratch/$name.$seed" 2>&1 ||
+      { status=$?; [ $status != 124 ] && [ $status != 137 ]; } || echo "HANGS" >> "$scratch/$name.$seed"; } 2> /dev/null & jobs+=($!)
   done
   for job in "${jobs[@]}"; do wait "$job" || true; done
   for ((seed = 1; seed <= seeds; seed++)); do
     line=$(grep -m 1 "^BROKEN: $pattern" "$scratch/$name.$seed" || true)
     if [ -n "$line" ]; then caught=$((caught + 1)); text+=" $seed:$(sed -E 's/.*after ([0-9]+) views.*/\1/' <<< "$line")"
+    elif [ $name = no-hash-of-blocks ] && grep -q '^HANGS' "$scratch/$name.$seed"; then caught=$((caught + 1)); text+=" $seed:hangs"
     else text+=" $seed:MISSED"; echo "$name, seed $seed: $(tail -n 1 "$scratch/$name.$seed")" >&2; fi
   done
   echo "$name: caught $caught of $seeds; seed:views$text"
@@ -47,6 +50,11 @@ mutant certificate-of-another-kind $certificate 's/^        if self\.kind != kin
 mutant certificate-of-another-block $engine 's/if justify\.block != block\.parent$/if false/' '' '.*' & jobs+=($!)
 mutant too-few-votes $certificate 's/self\.votes\.len() != committee\.quorum() ||/self.votes.is_empty() ||/' '' '.*' & jobs+=($!)
 mutant repeated-votes $certificate 's/if member < next ||/if/' '' '.*' & jobs+=($!)
+mutant no-lock-check-at-the-vote $engine 's/ || !may_vote {$/ {/' '' '.*' & jobs+=($!)
+mutant no-vote-signatures $engine 's/if !self\.verifier\.verify(from, kind, view, &block, &signature) {/if false {/' '' '.*' & jobs+=($!)
+mutant no-hash-of-blocks $engine 's/ || is_full || block\.hash() != wanted {/ || is_full {/' '' '.*' & jobs+=($!)
+mutant one-source-of-blocks $engine '/Message::Want { block: fetch\.block }/{n;s/.*//}' '' '.*' & jobs+=($!)
+mutant no-longer-timers $engine 's/let doubled = .*/let doubled = first;/' '' '.*' & jobs+=($!)
 hunt early-votes build/release/sim early-votes '.*' & jobs+=($!)
 hunt lost-journals build/release/sim lost-journals '.*' & jobs+=($!)
 for job in "${jobs[@]}"; do wait "$job" || bad=1; done

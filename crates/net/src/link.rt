@@ -5,19 +5,21 @@ use crate::outbox::Outbox;
 use crypto::ed25519::{PublicKey, SecretKey};
 use prim::Writer;
 use std::io::{Error, ErrorKind, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const GREETING: [u8; 8] = *b"n42link1";
 /// As long as the domain of votes, and different, so that no proof is ever a vote.
 const DOMAIN: [u8; 16] = *b"n42-ra/link/v001";
-const HANDSHAKE_TIME: Duration = Duration::from_secs(5);
+/// For the whole proof, however many pieces it comes in.
+const HANDSHAKE_TIME: Duration = Duration::from_secs(3);
 const WRITE_TIME: Duration = Duration::from_secs(5);
 const LONGEST_PAUSE: Duration = Duration::from_millis(1000);
-/// How many callers may be in the middle of their proof at once.
-const MAX_STRANGERS: usize = 32;
+/// How many callers may be in the middle of their proof at once. One more ends the oldest from the busiest address, so
+/// that nobody can keep the members out by calling and saying nothing.
+const MAX_STRANGERS: usize = 128;
 
 pub struct Identity {
     /// The hash of the genesis file, so that members of different networks don't meet.
@@ -56,20 +58,39 @@ pub fn read_frame(stream: &mut TcpStream, limit: usize) -> std::io::Result<Vec<u
     Ok(bytes)
 }
 
+/// Fills the buffer, or fails at the deadline. A timeout of the socket alone would begin again with each byte.
+fn read_until(stream: &mut TcpStream, buffer: &mut [u8], deadline: Instant) -> std::io::Result<()> {
+    let mut done = 0usize;
+    while done < buffer.len() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Error::new(ErrorKind::TimedOut, "the proof took too long"));
+        }
+        stream.set_read_timeout(Some(left))?;
+        match stream.read(&mut buffer[done..]) {
+            Ok(0) => return Err(Error::new(ErrorKind::UnexpectedEof, "the link ended")),
+            Ok(count) => done += count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 // The dialer's side.
 
 fn connect(address: SocketAddr, to: usize, identity: &Identity) -> std::io::Result<TcpStream> {
     let mut stream = TcpStream::connect_timeout(&address, HANDSHAKE_TIME)?;
     stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(HANDSHAKE_TIME))?;
     stream.set_write_timeout(Some(WRITE_TIME))?;
+    let deadline = Instant::now() + HANDSHAKE_TIME;
     let mut greeting = [0u8; 8];
-    stream.read_exact(&mut greeting)?;
+    read_until(&mut stream, &mut greeting, deadline)?;
     if greeting != GREETING {
         return Err(Error::new(ErrorKind::InvalidData, "that isn't a member"));
     }
     let mut challenge = [0u8; 32];
-    stream.read_exact(&mut challenge)?;
+    read_until(&mut stream, &mut challenge, deadline)?;
     let signature = identity.key.sign(&proof(&identity.network, identity.me, to, &challenge));
     let mut answer = vec![identity.me as u8];
     answer.extend_from_slice(&signature);
@@ -129,43 +150,76 @@ pub fn dial(address: SocketAddr, to: usize, identity: Arc<Identity>, outbox: Arc
 
 // The listener's side.
 
+/// The callers that haven't proved who they are, in the order in which they came.
+struct Strangers {
+    next: u64,
+    waiting: BTreeMap<u64, (IpAddr, TcpStream)>,
+}
+
+impl Strangers {
+    /// Takes a caller in, and ends another if there are too many.
+    fn add(&mut self, address: IpAddr, stream: TcpStream) -> u64 {
+        if self.waiting.len() >= MAX_STRANGERS {
+            let mut counts: BTreeMap<IpAddr, usize> = BTreeMap::new();
+            for (_, (from, _)) in self.waiting.iter() {
+                *counts.entry(*from).or_insert(0) += 1;
+            }
+            let most = counts.values().copied().max().unwrap_or(0);
+            let mut oldest = None;
+            for (number, (from, _)) in self.waiting.iter() {
+                if counts.get(from).copied() == Some(most) {
+                    oldest = Some(*number);
+                    break;
+                }
+            }
+            if let Some((_, stream)) = oldest.and_then(|number| self.waiting.remove(&number)) {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+        self.next += 1;
+        self.waiting.insert(self.next, (address, stream));
+        self.next
+    }
+}
+
 pub fn listen(listener: TcpListener, identity: Arc<Identity>, inbox: Arc<Inbox>) {
-    let strangers = Arc::new(AtomicUsize::new(0));
+    let strangers = Arc::new(Mutex::new(Strangers { next: 0, waiting: BTreeMap::new() }));
     let mut links: Vec<Option<TcpStream>> = Vec::new();
     for _ in 0..identity.members.len() {
         links.push(None);
     }
     let links = Arc::new(Mutex::new(links));
     loop {
-        let stream = match listener.accept() {
-            Ok((stream, _)) => stream,
+        let (stream, address) = match listener.accept() {
+            Ok((stream, address)) => (stream, address.ip()),
             Err(_) => {
                 // Such as too many open files, which may pass.
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
         };
-        if strangers.fetch_add(1, Ordering::SeqCst) >= MAX_STRANGERS {
-            strangers.fetch_sub(1, Ordering::SeqCst);
-            continue;
-        }
-        let (identity, inbox, links, count) = (identity.clone(), inbox.clone(), links.clone(), strangers.clone());
-        std::thread::spawn(move || {
+        let Ok(copy) = stream.try_clone() else { continue };
+        let number = strangers.lock().unwrap().add(address, copy);
+        let (identity, inbox, links, others) = (identity.clone(), inbox.clone(), links.clone(), strangers.clone());
+        // If there can be no more threads, this caller is turned away, and the process goes on.
+        let started = std::thread::Builder::new().spawn(move || {
             let mut stream = stream;
             let caller = identify(&mut stream, &identity);
-            count.fetch_sub(1, Ordering::SeqCst);
+            others.lock().unwrap().waiting.remove(&number);
             if let Ok(member) = caller {
                 serve(stream, member, &identity, &inbox, &links);
             }
         });
+        if started.is_err() {
+            strangers.lock().unwrap().waiting.remove(&number);
+        }
     }
 }
 
 /// Finds out who calls.
 fn identify(stream: &mut TcpStream, identity: &Identity) -> std::io::Result<usize> {
     stream.set_nodelay(true)?;
-    // The caller gets this time for each read, and there are at most as many as it has bytes to send.
-    stream.set_read_timeout(Some(HANDSHAKE_TIME))?;
+    let deadline = Instant::now() + HANDSHAKE_TIME;
     stream.set_write_timeout(Some(HANDSHAKE_TIME))?;
     let mut challenge = [0u8; 32];
     if std::os::linux::getrandom(&mut challenge, 0) != 32 {
@@ -174,7 +228,7 @@ fn identify(stream: &mut TcpStream, identity: &Identity) -> std::io::Result<usiz
     stream.write_all(&GREETING)?;
     stream.write_all(&challenge)?;
     let mut answer = [0u8; 65];
-    stream.read_exact(&mut answer)?;
+    read_until(stream, &mut answer, deadline)?;
     let member = answer[0] as usize;
     let mut signature = [0u8; 64];
     signature.copy_from_slice(&answer[1..]);
@@ -202,11 +256,12 @@ fn serve(
     let link = {
         // Under this lock, the link that is kept here is also the one that the inbox takes.
         let mut links = links.lock().unwrap();
+        let Some(link) = inbox.replace_link(member) else { return };
         if let Some(old) = links[member].take() {
             let _ = old.shutdown(Shutdown::Both);
         }
         links[member] = Some(copy);
-        inbox.replace_link(member)
+        link
     };
     while let Ok(message) = read_frame(&mut stream, identity.max_frame_bytes) {
         if !inbox.push(member, link, message) {
