@@ -102,8 +102,29 @@ durable before the member votes again.
 1. `member` with proposals, both votes, certificates and commits in good order. *Done.*
 2. Timeouts, new views, and `adopt` with its whole table. *Done.*
 3. Restarts and failed writes. *Done, but for a member without a record, which needs the reports of others.*
-4. Missing blocks: by hash, and ranges.
-5. Liars, mutants, and an independent review.
+4. Missing blocks: by hash, and ranges. *Done.*
+5. Liars, mutants, and an independent review. *Done.* What the review found is below.
+6. Reports of other members' views, for one that lost its record and for one that is behind (AM43, V14-1).
+7. The engine in a node, with the network, the execution and the disk.
+
+## What the review and the simulator found
+
+None of it was a fork or a second vote. Most of it could stop a chain for good, and each point has a test.
+
+- A restart forgot the certificate that had led to its view. If no other member had that certificate, nobody could leave
+  the view before. The record now has the highest timeout certificate and the highest certificate of a block.
+- No signature covers the certificate in a proposal, so anyone on the way could put an older one in, and the leader got no
+  votes. All that come are kept now, one for each view, and the block's parent decides. The standard only says that a
+  repeat never replaces the first one, which isn't enough if the wrong one comes first.
+- Members voted for a block that only their memory had. If they all crashed then, a liar could be the only one to have a
+  certified block. `Check` now means that the block is stored too. The standard asks for that only before the second vote
+  (AM35), so this is a gap there as well.
+- A commit reached the record only with the next vote, and a stop whose write failed never did.
+- Blocks with false numbers stayed forever, a forged certificate could get into a new view that this member signed, and a
+  member could ask to be woken in the past.
+
+The simulator missed them, since its liars kept talking when the network was good again, gave everyone the blocks that were
+missing, and never changed what an honest member had sent. They do all of that now.
 
 A follower without a key needs none of this but `Decide`, blocks and ranges from the network. It comes with step 4 of
 PROFILE1.md, and can be ready before the engine.
