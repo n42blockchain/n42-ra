@@ -34,7 +34,8 @@
   still can't overtake a block that is already on its way on the same stream.
 - **`follow` holds the whole state in memory.** With `--keep` it writes all of it to the disk after every 500 blocks, and
   waits for that. A state of more than 256 MiB gets no snapshot, so a start takes longer and longer. Nothing removes old
-  blocks, and a start reads all of them.
+  blocks, and a start reads all of them. If a fault of this program made a wrong state, it stays in the snapshots after the
+  fault is mended, so the folder has to go then.
 - **`follow --live` runs a block only when a certificate makes it final,** so it is behind by that much. It gets no
   further if 1 GiB of blocks follow each other of which none shows a certificate. If its own line is slow, it may ask up
   to four peers for the same blocks.

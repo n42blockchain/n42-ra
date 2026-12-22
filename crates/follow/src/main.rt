@@ -7,7 +7,7 @@
 //! an end if that is 0 or missing. PEERS are those to call, with commas between them, such as
 //! 127.0.0.1:27060/16Uiu2HA.., where the name is who has to answer. Nobody can call this node.
 //!
-//! With --keep all blocks that ran are kept in the folder ARCHIVE, and the next start goes on after them.
+//! With --keep only final blocks run, and all of them are kept in the folder ARCHIVE, and the next start goes on after them.
 //!
 //! It ends at the first difference with status 1, and then FOLDER gets a report with the block, both results and all
 //! that the block wrote. It holds no key of a member, signs nothing and publishes nothing.
@@ -28,6 +28,7 @@ use std::fs::{create_dir_all, read_to_string, write};
 use std::time::{Duration, Instant};
 
 use peers::{Node, Settings, Target};
+use profile::certificate::Certificate;
 use secp::SecretKey;
 use stream::identity::PeerId;
 use stream::link::random;
@@ -82,6 +83,9 @@ fn begin(genesis: &String, kept: Option<String>) -> Result<(Chain, Kept), String
     let (archive, chain, found) = Archive::open(folder, chain, Sizes::USUAL)?;
     let (head, snapshot, again, cut) = (chain.head().number, found.snapshot, found.again, found.cut);
     println!("the archive ends at block {head}: a snapshot of block {snapshot}, and {again} blocks that ran again");
+    if found.damaged > 0 {
+        println!("odd: {} damaged snapshots of the archive are gone now", found.damaged);
+    }
     if cut > 0 {
         println!("odd: {cut} bytes at the end of the archive were no whole record");
     }
@@ -104,6 +108,11 @@ fn run_live(arguments: &[String], kept: Option<String>) -> Result<(), String> {
         None => 0,
     };
     let last = if last == 0 { u64::MAX } else { last };
+    let first = chain.head().number;
+    if first >= last {
+        println!("nothing to do: the archive has block {last} already, and nobody was asked for anything");
+        return Ok(());
+    }
     // Another name each time, as nobody has to know this node again.
     let secret = random().map_err(|error| error.to_string())?;
     let key = SecretKey::from_bytes(&secret).ok_or("the random key is none, which never happens")?;
@@ -117,27 +126,21 @@ fn run_live(arguments: &[String], kept: Option<String>) -> Result<(), String> {
     node.set_height(chain.head().number);
     let mut live = Live::new(&node, chain);
     while live.chain().head().number < last {
-        let mut problem = None;
         let result = live.run(last, Instant::now() + STATUS_TIME, &mut |chain, block| {
             println!("{}", chain.summary());
-            if let Some(archive) = &mut archive {
-                problem = problem.take().or(archive.add(block, chain).err());
-            }
+            archive.as_mut().map_or(Ok(()), |archive| archive.add(block, chain))
         });
-        // What a crash takes away comes again from the others.
-        if let Some(archive) = &mut archive {
-            archive.commit()?;
-        }
-        if let Some(problem) = problem {
-            return Err(problem);
-        }
         if let Err((block, problem)) = result {
             let Some(block) = block else { return Err(problem.what) };
             return Err(tell(arguments.get(3), &block, &problem)?);
         }
+        // What a crash takes away comes again from the others.
+        if let Some(archive) = &mut archive {
+            archive.commit()?;
+        }
         println!("status: {}", live.status());
     }
-    println!("{last} blocks with {} transactions, all as in the network", live.transactions());
+    println!("blocks {} to {last} with {} transactions, all as in the network", first + 1, live.transactions());
     println!("a quorum has made each of them final");
     finish(live.chain());
     Ok(())
@@ -167,8 +170,13 @@ fn run(arguments: &[String], kept: Option<String>) -> Result<(), String> {
     if blocks.is_empty() {
         return Err("there are no blocks".to_string());
     }
+    // An archive has only final blocks, as a start couldn't go on after one that another took the place of.
+    let last = if archive.is_some() { last_final(&chain, &blocks) } else { u64::MAX };
+    for block in blocks.iter().filter(|block| block.header.number <= first) {
+        chain.check_old(block).map_err(|problem| format!("block {}: {problem}", block.header.number))?;
+    }
     let mut transactions = 0;
-    for block in blocks.iter().filter(|block| block.header.number > first) {
+    for block in blocks.iter().filter(|block| block.header.number > first && block.header.number <= last) {
         if let Err(problem) = chain.add(block) {
             return Err(tell(arguments.get(2), block, &problem)?);
         }
@@ -183,9 +191,29 @@ fn run(arguments: &[String], kept: Option<String>) -> Result<(), String> {
     }
     let count = chain.head().number - first;
     println!("{count} blocks with {transactions} transactions, all as recorded");
-    println!("final by a certificate: up to block {}. Those after it have only a leader's seal", chain.last_final());
+    if first > 0 {
+        println!("those up to block {first} are the same as in the archive, which had checked their results before");
+    }
+    if blocks.iter().any(|block| block.header.number > last) {
+        println!("those after block {last} didn't run, as no certificate makes them final");
+    }
+    if archive.is_some() {
+        println!("all blocks of the archive are final by a certificate");
+    } else {
+        println!("final by a certificate: up to block {}. Those after it have only a leader's seal", chain.last_final());
+    }
     finish(&chain);
     Ok(())
+}
+
+/// The number of the last of these blocks that a certificate in a later one makes final, or 0.
+fn last_final(chain: &Chain, blocks: &[Recorded]) -> u64 {
+    for later in blocks.iter().rev() {
+        if let Ok(Some(Certificate::Of { block, .. })) = chain.check_header(&later.header) {
+            return blocks.iter().find(|known| known.hash == block).map_or(0, |known| known.header.number);
+        }
+    }
+    0
 }
 
 fn report(folder: &str, block: &Recorded, problem: &Problem) -> Result<String, String> {
