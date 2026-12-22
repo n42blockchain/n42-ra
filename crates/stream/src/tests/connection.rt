@@ -1,8 +1,10 @@
 use super::{identity, names, Random};
 use crate::connection::{Connection, Event, Local};
-use crate::identify::multiaddr;
+use crate::identify::{multiaddr, Info};
 use crate::link::Link;
-use crate::yamux::Limits;
+use crate::multistream::Dialer;
+use crate::noise::Noise;
+use crate::yamux::{Limits, Session};
 use crate::Error;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -145,6 +147,137 @@ fn changed_and_random_bytes_do_no_harm() {
         let bytes = random.bytes(count);
         let _ = (a.receive(&bytes), b.receive(&bytes));
     }
+}
+
+/// A peer that is who it says, but whose streams the test makes by hand.
+struct Raw {
+    noise: Noise,
+    session: Session,
+    connection: Connection,
+}
+
+impl Raw {
+    fn new(limits: Limits) -> Raw {
+        let (_, mut connection) = pair();
+        let mut out = Vec::new();
+        let name = |name: &str| {
+            let mut out = Vec::new();
+            (Dialer::new(names(&[name]), &mut out), out)
+        };
+        connection.receive(&name("/noise").1).unwrap();
+        connection.take_output().unwrap();
+        let mut noise = Noise::dial(Arc::new(identity(1)), [3; 32], None, &mut out).unwrap();
+        connection.receive(&out).unwrap();
+        let answer = connection.take_output().unwrap();
+        let mut out = Vec::new();
+        assert!(noise.read(&mut &answer[..], &mut Vec::new(), &mut out).unwrap());
+        noise.seal(&name("/yamux/1.0.0").1, &mut out).unwrap();
+        connection.receive(&out).unwrap();
+        assert_eq!(connection.take_events(), vec![Event::Connected(identity(1).peer())]);
+        let mut raw = Raw { noise, session: Session::new(true, limits), connection };
+        // Its answer, and then the frames of its session.
+        let answer = raw.take();
+        let mut rest = &answer[..];
+        assert!(name("/yamux/1.0.0").0.read(&mut rest, &mut Vec::new()).unwrap().is_some());
+        raw.session.receive(rest).unwrap();
+        raw
+    }
+
+    fn take(&mut self) -> Vec<u8> {
+        let output = self.connection.take_output().unwrap();
+        let (mut rest, mut plain) = (&output[..], Vec::new());
+        while self.noise.read(&mut rest, &mut plain, &mut Vec::new()).unwrap() {}
+        plain
+    }
+
+    fn send(&mut self) -> Result<(), Error> {
+        let mut out = Vec::new();
+        self.noise.seal(&self.session.take_output(), &mut out)?;
+        self.connection.receive(&out)
+    }
+
+    /// Both ways, until nothing waits.
+    fn pass(&mut self) {
+        loop {
+            self.send().unwrap();
+            let plain = self.take();
+            if plain.is_empty() {
+                return;
+            }
+            self.session.receive(&plain).unwrap();
+        }
+    }
+}
+
+const HEADER: &[u8] = b"\x13/multistream/1.0.0\n";
+const ASK: &[u8] = b"\x0f/ipfs/id/1.0.0\n";
+
+#[test]
+fn a_known_peer_can_do_no_harm_either() {
+    let check = |answer: &[u8], is_good: bool| {
+        let mut raw = Raw::new(Limits::DEFAULT);
+        // The question of the connection is its stream 2.
+        assert!(raw.session.has(2));
+        let mut rest = &[HEADER, ASK, answer].concat()[..];
+        while !rest.is_empty() {
+            let count = raw.session.write(2, rest);
+            rest = &rest[count..];
+            raw.pass();
+            if !raw.session.has(2) {
+                break;
+            }
+        }
+        raw.session.close(2);
+        raw.pass();
+        raw.session.read(2, usize::MAX);
+        let events = raw.connection.take_events();
+        assert_eq!(events.len(), is_good as usize);
+        // The connection goes on, and leaves nothing behind.
+        assert!(!raw.connection.has(2) && !raw.session.has(2));
+        assert_eq!(raw.connection.failure(), None);
+    };
+    let info = |number: u8| Info { key: Some(identity(number).peer()), ..Info::default() };
+    check(&info(1).write(), true);
+    check(&info(2).write(), false);
+    check(&[0xff; 100], false);
+    check(&vec![0; 100_000], false);
+
+    // Streams that name nothing sensible are reset, and the others go on.
+    let mut raw = Raw::new(Limits::DEFAULT);
+    let mut streams = Vec::new();
+    for start in [&b"GET / HTTP/1.1\r\n\r\n"[..], &[0xff; 30], &[HEADER, b"\x03/a\nhello"].concat(), b""] {
+        let id = raw.session.open().unwrap();
+        raw.session.write(id, start);
+        streams.push(id);
+    }
+    raw.session.close(streams[3]);
+    raw.pass();
+    let has: Vec<bool> = streams.iter().map(|id| raw.connection.has(*id)).collect();
+    assert_eq!(has, vec![true, false, true, false]);
+    let id = streams[2];
+    let opened = Event::Opened { stream: id, protocol: "/a".to_string(), is_ours: false };
+    assert_eq!(raw.connection.take_events(), vec![opened, Event::Readable(id)]);
+    assert_eq!(raw.connection.read(id, 2), b"he");
+    assert_eq!(raw.connection.read(id, 100), b"llo");
+}
+
+/// Asks who we are again and again, and reads no answer.
+#[test]
+fn a_peer_that_never_reads_is_dropped() {
+    let mut raw = Raw::new(Limits { ours: 1_000_000, ..Limits::DEFAULT });
+    let mut asked = 0u32;
+    let result = loop {
+        let id = raw.session.open().unwrap();
+        raw.session.write(id, &[HEADER, ASK].concat());
+        raw.session.reset(id);
+        if let Err(error) = raw.send() {
+            break error;
+        }
+        raw.connection.take_events();
+        asked += 1;
+    };
+    assert_eq!(result, Error::Flood);
+    assert!(asked > 1000 && asked < 50_000);
 }
 
 #[test]
