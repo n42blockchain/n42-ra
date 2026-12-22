@@ -103,7 +103,7 @@ replaces a lost record has to be durable before the member votes again.
 4. Missing blocks: by hash, and ranges. *Done.*
 5. Liars, mutants, and an independent review. *Done.* What the review found is below.
 6. Reports of other members' views, for one that lost its record (AM43, V14-1). *Done, but for asking over the network.*
-7. The engine in a node, with the network, the execution and the disk. The node owes the member this:
+7. The engine in a node, by [NODE_DESIGN.md](NODE_DESIGN.md). The node owes the member this:
    - the hash, the form and the maker's seal of a block are checked before `Arrived`;
    - without a record it starts with `Record::lost`, or with `Record::with_floor` if its operator gives a floor, which is 0
      for a new chain. For that it looks up the highest view of all headers and certificates that are on the disk;

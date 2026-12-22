@@ -1,0 +1,93 @@
+# A node for Profile 1
+
+Step 7 of [ENGINE_DESIGN.md](ENGINE_DESIGN.md): the engine with the network, the execution and the disk. *Nothing of it is
+written yet.* It is a program of its own, `n42`, so that ra's first chain in `crates/node` stays as it is.
+
+It runs only on throwaway chains with throwaway keys. Whether it ever joins a real network is the owner's decision.
+
+## Parts
+
+| Part | Does | Exists |
+|---|---|---|
+| `member` | Decides. Has no IO | Yes |
+| `peers` | Connections, gossip, requests | Yes. Forwarding is a setting |
+| `execute`, `evm` | Run a block on a state | Yes |
+| `follow` | Reads and checks blocks, runs them in a row | Yes. The checks move to a crate that both programs use |
+| Branches | Hold the results of blocks that aren't final | No |
+| Archive | Blocks, results, state and the record on the disk | `store` has the log and the disk with faults |
+| Pool | Transactions that wait | No |
+| Host | Turns actions into work, and answers into events | No |
+
+## Threads
+
+- **One for the engine.** It alone has the `Member`. It takes events in their order, and never waits for a disk, a block or
+  a peer.
+- **One for blocks.** It checks, runs, stores and builds, one after the other. The engine's own block comes first, then
+  the block of the current view, then all others.
+- **One for the record.** It writes only the newest one, as each has everything, and then answers all tickets up to it.
+- **Those of `peers`.** BLS signatures of gossip are checked in the engine, where most repeats end before that. If that
+  takes too long with many members, the first votes of a view can be checked together.
+
+## The disk
+
+1. **The record** is written whole into one of two places in turn, with a number and a checksum, and synced before the
+   answer. A start takes the newer one that is right. If one is damaged it says so, and if both are, the record is lost.
+2. **Blocks** go into a log when `Check` or `Run` finds them good, before the answer. A final one stays. Others go once
+   the engine says `Forget`.
+3. **Results** of a block are its changes to the state, and what the next header needs. They can be made again.
+4. **The state** is written as a snapshot now and then, only from final blocks. A start takes the last one, and runs the
+   blocks after it again.
+5. **The key's name.** The record names the chain and the member's public key. Another key or another chain is refused.
+
+What refers to something is written after it: the block before the record that locks it, the block and its results before
+the second vote, the final certificate last. A test with the faulty disk stops between any two writes.
+
+## Branches
+
+A member runs blocks before they are final, and there may be several for one height. So the state of final blocks stays
+as it is, and each block above it has only its changes. A read goes from the block down to the final state. When a block
+becomes final, its changes go into the state, and all branches beside it are dropped.
+
+The tree of the state depends on the order of all writes, so its root needs the same: each block keeps the twigs that it
+changed. This has to be measured first, as a block of 30 million gas can change thousands of slots.
+
+## A start
+
+1. Read the settings and the genesis file. Refuse if the chain or the key isn't that of the folder.
+2. Read the record. Without one:
+   - the operator gave a floor: find the highest view of all headers and certificates on the disk, and refuse a floor that
+     isn't above it. 0 says that the chain is new;
+   - else start with `Record::lost`, write that at once, and ask the others.
+3. Find the last final block of the record in the log. If it isn't there, refuse to start.
+4. Load the snapshot, and run the final blocks after it. They must give the recorded results.
+5. `Start`, and then `Stored` for each block above it.
+
+A record that says that the member has halted starts nothing but the answers to requests for blocks.
+
+## Actions and their work
+
+- `Send`, `Broadcast`: gossip goes to all, also for `Send`, as in the other clients.
+- `Publish`: the topic of blocks. The node publishes nothing else that it didn't get from the engine.
+- `Fetch`, `FetchRange`: a request to one peer, and to another one after a failure. The rules of `follow --live` stay.
+- `Undecided`, `Accuse`, `Halt`: into a file, and a line for the operator. Evidence goes into a block by the rules of the
+  standard, which `execute` has already.
+
+## Limits
+
+Each peer has a budget of signatures to check, and a peer whose certificates are forged is sent away. The queue to the
+engine is bounded for each peer, and its own answers never wait behind messages of others. More than one block of a view
+by the same maker is evidence and not work: only the first one is checked before a proposal names another.
+
+## Order
+
+Each step ends with tests, broken rules that the tests must notice, and a review by somebody else.
+
+1. **A follower that keeps what it has**: archive, snapshots and a start in `follow --live`. It needs no key.
+2. **Branches**, with random trees of blocks against the same blocks run in a row, and the measurement above.
+3. **The record on the disk**, with the faulty disk under it.
+4. **The host**, with the engine, in a fleet of ra alone on this machine: tenure 1 and 8, kills at any moment, a member that
+   is away for thousands of blocks, one that loses its record.
+5. **Building blocks**, with a small pool, so that the fleet makes its own blocks with real transactions.
+6. **Reports of views** over the network. The format, the request and the engine's side exist.
+7. **A mixed fleet** with throwaway keys, by the plan in [FIRST_SESSION.md](FIRST_SESSION.md), only once all of the above has
+   been reviewed and on the word of those who run the other clients.
