@@ -48,7 +48,7 @@ access lists (EIP-7928), no builder requests (EIP-8282) and no blob transactions
 
 | Crate | Contents |
 |---|---|
-| `secp` | secp256k1 recovery and P-256 verification, on Montgomery numbers of four limbs |
+| `secp` | secp256k1 recovery and P-256 verification, on numbers of four limbs, in Montgomery's form where the prime isn't near to 2^256 |
 | `evm` | The interpreter, gas, journal and precompiles. Knows no blocks |
 | `execute` | Transactions, their checks, receipts, system calls, rewards, and the write set for the state tree |
 
@@ -101,9 +101,10 @@ optimized build, most do. These don't, in the worst case of each (million gas pe
 |---|---|---|
 | Multiples on BLS12-381's second group (0x0e), one point | 42 | 11.4 s |
 | The same, 64 to 300 points | 47 to 53 | 10.2 s |
-| A multiple on BN254 (0x07) | 51 | 9.4 s |
-| Recovering a key (0x01) | 45 to 51 | 10.7 s |
-| One pairing on BN254 (0x08) | 55 | 8.7 s |
+| A multiple on BN254 (0x07) | 52 to 57 | 9.2 s |
+| One pairing on BN254 (0x08) | 52 to 63 | 9.2 s |
+
+Recovering a key (0x01) runs at 81. A block's own signatures are checked before it runs, by 8 threads.
 
 KZG proofs (0x0a), long inputs of Keccak-256 and BLAKE2 are only just above 60. Nobody sends such blocks today, but
 somebody could. Until these are faster, or run on several cores, ra may fall behind for the length of such an attack.
