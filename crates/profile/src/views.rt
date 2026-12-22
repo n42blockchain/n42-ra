@@ -1,0 +1,234 @@
+//! Which view comes next, who leads it, how long to wait in it, and which votes are still allowed (the standard's A15,
+//! A18, A22, AM33, AM36, AM38 and AM46 to AM48). Only numbers go in and come out: who calls this checks all
+//! signatures before, and writes to the disk what must be there before anything is sent.
+
+use crate::genesis::Settings;
+
+/// Leaders have `tenure` views each, one after the other, and epochs `epoch_length` views, the first from view 1 on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Schedule {
+    pub members: u64,
+    /// 0 counts as 1.
+    pub tenure: u64,
+    /// 0 stands for no epochs.
+    pub epoch_length: u64,
+}
+
+/// A view that a member enters.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Entry {
+    pub view: u64,
+    /// A certificate for a block led here, and not one for a timeout. Then the count of timeouts starts again.
+    pub is_progress: bool,
+}
+
+impl Schedule {
+    pub fn new(settings: &Settings) -> Schedule {
+        Schedule {
+            members: settings.members.len() as u64,
+            tenure: settings.leader_tenure,
+            epoch_length: settings.epoch_length,
+        }
+    }
+
+    /// The index of the member that leads a view.
+    pub fn leader(&self, view: u64) -> u64 {
+        view / self.tenure.max(1) % self.members
+    }
+
+    pub fn epoch(&self, view: u64) -> u64 {
+        if self.epoch_length == 0 { 0 } else { view.saturating_sub(1) / self.epoch_length }
+    }
+
+    /// Whether a view is the first of an epoch other than the first one.
+    pub fn starts_epoch(&self, view: u64) -> bool {
+        view > 1 && self.epoch(view) != self.epoch(view - 1)
+    }
+
+    /// The view after one that timed out: the first of the next leader, or of the next epoch if that comes before.
+    /// `None` for the last number, whose certificates are invalid (AM34).
+    pub fn after_timeout(&self, view: u64) -> Option<u64> {
+        let next = view.checked_add(1)?;
+        let tenure = self.tenure.max(1);
+        let Some(turn) = (view / tenure + 1).checked_mul(tenure) else { return Some(next) };
+        if view == 0 || self.epoch_length == 0 {
+            return Some(turn);
+        }
+        let epoch = (self.epoch(view) + 1).checked_mul(self.epoch_length).and_then(|last| last.checked_add(1));
+        Some(epoch.map_or(turn, |epoch| turn.min(epoch)))
+    }
+
+    /// Where a certificate for the timeout of `view` leads a member that is in `current`. `highest` is the view of the
+    /// block's certificate in it. `None` if it leads nowhere, which doesn't mean that the block's certificate is of no
+    /// use as a lock.
+    pub fn enter(&self, current: u64, view: u64, highest: u64) -> Option<Entry> {
+        let after = self.after_timeout(view)?;
+        let progress = highest.checked_add(1)?;
+        if after > current {
+            return Some(Entry { view: after.max(progress), is_progress: progress > after });
+        }
+        // An old one moves nobody by itself.
+        if highest > current { Some(Entry { view: progress, is_progress: true }) } else { None }
+    }
+
+    /// Whether the views of a proposal fit together: that of the certificate it builds on, that in the block's header,
+    /// and its own. A block may be proposed again later, but only by the member that made it.
+    pub fn is_in_order(&self, justify: u64, header: u64, view: u64) -> bool {
+        justify < header && header <= view && self.leader(header) == self.leader(view)
+    }
+}
+
+/// How long a member waits in a view. All times are in milliseconds, but for those of blocks, which are in seconds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Timers {
+    pub genesis_time: u64,
+    pub interval: u64,
+    pub base: u64,
+    pub most: u64,
+    pub members: u64,
+}
+
+impl Timers {
+    pub fn new(settings: &Settings, genesis_time: u64) -> Timers {
+        let base = settings.base_timeout_ms;
+        Timers {
+            genesis_time,
+            interval: settings.interval_ms,
+            base,
+            most: settings.max_timeout_ms.max(base.saturating_mul(5)),
+            members: settings.members.len() as u64,
+        }
+    }
+
+    /// How long a view may take after so many timeouts since the last progress. It doubles once for as many of them as
+    /// members can be faulty and one more, but at least once for every 3.
+    pub fn timeout(&self, count: u64) -> u64 {
+        let group = (self.members.saturating_sub(1) / 3 + 1).min(3);
+        let doublings = count / group;
+        if doublings >= 64 {
+            return self.most;
+        }
+        (self.base as u128 * (1u128 << doublings)).min(self.most as u128) as u64
+    }
+
+    /// The first slot that starts after that of the parent, and not within a moment of `now`. The leader proposes then.
+    /// `parent` is the time of the block that the highest certificate is for, or 0 if its header isn't there.
+    pub fn anchor(&self, parent: u64, now: u64) -> u64 {
+        if self.interval == 0 {
+            return now;
+        }
+        let (interval, now) = (self.interval as u128, now as u128);
+        let start = self.genesis_time as u128 * 1000;
+        let since = parent.saturating_sub(self.genesis_time) as u128 * 1000;
+        // Slots that don't start with a second have blocks with the time of the second after.
+        let slot = if interval % 1000 == 0 { since / interval } else { since.div_ceil(interval) };
+        let guard = (interval / 4).min(1000);
+        let slot = (slot + 1).max((now + guard).saturating_sub(start).div_ceil(interval));
+        short((start + slot * interval).min(now + interval))
+    }
+
+    /// When to give up a view that a certificate led to. The proposal has a margin after its slot starts, however late
+    /// in the slot before the view was entered.
+    pub fn deadline(&self, parent: u64, now: u64, count: u64) -> u64 {
+        let timeout = self.timeout(count);
+        self.with_margin(parent, now, timeout, timeout)
+    }
+
+    /// The same after a restart, whatever the count is.
+    pub fn deadline_after_restart(&self, parent: u64, now: u64) -> u64 {
+        self.with_margin(parent, now, self.base, self.timeout(0))
+    }
+
+    /// When to send a timeout again, and the deadline of a view whose timeout is already sent.
+    pub fn again(&self, now: u64) -> u64 {
+        now.saturating_add(self.base)
+    }
+
+    fn with_margin(&self, parent: u64, now: u64, wait: u64, timeout: u64) -> u64 {
+        let twice = 2 * self.base.max(1) as u128;
+        let margin = (timeout as u128 * self.interval as u128).div_ceil(twice).min(timeout as u128) as u64;
+        now.saturating_add(wait).max(self.anchor(parent, now).saturating_add(margin))
+    }
+}
+
+fn short(value: u128) -> u64 {
+    value.min(u64::MAX as u128) as u64
+}
+
+/// The highest views in which a member voted, voted to commit, and gave up. They never go down, on the disk or in
+/// memory. 0 stands for none.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Marks {
+    pub voted: u64,
+    pub committed: u64,
+    pub timed_out: u64,
+    /// A member that lost its journal votes in no view up to this one, as it may have voted there before (AM43). It
+    /// still gives up views there, or the others might wait for it forever.
+    pub floor: u64,
+}
+
+impl Marks {
+    /// All votes and timeouts together go up from view to view, across restarts too. The proof of safety needs that.
+    pub fn may_vote(&self, current: u64, view: u64) -> bool {
+        view > self.voted && self.may_commit(current, view)
+    }
+
+    /// A vote to commit may follow the vote in the same view. Nobody signs for the last number (AM34).
+    pub fn may_commit(&self, current: u64, view: u64) -> bool {
+        let is_new = view >= self.voted && view > self.committed && view > self.timed_out;
+        view == current && is_new && view > self.floor && view != u64::MAX
+    }
+
+    pub fn merge(self, other: Marks) -> Marks {
+        Marks {
+            voted: self.voted.max(other.voted),
+            committed: self.committed.max(other.committed),
+            timed_out: self.timed_out.max(other.timed_out),
+            floor: self.floor.max(other.floor),
+        }
+    }
+}
+
+/// What a member finds on its disk when it starts.
+///
+/// AM50, for a lock that can't be checked as its members are unknown, has no place here: members don't change in this
+/// profile.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Saved {
+    pub view: u64,
+    /// The highest view whose entry was written.
+    pub entered: u64,
+    pub marks: Marks,
+    /// The views of the certificates that it is locked on, and that committed its last block.
+    pub lock: u64,
+    pub committed: u64,
+}
+
+impl Saved {
+    /// The view to start in. The floor doesn't count for it.
+    ///
+    /// A certificate above the saved view leads to the view after it, if that is further than all else. It is only
+    /// believed once it is checked again, which `lock_holds` and `committed_holds` do. `None` if one doesn't hold. Then
+    /// the disk is damaged, and the member must not start.
+    ///
+    /// The standard can be read in two ways here (AM48, 1.5b). n42-rs takes `entered` and the marks for the saved view
+    /// too, and so starts a view earlier if the certificate is for the view entered last. Both are safe.
+    pub fn restart(&self, lock_holds: impl Fn() -> bool, committed_holds: impl Fn() -> bool) -> Option<Entry> {
+        let marks = self.marks.voted.max(self.marks.committed).max(self.marks.timed_out);
+        let written = self.view.max(self.entered).max(marks);
+        let leads = |certificate: u64| certificate > self.view && certificate >= written;
+        if leads(self.lock) && !lock_holds() || leads(self.committed) && !committed_holds() {
+            return None;
+        }
+        let certified = self.lock.max(self.committed);
+        if !leads(certified) {
+            return Some(Entry { view: written, is_progress: false });
+        }
+        Some(Entry { view: certified.checked_add(1)?, is_progress: true })
+    }
+
+    /// Whether it may propose in a view after a restart: not where it may have done so before.
+    pub fn may_propose(&self, view: u64) -> bool {
+        view > self.view && view > self.entered && view > self.marks.floor
+    }
+}
