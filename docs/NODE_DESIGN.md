@@ -48,6 +48,10 @@ A member runs blocks before they are final, and there may be several for one hei
 as it is, and each block above it has only its changes. A read goes from the block down to the final state. When a block
 becomes final, its changes go into the state, and all branches beside it are dropped.
 
+`BLOCKHASH` needs the hashes of the last 256 blocks, and some of them are on the branch and not final. Each branch finds
+them by its parents. A hash of the window that can't be found is a fault of this node: the block gets no verdict, and no
+vote. It never counts as zero (ruling 44 of the clients).
+
 The tree of the state depends on the order of all writes, so its root needs the same: each block keeps the twigs that it
 changed. This has to be measured first, as a block of 30 million gas can change thousands of slots.
 
