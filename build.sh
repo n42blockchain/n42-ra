@@ -118,6 +118,8 @@ test_crate() {
       $(objects "$name") "$out/$name.harness/$harness.rto"
   done
   echo "== $name"
+  # The tests of these two crates use the same ports, so one crate waits for the other.
+  case $name in stream|peers) exec 9> "$out/ports.lock"; flock 9 ;; esac
   # Tests of these crates share ports or folders, so they run one by one. Others are dealt out to a few runners.
   local parts=$PARTS part failed=0 runners=()
   case $name in net|node|store) parts=1 ;; esac
