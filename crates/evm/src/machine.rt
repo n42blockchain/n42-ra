@@ -1,0 +1,880 @@
+//! The interpreter. Calls push a frame onto a vector, so that deep ones need no deep native stack.
+
+use std::cmp::Ordering;
+use std::rc::Rc;
+
+use crypto::keccak256;
+
+use crate::gas::{self, words, End, Exhausted, Gas};
+use crate::precompile;
+use crate::run::{Block, Transaction};
+use crate::state::{Code, Mark, Source, State};
+use crate::word::Word;
+use crate::{Address, Hash, Log, NotSupported};
+
+const DEEPEST: usize = 1024;
+const HIGHEST_STACK: usize = 1024;
+
+/// The bytes that a call came with: those of the transaction, or a part of the shared memory. That part belongs to the
+/// caller, who can't change it while the call lasts. So it isn't copied, for which nobody would have paid.
+#[derive(Clone, Copy)]
+pub enum Input {
+    Transaction,
+    None,
+    Memory(usize, usize),
+}
+
+pub struct Call {
+    pub caller: Address,
+    /// The account that this is about: it pays, and its storage is used.
+    pub account: Address,
+    /// Where the code is, which can be a precompile.
+    pub code_at: Address,
+    /// What runs. It is that of another account if the one above has a delegate.
+    pub code: Rc<Code>,
+    /// What moves from the caller, if anything can.
+    pub moved: Option<Word>,
+    /// What `CALLVALUE` says.
+    pub value: Word,
+    pub input: Input,
+    pub is_static: bool,
+    pub gas: Gas,
+    /// The gas for a new account was paid for this call, and is given back if it fails.
+    pub is_account_paid: bool,
+    /// Where the output goes in the caller's memory, and at most how much.
+    pub output: (usize, usize),
+}
+
+pub struct Creation {
+    pub caller: Address,
+    pub account: Address,
+    pub code: Vec<u8>,
+    pub value: Word,
+    pub gas: Gas,
+    pub is_account_paid: bool,
+}
+
+pub struct Ended {
+    pub end: End,
+    pub gas: Gas,
+    pub output: Vec<u8>,
+    pub is_account_paid: bool,
+    kind: Kind,
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Call(usize, usize),
+    Creation(Address),
+}
+
+struct Frame {
+    kind: Kind,
+    code: Rc<Code>,
+    /// The next opcode.
+    at: usize,
+    stack: Vec<Word>,
+    /// Where its memory begins in the shared one, which ends with it.
+    base: usize,
+    caller: Address,
+    account: Address,
+    value: Word,
+    input: Input,
+    is_static: bool,
+    gas: Gas,
+    is_account_paid: bool,
+    /// The output of the last call.
+    returned: Vec<u8>,
+    mark: Mark,
+}
+
+/// Why a frame doesn't go on.
+enum Stop {
+    /// It is used up, or did something that isn't allowed.
+    Halt,
+    /// It gives these bytes back.
+    End(End, Vec<u8>),
+    Call(Call),
+    Creation(Creation),
+    NotSupported(NotSupported),
+}
+
+impl From<Exhausted> for Stop {
+    fn from(_: Exhausted) -> Stop {
+        Stop::Halt
+    }
+}
+
+/// The transaction and the block, for the opcodes that ask for them.
+pub struct Context<'a> {
+    pub block: &'a Block,
+    pub transaction: &'a Transaction,
+    pub price: Word,
+}
+
+pub struct Machine<'a, 's, S: Source> {
+    pub state: State<'s, S>,
+    pub context: Context<'a>,
+    frames: Vec<Frame>,
+    memory: Vec<u8>,
+}
+
+impl<'a, 's, S: Source> Machine<'a, 's, S> {
+    pub fn new(state: State<'s, S>, context: Context<'a>) -> Machine<'a, 's, S> {
+        Machine { state, context, frames: Vec::new(), memory: Vec::new() }
+    }
+
+    /// Runs a transaction's own call to its end, with all calls below it.
+    pub fn call(&mut self, call: Call) -> Result<Ended, NotSupported> {
+        match self.begin_call(call)? {
+            Some(ended) => Ok(ended),
+            None => self.go(),
+        }
+    }
+
+    pub fn create(&mut self, creation: Creation) -> Result<Ended, NotSupported> {
+        match self.begin_creation(creation) {
+            Some(ended) => Ok(ended),
+            None => self.go(),
+        }
+    }
+
+    fn go(&mut self) -> Result<Ended, NotSupported> {
+        loop {
+            let Some(mut frame) = self.frames.pop() else {
+                return Err(NotSupported("no frame, which can't happen"));
+            };
+            let stop = self.steps(&mut frame);
+            let ended = match stop {
+                Stop::NotSupported(what) => return Err(what),
+                Stop::Halt => Some(self.end(frame, End::Halt, Vec::new())),
+                Stop::End(end, output) => Some(self.end(frame, end, output)),
+                Stop::Call(call) => {
+                    self.frames.push(frame);
+                    self.begin_call(call)?
+                }
+                Stop::Creation(creation) => {
+                    self.frames.push(frame);
+                    self.begin_creation(creation)
+                }
+            };
+            if let Some(ended) = ended {
+                if self.frames.is_empty() {
+                    return Ok(ended);
+                }
+                self.give_to_caller(ended);
+            }
+        }
+    }
+
+    /// `None` if a new frame has to run first.
+    fn begin_call(&mut self, call: Call) -> Result<Option<Ended>, NotSupported> {
+        let mut ended = Ended {
+            end: End::Revert,
+            gas: call.gas,
+            output: Vec::new(),
+            is_account_paid: call.is_account_paid,
+            kind: Kind::Call(call.output.0, call.output.1),
+        };
+        if self.frames.len() > DEEPEST {
+            return Ok(Some(ended));
+        }
+        let mark = self.state.mark();
+        if let Some(value) = call.moved {
+            if !self.state.transfer(&call.caller, &call.account, value) {
+                return Ok(Some(ended));
+            }
+        }
+        if let Some(number) = precompile::number(&call.code_at) {
+            let input: &[u8] = match call.input {
+                Input::Transaction => &self.context.transaction.data,
+                Input::None => &[],
+                Input::Memory(from, length) => &self.memory[from..from + length],
+            };
+            ended.end = match precompile::run(number, input, ended.gas.left)? {
+                Some((price, output)) => {
+                    ended.gas.left -= price;
+                    ended.output = output;
+                    End::Good
+                }
+                None => {
+                    self.state.undo(mark);
+                    End::Halt
+                }
+            };
+            return Ok(Some(ended));
+        }
+        if call.code.bytes.is_empty() {
+            ended.end = End::Good;
+            return Ok(Some(ended));
+        }
+        self.frames.push(Frame {
+            kind: ended.kind,
+            code: call.code,
+            at: 0,
+            stack: Vec::new(),
+            base: self.memory.len(),
+            caller: call.caller,
+            account: call.account,
+            value: call.value,
+            input: call.input,
+            is_static: call.is_static,
+            gas: call.gas,
+            is_account_paid: call.is_account_paid,
+            returned: Vec::new(),
+            mark,
+        });
+        Ok(None)
+    }
+
+    /// The caller has checked the depth, its nonce and its balance.
+    fn begin_creation(&mut self, creation: Creation) -> Option<Ended> {
+        let kind = Kind::Creation(creation.account);
+        let mut ended = Ended {
+            end: End::Halt,
+            gas: creation.gas,
+            output: Vec::new(),
+            is_account_paid: creation.is_account_paid,
+            kind,
+        };
+        // This stays, even if the creation fails.
+        self.state.raise_nonce(&creation.caller);
+        self.state.warm(&creation.account);
+        let mark = self.state.mark();
+        if !self.state.begin(&creation.account) {
+            return Some(ended);
+        }
+        if !self.state.transfer(&creation.caller, &creation.account, creation.value) {
+            self.state.undo(mark);
+            ended.end = End::Revert;
+            return Some(ended);
+        }
+        self.frames.push(Frame {
+            kind,
+            code: Rc::new(Code::new(creation.code)),
+            at: 0,
+            stack: Vec::new(),
+            base: self.memory.len(),
+            caller: creation.caller,
+            account: creation.account,
+            value: creation.value,
+            input: Input::None,
+            is_static: false,
+            gas: creation.gas,
+            is_account_paid: creation.is_account_paid,
+            returned: Vec::new(),
+            mark,
+        });
+        None
+    }
+
+    fn end(&mut self, mut frame: Frame, mut end: End, output: Vec<u8>) -> Ended {
+        self.memory.truncate(frame.base);
+        let mut output = output;
+        if let (Kind::Creation(address), End::Good) = (frame.kind, end) {
+            if pay_for_code(&mut frame.gas, &output).is_ok() {
+                self.state.set_code(&address, std::mem::take(&mut output));
+            } else {
+                end = End::Halt;
+                output = Vec::new();
+            }
+        }
+        if end != End::Good {
+            self.state.undo(frame.mark);
+        }
+        Ended { end, gas: frame.gas, output, is_account_paid: frame.is_account_paid, kind: frame.kind }
+    }
+
+    fn give_to_caller(&mut self, ended: Ended) {
+        let Some(frame) = self.frames.last_mut() else { return };
+        frame.gas.merge(ended.gas, ended.end);
+        if ended.is_account_paid && ended.end != End::Good {
+            frame.gas.give_back(gas::NEW_ACCOUNT);
+        }
+        // The call has taken more from the stack than this adds.
+        match ended.kind {
+            Kind::Call(to, length) => {
+                frame.stack.push(Word::from_bool(ended.end == End::Good));
+                if ended.end != End::Halt {
+                    let length = length.min(ended.output.len());
+                    // The call has made room for this.
+                    self.memory[frame.base + to..frame.base + to + length].copy_from_slice(&ended.output[..length]);
+                }
+                frame.returned = ended.output;
+            }
+            Kind::Creation(address) => {
+                let is_good = ended.end == End::Good;
+                frame.stack.push(if is_good { Word::from_address(&address) } else { Word::ZERO });
+                frame.returned = if ended.end == End::Revert { ended.output } else { Vec::new() };
+            }
+        }
+    }
+
+    fn steps(&mut self, frame: &mut Frame) -> Stop {
+        loop {
+            // The code ends with as many zeros as needed, and 0 stops.
+            let opcode = frame.code.bytes.get(frame.at).copied().unwrap_or(0);
+            frame.at += 1;
+            if let Err(stop) = self.step(frame, opcode) {
+                return stop;
+            }
+        }
+    }
+
+    fn step(&mut self, frame: &mut Frame, opcode: u8) -> Result<(), Stop> {
+        frame.gas.pay(price(opcode))?;
+        match opcode {
+            0x00 => return Err(Stop::End(End::Good, Vec::new())),
+            0x01 => frame.two(|a, b| a.add(b))?,
+            0x02 => frame.two(|a, b| a.multiply(b))?,
+            0x03 => frame.two(|a, b| a.subtract(b))?,
+            0x04 => frame.two(|a, b| a.divide(b).0)?,
+            0x05 => frame.two(|a, b| a.signed_quotient(b))?,
+            0x06 => frame.two(|a, b| a.divide(b).1)?,
+            0x07 => frame.two(|a, b| a.signed_rest(b))?,
+            0x08 | 0x09 => {
+                let (a, b, modulus) = (frame.pop()?, frame.pop()?, frame.pop()?);
+                frame.push(if opcode == 0x08 { a.add_modulo(b, modulus) } else { a.multiply_modulo(b, modulus) })?;
+            }
+            0x0a => {
+                let (base, exponent) = (frame.pop()?, frame.pop()?);
+                frame.gas.pay(50 * exponent.bits().div_ceil(8) as u64)?;
+                frame.push(base.power(exponent))?;
+            }
+            0x0b => frame.two(|at, value| value.extend_sign(at))?,
+            0x10 => frame.two(|a, b| Word::from_bool(a.is_below(b)))?,
+            0x11 => frame.two(|a, b| Word::from_bool(b.is_below(a)))?,
+            0x12 => frame.two(|a, b| Word::from_bool(a.is_below_signed(b)))?,
+            0x13 => frame.two(|a, b| Word::from_bool(b.is_below_signed(a)))?,
+            0x14 => frame.two(|a, b| Word::from_bool(a.compare(b) == Ordering::Equal))?,
+            0x15 => frame.one(|a| Word::from_bool(a.is_zero()))?,
+            0x16 => frame.two(|a, b| a.and(b))?,
+            0x17 => frame.two(|a, b| a.or(b))?,
+            0x18 => frame.two(|a, b| a.xor(b))?,
+            0x19 => frame.one(|a| a.not())?,
+            0x1a => frame.two(|at, value| value.byte(at))?,
+            0x1b => frame.two(|by, value| value.left_by(by))?,
+            0x1c => frame.two(|by, value| value.right_by(by))?,
+            0x1d => frame.two(|by, value| value.right_signed_by(by))?,
+            0x1e => frame.one(|a| Word::from_u64(256 - a.bits() as u64))?,
+            0x20 => {
+                let (from, length) = (frame.pop()?, frame.pop()?);
+                frame.gas.pay(6 * words(size(length)? as u64))?;
+                let (from, length) = self.room(frame, from, length)?;
+                frame.push(Word::from_bytes(&keccak256(&self.memory[from..from + length])))?;
+            }
+            0x30 => frame.push(Word::from_address(&frame.account))?,
+            0x31 => {
+                let address = self.other(frame)?;
+                let balance = self.state.account(&address).balance;
+                frame.push(balance)?;
+            }
+            0x32 => frame.push(Word::from_address(&self.context.transaction.sender))?,
+            0x33 => frame.push(Word::from_address(&frame.caller))?,
+            0x34 => frame.push(frame.value)?,
+            0x35 => {
+                let from = frame.pop()?;
+                let mut word = [0u8; 32];
+                copy_padded(self.input(frame), from, &mut word);
+                frame.push(Word::from_bytes(&word))?;
+            }
+            0x36 => frame.push(Word::from_u64(self.input(frame).len() as u64))?,
+            0x37 => {
+                let (to, from, length) = self.copy(frame)?;
+                match frame.input {
+                    // A part of the memory can't be copied to another through a slice of each.
+                    Input::Memory(start, all) => {
+                        let from = from.to_u64().map_or(all, |from| from.min(all as u64) as usize);
+                        let there = length.min(all - from);
+                        self.memory.copy_within(start + from..start + from + there, to);
+                        self.memory[to + there..to + length].fill(0);
+                    }
+                    Input::Transaction => {
+                        copy_padded(&self.context.transaction.data, from, &mut self.memory[to..to + length]);
+                    }
+                    Input::None => self.memory[to..to + length].fill(0),
+                }
+            }
+            0x38 => frame.push(Word::from_u64(frame.code.bytes.len() as u64))?,
+            0x39 => {
+                let (to, from, length) = self.copy(frame)?;
+                copy_padded(&frame.code.bytes, from, &mut self.memory[to..to + length]);
+            }
+            0x3a => frame.push(self.context.price)?,
+            0x3b => {
+                let address = self.other(frame)?;
+                let length = self.state.code_of(&address).bytes.len();
+                frame.push(Word::from_u64(length as u64))?;
+            }
+            0x3c => {
+                let address = frame.pop()?.to_address();
+                let (to, from, length) = self.copy(frame)?;
+                self.reach(frame, &address)?;
+                let code = self.state.code_of(&address);
+                copy_padded(&code.bytes, from, &mut self.memory[to..to + length]);
+            }
+            0x3d => frame.push(Word::from_u64(frame.returned.len() as u64))?,
+            0x3e => {
+                let (to, from, length) = (frame.pop()?, frame.pop()?, frame.pop()?);
+                let (start, size) = (size(from)?, size(length)?);
+                if start + size > frame.returned.len() {
+                    return Err(Stop::Halt);
+                }
+                frame.gas.pay(3 * words(size as u64))?;
+                let (to, size) = self.room(frame, to, length)?;
+                self.memory[to..to + size].copy_from_slice(&frame.returned[start..start + size]);
+            }
+            0x3f => {
+                let address = self.other(frame)?;
+                let hash = if self.state.is_empty(&address) { [0; 32] } else { self.state.account(&address).code_hash };
+                frame.push(Word::from_bytes(&hash))?;
+            }
+            0x40 => {
+                let number = frame.pop()?.to_u64();
+                let now = self.context.block.number;
+                let hash = match number {
+                    Some(number) if number < now && now - number <= 256 => self.state.source.block_hash(number),
+                    _ => [0; 32],
+                };
+                frame.push(Word::from_bytes(&hash))?;
+            }
+            0x41 => frame.push(Word::from_address(&self.context.block.maker))?,
+            0x42 => frame.push(Word::from_u64(self.context.block.time))?,
+            0x43 => frame.push(Word::from_u64(self.context.block.number))?,
+            0x44 => frame.push(Word::from_bytes(&self.context.block.random))?,
+            0x45 => frame.push(Word::from_u64(self.context.block.gas_limit))?,
+            0x46 => frame.push(Word::from_u64(self.context.block.chain))?,
+            0x47 => {
+                let balance = self.state.account(&frame.account).balance;
+                frame.push(balance)?;
+            }
+            0x48 => frame.push(self.context.block.base_fee)?,
+            0x49 => {
+                // There are no transactions with blobs.
+                frame.pop()?;
+                frame.push(Word::ZERO)?;
+            }
+            0x4a => frame.push(Word::ONE)?,
+            0x4b => frame.push(Word::from_u64(self.context.block.slot))?,
+            0x50 => {
+                frame.pop()?;
+            }
+            0x51 => {
+                let from = frame.pop()?;
+                let (from, _) = self.room(frame, from, Word::from_u64(32))?;
+                frame.push(Word::from_bytes(&self.memory[from..from + 32]))?;
+            }
+            0x52 => {
+                let (to, value) = (frame.pop()?, frame.pop()?);
+                let (to, _) = self.room(frame, to, Word::from_u64(32))?;
+                self.memory[to..to + 32].copy_from_slice(&value.to_bytes());
+            }
+            0x53 => {
+                let (to, value) = (frame.pop()?, frame.pop()?);
+                let (to, _) = self.room(frame, to, Word::ONE)?;
+                self.memory[to] = value.0[0] as u8;
+            }
+            0x54 => {
+                let key = frame.pop()?.to_bytes();
+                if self.state.warm_slot(&frame.account, &key) {
+                    frame.gas.pay(gas::COLD_SLOT_MORE)?;
+                }
+                let value = self.state.load(&frame.account, &key);
+                frame.push(value)?;
+            }
+            0x55 => self.store(frame)?,
+            0x56 => {
+                let to = frame.pop()?;
+                frame.jump(to)?;
+            }
+            0x57 => {
+                let (to, condition) = (frame.pop()?, frame.pop()?);
+                if !condition.is_zero() {
+                    frame.jump(to)?;
+                }
+            }
+            0x58 => frame.push(Word::from_u64(frame.at as u64 - 1))?,
+            0x59 => frame.push(Word::from_u64((self.memory.len() - frame.base) as u64))?,
+            0x5a => frame.push(Word::from_u64(frame.gas.left))?,
+            0x5b => {}
+            0x5c => {
+                let key = frame.pop()?.to_bytes();
+                frame.push(self.state.load_passing(&frame.account, &key))?;
+            }
+            0x5d => {
+                frame.must_not_be_static()?;
+                let (key, value) = (frame.pop()?, frame.pop()?);
+                self.state.store_passing(&frame.account, &key.to_bytes(), value);
+            }
+            0x5e => {
+                let (to, from, length) = (frame.pop()?, frame.pop()?, frame.pop()?);
+                frame.gas.pay(3 * words(size(length)? as u64))?;
+                let (from, _) = self.room(frame, from, length)?;
+                let (to, length) = self.room(frame, to, length)?;
+                self.memory.copy_within(from..from + length, to);
+            }
+            0x5f..=0x7f => {
+                let length = opcode as usize - 0x5f;
+                let mut bytes = [0u8; 32];
+                for place in 0..length {
+                    bytes[32 - length + place] = frame.code.bytes.get(frame.at + place).copied().unwrap_or(0);
+                }
+                frame.at += length;
+                frame.push(Word::from_bytes(&bytes))?;
+            }
+            0x80..=0x8f => frame.duplicate(opcode as usize - 0x7f)?,
+            0x90..=0x9f => frame.exchange(0, opcode as usize - 0x8f)?,
+            0xa0..=0xa4 => {
+                frame.must_not_be_static()?;
+                let (from, length) = (frame.pop()?, frame.pop()?);
+                let mut topics = Vec::new();
+                for _ in 0xa0..opcode {
+                    topics.push(frame.pop()?.to_bytes());
+                }
+                frame.gas.pay(375 * topics.len() as u64 + 8 * size(length)? as u64)?;
+                let (from, length) = self.room(frame, from, length)?;
+                let data = self.memory[from..from + length].to_vec();
+                self.state.logs.push(Log { address: frame.account, topics, data });
+            }
+            // EIP-8024: the byte after the opcode is chosen so that it can't look like a push or a jump's target.
+            0xe6 | 0xe7 => {
+                let byte = frame.byte();
+                if (91..128).contains(&byte) {
+                    return Err(Stop::Halt);
+                }
+                let depth = (byte as usize + 145) % 256;
+                if opcode == 0xe6 { frame.duplicate(depth)? } else { frame.exchange(0, depth)? }
+            }
+            0xe8 => {
+                let byte = frame.byte();
+                if (82..128).contains(&byte) {
+                    return Err(Stop::Halt);
+                }
+                let (high, low) = ((byte ^ 143) as usize / 16, (byte ^ 143) as usize % 16);
+                if high < low { frame.exchange(high + 1, low + 1)? } else { frame.exchange(low + 1, 29 - high)? }
+            }
+            0xf0 | 0xf5 => return self.start_creation(frame, opcode == 0xf5),
+            0xf1 | 0xf2 | 0xf4 | 0xfa => return self.start_call(frame, opcode),
+            0xf3 | 0xfd => {
+                let (from, length) = (frame.pop()?, frame.pop()?);
+                let (from, length) = self.room(frame, from, length)?;
+                let output = self.memory[from..from + length].to_vec();
+                return Err(Stop::End(if opcode == 0xf3 { End::Good } else { End::Revert }, output));
+            }
+            0xff => {
+                frame.must_not_be_static()?;
+                let heir = frame.pop()?.to_address();
+                if self.state.warm(&heir) {
+                    frame.gas.pay(gas::COLD_ACCOUNT_MORE + gas::WARM)?;
+                }
+                if self.state.is_empty(&heir) && !self.state.account(&frame.account).balance.is_zero() {
+                    frame.gas.pay(gas::ACCOUNT_WRITE)?;
+                    frame.gas.pay_state(gas::NEW_ACCOUNT)?;
+                }
+                self.state.destroy(&frame.account, &heir);
+                return Err(Stop::End(End::Good, Vec::new()));
+            }
+            // Also 0xfe, which is meant to be none.
+            _ => return Err(Stop::Halt),
+        }
+        Ok(())
+    }
+
+    fn input(&self, frame: &Frame) -> &[u8] {
+        match frame.input {
+            Input::Transaction => &self.context.transaction.data,
+            Input::None => &[],
+            Input::Memory(from, length) => &self.memory[from..from + length],
+        }
+    }
+
+    /// Pays for reaching an account, whose first access costs more.
+    fn reach(&mut self, frame: &mut Frame, address: &Address) -> Result<(), Exhausted> {
+        if self.state.warm(address) { frame.gas.pay(gas::COLD_ACCOUNT_MORE) } else { Ok(()) }
+    }
+
+    /// Takes an address from the stack, and reaches it.
+    fn other(&mut self, frame: &mut Frame) -> Result<Address, Stop> {
+        let address = frame.pop()?.to_address();
+        self.reach(frame, &address)?;
+        Ok(address)
+    }
+
+    /// Makes the frame's memory large enough for a part of it, and pays for that. Gives the part's place in the shared
+    /// memory. An empty part needs no room, wherever it is.
+    fn room(&mut self, frame: &mut Frame, from: Word, length: Word) -> Result<(usize, usize), Stop> {
+        let length = size(length)?;
+        if length == 0 {
+            return Ok((frame.base, 0));
+        }
+        let from = size(from)?;
+        let old = words((self.memory.len() - frame.base) as u64);
+        let new = words((from + length) as u64);
+        if new > old {
+            // `size` allows less than 2^33 bytes, so nothing here overflows.
+            let price = |words: u64| 3 * words + words * words / 512;
+            frame.gas.pay(price(new) - price(old))?;
+            self.memory.resize(frame.base + 32 * new as usize, 0);
+        }
+        Ok((frame.base + from, length))
+    }
+
+    /// Takes the target, the start and the length of a copy from the stack, pays, and makes room.
+    fn copy(&mut self, frame: &mut Frame) -> Result<(usize, Word, usize), Stop> {
+        let (to, from, length) = (frame.pop()?, frame.pop()?, frame.pop()?);
+        frame.gas.pay(3 * words(size(length)? as u64))?;
+        let (to, length) = self.room(frame, to, length)?;
+        Ok((to, from, length))
+    }
+
+    fn store(&mut self, frame: &mut Frame) -> Result<(), Stop> {
+        frame.must_not_be_static()?;
+        let (key, new) = (frame.pop()?.to_bytes(), frame.pop()?);
+        if frame.gas.left <= gas::STIPEND {
+            return Err(Stop::Halt);
+        }
+        let stored = self.state.store(&frame.account, &key, new);
+        let (first, old) = (stored.first, stored.old);
+        let is_first_change = new != old && first == old;
+        let mut price = gas::WARM;
+        if stored.was_cold {
+            price += gas::COLD_SLOT_MORE;
+        }
+        if is_first_change {
+            price += gas::SLOT_WRITE;
+        }
+        frame.gas.pay(price)?;
+        if new == old {
+            return Ok(());
+        }
+        if first.is_zero() {
+            if is_first_change {
+                frame.gas.pay_state(gas::NEW_SLOT)?;
+            } else if new.is_zero() {
+                frame.gas.give_back(gas::NEW_SLOT);
+            }
+        } else if new.is_zero() {
+            frame.gas.refund += gas::SLOT_CLEARED;
+        } else if old.is_zero() {
+            frame.gas.refund -= gas::SLOT_CLEARED;
+        }
+        if !is_first_change && new == first {
+            frame.gas.refund += gas::SLOT_WRITE as i64;
+        }
+        Ok(())
+    }
+
+    fn start_call(&mut self, frame: &mut Frame, opcode: u8) -> Result<(), Stop> {
+        let (wanted, to) = (frame.pop()?, frame.pop()?.to_address());
+        let has_value = opcode == 0xf1 || opcode == 0xf2;
+        let value = if has_value { frame.pop()? } else { Word::ZERO };
+        let moves = !value.is_zero();
+        if opcode == 0xf1 && moves {
+            frame.must_not_be_static()?;
+        }
+        let (from, length) = (frame.pop()?, frame.pop()?);
+        let (output, longest) = (frame.pop()?, frame.pop()?);
+        let (from, length) = self.room(frame, from, length)?;
+        let (output, longest) = self.room(frame, output, longest)?;
+        if moves {
+            frame.gas.pay(gas::CALL_VALUE)?;
+        }
+        self.reach(frame, &to)?;
+        let mut code = self.state.code_of(&to);
+        if let Some(delegate) = code.delegate() {
+            frame.gas.pay(gas::WARM)?;
+            self.reach(frame, &delegate)?;
+            code = self.state.code_of(&delegate);
+        }
+        let is_account_paid = opcode == 0xf1 && moves && self.state.is_empty(&to);
+        if is_account_paid {
+            frame.gas.pay_state(gas::NEW_ACCOUNT)?;
+        }
+        let most = frame.gas.left - frame.gas.left / 64;
+        let mut given = wanted.to_u64().map_or(most, |wanted| wanted.min(most));
+        frame.gas.pay(given)?;
+        if moves {
+            given += gas::STIPEND;
+        }
+        let account = if opcode == 0xf1 || opcode == 0xfa { to } else { frame.account };
+        Err(Stop::Call(Call {
+            caller: if opcode == 0xf4 { frame.caller } else { frame.account },
+            account,
+            code_at: to,
+            code,
+            moved: if opcode == 0xf4 { None } else { Some(value) },
+            value: if opcode == 0xf4 { frame.value } else { value },
+            input: Input::Memory(from, length),
+            is_static: frame.is_static || opcode == 0xfa,
+            gas: Gas::new(given, frame.gas.reservoir),
+            is_account_paid,
+            output: (output - frame.base, longest),
+        }))
+    }
+
+    fn start_creation(&mut self, frame: &mut Frame, has_salt: bool) -> Result<(), Stop> {
+        frame.must_not_be_static()?;
+        let (value, from, length) = (frame.pop()?, frame.pop()?, frame.pop()?);
+        let salt = if has_salt { Some(frame.pop()?.to_bytes()) } else { None };
+        let bytes = size(length)?;
+        if bytes > gas::LONGEST_INITIAL_CODE {
+            return Err(Stop::Halt);
+        }
+        let hashing = if has_salt { 6 } else { 0 };
+        frame.gas.pay(gas::CREATION + (2 + hashing) * words(bytes as u64))?;
+        let (from, length) = self.room(frame, from, length)?;
+
+        frame.returned = Vec::new();
+        let caller = self.state.account(&frame.account);
+        // This frame isn't among the others while it runs.
+        let is_too_deep = self.frames.len() + 1 > DEEPEST;
+        if is_too_deep || caller.nonce == u64::MAX || caller.balance.is_below(value) {
+            frame.push(Word::ZERO)?;
+            return Ok(());
+        }
+        let code = self.memory[from..from + length].to_vec();
+        let account = match salt {
+            Some(salt) => address_with_salt(&frame.account, &salt, &code),
+            None => address_of(&frame.account, caller.nonce),
+        };
+        let is_account_paid = self.state.is_empty(&account);
+        if is_account_paid {
+            frame.gas.pay_state(gas::NEW_ACCOUNT)?;
+        }
+        let given = frame.gas.left - frame.gas.left / 64;
+        frame.gas.pay(given)?;
+        let gas = Gas::new(given, frame.gas.reservoir);
+        Err(Stop::Creation(Creation { caller: frame.account, account, code, value, gas, is_account_paid }))
+    }
+}
+
+impl Frame {
+    fn pop(&mut self) -> Result<Word, Stop> {
+        self.stack.pop().ok_or(Stop::Halt)
+    }
+
+    fn push(&mut self, word: Word) -> Result<(), Stop> {
+        if self.stack.len() >= HIGHEST_STACK {
+            return Err(Stop::Halt);
+        }
+        self.stack.push(word);
+        Ok(())
+    }
+
+    fn one(&mut self, result: impl Fn(Word) -> Word) -> Result<(), Stop> {
+        let a = self.pop()?;
+        self.push(result(a))
+    }
+
+    fn two(&mut self, result: impl Fn(Word, Word) -> Word) -> Result<(), Stop> {
+        let (a, b) = (self.pop()?, self.pop()?);
+        self.push(result(a, b))
+    }
+
+    /// The place of a word in the stack, counted from the top on.
+    fn place(&self, depth: usize) -> Result<usize, Stop> {
+        self.stack.len().checked_sub(depth + 1).ok_or(Stop::Halt)
+    }
+
+    fn duplicate(&mut self, depth: usize) -> Result<(), Stop> {
+        let word = self.stack[self.place(depth - 1)?];
+        self.push(word)
+    }
+
+    fn exchange(&mut self, one: usize, other: usize) -> Result<(), Stop> {
+        let (one, other) = (self.place(one)?, self.place(other)?);
+        self.stack.swap(one, other);
+        Ok(())
+    }
+
+    fn jump(&mut self, to: Word) -> Result<(), Stop> {
+        match to.to_u64() {
+            Some(to) if self.code.is_target(to) => {
+                self.at = to as usize;
+                Ok(())
+            }
+            _ => Err(Stop::Halt),
+        }
+    }
+
+    /// The byte after the opcode, which belongs to it.
+    fn byte(&mut self) -> u8 {
+        let byte = self.code.bytes.get(self.at).copied().unwrap_or(0);
+        self.at += 1;
+        byte
+    }
+
+    fn must_not_be_static(&self) -> Result<(), Stop> {
+        if self.is_static { Err(Stop::Halt) } else { Ok(()) }
+    }
+}
+
+/// A place or a length. No gas pays for more than this, so more is refused at once, before any sum can overflow.
+fn size(word: Word) -> Result<usize, Stop> {
+    match word.to_u64() {
+        Some(size) if size <= u32::MAX as u64 => Ok(size as usize),
+        _ => Err(Stop::Halt),
+    }
+}
+
+/// Copies from a place on, and fills up with zeros after the end.
+fn copy_padded(bytes: &[u8], from: Word, to: &mut [u8]) {
+    let from = from.to_u64().map_or(bytes.len(), |from| from.min(bytes.len() as u64) as usize);
+    let length = to.len().min(bytes.len() - from);
+    to[..length].copy_from_slice(&bytes[from..from + length]);
+    to[length..].fill(0);
+}
+
+fn pay_for_code(gas: &mut Gas, code: &[u8]) -> Result<(), Exhausted> {
+    // EIP-3541: codes that begin with 0xef mean something else.
+    if code.len() > gas::LONGEST_CODE || code.first() == Some(&0xef) {
+        return Err(Exhausted);
+    }
+    gas.pay(6 * words(code.len() as u64))?;
+    gas.pay_state(gas::CODE_BYTE * code.len() as u64)
+}
+
+/// The address of what an account creates: the hash of the RLP of itself and its nonce.
+pub fn address_of(creator: &Address, nonce: u64) -> Address {
+    let bytes = nonce.to_be_bytes();
+    let zeros = nonce.leading_zeros() as usize / 8;
+    let mut items = vec![0x94];
+    items.extend_from_slice(creator);
+    if nonce >= 0x80 || nonce == 0 {
+        items.push(0x80 + (8 - zeros) as u8);
+    }
+    items.extend_from_slice(&bytes[zeros..]);
+    let mut list = vec![0xc0 + items.len() as u8];
+    list.extend_from_slice(&items);
+    Word::from_bytes(&keccak256(&list)).to_address()
+}
+
+fn address_with_salt(creator: &Address, salt: &Hash, code: &[u8]) -> Address {
+    let mut bytes = vec![0xff];
+    bytes.extend_from_slice(creator);
+    bytes.extend_from_slice(salt);
+    bytes.extend_from_slice(&keccak256(code));
+    Word::from_bytes(&keccak256(&bytes)).to_address()
+}
+
+/// What an opcode costs at least. The rest depends on what it does.
+fn price(opcode: u8) -> u64 {
+    match opcode {
+        0x01 | 0x03 | 0x10..=0x1d | 0x35 | 0x37 | 0x39 | 0x3e | 0x49 | 0x51..=0x53 | 0x5e => 3,
+        0x60..=0x9f | 0xe6..=0xe8 => 3,
+        0x02 | 0x04..=0x07 | 0x0b | 0x1e | 0x47 => 5,
+        0x08 | 0x09 | 0x56 => 8,
+        0x0a | 0x57 => 10,
+        0x20 => 30,
+        0x30 | 0x32..=0x34 | 0x36 | 0x38 | 0x3a | 0x3d | 0x41..=0x46 | 0x48 | 0x4a | 0x4b => 2,
+        0x50 | 0x58..=0x5a | 0x5f => 2,
+        0x5b => 1,
+        0x40 => 20,
+        // Reading the code of another account costs twice, as it is apart from the account.
+        0x3b | 0x3c => 2 * gas::WARM,
+        0x31 | 0x3f | 0x54 | 0x5c | 0x5d | 0xf1 | 0xf2 | 0xf4 | 0xfa => gas::WARM,
+        0xa0..=0xa4 => 375,
+        0xff => gas::DESTRUCTION,
+        _ => 0,
+    }
+}
