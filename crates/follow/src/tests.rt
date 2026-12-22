@@ -6,6 +6,7 @@ use bls::SecretKey;
 use execute::block::{execute, Block};
 use execute::receipt::rewards_root;
 use execute::world::World;
+use profile::certificate::{Certificate, Committee, Joined, Phase};
 use profile::genesis::Genesis;
 use profile::header::{Header, SEAL_BYTES};
 use profile::number::U256;
@@ -38,6 +39,12 @@ fn seal(header: &mut Header, member: usize) {
 
 /// Three blocks, the second with the transfer of the vectors.
 fn chain() -> Vec<Recorded> {
+    chain_with(&[1, 2, 3], &[])
+}
+
+/// Blocks with these views. Each entry of `certified` is a block, the number of one that its certificate is for, and the
+/// certificate's view. Block 9 stands for one that nobody knows.
+fn chain_with(views: &[u64], certified: &[(u64, u64, u64)]) -> Vec<Recorded> {
     let genesis = genesis();
     let settings = &genesis.settings;
     let mut transfer = Vec::new();
@@ -49,14 +56,23 @@ fn chain() -> Vec<Recorded> {
     let mut world = World::new(&genesis);
     let mut parent = genesis.header.clone();
     let mut results = Results::in_header(&parent);
-    let mut chain = Vec::new();
-    for number in 1..4u64 {
-        let member = (number / settings.leader_tenure) as usize % settings.members.len();
+    let mut chain: Vec<Recorded> = Vec::new();
+    let committee = Committee::new(&genesis).unwrap();
+    for (at, &view) in views.iter().enumerate() {
+        let number = at as u64 + 1;
+        let member = (view / settings.leader_tenure) as usize % settings.members.len();
         let maker = settings.members[member].address;
         let transactions = if number == 2 { vec![transfer.clone()] } else { Vec::new() };
         let rewards = vec![(maker, settings.reward), (settings.faucet, settings.reward)];
         let mut extra = b"N42H".to_vec();
-        extra.extend_from_slice(&number.to_le_bytes());
+        extra.extend_from_slice(&view.to_le_bytes());
+        for &(_, final_number, view) in certified.iter().filter(|entry| entry.0 == number) {
+            let block = if final_number == 9 { [9; 32] } else { chain[final_number as usize - 1].hash };
+            let bytes = committee.signed_bytes(Phase::Commit, view, &block);
+            let votes = [0usize, 1, 2].map(|member| (member, key(member).sign(&bytes)));
+            let joined = Joined::new(settings.members.len(), &votes).unwrap();
+            extra.extend_from_slice(&Certificate::Of { view, block, joined }.encode());
+        }
         extra.extend_from_slice(&[0; SEAL_BYTES]);
         let mut header = Header {
             parent: parent.hash(),
@@ -164,6 +180,63 @@ fn damaged_blocks_are_refused() {
         block.transactions.push(vec![1, 2, 3]);
         block.header.transactions_root = list_root(&block.transactions);
     }, true, "it can't run");
+}
+
+#[test]
+fn views_and_certificates_have_their_order() {
+    let check = |views: &[u64], certified: &[(u64, u64, u64)], number: u64, expected: &str| {
+        let (at, what, _) = follow(&chain_with(views, certified)).unwrap_err();
+        assert!(at == number && what.contains(expected), "{what}");
+    };
+    check(&[9, 8, 10], &[], 2, "View");
+    check(&[5, 5, 6], &[], 2, "View");
+    check(&[0], &[], 1, "View");
+    check(&[u64::MAX], &[], 1, "View");
+    check(&[1, 2], &[(2, 9, 1)], 2, "for no block before it");
+    check(&[3, 5], &[(2, 1, 2)], 2, "older than the block it is for");
+    check(&[1, 2], &[(2, 1, 2)], 2, "Certificate");
+
+    let after = |views: &[u64], certified: &[(u64, u64, u64)]| {
+        let mut chain = Chain::start(genesis()).unwrap();
+        for block in &chain_with(views, certified) {
+            chain.add(block).unwrap();
+        }
+        (chain.last_final(), chain.warnings.len())
+    };
+    assert_eq!(after(&[1, 2, 3], &[]), (0, 0));
+    assert_eq!(after(&[1, 2, 3], &[(2, 1, 1), (3, 2, 2)]), (2, 0));
+    // Proposed again in view 4, and certified there.
+    assert_eq!(after(&[1, 5, 6], &[(2, 1, 4)]), (1, 1));
+    assert_eq!(after(&[1, 2, 3, 4], &[(2, 1, 1), (3, 2, 2), (4, 1, 1)]), (2, 1));
+}
+
+#[test]
+fn block_1_has_no_evidence() {
+    let mut blocks = chain();
+    blocks[0].header.evidence_root = [1; 32];
+    seal(&mut blocks[0].header, (1 / genesis().settings.leader_tenure) as usize % 4);
+    blocks[0].hash = blocks[0].header.hash();
+    let (number, what, _) = follow(&blocks).unwrap_err();
+    assert!(number == 1 && what.contains("no evidence"), "{what}");
+}
+
+/// Python's own RLP made the bytes. They aren't signed, which reading doesn't check.
+#[test]
+fn transactions_of_all_types_get_their_bytes_back() {
+    let text = read_to_string("testdata/recorded/transactions.txt").unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 12);
+    let recorded = read_to_string("testdata/recorded/requests.txt").unwrap();
+    let block = recorded.lines().next().unwrap();
+    for pair in lines.chunks(2) {
+        let bytes = hex(pair[0].strip_prefix("raw ").unwrap()).unwrap();
+        let hash = crate::read::text(&crypto::keccak256(&bytes));
+        let line = pair[1].replace("HASH", &hash);
+        assert_eq!(blocks(&format!("{block}\n{line}")).unwrap()[0].transactions, [bytes]);
+        // Another hash is noticed.
+        let line = pair[1].replace("HASH", &hash.replace('0', "1"));
+        assert!(blocks(&format!("{block}\n{line}")).unwrap_err().contains("was read as"));
+    }
 }
 
 #[test]
