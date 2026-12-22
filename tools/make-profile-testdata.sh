@@ -25,6 +25,11 @@ jq -r '.cases[] | "\(.input_len) \(.hash[:64])"' "$3" > blake3.txt
     (.refusals[] | "\(.rule) \(.name | gsub(" "; "-")) \(.hash | hex) - \(.rlp | hex)")' "$1/vectors/V1/header_profile_v1.json"
 } > profile-headers.txt
 
+# NAME SIGNED_BYTES SIGNATURE WIRE ENVELOPE, then the same decide and new view of 100 members with their keys.
+jq -r "$define"' (.messages[] | "\(.name) \(.signingPreimage | hex) \(.signature | hex) \(.wire | hex) \(.h2v4Envelope | hex)"),
+  (.sizes[] | select(.n == 100) | "hundred \([.blsPublicKeys[] | hex] | join(",")) \(.decideWire | hex) \(.newViewWire | hex)")' \
+  "$1/vectors/V6/consensus_messages_v6.json" > profile-messages.txt
+
 # block ROOT, then its changes: account KEY_HASH VALUE|- ADDRESS NONCE BALANCE CODE_HASH, or slot KEY_HASH VALUE|- ADDRESS SLOT.
 jq -r "$define"' "genesis \(.genesisQmdbStateRoot | hex)", (.blocks[] | "block \(.qmdbStateRoot | hex)",
     (.accountOps[] | "account \(.qmdbKeyHash | hex) \(if .op == "write" then .qmdbValue | hex else "-" end) \(.address | hex) \(.nonce // 0) \(.balance // "0x0") \(.codeHash // "-" | hex)"),

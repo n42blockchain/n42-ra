@@ -1,7 +1,7 @@
 # Test vectors
 
 `tools/make-testdata.sh` writes the files of Ed25519 and SHA-2, and `tools/make-profile-testdata.sh`
-and `tools/make-bls-testdata.sh` the others.
+and `tools/make-bls-testdata.sh` the others, except `bls-random.txt`.
 
 | File | From | Terms |
 |---|---|---|
@@ -14,7 +14,8 @@ and `tools/make-bls-testdata.sh` the others.
 | `bls-hash.txt` | RFC 9380's vectors for BLS12381G2_XMD:SHA-256_SSWU_RO_, from the bindings of blst 0.3.17 | blst's Apache-2.0 license, whose text is in `../LICENSE-APACHE` |
 | `bls-points.txt` | Vectors for EIP-2537 from Ethereum's execution tests, as N42-gov5 has them | MIT, by the authors of execution-spec-tests |
 | `bls-signatures.txt` | The vectors V1 and V6 of N42's shared standard | As the next line |
-| `profile-*.txt`, `genesis/` | The vectors V1, V3, V8 and AM39 of N42's shared standard, and `lib/qmdb/testdata/cross_client_v1.json`, from N42-gov5 at 1259da274 | Of the same project, whose repository is under GPL-3.0. These are data, and no code of it is here |
+| `bls-random.txt` | Random keys, signatures and joined signatures, with what blst 0.3.17 says of them. A small Rust program made it, which isn't here | None |
+| `profile-*.txt`, `genesis/` | The vectors V1, V3, V6, V8 and AM39 of N42's shared standard, and `lib/qmdb/testdata/cross_client_v1.json`, from N42-gov5 at 1259da274 | Of the same project, whose repository is under GPL-3.0. These are data, and no code of it is here |
 
 The expected verdict of an edge case is refusal if it has the flag `LowOrderA`, `LowOrderResidue`, `NonCanonicalA`
 or `NonCanonicalR`. A small-order R alone is allowed.

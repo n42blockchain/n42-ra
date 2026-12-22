@@ -1,0 +1,256 @@
+//! What members sign, and the certificates that a quorum's signatures make.
+
+use bls::{verify_joined, PublicKey};
+use prim::{DecodeError, Reader, Writer};
+
+use crate::genesis::Genesis;
+use crate::{Address, Hash};
+
+const MARK: &[u8] = b"N42H2V4";
+/// More than the genesis file may name, so that no list of signers is large.
+const MOST_MEMBERS: usize = u16::MAX as usize;
+
+/// The kinds of signatures. None is valid as another kind.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Phase {
+    Proposal = 1,
+    Vote = 2,
+    Commit = 3,
+    Timeout = 4,
+    NewView = 5,
+}
+
+/// The chain that signatures are for, and who may sign.
+pub struct Committee {
+    pub chain: u64,
+    pub genesis: Hash,
+    addresses: Vec<Address>,
+    keys: Vec<PublicKey>,
+}
+
+impl Committee {
+    /// `None` if a key isn't a point of the group.
+    pub fn new(genesis: &Genesis) -> Option<Committee> {
+        let (mut addresses, mut keys) = (Vec::new(), Vec::new());
+        for member in &genesis.settings.members {
+            addresses.push(member.address);
+            keys.push(PublicKey::from_bytes(&member.key)?);
+        }
+        Some(Committee { chain: genesis.settings.chain, genesis: genesis.header.hash(), addresses, keys })
+    }
+
+    /// The same chain with other members, whose addresses are unknown.
+    #[cfg(test)]
+    pub fn with_keys(&self, keys: Vec<PublicKey>) -> Committee {
+        Committee { chain: self.chain, genesis: self.genesis, addresses: Vec::new(), keys }
+    }
+
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// n - f, where at most f = (n - 1) / 3 members may be traitors.
+    pub fn quorum(&self) -> usize {
+        self.len() - (self.len() - 1) / 3
+    }
+
+    pub fn key(&self, member: usize) -> Option<&PublicKey> {
+        self.keys.get(member)
+    }
+
+    pub fn member_at(&self, address: &Address) -> Option<usize> {
+        self.addresses.iter().position(|other| other == address)
+    }
+
+    /// The bytes that a member signs. A proposal and a commit also sign a change of members, which is always zero in
+    /// this profile, and the last two phases sign no block.
+    pub fn signed_bytes(&self, phase: Phase, view: u64, block: &Hash) -> Vec<u8> {
+        let mut bytes = Writer::new();
+        bytes.fixed(MARK);
+        bytes.u8(phase as u8);
+        bytes.u64(self.chain);
+        bytes.fixed(&self.genesis);
+        bytes.u64(view);
+        match phase {
+            Phase::Proposal | Phase::Commit => {
+                bytes.fixed(block);
+                bytes.fixed(&[0; 32]);
+            }
+            Phase::Vote => bytes.fixed(block),
+            Phase::Timeout | Phase::NewView => {}
+        }
+        bytes.finish()
+    }
+
+    pub fn has_signed(&self, member: usize, phase: Phase, view: u64, block: &Hash, signature: &[u8; 96]) -> bool {
+        match self.key(member) {
+            Some(key) => key.verify(&self.signed_bytes(phase, view, block), signature),
+            None => false,
+        }
+    }
+
+    fn quorum_has_signed(&self, joined: &Joined, phase: Phase, view: u64, block: &Hash) -> bool {
+        if joined.members != self.len() {
+            return false;
+        }
+        let mut keys = Vec::new();
+        for (at, key) in self.keys.iter().enumerate() {
+            if joined.has(at) {
+                keys.push(key);
+            }
+        }
+        keys.len() >= self.quorum() && verify_joined(&keys, &self.signed_bytes(phase, view, block), &joined.signature)
+    }
+}
+
+/// A joined signature and who has signed.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Joined {
+    pub signature: [u8; 96],
+    members: usize,
+    /// The first member is the lowest bit of the first byte. The bits after the last member are 0.
+    signers: Vec<u8>,
+}
+
+impl Joined {
+    /// `None` if there are no signers, a signer is there twice or isn't a member, or a signature isn't one.
+    pub fn new(members: usize, votes: &[(usize, [u8; 96])]) -> Option<Joined> {
+        if members > MOST_MEMBERS {
+            return None;
+        }
+        let mut signers = vec![0u8; members.div_ceil(8)];
+        let mut signatures = Vec::new();
+        for (member, signature) in votes {
+            if *member >= members || signers[member / 8] >> (member % 8) & 1 == 1 {
+                return None;
+            }
+            signers[member / 8] |= 1 << (member % 8);
+            signatures.push(*signature);
+        }
+        Some(Joined { signature: bls::join(&signatures)?, members, signers })
+    }
+
+    pub fn has(&self, member: usize) -> bool {
+        member < self.members && self.signers[member / 8] >> (member % 8) & 1 == 1
+    }
+
+    fn write(&self, bytes: &mut Writer) {
+        bytes.bytes(&self.signature);
+        let mut signers = (self.members as u16).to_le_bytes().to_vec();
+        signers.extend_from_slice(&self.signers);
+        bytes.bytes(&signers);
+    }
+
+    fn read(bytes: &mut Reader<'_>) -> Result<Joined, DecodeError> {
+        let signature = sized::<96>(bytes)?;
+        let mut signers = Reader::new(bytes.bytes(2 + MOST_MEMBERS.div_ceil(8))?);
+        let members = signers.u16()? as usize;
+        let bits = signers.take(members.div_ceil(8))?.to_vec();
+        signers.finish()?;
+        if members == 0 || (members % 8 != 0 && bits[members / 8] >> (members % 8) != 0) {
+            return Err(DecodeError::Invalid);
+        }
+        Ok(Joined { signature, members, signers: bits })
+    }
+}
+
+/// Bytes after their length, where only one length is right.
+pub fn sized<const N: usize>(bytes: &mut Reader<'_>) -> Result<[u8; N], DecodeError> {
+    let value = bytes.bytes(N)?;
+    if value.len() != N {
+        return Err(DecodeError::Invalid);
+    }
+    let mut array = [0u8; N];
+    array.copy_from_slice(value);
+    Ok(array)
+}
+
+/// The largest certificate of the members that this profile can have.
+pub const LONGEST_CERTIFICATE: usize = 8 + 36 + 100 + 4 + 2 + MOST_MEMBERS.div_ceil(8);
+
+/// A quorum's votes for a block, of the first round or of the second. It doesn't say which, so its users have to know.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Certificate {
+    /// Stands for genesis before there is a real one, in view 0. Clients fill its signature in differently, and nobody
+    /// checks it, so those bytes are kept as they came.
+    Start(Vec<u8>),
+    Of { view: u64, block: Hash, joined: Joined },
+}
+
+impl Certificate {
+    pub fn view(&self) -> u64 {
+        match self {
+            Certificate::Start(_) => 0,
+            Certificate::Of { view, .. } => *view,
+        }
+    }
+
+    /// Whether a quorum has signed this in that phase. Never true for the start.
+    pub fn is_valid(&self, phase: Phase, committee: &Committee) -> bool {
+        match self {
+            Certificate::Start(_) => false,
+            Certificate::Of { view, block, joined } => committee.quorum_has_signed(joined, phase, *view, block),
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            Certificate::Start(bytes) => bytes.clone(),
+            Certificate::Of { view, block, joined } => {
+                let mut bytes = Writer::new();
+                bytes.u64(*view);
+                bytes.bytes(block);
+                joined.write(&mut bytes);
+                bytes.finish()
+            }
+        }
+    }
+
+    pub fn decode(encoded: &[u8]) -> Result<Certificate, DecodeError> {
+        let mut bytes = Reader::new(encoded);
+        let view = bytes.u64()?;
+        let block = sized::<32>(&mut bytes)?;
+        if view == 0 {
+            bytes.bytes(256)?;
+            bytes.bytes(2)?;
+            bytes.finish()?;
+            return if block == [0; 32] { Ok(Certificate::Start(encoded.to_vec())) } else { Err(DecodeError::Invalid) };
+        }
+        let joined = Joined::read(&mut bytes)?;
+        bytes.finish()?;
+        Ok(Certificate::Of { view, block, joined })
+    }
+}
+
+/// A quorum's word that a view has run out of time. `highest` is a certificate that one of them knew. Its place here
+/// isn't signed, so it counts for no more than its own signatures say.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TimeoutCertificate {
+    pub view: u64,
+    pub joined: Joined,
+    pub highest: Certificate,
+}
+
+impl TimeoutCertificate {
+    /// Whether a quorum has signed the timeout. This doesn't check `highest`.
+    pub fn is_valid(&self, committee: &Committee) -> bool {
+        committee.quorum_has_signed(&self.joined, Phase::Timeout, self.view, &[0; 32])
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = Writer::new();
+        bytes.u64(self.view);
+        self.joined.write(&mut bytes);
+        bytes.bytes(&self.highest.encode());
+        bytes.finish()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<TimeoutCertificate, DecodeError> {
+        let mut bytes = Reader::new(bytes);
+        let view = bytes.u64()?;
+        let joined = Joined::read(&mut bytes)?;
+        let highest = Certificate::decode(bytes.bytes(LONGEST_CERTIFICATE)?)?;
+        bytes.finish()?;
+        Ok(TimeoutCertificate { view, joined, highest })
+    }
+}

@@ -38,8 +38,10 @@ Each ends with the vectors named, the mutants or attacks that belong to it, and 
    (roots), V8, AM39. *Written in `crates/profile`; not yet used by the node, not yet reviewed.*
 2. **BLS12-381.** Fields, both groups, pairing, hashing to the curve, aggregation, subgroup checks. Then seals,
    certificates and all signed messages. V1 (the 8 refusals that need signatures), V6.
-   *The signatures are written in `crates/bls`, and equal those of gov5 in V1 and V6. They verify at about 460 per second
-   on one core. Certificates, messages and the refusals are left, and a review.*
+   *Written in `crates/bls` and in `certificate.rt` and `message.rt` of `crates/profile`; not yet reviewed. Everything
+   equals gov5 in V1 and V6, all refused headers of V1 are refused except the two that need the clock or the body, and
+   640 random cases have the verdicts of blst. Signatures verify at about 460 per second on one core. The verdicts of V6
+   that depend on what a member did before belong to step 5.*
 3. **Execution.** secp256k1, transactions, the EVM with its precompiles, receipts, rewards, the committee's evidence.
    V2, V3 (from transactions), V4, V5, V10, V11, and the published Ethereum tests. This is the largest step.
 4. **Network.** libp2p and its parts, GossipSub with the standard's parameters, SSZ, Snappy, range sync. V9, and a
@@ -54,9 +56,19 @@ preview, and `--unproved` builds carry no guarantee.
 
 ## What `crates/profile` refuses beyond the standard
 
+Messages without their last field: the older clients leave out an empty timeout certificate, and n42-rs still reads such
+messages. The published ones all have the field.
+
 A genesis file with escapes or bytes outside ASCII in a string, with an unknown field in `alloc` or at the top level,
 with a nonce, difficulty, `mixHash` or `coinbase` other than 0, or with settings written as text where the published
 files have numbers. Refusing is safe: such a member doesn't start, and never starts on another chain.
+
+## A risk in the standard
+
+Joined signatures are only sound if each member has proved that it holds its key. Otherwise a member can choose its key
+as its own minus all the others, and then its signature alone passes for one of everybody; blst accepts that too, and
+`crates/bls` has such cases in its tests. The standard has only a draft for proofs of possession in the genesis file. ra
+can check them, but until the draft is adopted, whoever writes a genesis file must have checked the keys.
 
 ## Changes to propose
 

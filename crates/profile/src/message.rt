@@ -1,0 +1,245 @@
+//! The seven messages of consensus, and the envelope that binds them to one chain.
+//!
+//! The older clients leave some trailing fields out when they are empty. The profile has no old formats, so here every
+//! field has to be there, and each message has one encoding.
+
+use prim::{DecodeError, Reader, Writer};
+
+use crate::certificate::{sized, Certificate, Committee, Phase, TimeoutCertificate, LONGEST_CERTIFICATE};
+use crate::Hash;
+
+const MARK: &[u8] = b"N42H2V4";
+/// The longest message, with its envelope.
+pub const LONGEST: usize = 64 * 1024;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Vote {
+    pub view: u64,
+    pub block: Hash,
+    pub voter: u32,
+    pub signature: [u8; 96],
+    /// How the voter got into its view, for a leader that is behind.
+    pub timeout: Option<TimeoutCertificate>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Message {
+    Proposal {
+        view: u64,
+        block: Hash,
+        /// The certificate of the block's parent.
+        justify: Certificate,
+        proposer: u32,
+        signature: [u8; 96],
+        /// The first round's certificate of the view before, if this message also carries that.
+        prepared: Option<Certificate>,
+        /// Zero in this profile. No signature covers it.
+        transactions: Hash,
+    },
+    Vote(Vote),
+    Commit(Vote),
+    /// The certificate of the first round.
+    Prepared { view: u64, block: Hash, certificate: Certificate },
+    Timeout {
+        view: u64,
+        highest: Certificate,
+        sender: u32,
+        signature: [u8; 96],
+        timeout: Option<TimeoutCertificate>,
+    },
+    NewView { view: u64, timeout: TimeoutCertificate, leader: u32, signature: [u8; 96] },
+    /// The certificate of the second round, by which the block is final.
+    Decide { view: u64, block: Hash, certificate: Certificate },
+}
+
+impl Message {
+    /// Whether the member whom the message names has signed it. The two messages with nothing but a certificate have no
+    /// signature of their own, and give `None`. This checks no certificate, and not who leads the view.
+    pub fn is_signed(&self, committee: &Committee) -> Option<bool> {
+        let (member, phase, view, block, signature) = match self {
+            Message::Proposal { view, block, proposer, signature, .. } => {
+                (proposer, Phase::Proposal, view, block, signature)
+            }
+            Message::Vote(vote) => (&vote.voter, Phase::Vote, &vote.view, &vote.block, &vote.signature),
+            Message::Commit(vote) => (&vote.voter, Phase::Commit, &vote.view, &vote.block, &vote.signature),
+            Message::Timeout { view, sender, signature, .. } => (sender, Phase::Timeout, view, &[0u8; 32], signature),
+            Message::NewView { view, leader, signature, .. } => (leader, Phase::NewView, view, &[0u8; 32], signature),
+            Message::Prepared { .. } | Message::Decide { .. } => return None,
+        };
+        Some(committee.has_signed(*member as usize, phase, *view, block, signature))
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = Writer::new();
+        let kind = match self {
+            Message::Proposal { view, block, justify, proposer, signature, prepared, transactions } => {
+                bytes.u64(*view);
+                bytes.bytes(block);
+                bytes.bytes(&justify.encode());
+                bytes.u32(*proposer);
+                bytes.bytes(signature);
+                bytes.bytes(&match prepared {
+                    Some(certificate) => certificate.encode(),
+                    None => Vec::new(),
+                });
+                bytes.bytes(transactions);
+                1
+            }
+            Message::Vote(vote) => {
+                write_vote(vote, &mut bytes);
+                2
+            }
+            Message::Commit(vote) => {
+                write_vote(vote, &mut bytes);
+                3
+            }
+            Message::Prepared { view, block, certificate } => {
+                write_certificate(*view, block, certificate, &mut bytes);
+                4
+            }
+            Message::Timeout { view, highest, sender, signature, timeout } => {
+                bytes.u64(*view);
+                bytes.bytes(&highest.encode());
+                bytes.u32(*sender);
+                bytes.bytes(signature);
+                write_timeout(timeout, &mut bytes);
+                5
+            }
+            Message::NewView { view, timeout, leader, signature } => {
+                bytes.u64(*view);
+                bytes.bytes(&timeout.encode());
+                bytes.u32(*leader);
+                bytes.bytes(signature);
+                6
+            }
+            Message::Decide { view, block, certificate } => {
+                write_certificate(*view, block, certificate, &mut bytes);
+                7
+            }
+        };
+        let mut whole = Writer::new();
+        whole.u8(kind);
+        whole.bytes(&bytes.finish());
+        whole.finish()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Message, DecodeError> {
+        let mut whole = Reader::new(bytes);
+        let kind = whole.u8()?;
+        let mut bytes = Reader::new(whole.bytes(LONGEST)?);
+        whole.finish()?;
+        let message = match kind {
+            1 => Message::Proposal {
+                view: bytes.u64()?,
+                block: sized(&mut bytes)?,
+                justify: read_certificate(&mut bytes)?,
+                proposer: bytes.u32()?,
+                signature: sized(&mut bytes)?,
+                prepared: match bytes.bytes(LONGEST_CERTIFICATE)? {
+                    [] => None,
+                    certificate => Some(Certificate::decode(certificate)?),
+                },
+                transactions: sized(&mut bytes)?,
+            },
+            2 => Message::Vote(read_vote(&mut bytes)?),
+            3 => Message::Commit(read_vote(&mut bytes)?),
+            4 => Message::Prepared {
+                view: bytes.u64()?,
+                block: sized(&mut bytes)?,
+                certificate: read_certificate(&mut bytes)?,
+            },
+            5 => Message::Timeout {
+                view: bytes.u64()?,
+                highest: read_certificate(&mut bytes)?,
+                sender: bytes.u32()?,
+                signature: sized(&mut bytes)?,
+                timeout: read_timeout(&mut bytes)?,
+            },
+            6 => Message::NewView {
+                view: bytes.u64()?,
+                timeout: TimeoutCertificate::decode(bytes.bytes(LONGEST)?)?,
+                leader: bytes.u32()?,
+                signature: sized(&mut bytes)?,
+            },
+            7 => Message::Decide {
+                view: bytes.u64()?,
+                block: sized(&mut bytes)?,
+                certificate: read_certificate(&mut bytes)?,
+            },
+            _ => return Err(DecodeError::Invalid),
+        };
+        bytes.finish()?;
+        Ok(message)
+    }
+
+    /// The message with its chain, as it goes to the others before compression.
+    pub fn seal_for(&self, committee: &Committee) -> Vec<u8> {
+        let mut bytes = envelope(committee);
+        bytes.bytes(&self.encode());
+        bytes.finish()
+    }
+
+    /// The reverse. Refuses the messages of any other chain.
+    pub fn open(bytes: &[u8], committee: &Committee) -> Result<Message, DecodeError> {
+        let head = envelope(committee).finish();
+        if !bytes.starts_with(&head) {
+            return Err(DecodeError::Invalid);
+        }
+        let mut bytes = Reader::new(&bytes[head.len()..]);
+        let message = Message::decode(bytes.bytes(LONGEST)?)?;
+        bytes.finish()?;
+        Ok(message)
+    }
+}
+
+fn envelope(committee: &Committee) -> Writer {
+    let mut bytes = Writer::new();
+    bytes.fixed(MARK);
+    bytes.u64(committee.chain);
+    bytes.fixed(&committee.genesis);
+    // A change of members, which this profile doesn't have.
+    bytes.fixed(&[0; 32]);
+    bytes
+}
+
+fn write_vote(vote: &Vote, bytes: &mut Writer) {
+    bytes.u64(vote.view);
+    bytes.bytes(&vote.block);
+    bytes.u32(vote.voter);
+    bytes.bytes(&vote.signature);
+    write_timeout(&vote.timeout, bytes);
+}
+
+fn read_vote(bytes: &mut Reader<'_>) -> Result<Vote, DecodeError> {
+    Ok(Vote {
+        view: bytes.u64()?,
+        block: sized(bytes)?,
+        voter: bytes.u32()?,
+        signature: sized(bytes)?,
+        timeout: read_timeout(bytes)?,
+    })
+}
+
+fn write_certificate(view: u64, block: &Hash, certificate: &Certificate, bytes: &mut Writer) {
+    bytes.u64(view);
+    bytes.bytes(block);
+    bytes.bytes(&certificate.encode());
+}
+
+fn read_certificate(bytes: &mut Reader<'_>) -> Result<Certificate, DecodeError> {
+    Certificate::decode(bytes.bytes(LONGEST_CERTIFICATE)?)
+}
+
+fn write_timeout(timeout: &Option<TimeoutCertificate>, bytes: &mut Writer) {
+    bytes.bytes(&match timeout {
+        Some(timeout) => timeout.encode(),
+        None => Vec::new(),
+    });
+}
+
+fn read_timeout(bytes: &mut Reader<'_>) -> Result<Option<TimeoutCertificate>, DecodeError> {
+    match bytes.bytes(LONGEST)? {
+        [] => Ok(None),
+        timeout => Ok(Some(TimeoutCertificate::decode(timeout)?)),
+    }
+}

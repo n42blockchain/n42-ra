@@ -2,12 +2,16 @@
 
 use std::fs::{read_dir, read_to_string};
 
+use bls::{PublicKey, SecretKey};
 use crypto::keccak256;
+use prim::DecodeError;
 
 use crate::account::{account_key, slot_key, Account};
+use crate::certificate::{Certificate, Committee, Joined, Phase};
 use crate::genesis::Genesis;
 use crate::header::{Header, HeaderError};
 use crate::json::{parse, Json};
+use crate::message::{Message, Vote};
 use crate::number::{hex_digit, U256};
 use crate::rlp::{Reader, RlpError, Writer};
 use crate::twigs::{Change, Twigs};
@@ -56,7 +60,8 @@ fn genesis_has_the_hash_of_gov5() {
 #[test]
 fn headers_of_gov5_are_read_written_and_accepted() {
     let vectors = lines("testdata/profile-headers.txt");
-    let rules = unbound().rules();
+    let genesis = unbound();
+    let (rules, committee) = (genesis.rules(), Committee::new(&genesis).unwrap());
     let mut parent: Option<Header> = None;
     for vector in &vectors[..3] {
         let header = Header::decode(&hex(&vector[4])).unwrap();
@@ -66,6 +71,13 @@ fn headers_of_gov5_are_read_written_and_accepted() {
             assert_eq!(header.seal_hash().unwrap()[..], hex(&vector[3])[..]);
             assert_eq!(header.check(&parent, &rules), Ok(()));
             assert_eq!(header.extra().unwrap().view, header.number);
+            match header.check_signatures(&committee).unwrap() {
+                None => assert_eq!(header.number, 1),
+                Some(certificate) => {
+                    assert!(matches!(certificate, Certificate::Of { view: 1, block, .. } if block == parent.hash()));
+                    assert_eq!(certificate.encode()[..], *header.extra().unwrap().certificate);
+                }
+            }
             assert_eq!(header.extra().unwrap().certificate.is_empty(), header.number == 1);
         }
         parent = Some(header);
@@ -75,7 +87,8 @@ fn headers_of_gov5_are_read_written_and_accepted() {
 #[test]
 fn headers_that_break_a_rule_are_refused() {
     let vectors = lines("testdata/profile-headers.txt");
-    let rules = unbound().rules();
+    let genesis = unbound();
+    let (rules, committee) = (genesis.rules(), Committee::new(&genesis).unwrap());
     let parent = Header::decode(&hex(&vectors[1][4])).unwrap();
     let (mut refused, mut left) = (0, 0);
     for vector in &vectors[3..] {
@@ -95,21 +108,29 @@ fn headers_that_break_a_rule_are_refused() {
             "element-22-present" => HeaderError::AccessList,
             "baseFee-off-by-one" => HeaderError::BaseFee,
             "gasLimit-not-hotstuff.gasLimit" => HeaderError::GasLimit,
-            // These need the seal, the certificate, the clock or the body, which `check` leaves to others.
-            _ => {
-                assert!(["B1", "B1/E13", "E13", "B2", "B4", "B6"].contains(&vector[0].as_str()));
+            "extra-without-seal" | "encoded-empty-QC" | "QC-view-not-below-header-view" | "QC-in-the-vote-domain"
+            | "QC-below-quorum" => HeaderError::Certificate,
+            "seal-by-a-non-leader" | "seal-over-a-different-header" => HeaderError::Seal,
+            "QC-names-a-non-ancestor" => {
+                // The caller of `check_signatures` has to compare the block.
+                let certificate = Header::decode(&hex(&vector[4])).unwrap().check_signatures(&committee).unwrap();
+                assert!(matches!(certificate, Some(Certificate::Of { block, .. }) if block != parent.hash()));
+                refused += 1;
+                continue;
+            }
+            // These need the clock or the body.
+            "timestamp-beyond-floor(now)+2" | "body-rewards-differ-from-withdrawalsRoot" => {
                 left += 1;
                 continue;
             }
+            other => panic!("a new vector: {other}"),
         };
-        let result = match Header::decode(&hex(&vector[4])) {
-            Ok(header) => header.check(&parent, &rules),
-            Err(error) => Err(error),
-        };
-        assert_eq!(result, Err(expected), "{}", vector[1]);
+        let result = Header::decode(&hex(&vector[4]))
+            .and_then(|header| header.check(&parent, &rules).and_then(|_| header.check_signatures(&committee)));
+        assert_eq!(result.map(|_| ()), Err(expected), "{}", vector[1]);
         refused += 1;
     }
-    assert_eq!((refused, left), (16, 10));
+    assert_eq!((refused, left), (24, 2));
 }
 
 #[test]
@@ -349,4 +370,201 @@ fn json_that_clients_might_read_differently_is_refused() {
     }
     assert_eq!(parse("9007199254740991"), Ok(Json::Number(9_007_199_254_740_991)));
     assert!(parse(&"[".repeat(100_000)).is_err());
+}
+
+/// The messages of gov5 by name, with their bytes.
+fn messages() -> Vec<(String, Message, Vec<u8>)> {
+    let mut messages = Vec::new();
+    for vector in &lines("testdata/profile-messages.txt") {
+        if vector[0] != "hundred" {
+            let wire = hex(&vector[3]);
+            messages.push((vector[0].clone(), Message::decode(&wire).unwrap(), wire));
+        }
+    }
+    messages
+}
+
+fn message(name: &str) -> Message {
+    for (other, message, _) in messages() {
+        if other == name {
+            return message;
+        }
+    }
+    panic!("no message {name}")
+}
+
+#[test]
+fn messages_of_gov5_are_read_written_and_verified() {
+    let genesis = unbound();
+    let committee = Committee::new(&genesis).unwrap();
+    let vectors = lines("testdata/profile-messages.txt");
+    let (mut single, mut quorums) = (0, 0);
+    for vector in &vectors {
+        if vector[0] == "hundred" {
+            continue;
+        }
+        let wire = hex(&vector[3]);
+        let message = Message::decode(&wire).unwrap();
+        assert_eq!(message.encode(), wire);
+        let sealed = hex(&vector[4]);
+        assert_eq!(message.seal_for(&committee), sealed);
+        assert_eq!(Message::open(&sealed, &committee), Ok(message.clone()));
+        // A bit of the chain's number or of the hash of genesis.
+        for at in [7, 20] {
+            let mut other = sealed.clone();
+            other[at] ^= 1;
+            assert_eq!(Message::open(&other, &committee), Err(DecodeError::Invalid));
+        }
+        let (phase, view, block) = match &message {
+            Message::Proposal { view, block, justify, .. } => {
+                assert!(justify.is_valid(Phase::Vote, &committee));
+                (Phase::Proposal, *view, *block)
+            }
+            Message::Vote(vote) => (Phase::Vote, vote.view, vote.block),
+            Message::Commit(vote) => (Phase::Commit, vote.view, vote.block),
+            Message::Prepared { view, block, certificate } => {
+                assert!(certificate.is_valid(Phase::Vote, &committee) && !certificate.is_valid(Phase::Commit, &committee));
+                (Phase::Vote, *view, *block)
+            }
+            Message::Decide { view, block, certificate } => {
+                assert!(certificate.is_valid(Phase::Commit, &committee) && !certificate.is_valid(Phase::Vote, &committee));
+                (Phase::Commit, *view, *block)
+            }
+            Message::Timeout { view, highest, .. } => {
+                assert!(highest.is_valid(Phase::Vote, &committee));
+                (Phase::Timeout, *view, [0; 32])
+            }
+            Message::NewView { view, timeout, .. } => {
+                assert!(timeout.is_valid(&committee) && timeout.highest.is_valid(Phase::Vote, &committee));
+                assert_eq!(timeout.view + 1, *view);
+                (Phase::NewView, *view, [0; 32])
+            }
+        };
+        assert_eq!(committee.signed_bytes(phase, view, &block), hex(&vector[1]));
+        match message.is_signed(&committee) {
+            Some(is_signed) => {
+                assert!(is_signed);
+                single += 1;
+            }
+            None => quorums += 1,
+        }
+    }
+    assert_eq!((single, quorums), (6, 2));
+}
+
+#[test]
+fn a_quorum_of_a_hundred_is_enough_and_fits() {
+    let vectors = lines("testdata/profile-messages.txt");
+    let vector = &vectors[vectors.len() - 1];
+    let mut keys = Vec::new();
+    for key in vector[1].split(',') {
+        keys.push(PublicKey::from_bytes(&array(key)).unwrap());
+    }
+    let committee = Committee::new(&unbound()).unwrap().with_keys(keys);
+    assert_eq!((committee.len(), committee.quorum()), (100, 67));
+    let Message::Decide { certificate, .. } = Message::decode(&hex(&vector[2])).unwrap() else { panic!() };
+    assert!(certificate.is_valid(Phase::Commit, &committee));
+    let Message::NewView { timeout, .. } = Message::decode(&hex(&vector[3])).unwrap() else { panic!() };
+    assert!(timeout.is_valid(&committee) && timeout.highest.is_valid(Phase::Vote, &committee));
+}
+
+#[test]
+fn quorums_grow_with_the_committee() {
+    let committee = Committee::new(&unbound()).unwrap();
+    let key = committee.key(0).unwrap();
+    for (members, quorum) in [(4, 3), (5, 4), (7, 5), (10, 7)] {
+        assert_eq!(committee.with_keys(vec![*key; members]).quorum(), quorum);
+    }
+}
+
+#[test]
+fn certificates_of_others_or_of_too_few_are_refused() {
+    let genesis = unbound();
+    let committee = Committee::new(&genesis).unwrap();
+    let mut secrets = Vec::new();
+    let mut keys = Vec::new();
+    for member in 0..5u8 {
+        let secret = SecretKey::from_bytes(&[member + 1; 32]).unwrap();
+        keys.push(*secret.public_key());
+        secrets.push(secret);
+    }
+    let five = committee.with_keys(keys.clone());
+    let four = committee.with_keys(keys[..4].to_vec());
+    let block = [7u8; 32];
+    let certificate = |members: usize, signers: &[usize], phase: Phase| {
+        let mut votes = Vec::new();
+        for &signer in signers {
+            votes.push((signer, secrets[signer].sign(&committee.signed_bytes(phase, 9, &block))));
+        }
+        Certificate::Of { view: 9, block, joined: Joined::new(members, &votes).unwrap() }
+    };
+    let good = certificate(4, &[0, 1, 3], Phase::Commit);
+    assert!(good.is_valid(Phase::Commit, &four));
+    assert!(certificate(4, &[0, 1, 2, 3], Phase::Commit).is_valid(Phase::Commit, &four));
+    // Too few, another committee, a list for another number of members, another phase, and an earlier or later view.
+    assert!(!certificate(4, &[0, 1], Phase::Commit).is_valid(Phase::Commit, &four));
+    assert!(!good.is_valid(Phase::Commit, &committee));
+    assert!(!certificate(5, &[0, 1, 3], Phase::Commit).is_valid(Phase::Commit, &four));
+    assert!(!good.is_valid(Phase::Commit, &five));
+    assert!(!certificate(4, &[0, 1, 3], Phase::Vote).is_valid(Phase::Commit, &four));
+    let Certificate::Of { joined, .. } = good.clone() else { panic!() };
+    assert!(!Certificate::Of { view: 10, block, joined: joined.clone() }.is_valid(Phase::Commit, &four));
+    assert!(!Certificate::Of { view: 9, block: [8; 32], joined: joined.clone() }.is_valid(Phase::Commit, &four));
+    // The signatures of three with a list that names a fourth.
+    let mut bytes = good.encode();
+    let last = bytes.len() - 1;
+    bytes[last] = 0b1111;
+    assert!(!Certificate::decode(&bytes).unwrap().is_valid(Phase::Commit, &four));
+    // A member that doesn't exist.
+    bytes[last] = 0b11011;
+    assert_eq!(Certificate::decode(&bytes), Err(DecodeError::Invalid));
+
+    let vote = (0usize, secrets[0].sign(b"vote"));
+    assert!(Joined::new(4, &[vote, vote]).is_none());
+    assert!(Joined::new(4, &[(4, vote.1)]).is_none());
+    assert!(Joined::new(4, &[]).is_none());
+}
+
+#[test]
+fn a_message_signed_as_something_else_is_refused() {
+    let committee = Committee::new(&unbound()).unwrap();
+    let Message::Vote(vote) = message("prepare_vote_v2") else { panic!() };
+    assert_eq!(Message::Commit(vote.clone()).is_signed(&committee), Some(false));
+    assert_eq!(Message::Vote(Vote { voter: 1, ..vote.clone() }).is_signed(&committee), Some(false));
+    assert_eq!(Message::Vote(Vote { voter: 4, ..vote.clone() }).is_signed(&committee), Some(false));
+    assert_eq!(Message::Vote(Vote { view: 3, ..vote }).is_signed(&committee), Some(false));
+}
+
+#[test]
+fn the_certificate_of_genesis_is_never_valid() {
+    let committee = Committee::new(&unbound()).unwrap();
+    // View 0, a hash of zeros, and nothing or anything as the signature.
+    for signature in ["00000000".to_string(), format!("60000000{}", "ab".repeat(96))] {
+        let bytes = hex(&format!("0000000000000000{}{}{signature}00000000", "20000000", "00".repeat(32)));
+        let start = Certificate::decode(&bytes).unwrap();
+        assert_eq!(start.encode(), bytes);
+        assert_eq!(start.view(), 0);
+        assert!(!start.is_valid(Phase::Vote, &committee) && !start.is_valid(Phase::Commit, &committee));
+    }
+    let bytes = hex(&format!("0000000000000000{}{}0000000000000000", "20000000", "11".repeat(32)));
+    assert_eq!(Certificate::decode(&bytes), Err(DecodeError::Invalid));
+}
+
+#[test]
+fn messages_have_one_encoding_and_bad_ones_do_not_panic() {
+    for (_, _, wire) in messages() {
+        for at in 0..wire.len() {
+            assert!(Message::decode(&wire[..at]).is_err());
+            for bit in 0..8u32 {
+                let mut changed = wire.clone();
+                changed[at] ^= 1 << bit;
+                if let Ok(message) = Message::decode(&changed) {
+                    assert_eq!(message.encode(), changed);
+                }
+            }
+        }
+        let mut longer = wire.clone();
+        longer.push(0);
+        assert!(Message::decode(&longer).is_err());
+    }
 }
