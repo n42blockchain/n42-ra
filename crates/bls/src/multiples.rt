@@ -1,0 +1,329 @@
+//! Sums of multiples of public points.
+//!
+//! In both groups a cheap map multiplies by a power of X. So a multiple by 256 bits is a sum of a few by short numbers,
+//! and these share their doublings (Galbraith, Lin and Scott, eprint 2008/194).
+
+use crate::curve::{cube_root, turn_factors, Point, ORDER, X};
+use crate::field::{Field, Fp};
+use crate::running::{Plain, Running};
+use crate::tower::Fp2;
+
+/// What the two groups differ in.
+pub trait Group: Field {
+    /// How many short numbers one becomes, and the bits of each.
+    const SHARES: usize;
+    const BITS: usize;
+    /// From so many terms on, buckets are faster than tables. This is measured.
+    const MANY: usize;
+
+    /// The short number that belongs to the point after so many moves, from the digits to the base X.
+    fn share(digits: &[u64; 4], at: usize) -> u128;
+
+    /// X^2 times a point of the first group, or X times a point of the second.
+    fn moved(point: &Plain<Self>) -> Plain<Self>;
+}
+
+impl Group for Fp {
+    const SHARES: usize = 2;
+    const BITS: usize = 128;
+    const MANY: usize = 50;
+
+    fn share(digits: &[u64; 4], at: usize) -> u128 {
+        digits[2 * at] as u128 + digits[2 * at + 1] as u128 * X as u128
+    }
+
+    fn moved(point: &Plain<Fp>) -> Plain<Fp> {
+        // (x, y) -> (root x, y) multiplies by -X^2.
+        Plain { x: point.x.multiply(cube_root()), y: point.y.negate() }
+    }
+}
+
+impl Group for Fp2 {
+    const SHARES: usize = 4;
+    const BITS: usize = 64;
+    const MANY: usize = 14;
+
+    fn share(digits: &[u64; 4], at: usize) -> u128 {
+        digits[at] as u128
+    }
+
+    fn moved(point: &Plain<Fp2>) -> Plain<Fp2> {
+        // `turn` multiplies by -X.
+        let (x, y) = turn_factors();
+        Plain { x: point.x.conjugate().multiply(x), y: point.y.conjugate().multiply(y).negate() }
+    }
+}
+
+/// So many terms are added up at a time. More at once wouldn't be faster, but need more memory.
+const AT_ONCE: usize = 512;
+
+/// The sum of the multiples of points by big-endian numbers. All points must be in their group.
+pub fn sum_of_multiples<F: Group>(terms: &[(Point<F>, [u8; 32])]) -> Point<F> {
+    let mut sum = Running::infinity();
+    for terms in terms.chunks(AT_ONCE) {
+        let mut points = Vec::with_capacity(terms.len());
+        let mut numbers = Vec::with_capacity(terms.len() * F::SHARES);
+        for (point, number) in terms {
+            let digits = digits_to_x(number);
+            if !point.is_infinity() && digits != [0; 4] {
+                points.push(Running::of(point));
+                for at in 0..F::SHARES {
+                    numbers.push(F::share(&digits, at));
+                }
+            }
+        }
+        let is_short = points.len() < F::MANY;
+        sum = sum.add(&if is_short { sum_with_tables(&points, &numbers) } else { sum_with_buckets(&points, &numbers) });
+    }
+    sum.to_point()
+}
+
+/// The digits of a number modulo the order, to the base X and from the lowest on.
+fn digits_to_x(number: &[u8; 32]) -> [u64; 4] {
+    let words = |bytes: &[u8; 32]| {
+        let mut words = [0u64; 4];
+        for at in 0..4usize {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&bytes[24 - at * 8..32 - at * 8]);
+            words[at] = u64::from_be_bytes(word);
+        }
+        words
+    };
+    let (mut rest, order) = (words(number), words(&ORDER));
+    // Three times the order is above 2^256.
+    for _ in 0..2u32 {
+        let mut less = [0u64; 4];
+        let mut borrow = false;
+        for at in 0..4usize {
+            (less[at], borrow) = rest[at].borrowing_sub(order[at], borrow);
+        }
+        if !borrow {
+            rest = less;
+        }
+    }
+    // The order is below X^4, so nothing is left after four digits.
+    let mut digits = [0u64; 4];
+    for digit in &mut digits {
+        let mut remainder = 0u128;
+        for at in (0..4usize).rev() {
+            let value = remainder << 64 | rest[at] as u128;
+            rest[at] = (value / X as u128) as u64;
+            remainder = value % X as u128;
+        }
+        *digit = remainder as u64;
+    }
+    digits
+}
+
+/// Straus' algorithm: a table of odd multiples of each point, and one digit of all numbers at a time.
+fn sum_with_tables<F: Group>(points: &[Running<F>], numbers: &[u128]) -> Running<F> {
+    /// The bits of a digit, and how many odd numbers are below half of 2^WINDOW.
+    const WINDOW: u32 = 5;
+    const ODD: usize = 8;
+    if points.is_empty() {
+        return Running::infinity();
+    }
+    let mut multiples = Vec::with_capacity(ODD * points.len());
+    for point in points {
+        let twice = point.double();
+        let mut multiple = *point;
+        multiples.push(multiple);
+        for _ in 1..ODD {
+            multiple = multiple.add(&twice);
+            multiples.push(multiple);
+        }
+    }
+    // The table of each short number, one after the other. No multiple is infinity, as the order is a large prime.
+    let multiples = Plain::all(&multiples);
+    let mut tables = Vec::with_capacity(ODD * numbers.len());
+    for of_point in multiples.chunks(ODD) {
+        tables.extend_from_slice(of_point);
+        for _ in 1..F::SHARES {
+            for _ in 0..ODD {
+                let moved = F::moved(&tables[tables.len() - ODD]);
+                tables.push(moved);
+            }
+        }
+    }
+    let mut digits = Vec::with_capacity(numbers.len());
+    for number in numbers {
+        digits.push(spread_digits(*number, WINDOW));
+    }
+    let mut result = Running::infinity();
+    for at in (0..F::BITS + 1).rev() {
+        result = result.double();
+        for (table, digits) in digits.iter().enumerate() {
+            let digit = digits[at];
+            if digit != 0 {
+                let multiple = &tables[table * ODD + digit.unsigned_abs() as usize / 2];
+                result = result.add_plain(&if digit < 0 { multiple.negate() } else { *multiple });
+            }
+        }
+    }
+    result
+}
+
+/// A number as a sum of digits times powers of 2. The digits are odd and below 2^(window - 1), or 0, and at least
+/// `window` - 1 zeros follow each other one. The last one can be at the place 128.
+fn spread_digits(number: u128, window: u32) -> [i8; 129] {
+    let mut digits = [0i8; 129];
+    let mut rest = number;
+    // What the digits so far have borrowed: 0 or 1 at the place `at`.
+    let mut carry = 0u32;
+    let mut at = 0usize;
+    while at < 128 {
+        if rest as u32 & 1 == carry {
+            rest >>= 1;
+            at += 1;
+            continue;
+        }
+        let value = (rest as u32 & ((1 << window) - 1)) + carry;
+        carry = value >> (window - 1);
+        digits[at] = (value as i32 - ((carry as i32) << window)) as i8;
+        rest >>= window;
+        at += window as usize;
+    }
+    // Beyond the number there are only zeros, so a digit there is just the carry.
+    if at == 128 {
+        digits[128] = carry as i8;
+    }
+    digits
+}
+
+/// Pippenger's algorithm: the points with the same digit are added up first, and each sum counts as often as its digit
+/// says.
+fn sum_with_buckets<F: Group>(points: &[Running<F>], numbers: &[u128]) -> Running<F> {
+    let mut all = Vec::with_capacity(numbers.len());
+    for point in &Plain::all(points) {
+        let mut point = *point;
+        all.push(point);
+        for _ in 1..F::SHARES {
+            point = F::moved(&point);
+            all.push(point);
+        }
+    }
+    // An addition to a bucket costs 6 products, and the sum over a bucket 27.
+    let steps = |width: usize| F::BITS / width + 1;
+    let width = (3..=10usize).min_by_key(|width| steps(*width) * (6 * numbers.len() + (27 << (*width - 1)))).unwrap_or(8);
+    let mut result = Running::infinity();
+    let mut buckets = Buckets::new(1 << (width - 1));
+    for step in (0..steps(width)).rev() {
+        for _ in 0..width {
+            result = result.double();
+        }
+        buckets.fill(&all, numbers, step * width, width);
+        while buckets.halve() {}
+        result = result.add(&buckets.sum());
+    }
+    result
+}
+
+/// The digit at a place that is a multiple of `width`, from -2^(width - 1) to 2^(width - 1) (Booth). Times their powers
+/// of 2, all digits up to one that ends beyond the number's last bit add up to the number.
+#[inline(always)]
+fn signed_digit(number: u128, place: usize, width: usize) -> i32 {
+    // The bit below the digit says whether the digit before borrowed from this one.
+    let bits = if place == 0 { number << 1 } else { number >> (place - 1) } as u32 & ((2 << width) - 1);
+    ((bits + 1) >> 1) as i32 - (bits >> width << width) as i32
+}
+
+/// Points that wait to be added up, by their digit less 1.
+struct Buckets<F> {
+    points: Vec<Plain<F>>,
+    /// Where each bucket starts in `points`, and how many points it has.
+    buckets: Vec<(usize, usize)>,
+    products: Vec<F>,
+}
+
+impl<F: Field> Buckets<F> {
+    /// With fewer additions than this, an inversion doesn't pay.
+    const LEAST: usize = 10;
+
+    fn new(count: usize) -> Buckets<F> {
+        Buckets { points: Vec::new(), buckets: vec![(0, 0); count], products: Vec::new() }
+    }
+
+    /// Puts each point into the bucket of its number's digit, and its negative if the digit is negative.
+    fn fill(&mut self, points: &[Plain<F>], numbers: &[u128], place: usize, width: usize) {
+        for bucket in &mut self.buckets {
+            *bucket = (0, 0);
+        }
+        for number in numbers {
+            let digit = signed_digit(*number, place, width).unsigned_abs() as usize;
+            if digit != 0 {
+                self.buckets[digit - 1].1 += 1;
+            }
+        }
+        let mut start = 0usize;
+        for bucket in &mut self.buckets {
+            let count = bucket.1;
+            *bucket = (start, 0);
+            start += count;
+        }
+        if self.points.len() < start {
+            self.points.resize(points.len(), points[0]);
+        }
+        for (point, number) in points.iter().zip(numbers) {
+            let digit = signed_digit(*number, place, width);
+            if digit != 0 {
+                let (start, count) = &mut self.buckets[digit.unsigned_abs() as usize - 1];
+                self.points[*start + *count] = if digit < 0 { point.negate() } else { *point };
+                *count += 1;
+            }
+        }
+    }
+
+    /// Adds up the points of each bucket in pairs, with one inversion for all. Returns whether it did.
+    fn halve(&mut self) -> bool {
+        let additions: usize = self.buckets.iter().map(|bucket| bucket.1 / 2).sum();
+        if additions < Self::LEAST {
+            return false;
+        }
+        // Each addition divides by a number. Before an addition, this has the product of those of all later ones.
+        self.products.clear();
+        let mut product = F::one();
+        for (start, count) in self.buckets.iter().rev() {
+            for pair in (0..count / 2).rev() {
+                self.products.push(product);
+                let at = start + 2 * pair;
+                if let Some(divisor) = self.points[at].divisor(&self.points[at + 1]) {
+                    product = product.multiply(divisor);
+                }
+            }
+        }
+        let mut inverse = product.invert_public();
+        let mut products = self.products.iter().rev();
+        for (start, count) in &mut self.buckets {
+            let mut end = *start;
+            for (pair, after) in (0..*count / 2).zip(&mut products) {
+                let at = *start + 2 * pair;
+                let (one, other) = (&self.points[at], &self.points[at + 1]);
+                // A point and its negative leave nothing.
+                if let Some(divisor) = one.divisor(other) {
+                    let sum = one.add(other, inverse.multiply(*after));
+                    inverse = inverse.multiply(divisor);
+                    self.points[end] = sum;
+                    end += 1;
+                }
+            }
+            if *count % 2 == 1 {
+                self.points[end] = self.points[*start + *count - 1];
+                end += 1;
+            }
+            *count = end - *start;
+        }
+        true
+    }
+
+    /// The sum of all points, each times its digit.
+    fn sum(&self) -> Running<F> {
+        let (mut above, mut all) = (Running::infinity(), Running::infinity());
+        for (start, count) in self.buckets.iter().rev() {
+            for point in &self.points[*start..*start + *count] {
+                above = above.add_plain(point);
+            }
+            all = all.add(&above);
+        }
+        all
+    }
+}

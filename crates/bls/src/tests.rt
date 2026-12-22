@@ -1,10 +1,12 @@
 //! testdata/README.md says where the vectors are from. Tests run in the repository's root.
 
 use crate::constants::{NEGATED_INVERSE, ONE, P, SQUARE_OF_ONE};
-use crate::curve::{first_generator, second_generator, sum_of_multiples, Point, ORDER, X};
+use crate::curve::{first_generator, second_generator, Point, ORDER, X};
 use crate::field::{Field, Fp};
 use crate::hash::hash_to_group;
+use crate::multiples::{sum_of_multiples, Group};
 use crate::pairing::{is_product_one, last_power, lines};
+use crate::running::{Plain, Running};
 use crate::tower::{Fp12, Fp2, Fp6};
 use crate::{join, raw, verify_joined, PublicKey, SecretKey};
 
@@ -576,19 +578,208 @@ fn agrees_with_blst_on_random_cases_7() {
     compare_with_blst(7);
 }
 
+/// Numbers whose parts for the short multiples are 0, as small as possible or as large as possible.
+fn special_numbers() -> Vec<[u8; 32]> {
+    // a + b, a b and a - b for big-endian numbers modulo 2^256.
+    let add = |a: [u8; 32], b: [u8; 32]| {
+        let mut sum = [0u8; 32];
+        let mut carry = 0u32;
+        for at in (0..32usize).rev() {
+            carry += a[at] as u32 + b[at] as u32;
+            sum[at] = carry as u8;
+            carry >>= 8;
+        }
+        sum
+    };
+    let multiply = |a: [u8; 32], b: [u8; 32]| {
+        let mut product = [0u8; 32];
+        for at in 0..256usize {
+            product = add(product, product);
+            if b[at / 8] >> (7 - at % 8) & 1 == 1 {
+                product = add(product, a);
+            }
+        }
+        product
+    };
+    let small = |value: u64| {
+        let mut bytes = [0u8; 32];
+        bytes[24..].copy_from_slice(&value.to_be_bytes());
+        bytes
+    };
+    let minus_one = [0xff; 32];
+    let x = small(X);
+    let square = multiply(x, x);
+    let twice = add(ORDER, ORDER);
+    let mut numbers = Vec::new();
+    for start in [small(0), x, square, multiply(square, x), multiply(square, add(square, minus_one)), ORDER, twice] {
+        for more in [minus_one, small(0), small(1), small(2), small(16), x] {
+            numbers.push(add(start, more));
+        }
+    }
+    for bit in [63u32, 64, 65, 127, 128, 129, 191, 192, 254, 255] {
+        let mut power = [0u8; 32];
+        power[31 - (bit / 8) as usize] = 1 << (bit % 8);
+        numbers.push(power);
+        numbers.push(add(power, minus_one));
+    }
+    for byte in [0x55u8, 0xaa, 0x88, 0x77, 0x0f, 0x10] {
+        numbers.push([byte; 32]);
+    }
+    numbers
+}
+
+fn compare_special_multiples<F: Group>(generator: Point<F>) {
+    let point = generator.times(&[3, 7]);
+    for number in special_numbers() {
+        let expected = point.times(&number);
+        assert!(sum_of_multiples(&[(point, number)]).equals(&expected), "{number:?}");
+        // The same through buckets, which only many terms get to.
+        let mut terms = vec![(point, number); 2 * F::MANY + 1];
+        for at in 0..F::MANY {
+            terms[2 * at].0 = point.negate();
+        }
+        assert!(sum_of_multiples(&terms).equals(&expected), "{number:?}");
+    }
+}
+
 #[test]
-fn sums_of_multiples_are_the_same_in_all_windows() {
+fn special_multiples_are_right_in_the_first_group() {
+    compare_special_multiples(first_generator());
+}
+
+#[test]
+fn special_multiples_are_right_in_the_second_group() {
+    compare_special_multiples(second_generator());
+}
+
+/// Terms with different and equal points, negatives, infinity and special numbers, up to more than are added at once.
+fn compare_sums<F: Group>(generator: Point<F>, last: usize) {
+    let special = special_numbers();
     let mut terms = Vec::new();
     let mut expected = Point::infinity();
-    let mut point = first_generator();
-    for at in 0..500u32 {
-        let mut number = [at.wrapping_mul(77) as u8; 32];
-        number[at as usize % 32] = 255 - at as u8;
-        expected = expected.add(&point.times(&number));
-        terms.push((point, number));
-        point = point.double().add(&first_generator());
-        if [1, 2, 31, 32, 499, 500].contains(&terms.len()) {
+    let mut point = generator;
+    for at in 0..last {
+        let mut number = [(at as u8).wrapping_mul(77); 32];
+        number[at % 32] = 255 - at as u8;
+        let term = match at % 8 {
+            // The same or the opposite term again.
+            3 if at > 8 => terms[at - 3],
+            4 if at > 8 => {
+                let (point, number): (Point<F>, [u8; 32]) = terms[at - 3];
+                (point.negate(), number)
+            }
+            5 => (Point::infinity(), number),
+            6 => (point, special[at / 8 % special.len()]),
+            _ => (point, number),
+        };
+        expected = expected.add(&term.0.times(&term.1));
+        terms.push(term);
+        point = point.double().add(&generator);
+        if [1, 2, 7, 13, 14, 15, 49, 50, 51, 100, last].contains(&terms.len()) {
             assert!(sum_of_multiples(&terms).equals(&expected), "{}", terms.len());
         }
     }
+    // All terms with their opposites.
+    for at in 0..terms.len() {
+        terms.push((terms[at].0.negate(), terms[at].1));
+    }
+    assert!(sum_of_multiples(&terms).is_infinity());
+}
+
+#[test]
+fn sums_of_multiples_are_right_in_the_first_group() {
+    compare_sums(first_generator(), 520);
+}
+
+#[test]
+fn sums_of_multiples_are_right_in_the_second_group() {
+    compare_sums(second_generator(), 130);
+    assert!(sum_of_multiples::<Fp2>(&[]).is_infinity());
+}
+
+/// All sums of a few points, with special cases among them, in the three ways to add.
+fn compare_running_points<F: Field>(points: &[Point<F>]) {
+    for one in points {
+        // Another z for the same point.
+        let factor = F::one().double().add(F::one());
+        let scaled = Point { x: one.x.multiply(factor), y: one.y.multiply(factor), z: one.z.multiply(factor) };
+        let running = Running::of(&scaled);
+        assert!(running.to_point().equals(one));
+        assert!(running.double().to_point().equals(&one.double()));
+        for other in points {
+            assert!(running.add(&Running::of(other)).to_point().equals(&one.add(other)));
+            if let Some((x, y)) = other.affine() {
+                assert!(running.add_plain(&Plain { x, y }).to_point().equals(&one.add(other)));
+            }
+        }
+        assert!(one.times_x().equals(&one.times(&X.to_be_bytes())));
+    }
+}
+
+#[test]
+fn running_points_obey_the_laws_of_a_group() {
+    // (0, 2) has the order 3, so its double is its negative.
+    let third = Point::new(Fp::zero(), Fp::from_u64(2));
+    assert!(third.is_on_curve() && third.double().add(&third).is_infinity() && !third.is_in_group());
+    let first = first_generator();
+    let mixed = first.add(&third);
+    assert!(!mixed.is_in_group());
+    compare_running_points(&[Point::infinity(), third, third.negate(), first, first.negate(), first.double(), mixed]);
+
+    let second = second_generator();
+    // Its x isn't that of a point of the group.
+    let mut outside = Point::infinity();
+    for seed in 0..9u64 {
+        let (x, four) = (some_pair(seed), Fp::from_u64(4));
+        if let Some(y) = x.square().multiply(x).add(Fp2(four, four)).root() {
+            outside = Point::new(x, y);
+        }
+    }
+    assert!(outside.is_on_curve() && !outside.is_infinity() && !outside.is_in_group());
+    let points = [Point::infinity(), outside, outside.negate(), second, second.negate(), second.double()];
+    compare_running_points(&points);
+}
+
+/// Multiples need points of the group, whatever their number is. Sums don't.
+#[test]
+fn points_outside_the_groups_are_only_added() {
+    let hex_of = |numbers: &[u64]| {
+        let mut bytes = Vec::new();
+        for number in numbers {
+            bytes.extend_from_slice(&[0; 56]);
+            bytes.extend_from_slice(&number.to_be_bytes());
+        }
+        bytes
+    };
+    // The order of (0, 2) is 3.
+    let (third, scalar) = (hex_of(&[0, 2]), [0u8; 32]);
+    assert_eq!(raw::multiply_first(&[&third[..], &scalar].concat()), None);
+    let infinity = vec![0u8; 128];
+    assert_eq!(raw::add_first(&[&third[..], &infinity].concat()), Some(third.clone()));
+    let twice = raw::add_first(&[&third[..], &third].concat()).unwrap();
+    assert_eq!(twice[..64], third[..64]);
+    assert_eq!(raw::add_first(&[&twice[..], &third].concat()), Some(infinity.clone()));
+    let good = [&infinity[..], &scalar].concat();
+    assert_eq!(raw::multiply_first(&good), Some(infinity));
+    assert_eq!(raw::multiply_first(&[&good.repeat(60)[..], &third, &scalar].concat()), None);
+
+    let four = Fp::from_u64(4);
+    let (mut x, mut seed) = (some_pair(0), 0u64);
+    let y = loop {
+        if let Some(y) = x.square().multiply(x).add(Fp2(four, four)).root() {
+            break y;
+        }
+        seed += 1;
+        x = some_pair(seed);
+    };
+    let mut outside = Vec::new();
+    for part in [x.0, x.1, y.0, y.1] {
+        outside.extend_from_slice(&[0; 16]);
+        outside.extend_from_slice(&part.to_bytes());
+    }
+    let infinity = vec![0u8; 256];
+    assert_eq!(raw::add_second(&[&outside[..], &infinity].concat()), Some(outside.clone()));
+    assert_eq!(raw::multiply_second(&[&outside[..], &scalar].concat()), None);
+    let good = [&infinity[..], &scalar].concat();
+    assert_eq!(raw::multiply_second(&[&good.repeat(20)[..], &outside, &scalar].concat()), None);
 }
