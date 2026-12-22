@@ -1,0 +1,176 @@
+//! What two routers say to each other, in protocol buffers.
+
+use stream::protobuf::{put_bytes, put_number, Fields, Value};
+use stream::Error;
+
+pub type Id = [u8; 20];
+
+/// How many names, topics and messages one RPC may have in all.
+const MOST_PARTS: usize = 10_000;
+/// The longest name of a topic.
+const LONGEST_TOPIC: usize = 200;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Publication {
+    pub topic: String,
+    pub data: Vec<u8>,
+    /// Has an author, a number or a signature, which no message may have here.
+    pub is_signed: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Rpc {
+    /// Whether the peer wants a topic from now on, or no more.
+    pub subscriptions: Vec<(bool, String)>,
+    pub messages: Vec<Publication>,
+    pub have: Vec<(String, Vec<Id>)>,
+    pub want: Vec<Id>,
+    pub graft: Vec<String>,
+    /// With how many seconds to wait before a graft, if it is said. Peers that come along are ignored.
+    pub prune: Vec<(String, Option<u64>)>,
+    pub unwanted: Vec<Id>,
+}
+
+impl Rpc {
+    pub fn is_empty(&self) -> bool {
+        *self == Rpc::default()
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (wants, topic) in &self.subscriptions {
+            let mut part = Vec::new();
+            put_number(1, *wants as u64, &mut part);
+            put_bytes(2, topic.as_bytes(), &mut part);
+            put_bytes(1, &part, &mut out);
+        }
+        for message in &self.messages {
+            let mut part = Vec::new();
+            put_bytes(2, &message.data, &mut part);
+            put_bytes(4, message.topic.as_bytes(), &mut part);
+            put_bytes(2, &part, &mut out);
+        }
+        let mut control = Vec::new();
+        for (topic, ids) in &self.have {
+            let mut part = Vec::new();
+            put_bytes(1, topic.as_bytes(), &mut part);
+            for id in ids {
+                put_bytes(2, id, &mut part);
+            }
+            put_bytes(1, &part, &mut control);
+        }
+        for (field, ids) in [(2u32, &self.want), (5, &self.unwanted)] {
+            if !ids.is_empty() {
+                let mut part = Vec::new();
+                for id in ids {
+                    put_bytes(1, id, &mut part);
+                }
+                put_bytes(field, &part, &mut control);
+            }
+        }
+        for topic in &self.graft {
+            let mut part = Vec::new();
+            put_bytes(1, topic.as_bytes(), &mut part);
+            put_bytes(3, &part, &mut control);
+        }
+        for (topic, wait) in &self.prune {
+            let mut part = Vec::new();
+            put_bytes(1, topic.as_bytes(), &mut part);
+            if let Some(wait) = wait {
+                put_number(3, *wait, &mut part);
+            }
+            put_bytes(4, &part, &mut control);
+        }
+        if !control.is_empty() {
+            put_bytes(3, &control, &mut out);
+        }
+        out
+    }
+
+    /// Unknown fields are skipped, and names of another length than ours too, since no message here has one.
+    pub fn decode(bytes: &[u8]) -> Result<Rpc, Error> {
+        let mut rpc = Rpc::default();
+        let mut parts = 0usize;
+        let mut fields = Fields::new(bytes);
+        while let Some((field, value)) = fields.next()? {
+            let Value::Bytes(part) = value else { continue };
+            count(&mut parts)?;
+            match field {
+                1 => {
+                    let (mut wants, mut topic) = (false, None);
+                    let mut fields = Fields::new(part);
+                    while let Some(next) = fields.next()? {
+                        match next {
+                            (1, Value::Number(number)) => wants = number != 0,
+                            (2, Value::Bytes(name)) => topic = Some(read_topic(name)?),
+                            _ => {}
+                        }
+                    }
+                    rpc.subscriptions.push((wants, topic.ok_or(Error::Form)?));
+                }
+                2 => {
+                    let (mut data, mut topic, mut is_signed) = (&[][..], None, false);
+                    let mut fields = Fields::new(part);
+                    while let Some(next) = fields.next()? {
+                        match next {
+                            (2, Value::Bytes(bytes)) => data = bytes,
+                            (4, Value::Bytes(name)) => topic = Some(read_topic(name)?),
+                            (1 | 3 | 5 | 6, _) => is_signed = true,
+                            _ => {}
+                        }
+                    }
+                    rpc.messages.push(Publication { topic: topic.ok_or(Error::Form)?, data: data.to_vec(), is_signed });
+                }
+                3 => rpc.read_control(part, &mut parts)?,
+                _ => {}
+            }
+        }
+        Ok(rpc)
+    }
+
+    fn read_control(&mut self, bytes: &[u8], parts: &mut usize) -> Result<(), Error> {
+        let mut fields = Fields::new(bytes);
+        while let Some((field, value)) = fields.next()? {
+            let Value::Bytes(part) = value else { continue };
+            count(parts)?;
+            let (mut topic, mut ids, mut wait) = (None, Vec::new(), None);
+            let mut fields = Fields::new(part);
+            while let Some(next) = fields.next()? {
+                match (field, next) {
+                    (1 | 3 | 4, (1, Value::Bytes(name))) => topic = Some(read_topic(name)?),
+                    (1, (2, Value::Bytes(id))) | (2 | 5, (1, Value::Bytes(id))) => {
+                        count(parts)?;
+                        if id.len() == 20 {
+                            let mut array = [0u8; 20];
+                            array.copy_from_slice(id);
+                            ids.push(array);
+                        }
+                    }
+                    (4, (3, Value::Number(seconds))) => wait = Some(seconds),
+                    _ => {}
+                }
+            }
+            match field {
+                1 => self.have.push((topic.ok_or(Error::Form)?, ids)),
+                2 => self.want.extend(ids),
+                3 => self.graft.push(topic.ok_or(Error::Form)?),
+                4 => self.prune.push((topic.ok_or(Error::Form)?, wait)),
+                5 => self.unwanted.extend(ids),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+fn count(parts: &mut usize) -> Result<(), Error> {
+    *parts += 1;
+    if *parts > MOST_PARTS { Err(Error::TooLong) } else { Ok(()) }
+}
+
+fn read_topic(name: &[u8]) -> Result<String, Error> {
+    if name.len() > LONGEST_TOPIC {
+        return Err(Error::TooLong);
+    }
+    String::from_utf8(name.to_vec()).map_err(|_| Error::Form)
+}
