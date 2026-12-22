@@ -93,6 +93,16 @@ start votes-without-a-floor 's/self\.view) \&\& !self\.record\.abstains;$/self.v
 start proposes-without-a-floor 's/ \&\& !self\.record\.abstains \&\& self\.saved/ \&\& self.saved/'
 start reports-by-view 's/^            if after > leads_to || .*{$/            if timeout.view > self.lock.view() {/'
 start reports-too-little 's/^        if self\.halted\.is_some() || leads_to < signed /        if self.halted.is_some() /'
+start reports-below-the-floor 's/\.max(marks\.timed_out)\.max(marks\.floor);$/.max(marks.timed_out);/'
+start reports-without-a-floor 's/ || self\.record\.abstains || leads_to < signed / || leads_to < signed /'
+start reports-a-later-certificate 's/^                    if known\.view() < timeout\.view \&\& /                    if /'
+start reports-no-lock 's/^                for known in \[\&timeout\.highest, \&self\.lock\] {$/                for known in [\&timeout.highest] {/'
+start lower-floor 's/^                let floor = self\.record\.marks\.floor\.max(view);$/                let floor = view;/'
+start reports-move-nobody 's/^            Proof::Vote(certificate) => self\.adopt(.*$/            Proof::Vote(_) => {}/'
+start owes-without-a-floor 's/^\(        let owes = .*\) \&\& !self\.record\.abstains;$/\1;/'
+start stored-is-ignored 's/^            block\.is_stored |= is_stored;$/            let _ = block;/'
+start ran-is-not-stored '/block\.ran = block\.progress/{n;s/.*//}'
+start range-from-anywhere 's/^        if !starts_right || /        if /'
 start start-on-any-chain 's/^        if !is_halted \&\& (.*$/        if false {/'
 for job in "${jobs[@]}"; do wait "$job" || bad=1; done
 [ $bad = 0 ] || { echo "MUTANTS FAILED: something was missed" >&2; exit 1; }
