@@ -119,6 +119,11 @@ all other members with a new nonce every two seconds (`profile::report`). Once 2
 - One that has signed in a view to which none of its certificates leads gives no report. That happens after it joined
   others that gave up. The standard has a certificate for that too, of f + 1 timeouts. ra checks it in the reports of
   others, but makes none itself, so that it is silent more often than it has to be.
+- One that lost its own record gives no report either, until it has a floor and a certificate that leads there. Else two
+  that lost their records one after the other, and a liar, could lead to two votes of the second one in a view: the first says
+  that it knows of nothing, although it had given up a view. The standard lets it answer, which is a gap there. The price
+  is that two who lost their records at once need their operators when there are four members, and that a new chain has to
+  start with `Record::new`, as nobody would answer anybody after `Record::lost`.
 - With four members all three others have to answer. That is the standard's rule, and an operator can give the floor.
 - A report has no place for the lock of the member that sends it, which may be higher than what the certificate shows. So
   one who comes back this way may have too low a lock, and counts as faulty until it has a new one. With more than f such
