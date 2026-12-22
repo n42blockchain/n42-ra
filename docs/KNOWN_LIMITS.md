@@ -1,7 +1,7 @@
 # Known limits
 
 - **No proofs.** Every build is `--unproved`, so correctness rests on tests alone until M6.
-- **Signing may leak through timing.** The source of `crypto` and `bls` takes the same steps for every secret, but nothing checks
+- **Signing may leak through timing.** The source of `crypto`, `bls` and `secret.rt` of `secp` takes the same steps for every secret, but nothing checks
   the compiled code. Use throwaway test keys only.
 - **Secret keys stay in memory.** Nothing wipes them after use.
 - **The last commit can vanish silently if the disk damages it.** No later record says that it was durable. `Recovered`

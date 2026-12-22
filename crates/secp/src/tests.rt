@@ -1,8 +1,11 @@
 //! Tests against Wycheproof and libsecp256k1, and of the arithmetic below them.
 
-use crate::curve::{digits, Curve, Point, Term, DIGITS};
+use crate::curve::{digits, Curve, Point, Term, DIGITS, WINDOW};
 use crate::split::Multiples;
 use crate::number::{Number, Prime, Words};
+use crate::key::Nonces;
+use crate::secret::{bytes_of, generator_times, Form, Secret};
+use crate::{der, PublicKey, SecretKey};
 use crate::{is_low, is_signed_on_p256, recover, Koblitz, KoblitzBase, KoblitzOrder, Nist, NistBase, NistOrder};
 
 fn hex(text: &str) -> [u8; 32] {
@@ -412,4 +415,148 @@ fn split_numbers_carry() {
         let expected = if case[4] == "-" { "" } else { case[4].as_str() };
         assert_eq!(address, expected, "{case:?}");
     }
+}
+
+impl Form for NistOrder {
+    const RADIX_SQUARE: Words = NistOrder::SQUARE;
+}
+
+fn bytes(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if text != "-" {
+        for at in 0..text.len() / 2 {
+            bytes.push(u8::from_str_radix(&text[at * 2..at * 2 + 2], 16).unwrap());
+        }
+    }
+    bytes
+}
+
+/// The arithmetic for secrets must agree with the other one, which has the vectors.
+#[test]
+fn secret_numbers_agree_with_the_others() {
+    fn check<M: Form>() {
+        let of = |number: Number<M>| Secret::<M>::from_words(&number.to_words());
+        for a in samples::<M>() {
+            assert_eq!(of(a).to_words(), a.to_words());
+            assert_eq!(of(a).is_zero(), a.is_zero());
+            assert_eq!(of(a).invert().to_words(), a.invert().to_words());
+            for b in samples::<M>() {
+                assert_eq!(of(a).add(of(b)).to_words(), a.add(b).to_words());
+                assert_eq!(of(a).subtract(of(b)).to_words(), a.subtract(b).to_words());
+                assert_eq!(of(a).multiply(of(b)).to_words(), a.multiply(b).to_words());
+            }
+        }
+        // The prime itself, and what is above it.
+        assert!(Secret::<M>::from_words(&M::PRIME).is_zero());
+        assert_eq!(Secret::<M>::from_words(&[u64::MAX; 4]).to_words(), Number::<M>::from_words([u64::MAX; 4]).to_words());
+        assert!(Secret::<M>::from_bytes(&bytes_of(&M::PRIME)).is_none());
+        assert!(Secret::<M>::from_bytes(&[0; 32]).is_none());
+    }
+    check::<KoblitzBase>();
+    check::<KoblitzOrder>();
+}
+
+#[test]
+fn secret_multiples_agree_with_the_others() {
+    let generator = Point::<Koblitz>::generator();
+    let multiples = generator.multiples(WINDOW);
+    for number in samples::<KoblitzOrder>() {
+        if number.is_zero() {
+            continue;
+        }
+        let words = number.to_words();
+        let expected = Point::sum(&[Term { digits: digits(&words, WINDOW), multiples: &multiples }], DIGITS);
+        let (x, y) = expected.affine().unwrap();
+        assert_eq!(generator_times(Secret::from_words(&words)), (x.to_words(), y.to_words()));
+    }
+}
+
+/// RFC 6979's section A.2.5 has the nonces of P-256. It has none for secp256k1.
+#[test]
+fn nonces_are_those_of_rfc_6979() {
+    let key = hex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
+    for (text, nonce) in [
+        ("sample", "a6e3c57dd01abe90086538398355dd4c3b17aa873382b0f24d6129493d8aad60"),
+        ("test", "d16b6ae827f17175e040871a1c7ec3500192c4c92677336ec2537acaee0008e0"),
+    ] {
+        let mut nonces = Nonces::<NistOrder>::new(&key, &crypto::sha256(text.as_bytes()));
+        assert_eq!(bytes_of(&nonces.next().to_words()), hex(nonce));
+    }
+}
+
+/// SECRET PUBLIC HASH SIGNATURE, by the crate k256.
+#[test]
+fn signatures_are_those_of_k256() {
+    let mut count = 0u32;
+    for line in lines_of("testdata/secp256k1-sign.txt") {
+        let (key, hash) = (SecretKey::from_bytes(&hex(&line[0])).unwrap(), hex(&line[2]));
+        assert_eq!(key.public().to_bytes().to_vec(), bytes(&line[1]));
+        let signature = key.sign(&hash);
+        assert_eq!(der::write(&signature), bytes(&line[3]));
+        assert_eq!(der::read(&bytes(&line[3])), Some(signature));
+        assert!(key.public().verify(&hash, &signature));
+        for at in [0usize, 31, 32, 63] {
+            let mut other = signature;
+            other[at] ^= 1;
+            assert!(!key.public().verify(&hash, &other));
+        }
+        assert!(!key.public().verify(&crypto::sha256(&hash), &signature));
+        count += 1;
+    }
+    assert!(count >= 200);
+}
+
+#[test]
+fn verifies_as_wycheproof_says() {
+    let (mut valid, mut refused) = (0u32, 0u32);
+    for line in lines_of("testdata/secp256k1-der.txt") {
+        let mut key = [0u8; 33];
+        key[0] = 2 + (hex(&line[1])[31] & 1);
+        key[1..].copy_from_slice(&hex(&line[0]));
+        let key = PublicKey::from_bytes(&key).unwrap();
+        let hash = crypto::sha256(&bytes(&line[2]));
+        let is_valid = match der::read(&bytes(&line[3])) {
+            Some(signature) => key.verify(&hash, &signature),
+            None => false,
+        };
+        assert_eq!(is_valid, line[4] == "1", "{}", line[3]);
+        if is_valid { valid += 1 } else { refused += 1 }
+    }
+    assert_eq!((valid, refused), (162, 301));
+}
+
+#[test]
+fn odd_keys_and_signatures_are_refused() {
+    assert!(SecretKey::from_bytes(&[0; 32]).is_none());
+    assert!(SecretKey::from_bytes(&[0xff; 32]).is_none());
+    // An x with no point, one that isn't below the prime, and other forms.
+    let good = SecretKey::from_bytes(&[1; 32]).unwrap().public().to_bytes();
+    let mut without = 0u32;
+    for x in 1..40u8 {
+        let mut key = [0u8; 33];
+        (key[0], key[32]) = (2, x);
+        without += PublicKey::from_bytes(&key).is_none() as u32;
+    }
+    assert!(without > 5 && without < 35);
+    assert!(PublicKey::from_bytes(&[[2].as_slice(), &[0xff; 32]].concat().try_into().unwrap()).is_none());
+    for kind in [0u8, 1, 4, 5, 6, 0xff] {
+        let mut key = good;
+        key[0] = kind;
+        assert!(PublicKey::from_bytes(&key).is_none());
+    }
+    // Every start of a signature, and any with a byte changed: nothing panics, and what is read is what was written.
+    let whole = der::write(&SecretKey::from_bytes(&[1; 32]).unwrap().sign(&[2; 32]));
+    for length in 0..whole.len() {
+        assert_eq!(der::read(&whole[..length]), None);
+    }
+    for at in 0..whole.len() {
+        for value in 0..=255u8 {
+            let mut changed = whole.clone();
+            changed[at] = value;
+            if let Some(signature) = der::read(&changed) {
+                assert_eq!(der::write(&signature), changed);
+            }
+        }
+    }
+    assert_eq!(der::read(&der::write(&[0; 64])), Some([0; 64]));
 }

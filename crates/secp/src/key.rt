@@ -1,0 +1,144 @@
+//! Keys on secp256k1 that sign and verify, with the nonces of RFC 6979.
+
+use crate::curve::{Point, WINDOW};
+use crate::number::{words_of, Number};
+use crate::secret::{bytes_of, generator_times, low, Form, Secret};
+use crate::split::{sum_of_multiples, Multiples};
+use crate::{is_low, Koblitz, KoblitzOrder, GENERATOR_WINDOW};
+use crypto::hmac_sha256;
+use std::marker::PhantomData;
+use std::sync::OnceLock;
+
+/// A point on the curve that isn't infinity, in the form with 33 bytes.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct PublicKey([u8; 33]);
+
+impl PublicKey {
+    /// `None` if there is no such point.
+    pub fn from_bytes(bytes: &[u8; 33]) -> Option<PublicKey> {
+        let key = PublicKey(*bytes);
+        key.point()?;
+        Some(key)
+    }
+
+    pub fn to_bytes(self) -> [u8; 33] {
+        self.0
+    }
+
+    fn point(&self) -> Option<Point<Koblitz>> {
+        if self.0[0] != 2 && self.0[0] != 3 {
+            return None;
+        }
+        let mut x = [0u8; 32];
+        x.copy_from_slice(&self.0[1..]);
+        Point::with_x(Number::from_bytes(&x)?, self.0[0] == 3)
+    }
+
+    /// Whether this key signed the hash. The signature is r and s, and an s above half the order is refused, as some
+    /// of the other clients do that too.
+    pub fn verify(&self, hash: &[u8; 32], signature: &[u8; 64]) -> bool {
+        self.finds(hash, signature).unwrap_or(false)
+    }
+
+    fn finds(&self, hash: &[u8; 32], signature: &[u8; 64]) -> Option<bool> {
+        static GENERATOR: OnceLock<Multiples> = OnceLock::new();
+        let (mut r, mut s) = ([0u8; 32], [0u8; 32]);
+        r.copy_from_slice(&signature[..32]);
+        s.copy_from_slice(&signature[32..]);
+        if !is_low(&s) {
+            return None;
+        }
+        let (r, s) = (Number::<KoblitzOrder>::from_bytes(&r)?, Number::<KoblitzOrder>::from_bytes(&s)?);
+        if r.is_zero() || s.is_zero() {
+            return None;
+        }
+        let inverse = s.invert();
+        let point = sum_of_multiples(
+            Number::from_words(words_of(hash)).multiply(inverse),
+            GENERATOR.get_or_init(|| Multiples::new(&Point::generator(), GENERATOR_WINDOW)),
+            r.multiply(inverse),
+            &Multiples::new(&self.point()?, WINDOW),
+        );
+        // x is below the prime, which is below twice the order, so this finds x = r and x = r + order.
+        let (x, _) = point.affine()?;
+        Some(Number::<KoblitzOrder>::from_words(x.to_words()).equals(r))
+    }
+}
+
+/// A key that signs. The time that this takes doesn't depend on the key.
+#[derive(Clone)]
+pub struct SecretKey {
+    number: Secret<KoblitzOrder>,
+    bytes: [u8; 32],
+    public: PublicKey,
+}
+
+impl SecretKey {
+    /// `None` for 0, and for the order and above.
+    pub fn from_bytes(bytes: &[u8; 32]) -> Option<SecretKey> {
+        let number = Secret::from_bytes(bytes)?;
+        let (x, y) = generator_times(number);
+        let mut public = [0u8; 33];
+        public[0] = 2 + (y[0] & 1) as u8;
+        public[1..].copy_from_slice(&bytes_of(&x));
+        Some(SecretKey { number, bytes: *bytes, public: PublicKey(public) })
+    }
+
+    pub fn public(&self) -> PublicKey {
+        self.public
+    }
+
+    /// r and s, where s is at most half the order.
+    pub fn sign(&self, hash: &[u8; 32]) -> [u8; 64] {
+        let message = Secret::<KoblitzOrder>::from_words(&words_of(hash));
+        let mut nonces = Nonces::<KoblitzOrder>::new(&self.bytes, hash);
+        loop {
+            let nonce = nonces.next();
+            let (x, _) = generator_times(nonce);
+            let r = Secret::<KoblitzOrder>::from_words(&x);
+            let s = nonce.invert().multiply(message.add(r.multiply(self.number)));
+            // Neither ever happens.
+            if r.is_zero() || s.is_zero() {
+                continue;
+            }
+            let mut signature = [0u8; 64];
+            signature[..32].copy_from_slice(&bytes_of(&r.to_words()));
+            signature[32..].copy_from_slice(&bytes_of(&low(s)));
+            return signature;
+        }
+    }
+}
+
+/// The numbers that RFC 6979 takes from a key and a hash, for an order of 256 bits and SHA-256.
+pub struct Nonces<M: Form> {
+    key: [u8; 32],
+    value: [u8; 32],
+    is_first: bool,
+    order: PhantomData<M>,
+}
+
+impl<M: Form> Nonces<M> {
+    pub fn new(secret: &[u8; 32], hash: &[u8; 32]) -> Nonces<M> {
+        let hash = bytes_of(&Secret::<M>::from_words(&words_of(hash)).to_words());
+        let (mut key, mut value) = ([0u8; 32], [1u8; 32]);
+        for step in 0..2u8 {
+            key = hmac_sha256(&key, &[&value, &[step], secret, &hash]);
+            value = hmac_sha256(&key, &[&value]);
+        }
+        Nonces { key, value, is_first: true, order: PhantomData }
+    }
+
+    pub fn next(&mut self) -> Secret<M> {
+        loop {
+            if !self.is_first {
+                self.key = hmac_sha256(&self.key, &[&self.value, &[0]]);
+                self.value = hmac_sha256(&self.key, &[&self.value]);
+            }
+            self.is_first = false;
+            self.value = hmac_sha256(&self.key, &[&self.value]);
+            if let Some(nonce) = Secret::from_bytes(&self.value) {
+                return nonce;
+            }
+        }
+    }
+}

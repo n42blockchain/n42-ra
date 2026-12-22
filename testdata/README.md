@@ -26,6 +26,7 @@ and `tools/make-bls-testdata.sh` the others, except those that name another sour
 | `x25519.txt` | `x25519_test.json.gz` of curve25519-voi 2ab5a27a1729, which is from Project Wycheproof, by `tools/make-stream-testdata.sh` | Wycheproof's Apache-2.0 license |
 | `chacha20poly1305.txt` | The vectors of golang.org/x/crypto 0.59.0 with nonces of 12 bytes, by the same tool | Go's BSD-3-Clause license, as above |
 | `secp256k1-der.txt` | `ecdsa_secp256k1_sha256_bitcoin_test.json` of Project Wycheproof, as libsecp256k1 has it, by the same tool. It refuses an s above half the order | Wycheproof's Apache-2.0 license |
+| `secp256k1-sign.txt` | Keys and signatures of the crates libp2p-identity 0.3.1 and k256 0.14.0, whose nonces are RFC 6979's. A small Rust program made it, which isn't here | None |
 | `noise.txt` | The vectors of Noise_XX_25519_ChaChaPoly_SHA256 in `cacophony.txt` and `snow.txt` of the crate snow 0.10.0, by the same tool | snow's license, MIT or Apache-2.0 |
 | `gossip.txt` | The vector V9 of N42's shared standard, by `tools/make-wire-testdata.sh` | As `profile-*.txt` |
 | `snappy/` | A part of Newton's Opticks, and what the C++ version of Snappy made of it, from golang/snappy v1.0.0, by the same tool. `plain.sz` has the frames that this module's `NewBufferedWriter` makes of the text | The text is in the public domain, and the module under a BSD license |
