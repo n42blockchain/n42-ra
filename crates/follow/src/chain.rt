@@ -1,0 +1,189 @@
+//! A chain of recorded blocks: each is checked as a member would check it, and run.
+
+use std::collections::BTreeMap;
+
+use execute::block::{execute, Block, Outcome};
+use execute::receipt::rewards_root;
+use execute::world::World;
+use profile::certificate::{Certificate, Committee};
+use profile::genesis::Genesis;
+use profile::header::{Header, Rules};
+use profile::trie::list_root;
+use profile::Hash;
+
+use crate::read::{text, Recorded};
+
+pub struct Chain {
+    genesis: Genesis,
+    rules: Rules,
+    committee: Committee,
+    world: World,
+    /// The last block.
+    head: Header,
+    /// What came of it. Its own header doesn't say that, but the next one's (rule A10).
+    results: Results,
+    /// The transactions and changes of the last block, for a report.
+    details: String,
+    /// All blocks so far, with the views in their headers.
+    views: BTreeMap<Hash, u64>,
+}
+
+/// What a header says of the block before it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Results {
+    pub state_root: Hash,
+    pub receipts_root: Hash,
+    pub requests_hash: Hash,
+    pub bloom: [u8; 256],
+    pub gas_used: u64,
+}
+
+#[derive(Debug)]
+pub struct Problem {
+    pub what: String,
+    pub details: String,
+}
+
+impl Results {
+    pub fn in_header(header: &Header) -> Results {
+        Results {
+            state_root: header.state_root,
+            receipts_root: header.receipts_root,
+            requests_hash: header.requests_hash,
+            bloom: header.bloom,
+            gas_used: header.gas_used,
+        }
+    }
+
+    pub fn of(outcome: &Outcome) -> Results {
+        Results {
+            state_root: outcome.state_root,
+            receipts_root: outcome.receipts_root,
+            requests_hash: outcome.requests_hash,
+            bloom: outcome.bloom,
+            gas_used: outcome.gas_used,
+        }
+    }
+
+    /// The names of all that differ, and a line with both values for each.
+    fn differences(&self, recorded: &Results) -> (Vec<&'static str>, String) {
+        let (mut names, mut lines) = (Vec::new(), String::new());
+        let mut compare = |name: &'static str, own: String, other: String| {
+            if own != other {
+                names.push(name);
+                lines.push_str(&format!("{name}: own {own}, recorded {other}\n"));
+            }
+        };
+        compare("state", text(&self.state_root), text(&recorded.state_root));
+        compare("receipts", text(&self.receipts_root), text(&recorded.receipts_root));
+        compare("requests", text(&self.requests_hash), text(&recorded.requests_hash));
+        compare("bloom", text(&self.bloom), text(&recorded.bloom));
+        compare("gas", self.gas_used.to_string(), recorded.gas_used.to_string());
+        (names, lines)
+    }
+}
+
+impl Chain {
+    pub fn new(genesis: &str) -> Result<Chain, String> {
+        Chain::start(Genesis::read(genesis)?)
+    }
+
+    pub fn start(genesis: Genesis) -> Result<Chain, String> {
+        let committee = Committee::new(&genesis).ok_or("a member's key isn't a point of the group")?;
+        let head = genesis.header.clone();
+        Ok(Chain {
+            rules: genesis.rules(),
+            committee,
+            world: World::new(&genesis),
+            // Block 1 repeats what genesis says of itself.
+            results: Results::in_header(&head),
+            details: String::new(),
+            views: BTreeMap::from([(head.hash(), 0)]),
+            head,
+            genesis,
+        })
+    }
+
+    pub fn state_root(&self) -> Hash {
+        self.results.state_root
+    }
+
+    pub fn add(&mut self, block: &Recorded) -> Result<(), Problem> {
+        let header = &block.header;
+        let simple = |what: String| Problem { what, details: String::new() };
+        let hash = header.hash();
+        if hash != block.hash {
+            return Err(simple(format!("its hash is {}, and not {}", text(&hash), text(&block.hash))));
+        }
+        header.check(&self.head, &self.rules).map_err(|error| simple(format!("its header is wrong: {error:?}")))?;
+
+        // The parent's results come before the signatures, so that a difference is found at the block that made it.
+        let (names, lines) = self.results.differences(&Results::in_header(header));
+        if !names.is_empty() {
+            let what = format!("the results of block {} differ: {}", self.head.number, names.join(", "));
+            return Err(Problem { what, details: format!("{lines}{}", self.details) });
+        }
+
+        let signed = header.check_signatures(&self.committee);
+        let certificate = signed.map_err(|error| simple(format!("its signatures are wrong: {error:?}")))?;
+        if let Some(Certificate::Of { view, block, .. }) = &certificate {
+            match self.views.get(block) {
+                None => return Err(simple("its certificate is for no block before it".to_string())),
+                // A block that is proposed again keeps its header, so its certificate can have a later view.
+                Some(proposed) if view < proposed => {
+                    return Err(simple("its certificate is older than the block it is for".to_string()));
+                }
+                Some(_) => {}
+            }
+        }
+
+        if list_root(&block.transactions) != header.transactions_root {
+            return Err(simple("its transactions have another root".to_string()));
+        }
+        let settings = &self.genesis.settings;
+        if block.rewards != [(header.maker, settings.reward), (settings.faucet, settings.reward)] {
+            return Err(simple(format!("its rewards are {:?}", block.rewards)));
+        }
+        if rewards_root(&block.rewards) != header.rewards_root {
+            return Err(simple("its rewards have another root".to_string()));
+        }
+
+        let outcome = execute(&mut self.world, &Block {
+            chain: settings.chain,
+            parent: header.parent,
+            number: header.number,
+            time: header.time,
+            maker: header.maker,
+            gas_limit: header.gas_limit,
+            base_fee: header.base_fee,
+            evidence_root: header.evidence_root,
+            random: [0; 32],
+            transactions: &block.transactions,
+            rewards: &block.rewards,
+        });
+        let outcome = outcome.map_err(|refusal| simple(format!("it can't run: {refusal:?}")))?;
+        self.views.insert(hash, header.extra().map_or(0, |extra| extra.view));
+        self.results = Results::of(&outcome);
+        self.details = describe(block, &outcome);
+        self.head = header.clone();
+        Ok(())
+    }
+}
+
+/// The block's transactions, their receipts, and all that it wrote to the tree.
+fn describe(block: &Recorded, outcome: &Outcome) -> String {
+    let mut lines = format!("before: header {}\n", text(&block.header.encode()));
+    for (transaction, receipt) in block.transactions.iter().zip(&outcome.receipts) {
+        lines.push_str(&format!("before: transaction {}\n", text(transaction)));
+        lines.push_str(&format!("before: good {}, gas so far {}\n", receipt.is_good, receipt.gas_used));
+        for log in &receipt.logs {
+            let topics = text(&log.topics.concat());
+            lines.push_str(&format!("before: log {} {topics} {}\n", text(&log.address), text(&log.data)));
+        }
+    }
+    for change in &outcome.changes {
+        let value = change.value.as_ref().map_or("-".to_string(), |value| text(value));
+        lines.push_str(&format!("before: wrote {} {value}\n", text(&change.key)));
+    }
+    lines
+}
