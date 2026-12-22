@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
+use stream::identity::PeerId;
 use stream::varint::put_message;
 use wire::gossip::{message_id, Topic, LONGEST, TOPICS};
 use wire::snappy::longest;
@@ -48,6 +49,8 @@ const MOST_PENDING: usize = 1024;
 const MOST_PENDING_BYTES: usize = 256 << 20;
 const MOST_CACHED_BYTES: usize = 256 << 20;
 const MOST_SEEN: usize = 1 << 18;
+/// How many waits are kept for peers that are gone.
+const MOST_WAITS: usize = 1 << 16;
 /// A peer that did so much that is wrong is dropped. One of them is forgiven with each ten beats.
 const MOST_FAULTS: u32 = 20;
 
@@ -75,6 +78,7 @@ pub enum Action {
 }
 
 struct Known {
+    who: PeerId,
     /// Whether this side dialled.
     is_outbound: bool,
     topics: [bool; TOPICS.len()],
@@ -83,7 +87,6 @@ struct Known {
     /// In this beat: how often it said what it has, and how many of those this side asked for.
     haves: u32,
     asked: usize,
-    faults: u32,
 }
 
 struct Pending {
@@ -96,8 +99,8 @@ struct Pending {
 struct Cached {
     topic: usize,
     data: Arc<Vec<u8>>,
-    /// How often each peer asked for it.
-    sent: BTreeMap<Peer, u32>,
+    /// How often each peer asked for it, on whatever connection.
+    sent: BTreeMap<PeerId, u32>,
 }
 
 pub struct Router {
@@ -106,8 +109,11 @@ pub struct Router {
     mine: [bool; TOPICS.len()],
     peers: BTreeMap<Peer, Known>,
     meshes: Vec<BTreeSet<Peer>>,
-    /// Until when a peer may not be grafted for a topic.
-    waits: BTreeMap<(Peer, usize), Time>,
+    /// Until when a peer may not be grafted for a topic. It holds for its next connection too, as do its faults.
+    waits: BTreeMap<(PeerId, usize), Time>,
+    faults: BTreeMap<PeerId, u32>,
+    /// How many bytes each peer has asked for in this beat, and got.
+    answered: BTreeMap<PeerId, usize>,
     seen: BTreeSet<Id>,
     seen_order: VecDeque<(Time, Id)>,
     pending: BTreeMap<Id, Pending>,
@@ -141,6 +147,8 @@ impl Router {
             peers: BTreeMap::new(),
             meshes: vec![BTreeSet::new(); TOPICS.len()],
             waits: BTreeMap::new(),
+            faults: BTreeMap::new(),
+            answered: BTreeMap::new(),
             seen: BTreeSet::new(),
             seen_order: VecDeque::new(),
             pending: BTreeMap::new(),
@@ -164,15 +172,15 @@ impl Router {
         self.next_beat
     }
 
-    /// The peer hears which topics this side wants.
-    pub fn add_peer(&mut self, peer: Peer, is_outbound: bool, out: &mut Vec<Action>) {
+    /// The peer hears which topics this side wants. It should have no other connection.
+    pub fn add_peer(&mut self, peer: Peer, who: PeerId, is_outbound: bool, out: &mut Vec<Action>) {
         let known = Known {
+            who,
             is_outbound,
             topics: [false; TOPICS.len()],
             unwanted: BTreeMap::new(),
             haves: 0,
             asked: 0,
-            faults: 0,
         };
         self.peers.insert(peer, known);
         let mut hello = Rpc::default();
@@ -188,10 +196,6 @@ impl Router {
         self.peers.remove(&peer);
         for mesh in &mut self.meshes {
             mesh.remove(&peer);
-        }
-        self.waits.retain(|(of, _), _| *of != peer);
-        for cached in self.cache.values_mut() {
-            cached.sent.remove(&peer);
         }
     }
 
@@ -242,7 +246,12 @@ impl Router {
         for message in rpc.messages {
             self.take_message(now, peer, message, out);
         }
-        if self.peers.get(&peer).is_some_and(|known| known.faults >= MOST_FAULTS) {
+        self.drop_if_bad(peer, out);
+    }
+
+    fn drop_if_bad(&mut self, peer: Peer, out: &mut Vec<Action>) {
+        let Some(known) = self.peers.get(&peer) else { return };
+        if self.faults.get(&known.who).is_some_and(|faults| *faults >= MOST_FAULTS) {
             self.drop_peer(peer, out);
         }
     }
@@ -257,14 +266,20 @@ impl Router {
     }
 
     fn blame(&mut self, peer: Peer, by: u32) {
-        if let Some(known) = self.peers.get_mut(&peer) {
-            known.faults = known.faults.saturating_add(by);
+        if let Some(known) = self.peers.get(&peer) {
+            let faults = self.faults.entry(known.who).or_insert(0);
+            *faults = faults.saturating_add(by);
         }
     }
 
     /// No graft before this time. What was said before still counts if it is later.
     fn hold_off(&mut self, peer: Peer, at: usize, until: Time) {
-        let wait = self.waits.entry((peer, at)).or_insert(0);
+        let Some(known) = self.peers.get(&peer) else { return };
+        if self.waits.len() >= MOST_WAITS {
+            let here: BTreeSet<PeerId> = self.peers.values().map(|known| known.who).collect();
+            self.waits.retain(|(who, _), _| here.contains(who));
+        }
+        let wait = self.waits.entry((known.who, at)).or_insert(0);
         *wait = until.max(*wait);
     }
 
@@ -273,11 +288,12 @@ impl Router {
         if self.meshes[at].contains(&peer) {
             return;
         }
-        let is_early = self.waits.get(&(peer, at)).is_some_and(|until| now < *until);
+        let Some(Known { who, is_outbound, .. }) = self.peers.get(&peer) else { return };
+        let is_early = self.waits.get(&(*who, at)).is_some_and(|until| now < *until);
+        let is_outbound = *is_outbound;
         if is_early {
             self.blame(peer, 1);
         }
-        let is_outbound = self.peers.get(&peer).is_some_and(|known| known.is_outbound);
         let is_full = self.meshes[at].len() >= HIGHEST && !is_outbound;
         if is_early || is_full || !self.mine[at] {
             self.hold_off(peer, at, now + PRUNE_WAIT);
@@ -314,16 +330,20 @@ impl Router {
     }
 
     fn answer_want(&mut self, peer: Peer, ids: &[Id], answer: &mut Rpc) {
-        let mut bytes = 0usize;
+        let Some(who) = self.peers.get(&peer).map(|known| known.who) else { return };
+        if ids.is_empty() {
+            return;
+        }
+        let bytes = self.answered.entry(who).or_insert(0);
         for id in ids {
             let Some(cached) = self.cache.get_mut(id) else { continue };
-            let sent = cached.sent.entry(peer).or_insert(0);
-            // It may ask again for what doesn't fit into this answer.
-            if *sent >= RETRANSMISSIONS || (bytes > 0 && bytes + cached.data.len() > LONGEST) {
+            let sent = cached.sent.entry(who).or_insert(0);
+            // It may ask again in the next beat.
+            if *sent >= RETRANSMISSIONS || (*bytes > 0 && *bytes + cached.data.len() > LONGEST) {
                 continue;
             }
             *sent += 1;
-            bytes += cached.data.len();
+            *bytes += cached.data.len();
             let topic = self.names[cached.topic].clone();
             answer.messages.push(Publication { topic, data: cached.data.to_vec(), is_signed: false });
         }
@@ -391,9 +411,7 @@ impl Router {
             Verdict::Reject => {
                 for peer in pending.from {
                     self.blame(peer, 5);
-                    if self.peers.get(&peer).is_some_and(|known| known.faults >= MOST_FAULTS) {
-                        self.drop_peer(peer, out);
-                    }
+                    self.drop_if_bad(peer, out);
                 }
             }
         }
@@ -461,9 +479,13 @@ impl Router {
             known.unwanted.retain(|_, until| *until > beats);
             known.haves = 0;
             known.asked = 0;
-            if beats % 10 == 0 {
-                known.faults = known.faults.saturating_sub(1);
-            }
+        }
+        self.answered.clear();
+        if beats % 10 == 0 {
+            self.faults.retain(|_, faults| {
+                *faults -= 1;
+                *faults > 0
+            });
         }
         while self.seen_order.front().is_some_and(|(since, _)| since + SEEN_TIME <= now) {
             if let Some((_, old)) = self.seen_order.pop_front() {
@@ -515,7 +537,7 @@ impl Router {
         for (missing, only_outbound) in [(missing, false), (missing_outbound, true)] {
             let mut others = Vec::new();
             for (peer, known) in &self.peers {
-                let is_free = !self.meshes[at].contains(peer) && !self.waits.contains_key(&(*peer, at));
+                let is_free = !self.meshes[at].contains(peer) && !self.waits.contains_key(&(known.who, at));
                 if known.topics[at] && is_free && (known.is_outbound || !only_outbound) {
                     others.push(*peer);
                 }

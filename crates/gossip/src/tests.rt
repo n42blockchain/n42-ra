@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use secp::SecretKey;
+use stream::identity::PeerId;
 use stream::varint::read_message;
 use wire::gossip::{message_id, Topic, LONGEST, TOPICS};
 use wire::snappy::longest;
@@ -32,6 +34,15 @@ fn sort(actions: Vec<Action>) -> (BTreeMap<Peer, Rpc>, Vec<[u8; 20]>, Vec<Peer>)
     (sent, checks, dropped)
 }
 
+/// The peer with this number has this key, on every connection.
+fn who(number: u64) -> PeerId {
+    static ALL: OnceLock<Vec<PeerId>> = OnceLock::new();
+    let all = ALL.get_or_init(|| {
+        (1..=40u8).map(|number| PeerId::new(SecretKey::from_bytes(&[number; 32]).unwrap().public())).collect()
+    });
+    all[number as usize]
+}
+
 struct One {
     router: Router,
     now: Time,
@@ -43,7 +54,7 @@ impl One {
         let mut one = One { router: Router::new(GENESIS, &[TOPIC, Topic::Consensus], 5, 0), now: 0 };
         for peer in 0..peers {
             let mut out = Vec::new();
-            one.router.add_peer(peer, peer < outbound, &mut out);
+            one.router.add_peer(peer, who(peer), peer < outbound, &mut out);
             let (hello, ..) = sort(out);
             assert_eq!(hello[&peer].subscriptions.len(), 2);
             one.say(peer, Rpc { subscriptions: vec![(true, TOPIC.name(&GENESIS))], ..Rpc::default() });
@@ -308,10 +319,10 @@ fn a_whole_network_gets_every_message() {
     let mut actions: Vec<(usize, Vec<Action>)> = Vec::new();
     for (from, to) in &links {
         let mut out = Vec::new();
-        routers[*from].add_peer(*to as Peer, true, &mut out);
+        routers[*from].add_peer(*to as Peer, who(*to as u64), true, &mut out);
         actions.push((*from, out));
         let mut out = Vec::new();
-        routers[*to].add_peer(*from as Peer, false, &mut out);
+        routers[*to].add_peer(*from as Peer, who(*from as u64), false, &mut out);
         actions.push((*to, out));
     }
     for now in 0..20_000u64 {
@@ -355,7 +366,7 @@ fn a_whole_network_gets_every_message() {
             }
         }
     }
-    assert!(got.iter().all(|messages| messages.len() == 13), "{:?}", got.iter().map(|m| m.len()).collect::<Vec<usize>>());
+    assert!(got.iter().all(|messages| messages.len() == 13), "{got:?}");
     // Each member gets a message a few times, and not from all.
     assert!(copies / 13 / (count as u64) < HIGHEST as u64, "{copies}");
     assert!(routers.iter().all(|router| (4..=HIGHEST + 2).contains(&router.mesh(TOPIC).len())));
@@ -365,7 +376,7 @@ fn a_whole_network_gets_every_message() {
 #[test]
 fn offers_are_counted_by_rpc() {
     let mut router = Router::new(GENESIS, &TOPICS, 5, 0);
-    router.add_peer(0, false, &mut Vec::new());
+    router.add_peer(0, who(0), false, &mut Vec::new());
     let mut wanted = Vec::new();
     // Each is about all topics. The eleventh is one too many.
     for number in 0..11u8 {
@@ -414,7 +425,7 @@ fn a_router_can_read_all_that_another_sends() {
         let mut router = Router::new(GENESIS, &TOPICS, 5, 0);
         let subscriptions: Vec<(bool, String)> = TOPICS.iter().map(|topic| (true, topic.name(&GENESIS))).collect();
         for peer in 0..20 {
-            router.add_peer(peer, false, &mut Vec::new());
+            router.add_peer(peer, who(peer), false, &mut Vec::new());
             let rpc = Rpc { subscriptions: subscriptions.clone(), ..Rpc::default() };
             router.receive(0, peer, &rpc.encode(), &mut Vec::new());
         }
@@ -470,4 +481,66 @@ fn a_router_can_read_all_that_another_sends() {
     whole.have = rpc.have.clone();
     assert!(whole == rpc);
     assert_eq!(Rpc::default().split(), []);
+}
+
+#[test]
+fn a_new_connection_changes_nothing() {
+    let mut one = One::new(HIGHEST as u64 + 1, 0);
+    let (topic, last) = (TOPIC.name(&GENESIS), HIGHEST as u64);
+    let block = vec![1; 100_000];
+    one.router.publish(0, TOPIC, block.clone(), &mut Vec::new());
+    let mut answers = 0;
+    for connection in 100..110 {
+        one.router.add_peer(connection, who(last), false, &mut Vec::new());
+        for _ in 0..2 {
+            answers += one.say(connection, Rpc { want: vec![id(&block)], ..Rpc::default() }).len();
+        }
+        one.router.remove_peer(connection);
+    }
+    assert_eq!(answers, 3);
+
+    // Sent away, it can't come back sooner, whether it is told to wait here or says so itself.
+    let graft = || Rpc { graft: vec![topic.clone()], ..Rpc::default() };
+    one.say(last, Rpc { prune: vec![(topic.clone(), None)], ..Rpc::default() });
+    one.router.remove_peer(last);
+    one.router.add_peer(200, who(last), false, &mut Vec::new());
+    assert_eq!(sort(one.say(200, graft())).0[&200].prune, [(topic.clone(), Some(60))]);
+    assert_eq!(one.router.mesh(TOPIC), []);
+
+    // What it did wrong stays with it as well.
+    let long = Rpc { messages: vec![message(&vec![1; 80 << 20])], ..Rpc::default() };
+    let mut dropped = 0;
+    for connection in 300..304 {
+        one.router.add_peer(connection, who(last), false, &mut Vec::new());
+        dropped += sort(one.say(connection, long.clone())).2.len();
+        one.router.remove_peer(connection);
+    }
+    assert_eq!(dropped, 1);
+}
+
+#[test]
+fn a_beat_answers_a_limited_number_of_bytes() {
+    let mut one = One::new(1, 0);
+    let mut ids = Vec::new();
+    for number in 0..5u8 {
+        let data = vec![number; 20 << 20];
+        one.router.publish(0, TOPIC, data.clone(), &mut Vec::new());
+        ids.push(id(&data));
+    }
+    let count = |actions| -> usize {
+        let mut count = 0;
+        for action in actions {
+            if let Action::Send { bytes, .. } = action {
+                count += open(&bytes).messages.len();
+            }
+        }
+        count
+    };
+    let mut answers = Vec::new();
+    for wanted in &ids {
+        answers.push(count(one.say(0, Rpc { want: vec![*wanted], ..Rpc::default() })));
+    }
+    assert_eq!(answers, [1, 1, 1, 0, 0]);
+    one.beat();
+    assert_eq!(count(one.say(0, Rpc { want: ids[3..].to_vec(), ..Rpc::default() })), 2);
 }
