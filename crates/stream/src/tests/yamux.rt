@@ -1,0 +1,275 @@
+use super::{hex, Random};
+use crate::yamux::{Event, Limits, Session};
+use crate::Error;
+
+const WINDOW: usize = 256 << 10;
+
+fn pair() -> (Session, Session) {
+    (Session::new(true, Limits::DEFAULT), Session::new(false, Limits::DEFAULT))
+}
+
+/// Sends what waits, both ways, until nothing does.
+fn pass(a: &mut Session, b: &mut Session) {
+    while a.has_output() || b.has_output() {
+        b.receive(&a.take_output()).unwrap();
+        a.receive(&b.take_output()).unwrap();
+    }
+}
+
+fn frame(kind: u8, flags: u16, stream: u32, number: u32) -> Vec<u8> {
+    [&[0, kind][..], &flags.to_be_bytes(), &stream.to_be_bytes(), &number.to_be_bytes()].concat()
+}
+
+#[test]
+fn frames_have_the_bytes_of_the_specification() {
+    let (mut dialer, mut listener) = pair();
+    assert_eq!(dialer.open(), Some(1));
+    assert_eq!(dialer.take_output(), hex("000100010000000100000000"));
+    assert_eq!(listener.open(), Some(2));
+    assert_eq!(listener.take_output(), hex("000100010000000200000000"));
+    assert_eq!(dialer.write(1, b"abc"), 3);
+    dialer.close(1);
+    assert_eq!(dialer.take_output(), hex("000000000000000100000003616263000000040000000100000000"));
+    dialer.ping(7);
+    dialer.reset(1);
+    dialer.go_away();
+    assert_eq!(dialer.take_output(), hex("000200010000000000000007000100080000000100000000000300000000000000000000"));
+    assert_eq!(dialer.open(), None);
+}
+
+#[test]
+fn a_stream_goes_both_ways_and_ends_twice() {
+    let (mut a, mut b) = pair();
+    let id = a.open().unwrap();
+    assert_eq!(a.write(id, b"question"), 8);
+    a.close(id);
+    assert_eq!(a.write(id, b"more"), 0);
+    pass(&mut a, &mut b);
+    assert_eq!(b.take_events(), vec![Event::Opened(id), Event::Readable(id), Event::Ended(id)]);
+    assert_eq!(b.read(id, 5), b"quest");
+    assert_eq!(b.read(id, 100), b"ion");
+    assert_eq!(b.read(id, 100), b"");
+    assert_eq!(b.write(id, b"answer"), 6);
+    b.close(id);
+    assert!(!b.has(id));
+    pass(&mut a, &mut b);
+    assert_eq!(a.take_events(), vec![Event::Readable(id), Event::Ended(id)]);
+    assert_eq!(a.read(id, 100), b"answer");
+    assert!(!a.has(id));
+}
+
+#[test]
+fn the_window_holds_a_sender_back() {
+    let (mut a, mut b) = pair();
+    let id = a.open().unwrap();
+    let data = vec![5u8; WINDOW + 10];
+    let mut sent = 0usize;
+    while sent < WINDOW {
+        sent += a.write(id, &data[sent..]);
+        pass(&mut a, &mut b);
+    }
+    assert_eq!((sent, a.write(id, &data[sent..])), (WINDOW, 0));
+    assert_eq!(b.waiting(id), WINDOW);
+    a.take_events();
+    // Less than half isn't worth a message.
+    b.read(id, WINDOW / 2 - 1);
+    pass(&mut a, &mut b);
+    assert_eq!((a.take_events(), a.write(id, &data[sent..])), (vec![], 0));
+    b.read(id, 1);
+    pass(&mut a, &mut b);
+    assert_eq!((a.take_events(), a.write(id, &data[sent..])), (vec![Event::Writable(id)], 10));
+
+    // A larger window is told with the first message.
+    let limits = Limits { window: 1 << 20, ..Limits::DEFAULT };
+    let (mut a, mut b) = (Session::new(true, Limits::DEFAULT), Session::new(false, limits));
+    let id = a.open().unwrap();
+    pass(&mut a, &mut b);
+    let mut sent = 0usize;
+    loop {
+        let count = a.write(id, &data);
+        pass(&mut a, &mut b);
+        sent += count;
+        if count == 0 {
+            break;
+        }
+    }
+    assert_eq!((sent, b.waiting(id)), (1 << 20, 1 << 20));
+}
+
+/// Many streams at once, whose data comes in pieces of any size and is read in others.
+#[test]
+fn nothing_gets_lost_or_mixed_up() {
+    let (mut random, (mut a, mut b)) = (Random(9), pair());
+    let mut streams = Vec::new();
+    for at in 0..20usize {
+        let id = if at % 2 == 0 { a.open().unwrap() } else { b.open().unwrap() };
+        let length = random.below(3 * WINDOW);
+        // STREAM, what goes from a to b, how much is sent, and what has come.
+        streams.push((id, random.bytes(length), 0usize, Vec::new()));
+    }
+    let (mut to_b, mut to_a) = (Vec::new(), Vec::new());
+    loop {
+        let mut is_done = true;
+        for (id, data, sent, _) in &mut streams {
+            if *sent < data.len() {
+                let end = data.len().min(*sent + random.below(100_000));
+                *sent += a.write(*id, &data[*sent..end]);
+                is_done = false;
+            }
+        }
+        to_b.extend_from_slice(&a.take_output());
+        to_a.extend_from_slice(&b.take_output());
+        for (session, bytes) in [(&mut b, &mut to_b), (&mut a, &mut to_a)] {
+            let count = random.below(150_000).min(bytes.len());
+            session.receive(&bytes[..count]).unwrap();
+            bytes.drain(..count);
+        }
+        for (id, data, _, come) in &mut streams {
+            come.extend_from_slice(&b.read(*id, random.below(150_000)));
+            is_done &= come.len() == data.len();
+        }
+        if is_done && to_a.is_empty() && to_b.is_empty() {
+            break;
+        }
+    }
+    for (id, data, _, come) in &streams {
+        assert!(data == come, "{id}");
+    }
+}
+
+#[test]
+fn streams_can_be_given_up() {
+    let (mut a, mut b) = pair();
+    let (one, two) = (a.open().unwrap(), a.open().unwrap());
+    a.write(one, b"lost");
+    a.write(two, b"kept");
+    pass(&mut a, &mut b);
+    b.take_events();
+    b.reset(one);
+    // This is on its way when the other side doesn't know yet.
+    a.write(one, b"late");
+    pass(&mut a, &mut b);
+    assert_eq!(a.take_events(), vec![Event::Reset(one)]);
+    assert_eq!((b.take_events(), b.read(one, 9).len(), b.read(two, 9)), (vec![], 0, b"kept".to_vec()));
+    assert_eq!((a.has(one), b.has(one), a.write(one, b"x")), (false, false, 0));
+}
+
+#[test]
+fn too_many_streams_are_reset() {
+    let (mut a, mut b) = pair();
+    for _ in 0..Limits::DEFAULT.theirs {
+        a.open().unwrap();
+    }
+    pass(&mut a, &mut b);
+    assert!(a.take_events().is_empty());
+    let extra = a.open().unwrap();
+    pass(&mut a, &mut b);
+    assert_eq!(a.take_events(), vec![Event::Reset(extra)]);
+    // Our own streams don't count, and room comes back.
+    assert!(b.open().is_some());
+    a.reset(1);
+    let next = a.open().unwrap();
+    pass(&mut a, &mut b);
+    assert!(b.has(next) && !b.has(extra));
+    let mut count = 0u32;
+    while b.open().is_some() {
+        count += 1;
+    }
+    assert_eq!(count, 1023);
+}
+
+#[test]
+fn whoever_breaks_the_rules_is_told_goodbye() {
+    const SYN: u16 = 1;
+    const FIN: u16 = 4;
+    let check = |frames: &[Vec<u8>], expected: Error| {
+        let mut session = Session::new(false, Limits::DEFAULT);
+        assert_eq!(session.receive(&frames.concat()), Err(expected));
+        let output = session.take_output();
+        assert!(output.ends_with(&frame(3, 0, 0, 1)));
+        assert_eq!((session.receive(&[]), session.open()), (Err(expected), None));
+    };
+    check(&[hex("010000000000000000000000")], Error::Form);
+    check(&[frame(4, 0, 0, 0)], Error::Form);
+    // Numbers that the dialer doesn't have, or has already.
+    check(&[frame(0, SYN, 2, 0)], Error::Form);
+    check(&[frame(1, SYN, 0, 0)], Error::Form);
+    check(&[frame(1, SYN, 1, 0), frame(0, SYN, 1, 0)], Error::Form);
+    // More than the window, in one frame or in two, and known before the data comes.
+    check(&[frame(0, SYN, 1, WINDOW as u32 + 1)], Error::Window);
+    check(&[frame(0, 0, 77, WINDOW as u32 + 1)], Error::Window);
+    check(&[frame(0, SYN, 1, 1), vec![0], frame(0, 0, 1, WINDOW as u32)], Error::Window);
+    check(&[frame(1, SYN, 1, u32::MAX)], Error::Window);
+    // Data behind the end.
+    check(&[frame(0, SYN | FIN, 1, 0), frame(0, 0, 1, 1)], Error::Form);
+}
+
+#[test]
+fn a_peer_that_never_reads_is_stopped() {
+    // Pings, and streams beyond the limit, each want an answer.
+    let limits = Limits { theirs: 0, ..Limits::DEFAULT };
+    for ask in [frame(2, 1, 0, 1), frame(1, 1, 1, 0)] {
+        let mut session = Session::new(false, limits);
+        let mut asked = 0usize;
+        while session.receive(&ask).is_ok() {
+            asked += 1;
+        }
+        assert_eq!(session.receive(&ask), Err(Error::Flood));
+        assert_eq!(asked, (512 << 10) / 12 + 1);
+        // It is fine if we get rid of the answers.
+        let mut session = Session::new(false, limits);
+        for _ in 0..asked * 2 {
+            assert_eq!(session.receive(&ask), Ok(()));
+            session.take_output();
+        }
+    }
+}
+
+#[test]
+fn pings_and_goodbyes_arrive() {
+    let (mut a, mut b) = pair();
+    a.ping(5);
+    pass(&mut a, &mut b);
+    assert_eq!((a.take_events(), b.take_events()), (vec![Event::Pong(5)], vec![]));
+    // One that nobody asked for.
+    a.receive(&frame(2, 2, 0, 5)).unwrap();
+    assert!(a.take_events().is_empty());
+    b.go_away();
+    pass(&mut a, &mut b);
+    assert_eq!((a.take_events(), a.open()), (vec![Event::GoneAway(0)], None));
+}
+
+/// Whatever comes, nothing panics, and no more is kept than the windows allow.
+#[test]
+fn random_frames_do_no_harm() {
+    let mut random = Random(3);
+    let limits = Limits { theirs: 3, ..Limits::DEFAULT };
+    for _ in 0..3000 {
+        let mut session = Session::new(false, limits);
+        session.open();
+        session.open();
+        for _ in 0..60 {
+            let number = [0, 1, 40, WINDOW, WINDOW + 1, u32::MAX as usize][random.below(6)] as u32;
+            let mut bytes = frame(random.below(4) as u8, random.below(16) as u16, random.below(8) as u32, number);
+            if random.below(40) == 0 {
+                bytes[random.below(12)] = random.next() as u8;
+            }
+            let count = random.below(50);
+            bytes.extend_from_slice(&vec![0; if number == 40 { 40 } else { count * random.below(2) }]);
+            if session.receive(&bytes).is_err() {
+                break;
+            }
+            for id in 0..8u32 {
+                assert!(session.waiting(id) <= WINDOW);
+                match random.below(12) {
+                    0 => session.close(id),
+                    1 => session.reset(id),
+                    2 => drop(session.read(id, 30)),
+                    3 => drop(session.write(id, &[1; 100])),
+                    _ => {}
+                }
+            }
+            session.take_output();
+        }
+    }
+}

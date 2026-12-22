@@ -1,0 +1,416 @@
+//! yamux: many streams on one connection, each with a window that says how much may still be sent.
+//!
+//! The other side can make us keep at most a window for each of its streams, and a bounded number of answers.
+
+use crate::Error;
+use std::collections::BTreeMap;
+
+const HEADER: usize = 12;
+/// What each side may send on a new stream before it hears more.
+const WINDOW: u32 = 256 << 10;
+/// Longer data goes out in several frames, so that streams take turns.
+const LONGEST_DATA: usize = 16 << 10;
+/// No more data is taken while so much waits to be sent.
+const MOST_DATA: usize = 256 << 10;
+/// And no more answers beyond this. Whoever causes them doesn't read.
+const MOST_OUTPUT: usize = 512 << 10;
+
+// Kinds of frames.
+const DATA: u8 = 0;
+const UPDATE: u8 = 1;
+const PING: u8 = 2;
+const GO_AWAY: u8 = 3;
+
+// Flags.
+const NEW: u16 = 1;
+const ANSWER: u16 = 2;
+const END: u16 = 4;
+const RESET: u16 = 8;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// How many streams the other side may have open. One more is reset.
+    pub theirs: usize,
+    /// How many we may have.
+    pub ours: usize,
+    /// How much of a stream may wait for us to read it. At least 256 KiB, which the protocol gives everybody.
+    pub window: u32,
+}
+
+impl Limits {
+    pub const DEFAULT: Limits = Limits { theirs: 128, ours: 1024, window: WINDOW };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Event {
+    /// The other side opened a stream.
+    Opened(u32),
+    /// A stream that had nothing to read has something. It comes again only after everything was read.
+    Readable(u32),
+    /// A stream whose window was used up can take more.
+    Writable(u32),
+    /// The other side sends no more on this stream. What came before can still be read.
+    Ended(u32),
+    /// The other side gave the stream up, with all that wasn't read.
+    Reset(u32),
+    /// Our ping came back.
+    Pong(u32),
+    /// The other side wants no more streams. 0 stands for a normal end.
+    GoneAway(u32),
+}
+
+struct Stream {
+    /// How much we may send.
+    send: u32,
+    /// How much the other side may send.
+    receive: u32,
+    /// What was read since the other side last heard of it.
+    read: u32,
+    waiting: Vec<u8>,
+    have_we_ended: bool,
+    have_they_ended: bool,
+}
+
+pub struct Session {
+    limits: Limits,
+    is_dialer: bool,
+    /// The number of our next stream.
+    next: u64,
+    streams: BTreeMap<u32, Stream>,
+    /// How many of them are the other side's.
+    theirs: usize,
+    /// The start of a header.
+    header: [u8; HEADER],
+    filled: usize,
+    /// The stream of the frame whose data is coming in, and how much is left.
+    data: (u32, usize),
+    /// Whether that ends the stream.
+    is_last: bool,
+    ping: Option<u32>,
+    is_going: bool,
+    failure: Option<Error>,
+    output: Vec<u8>,
+    events: Vec<Event>,
+}
+
+impl Session {
+    pub fn new(is_dialer: bool, limits: Limits) -> Session {
+        let limits = Limits { window: limits.window.max(WINDOW), ..limits };
+        Session {
+            limits,
+            is_dialer,
+            next: if is_dialer { 1 } else { 2 },
+            streams: BTreeMap::new(),
+            theirs: 0,
+            header: [0; HEADER],
+            filled: 0,
+            data: (0, 0),
+            is_last: false,
+            ping: None,
+            is_going: false,
+            failure: None,
+            output: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+
+    /// Takes all that came in. After an error, only `take_output` is of use, which then says goodbye. The caller takes
+    /// the events each time, as there can be one for every 12 bytes.
+    pub fn receive(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
+        let result = self.take_all(bytes);
+        if let Err(error) = result {
+            self.failure = Some(error);
+            self.streams.clear();
+            self.theirs = 0;
+            const PROTOCOL_ERROR: u32 = 1;
+            self.put_header(GO_AWAY, 0, 0, PROTOCOL_ERROR);
+        }
+        result
+    }
+
+    fn take_all(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            if self.data.1 > 0 {
+                let count = self.data.1.min(rest.len());
+                let (now, later) = rest.split_at(count);
+                rest = later;
+                self.data.1 -= count;
+                self.take_data(now);
+                continue;
+            }
+            let count = (HEADER - self.filled).min(rest.len());
+            self.header[self.filled..self.filled + count].copy_from_slice(&rest[..count]);
+            self.filled += count;
+            rest = &rest[count..];
+            if self.filled == HEADER {
+                self.filled = 0;
+                self.take_header()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn take_header(&mut self) -> Result<(), Error> {
+        let [version, kind, a, b, c, d, e, f, g, h, i, j] = self.header;
+        let flags = u16::from_be_bytes([a, b]);
+        let (stream, number) = (u32::from_be_bytes([c, d, e, f]), u32::from_be_bytes([g, h, i, j]));
+        if version != 0 {
+            return Err(Error::Form);
+        }
+        match kind {
+            DATA | UPDATE => self.take_frame(kind, flags, stream, number),
+            PING if flags & NEW != 0 => self.answer(PING, ANSWER, 0, number),
+            PING => {
+                if self.ping == Some(number) {
+                    self.ping = None;
+                    self.events.push(Event::Pong(number));
+                }
+                Ok(())
+            }
+            GO_AWAY => {
+                self.is_going = true;
+                self.events.push(Event::GoneAway(number));
+                Ok(())
+            }
+            _ => Err(Error::Form),
+        }
+    }
+
+    fn take_frame(&mut self, kind: u8, flags: u16, id: u32, number: u32) -> Result<(), Error> {
+        if kind == DATA {
+            // No stream has a larger window, not even one that is gone and whose data gets lost here.
+            if number > self.limits.window {
+                return Err(Error::Window);
+            }
+            self.data = (id, number as usize);
+            self.is_last = false;
+        }
+        if flags & RESET != 0 {
+            // The number may be the reason. If it is a length, the data gets lost, as the stream is gone.
+            if self.remove(id) {
+                self.events.push(Event::Reset(id));
+            }
+            return Ok(());
+        }
+        if flags & NEW != 0 {
+            self.take_stream(id)?;
+        }
+        // It may have been reset a moment ago, and then the other side doesn't know yet.
+        let Some(stream) = self.streams.get_mut(&id) else { return Ok(()) };
+        if stream.have_they_ended {
+            // Nothing may come now but more room for us.
+            if kind == DATA && number > 0 {
+                return Err(Error::Form);
+            }
+        }
+        if kind == DATA {
+            stream.receive = stream.receive.checked_sub(number).ok_or(Error::Window)?;
+        } else {
+            let before = stream.send;
+            stream.send = before.checked_add(number).ok_or(Error::Window)?;
+            if before == 0 && number > 0 && !stream.have_we_ended {
+                self.events.push(Event::Writable(id));
+            }
+        }
+        if flags & END != 0 {
+            if self.data.1 > 0 && kind == DATA {
+                self.is_last = true;
+            } else {
+                self.end(id);
+            }
+        }
+        Ok(())
+    }
+
+    fn take_stream(&mut self, id: u32) -> Result<(), Error> {
+        // The dialer's streams have odd numbers. They may come in another order than that of their numbers.
+        if id == 0 || (id % 2 == 1) == self.is_dialer || self.streams.contains_key(&id) {
+            return Err(Error::Form);
+        }
+        if self.theirs >= self.limits.theirs {
+            return self.answer(UPDATE, RESET, id, 0);
+        }
+        self.theirs += 1;
+        self.add(id);
+        self.events.push(Event::Opened(id));
+        self.answer(UPDATE, ANSWER, id, self.limits.window - WINDOW)
+    }
+
+    fn add(&mut self, id: u32) {
+        let stream = Stream {
+            send: WINDOW,
+            receive: self.limits.window,
+            read: 0,
+            waiting: Vec::new(),
+            have_we_ended: false,
+            have_they_ended: false,
+        };
+        self.streams.insert(id, stream);
+    }
+
+    fn take_data(&mut self, bytes: &[u8]) {
+        let (id, left) = self.data;
+        let Some(stream) = self.streams.get_mut(&id) else { return };
+        if stream.waiting.is_empty() {
+            self.events.push(Event::Readable(id));
+        }
+        stream.waiting.extend_from_slice(bytes);
+        if left == 0 && self.is_last {
+            self.end(id);
+        }
+    }
+
+    /// The other side has ended its half.
+    fn end(&mut self, id: u32) {
+        let Some(stream) = self.streams.get_mut(&id) else { return };
+        if !stream.have_they_ended {
+            stream.have_they_ended = true;
+            self.events.push(Event::Ended(id));
+        }
+        self.forget_if_done(id);
+    }
+
+    fn forget_if_done(&mut self, id: u32) {
+        let is_done = match self.streams.get(&id) {
+            Some(stream) => stream.have_we_ended && stream.have_they_ended && stream.waiting.is_empty(),
+            None => false,
+        };
+        if is_done {
+            self.remove(id);
+        }
+    }
+
+    fn remove(&mut self, id: u32) -> bool {
+        if self.streams.remove(&id).is_none() {
+            return false;
+        }
+        if (id % 2 == 1) != self.is_dialer {
+            self.theirs -= 1;
+        }
+        true
+    }
+
+    fn put_header(&mut self, kind: u8, flags: u16, stream: u32, number: u32) {
+        self.output.extend_from_slice(&[0, kind]);
+        self.output.extend_from_slice(&flags.to_be_bytes());
+        self.output.extend_from_slice(&stream.to_be_bytes());
+        self.output.extend_from_slice(&number.to_be_bytes());
+    }
+
+    /// A frame that the other side caused.
+    fn answer(&mut self, kind: u8, flags: u16, stream: u32, number: u32) -> Result<(), Error> {
+        if self.output.len() >= MOST_OUTPUT {
+            return Err(Error::Flood);
+        }
+        self.put_header(kind, flags, stream, number);
+        Ok(())
+    }
+
+    /// A new stream of ours. `None` if there are too many, or if the other side wants no more.
+    pub fn open(&mut self) -> Option<u32> {
+        let ours = self.streams.len() - self.theirs;
+        if self.failure.is_some() || self.is_going || ours >= self.limits.ours || self.next > u32::MAX as u64 {
+            return None;
+        }
+        let id = self.next as u32;
+        self.next += 2;
+        self.add(id);
+        self.put_header(UPDATE, NEW, id, self.limits.window - WINDOW);
+        Some(id)
+    }
+
+    /// Sends the start of the bytes, and returns how many that are. It is less than all if the window is used up, where
+    /// `Writable` follows, or if too much waits in the output, which the caller sees there.
+    pub fn write(&mut self, id: u32, bytes: &[u8]) -> usize {
+        let mut sent = 0usize;
+        while sent < bytes.len() && self.output.len() < MOST_DATA {
+            let Some(stream) = self.streams.get_mut(&id) else { break };
+            let count = (bytes.len() - sent).min(stream.send as usize).min(LONGEST_DATA);
+            if count == 0 || stream.have_we_ended {
+                break;
+            }
+            stream.send -= count as u32;
+            self.put_header(DATA, 0, id, count as u32);
+            self.output.extend_from_slice(&bytes[sent..sent + count]);
+            sent += count;
+        }
+        sent
+    }
+
+    /// Up to `most` bytes that came in. Reading is what allows the other side to send more.
+    pub fn read(&mut self, id: u32, most: usize) -> Vec<u8> {
+        let Some(stream) = self.streams.get_mut(&id) else { return Vec::new() };
+        let bytes = if most >= stream.waiting.len() {
+            std::mem::take(&mut stream.waiting)
+        } else {
+            let rest = stream.waiting.split_off(most);
+            std::mem::replace(&mut stream.waiting, rest)
+        };
+        stream.read += bytes.len() as u32;
+        if !stream.have_they_ended && stream.read >= self.limits.window / 2 {
+            let count = std::mem::take(&mut stream.read);
+            stream.receive += count;
+            self.put_header(UPDATE, 0, id, count);
+        }
+        self.forget_if_done(id);
+        bytes
+    }
+
+    /// Ends our half of the stream. The other half goes on until the other side ends it too.
+    pub fn close(&mut self, id: u32) {
+        let Some(stream) = self.streams.get_mut(&id) else { return };
+        if !stream.have_we_ended {
+            stream.have_we_ended = true;
+            self.put_header(DATA, END, id, 0);
+        }
+        self.forget_if_done(id);
+    }
+
+    /// Gives the stream up at once, with all that waits.
+    pub fn reset(&mut self, id: u32) {
+        if self.remove(id) {
+            self.put_header(UPDATE, RESET, id, 0);
+        }
+    }
+
+    /// Asks the other side for a sign of life. `Pong` follows. Another ping before that takes its place.
+    pub fn ping(&mut self, number: u32) {
+        self.ping = Some(number);
+        self.put_header(PING, NEW, 0, number);
+    }
+
+    /// Says that this is the normal end. The caller sends the output and ends the connection.
+    pub fn go_away(&mut self) {
+        self.is_going = true;
+        self.put_header(GO_AWAY, 0, 0, 0);
+    }
+
+    pub fn has_output(&self) -> bool {
+        !self.output.is_empty()
+    }
+
+    pub fn take_output(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.output)
+    }
+
+    /// What happened, in this order.
+    pub fn take_events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.events)
+    }
+
+    pub fn has(&self, id: u32) -> bool {
+        self.streams.contains_key(&id)
+    }
+
+    /// How many bytes wait to be read.
+    pub fn waiting(&self, id: u32) -> usize {
+        match self.streams.get(&id) {
+            Some(stream) => stream.waiting.len(),
+            None => 0,
+        }
+    }
+}
