@@ -1,0 +1,174 @@
+//! The vectors of the shared standard for reports of views, and what they leave open.
+
+use bls::{PublicKey, SecretKey};
+use crypto::keccak256;
+
+use crate::certificate::{Certificate, Committee, Joined, Phase, TimeoutCertificate};
+use crate::report::{read_report, write_report, Collection, JoinFault, Proof, Refusal, Report};
+use crate::tests::{array, hex, lines};
+use crate::views::Schedule;
+use crate::Hash;
+
+const VECTORS: &str = "testdata/profile-reports.txt";
+
+/// The names of the checks in the standard.
+fn name(refusal: Refusal) -> &'static str {
+    match refusal {
+        Refusal::TooLong => "over_cap",
+        Refusal::Length => "body_length",
+        Refusal::Version => "version",
+        Refusal::Member => "non_member",
+        Refusal::Signature => "signature",
+        Refusal::Kind => "unknown_kind",
+        Refusal::Change => "changes_hash",
+        Refusal::Encoding => "cert_encoding",
+        Refusal::Certificate => "qc_aggregate",
+        Refusal::Timeout => "tc_aggregate",
+        Refusal::Highest => "tc_high_qc",
+        Refusal::Bound => "bound",
+        Refusal::Join(fault) => match fault {
+            JoinFault::Length => "jc_length",
+            JoinFault::NoGroup => "jc_no_group",
+            JoinFault::EmptyGroup => "jc_empty_group",
+            JoinFault::ViewOrder => "jc_view_order",
+            JoinFault::SignerOrder => "jc_signer_order",
+            JoinFault::Twice => "jc_duplicate",
+            JoinFault::Count => "jc_count",
+            JoinFault::Member => "jc_non_member",
+            JoinFault::ViewZero => "jc_view_zero",
+            JoinFault::Signature => "jc_aggregate",
+        },
+    }
+}
+
+fn secret(member: u8) -> SecretKey {
+    let mut bytes = keccak256(&[b'r', member]);
+    bytes[0] = 1;
+    SecretKey::from_bytes(&bytes).expect("it is below the order")
+}
+
+fn committee(members: u8) -> Committee {
+    let keys: Vec<PublicKey> = (0..members).map(|member| *secret(member).public_key()).collect();
+    Committee::of(1143, [4; 32], keys)
+}
+
+fn schedule(tenure: u64) -> Schedule {
+    Schedule { members: 4, tenure, epoch_length: 200 }
+}
+
+fn votes(committee: &Committee, phase: Phase, view: u64, block: &Hash, count: u8) -> Joined {
+    let bytes = committee.signed_bytes(phase, view, block);
+    let list: Vec<(usize, [u8; 96])> = (0..count).map(|member| (member as usize, secret(member).sign(&bytes))).collect();
+    Joined::new(committee.len(), &list).expect("the votes are right")
+}
+
+#[test]
+fn reports_are_judged_as_in_the_standard() {
+    let all = lines(VECTORS);
+    let mut keys = Vec::new();
+    for line in &all[..4] {
+        keys.push(PublicKey::from_bytes(&array(&line[1])).expect("it is a key"));
+    }
+    let committee = Committee::of(all[4][1].parse().expect("a number"), array(&all[4][2]), keys);
+    let (mut accepted, mut refused) = (0, 0);
+    for line in &all[5..] {
+        let [_, called, tenure, epoch, nonce, body, _, verdict, detail] = &line[..] else { panic!("{line:?}") };
+        let schedule = Schedule {
+            members: 4,
+            tenure: tenure.parse().expect("a number"),
+            epoch_length: epoch.parse().expect("a number"),
+        };
+        let (body, nonce) = (hex(body), array(nonce));
+        // Nobody of the four asks, but for one case below.
+        let read = read_report(&body, &nonce, 9, &committee, &schedule);
+        match read {
+            Ok(report) => {
+                assert_eq!(verdict, "accept", "{called}");
+                assert!(detail == "-" || detail.parse() == Ok(report.leads_to), "{called}");
+                // Written again from what was read, it is the same but for the signature.
+                let again = write_report(&committee, report.member, report.view, &report.proof, &nonce, |bytes| {
+                    assert_eq!(bytes, hex(&line[6]), "{called}");
+                    [0; 96]
+                });
+                assert_eq!(again[..again.len() - 96], body[..body.len() - 96], "{called}");
+                let own = read_report(&body, &nonce, report.member, &committee, &schedule);
+                assert_eq!(own, Err(Refusal::Member));
+                accepted += 1;
+            }
+            Err(refusal) => {
+                assert_eq!(verdict, "refuse", "{called}: {refusal:?}");
+                assert!(detail.split(',').any(|check| check == name(refusal)), "{called}: {refusal:?} and not {detail}");
+                refused += 1;
+            }
+        }
+    }
+    assert_eq!((accepted, refused), (9, 32));
+}
+
+#[test]
+fn a_timeout_certificate_may_hold_one_of_its_own_view() {
+    let committee = committee(4);
+    let nonce = [8; 32];
+    for (view, is_real, is_right) in [(39, true, true), (40, true, true), (50, true, true), (39, false, false)] {
+        let signers = votes(&committee, Phase::Vote, view, &[3; 32], 3);
+        let block = if is_real { [3; 32] } else { [4; 32] };
+        let highest = Certificate::Of { view, block, joined: signers };
+        let joined = votes(&committee, Phase::Timeout, 40, &[0; 32], 3);
+        let proof = Proof::Timeout(TimeoutCertificate { view: 40, joined, highest });
+        let body = write_report(&committee, 2, 48, &proof, &nonce, |bytes| secret(2).sign(bytes));
+        let read = read_report(&body, &nonce, 0, &committee, &schedule(8));
+        assert_eq!(read.err(), if is_right { None } else { Some(Refusal::Highest) }, "{view} {is_real}");
+    }
+}
+
+#[test]
+fn damaged_reports_never_count() {
+    let committee = committee(4);
+    let nonce = [8; 32];
+    let sign = |member: u8, view: u64| secret(member).sign(&committee.signed_bytes(Phase::Timeout, view, &[0; 32]));
+    let signature = bls::join(&[sign(1, 9), sign(3, 7)]).expect("two signatures");
+    let proof = Proof::Join { views: vec![(1, 9), (3, 7)], signature };
+    let body = write_report(&committee, 2, 7, &proof, &nonce, |bytes| secret(2).sign(bytes));
+    let read = read_report(&body, &nonce, 0, &committee, &schedule(8)).expect("it is right");
+    assert_eq!((read.member, read.view, read.leads_to), (2, 7, 7));
+    for at in 0..body.len() {
+        let mut changed = body.clone();
+        changed[at] ^= 1 << (at % 8);
+        assert!(read_report(&changed, &nonce, 0, &committee, &schedule(8)).is_err(), "byte {at}");
+        assert!(read_report(&body[..at], &nonce, 0, &committee, &schedule(8)).is_err(), "length {at}");
+    }
+    // A long list of signers costs no more than a short one.
+    let mut long = vec![1u8, 0];
+    long.extend_from_slice(&7u64.to_le_bytes());
+    long.extend_from_slice(&8000u16.to_le_bytes());
+    for member in 0..8000u16 {
+        long.extend_from_slice(&member.to_le_bytes());
+    }
+    let mut body = body[..13].to_vec();
+    body.push(4);
+    body.extend_from_slice(&[0; 32]);
+    body.extend_from_slice(&(long.len() as u32).to_le_bytes());
+    body.extend_from_slice(&long);
+    body.extend_from_slice(&[0; 96]);
+    assert_eq!(read_report(&body, &nonce, 0, &committee, &schedule(8)), Err(Refusal::Signature));
+}
+
+#[test]
+fn a_floor_needs_enough_different_members() {
+    let report = |member: usize, leads_to: u64| Report { member, view: 1, proof: Proof::Vote(Certificate::Start), leads_to };
+    // Of seven, five others have to answer.
+    let mut all = Collection::new([1; 32]);
+    for member in [0, 1, 1, 1, 2, 3] {
+        assert_eq!(all.count(&report(member, 40 + member as u64), 7, &schedule(1)), None);
+    }
+    assert_eq!(all.count(&report(5, 3), 7, &schedule(1)), Some(44));
+    assert_eq!(all.count(&report(6, 90), 7, &schedule(1)), Some(91));
+    // Nobody knows of any certificate. A vote in the first view may be lost all the same.
+    for (tenure, floor) in [(1, 2), (8, 8)] {
+        let mut all = Collection::new([1; 32]);
+        for member in [1, 2] {
+            assert_eq!(all.count(&report(member, 1), 4, &schedule(tenure)), None);
+        }
+        assert_eq!(all.count(&report(3, 1), 4, &schedule(tenure)), Some(floor));
+    }
+}
