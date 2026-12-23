@@ -17,5 +17,5 @@ and writes only its own memory, with no use after free and no data race. That is
 **Trusted**: what [Rattle's threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) lists, such as AnTT's
 kernel, the front end, the models of x86 and Linux, and the build. There are no axioms, and no `unsafe` code of our own.
 
-Most crates need nothing by hand. Where the compiler leaves a goal, the crate's `proofs/Lib.antt` answers it. So far that is only
+`bazel-rules.sh` writes the file of a new crate. Most crates need nothing by hand. Where the compiler leaves a goal, the crate's `proofs/Lib.antt` answers it. So far that is only
 the form of the request of `poll` in `stream` and `peers`, and what the loop of `for_linux` keeps.
