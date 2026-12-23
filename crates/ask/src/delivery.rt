@@ -9,12 +9,13 @@
 use std::collections::BTreeMap;
 
 use gossip::router::Peer;
-use member::member::Event;
+use member::member::{Event, KEPT_VIEWS};
 use peers::request::{Part, Request, BUSY, TAKEN, WRONG};
 use profile::certificate::{Certificate, Committee};
 use profile::message::Message;
 use profile::Hash;
 use stream::identity::PeerId;
+use wire::gossip::Topic;
 
 use crate::network::Network;
 use crate::Time;
@@ -93,9 +94,11 @@ impl Deliveries {
         message.map(|message| Event::Received { message })
     }
 
-    /// Whether gossip may pass on this message of a peer, which `Member::may_go_on` has let through. It needs none for views before `first`. A
-    /// Timeout that came directly, or that comes again, goes to all the others directly, and then gossip has nothing to do.
-    pub fn pass(&mut self, now: Time, first: u64, peer: Peer, is_direct: bool, message: &Message, committee: &Committee, network: &impl Network) -> bool {
+    /// Whether gossip may pass on this message of a peer, which `Member::may_go_on` has let through. It came by the topic, or directly if there
+    /// is none. `view` is this member's, and `lock` that of its lock. A Timeout that came directly, or that comes again, goes to all the others
+    /// directly, and then gossip has nothing to do. `None` stands for a false message, which nobody needs to look at again. The peer may be
+    /// honest and only not check what it passes on, so that alone is no reason to shut it out.
+    pub fn pass(&mut self, now: Time, (view, lock): (u64, u64), peer: Peer, topic: Option<Topic>, message: &Message, committee: &Committee, network: &impl Network) -> Option<bool> {
         // No signature covers the certificate, so others can put in a true one that isn't the sender's. Only the right one makes a proposal
         // useful, and nobody can always tell which that is. Of all others the highest is the best.
         let none = (0, [0; 32]);
@@ -112,33 +115,36 @@ impl Deliveries {
             Message::Prepared { view, block, .. } => ((*view, 4, 0, *block), none),
             Message::Timeout { view, highest, sender, .. } => ((*view, 5, *sender, none.1), (highest.view(), none.1)),
             Message::NewView { view, timeout, leader, .. } => ((*view, 6, *leader, none.1), (timeout.highest.view(), none.1)),
-            Message::Decide { view, block, .. } => ((*view, 7, 0, *block), none),
+            // The two topics have different readers.
+            Message::Decide { view, block, .. } => ((*view, if topic == Some(Topic::Decisions) { 8 } else { 7 }, 0, *block), none),
         };
-        self.passed = self.passed.split_off(&(first, 0, 0, none.1));
+        self.passed = self.passed.split_off(&(view.saturating_sub(KEPT_VIEWS), 0, 0, none.1));
         let is_again = match self.passed.get(&key) {
+            // Two are evidence, and a member that signs more of them has no use for anybody. A quorum signs only one.
+            None if self.passed.range((key.0, key.1, key.2, [0; 32])..=(key.0, key.1, key.2, [255; 32])).count() >= 2 => return Some(false),
             None => false,
             Some((of, _)) if key.1 == 1 && of.len() < MOST_PROPOSED && !of.contains(&certificate) => false,
-            Some((of, _)) if key.1 != 1 && of.len() < MOST_PASSED && of.iter().all(|other| certificate > *other) => false,
+            Some((of, _)) if key.1 != 1 && of.len() < MOST_PASSED && certificate.0 >= lock && of.iter().all(|other| certificate > *other) => false,
             Some((of, at)) if key.1 == 5 && of.iter().all(|other| certificate >= *other) && now >= at + PASSED_AGAIN => true,
-            Some(_) => return false,
+            Some(_) => return Some(false),
         };
         if message.is_signed(committee) == Some(false) || !message.is_certified(committee) {
             self.wrong += 1;
-            return false;
+            return None;
         }
         let (of, at) = self.passed.entry(key).or_insert((Vec::new(), now));
         *at = now;
         if !of.contains(&certificate) {
             of.push(certificate);
         }
-        if !is_direct && !is_again {
-            return true;
+        if topic.is_some() && !is_again {
+            return Some(true);
         }
         let bytes = message.seal_for(committee);
         for (other, _) in network.connected().iter().filter(|(other, _)| *other != peer) {
             network.ask(*other, Request::Message(bytes.clone()));
         }
-        false
+        Some(false)
     }
 
     /// The form comes first, as it says whose message it is. Only what costs the check of a signature uses room up.
