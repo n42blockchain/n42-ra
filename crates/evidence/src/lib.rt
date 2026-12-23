@@ -1,0 +1,156 @@
+#![dialect(Rust)]
+
+//! The committee's evidence of N42's shared standard (its rules A19 and B5). Each header from block 2 on has the hash
+//! of the evidence for its parent in `Header::evidence_root`.
+//!
+//! **The evidence proves nothing.** The keys of the whole pool come from a seed that is public in the genesis file, so
+//! anyone can make it, for any block. It stands in for signatures of phones until there are some (AM23). The field is
+//! only checked so that all clients agree on it. The sum of secret keys and the time taken here are no secrets either.
+//!
+//! One key signs for all members of a committee: the sum of their secret keys gives the sum of their signatures. Only
+//! the keys of the committee are derived, so neither the time nor the memory grows with the pool, and nothing is kept
+//! between blocks.
+
+use std::collections::BTreeMap;
+
+use crypto::{blake3, hkdf_expand, hkdf_extract, sha256};
+use profile::genesis::Settings;
+use profile::Hash;
+
+/// The order of the groups of BLS12-381, with the least significant word first.
+const ORDER: [u64; 4] = [0xffff_ffff_0000_0001, 0x53bd_a402_fffe_5bfe, 0x3339_d808_09a1_d805, 0x73ed_a753_299d_7d48];
+const SALT: &[u8] = b"BLS-SIG-KEYGEN-SALT-";
+/// The bytes that a key is reduced from.
+const WIDE_KEY: usize = 48;
+
+/// The `evidence_root` of the block after this one, whose header has this number, hash and receipts root. It is zero
+/// after the genesis block.
+///
+/// `None` if the settings give no committee that the format can hold: with none or more than 65535 members, with more
+/// than the pool has, or with a pool whose growth exceeds 64 bits.
+pub fn evidence_root(settings: &Settings, number: u64, hash: &Hash, receipts_root: &Hash) -> Option<Hash> {
+    if number == 0 {
+        return Some([0; 32]);
+    }
+    Some(blake3(&evidence(settings, number, hash, receipts_root)?))
+}
+
+fn evidence(settings: &Settings, number: u64, hash: &Hash, receipts_root: &Hash) -> Option<Vec<u8>> {
+    let size = settings.committee_size;
+    if size == 0 || size > u16::MAX as u64 {
+        return None;
+    }
+    let mut message = number.to_le_bytes().to_vec();
+    message.extend_from_slice(hash);
+
+    let salt = sha256(SALT);
+    let mut sum = [0u64; 7];
+    for slot in draw(&message, active(settings, number)?, size) {
+        add(&mut sum, &wide_key(&settings.committee_seed, &salt, slot)?);
+    }
+    // This refuses a sum of 0, which no one will ever see.
+    let signature = bls::SecretKey::from_bytes(&reduce(&sum))?.sign(&message);
+
+    // Everyone in the committee has signed, both for the block and as the phones that vouch for its receipts.
+    let mut signed = signature.to_vec();
+    signed.extend_from_slice(&(size as u16).to_le_bytes());
+    for at in 0..size.div_ceil(8) {
+        let members = (size - at * 8).min(8);
+        signed.push(((1u16 << members as u32) - 1) as u8);
+    }
+    let mut bytes = message;
+    bytes.extend_from_slice(&signed);
+    bytes.push(1);
+    bytes.extend_from_slice(receipts_root);
+    bytes.extend_from_slice(&signed);
+    // The time at which the phones signed.
+    bytes.extend_from_slice(&[0; 8]);
+    Some(bytes)
+}
+
+/// How many slots of the pool are in use at a block. They grow from the size of a committee to the whole pool.
+fn active(settings: &Settings, number: u64) -> Option<u64> {
+    let growth = settings.pool_size.checked_sub(settings.committee_size)?;
+    if number >= settings.ramp_blocks {
+        return Some(settings.pool_size);
+    }
+    Some(settings.committee_size + growth.checked_mul(number)? / settings.ramp_blocks)
+}
+
+/// Different slots out of the first `active`, which are at least `size`: the start of a shuffle.
+fn draw(message: &[u8], active: u64, size: u64) -> Vec<u64> {
+    let start = sha256(message);
+    // What the shuffle has put in a place, where that isn't the place's own number.
+    let mut moved: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut slots = Vec::new();
+    for at in 0..size {
+        let mut step = start.to_vec();
+        step.extend_from_slice(&at.to_le_bytes());
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&sha256(&step)[..8]);
+        let other = at + u64::from_le_bytes(word) % (active - at);
+        slots.push(moved.get(&other).copied().unwrap_or(other));
+        // No later step looks at a place up to this one, so only the other one is noted.
+        let own = moved.get(&at).copied().unwrap_or(at);
+        moved.insert(other, own);
+    }
+    slots
+}
+
+/// The secret key of a slot, before it is reduced modulo the order: KeyGen of the IETF's draft for BLS signatures. That
+/// tries again if a key is 0, which no one will ever see.
+fn wide_key(seed: &Hash, salt: &Hash, slot: u64) -> Option<Vec<u8>> {
+    let mut input = seed.to_vec();
+    input.extend_from_slice(&slot.to_be_bytes());
+    let mut secret = sha256(&input).to_vec();
+    secret.push(0);
+    hkdf_expand(&hkdf_extract(salt, &secret), &(WIDE_KEY as u16).to_be_bytes(), WIDE_KEY)
+}
+
+/// Adds a big-endian number of 48 bytes. The sum has room for 2^64 of them.
+fn add(sum: &mut [u64; 7], key: &[u8]) {
+    let mut carry = 0u128;
+    for at in 0..7usize {
+        let mut word = [0u8; 8];
+        if at < WIDE_KEY / 8 {
+            word.copy_from_slice(&key[WIDE_KEY - 8 - at * 8..WIDE_KEY - at * 8]);
+        }
+        let total = sum[at] as u128 + u64::from_be_bytes(word) as u128 + carry;
+        sum[at] = total as u64;
+        carry = total >> 64;
+    }
+}
+
+/// The number modulo the order in big-endian bytes, one bit at a time from the top.
+fn reduce(number: &[u64; 7]) -> [u8; 32] {
+    let mut value = [0u64; 4];
+    for place in 0..448usize {
+        let bit = 447 - place;
+        // The value is below the order, so its double fits, and one subtraction is enough.
+        let mut carry = (number[bit / 64] >> (bit % 64) as u32) & 1;
+        for at in 0..4usize {
+            let word = value[at];
+            value[at] = (word << 1) | carry;
+            carry = word >> 63;
+        }
+        let mut less = [0u64; 4];
+        let mut borrow = false;
+        for at in 0..4usize {
+            let (first, under) = value[at].overflowing_sub(ORDER[at]);
+            let (second, under_again) = first.overflowing_sub(borrow as u64);
+            less[at] = second;
+            borrow = under || under_again;
+        }
+        if !borrow {
+            value = less;
+        }
+    }
+    let mut bytes = [0u8; 32];
+    for at in 0..4usize {
+        bytes[24 - at * 8..32 - at * 8].copy_from_slice(&value[at].to_be_bytes());
+    }
+    bytes
+}
+
+#[cfg(test)]
+mod tests;
