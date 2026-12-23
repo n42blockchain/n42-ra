@@ -85,7 +85,7 @@ start unchecked-range 's/^        if !self\.keys\.is_valid(certificate, Phase::C
 start range-moves-nobody 's/^            self\.adopt(certificate, Phase::Commit, certificate\.view(), out);$//'
 start forget-stored-blocks 's/^            if block\.is_stored {$/            if false {/'
 start any-highest-after-a-start 's/^            let phase = phase_of(&record\.highest);$/            let phase = Some(Phase::Vote);/'
-start ignore-the-floor 's/let may_vote = self\.record\.marks\.may_vote/let may_vote = (Marks { floor: 0, ..self.record.marks }).may_vote/;s/{Entry, Schedule, Timers}/{Entry, Marks, Schedule, Timers}/'
+start ignore-the-floor 's/let may_vote = self\.record\.marks\.may_vote/let may_vote = (Marks { floor: 0, ..self.record.marks }).may_vote/;s/{Entry, Schedule, Timers}/{Entry, Marks, Schedule, Timers}/;s/if !self\.record\.marks\.vote(self\.view) {/self.record.marks.voted = self.view; if false {/'
 start highest-not-in-the-record 's/^            Some(Entering { lock: Some((lock, _)), \.\. }) if .*$//'
 start only-the-first-certificate 's/^            if known\.block != block || is_there || !is_useful {$/            if true {/'
 start commits-not-recorded 's/ || self\.record\.committed\.view() > self\.recorded {$/ {/'
