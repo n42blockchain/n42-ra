@@ -3,6 +3,8 @@
 use member::member::{Event, Link};
 use member::record::Record;
 use profile::certificate::Certificate;
+use profile::views::Marks;
+use profile::Hash;
 use store::disk::Disk;
 
 use crate::blocks::{Found, Origin};
@@ -50,11 +52,13 @@ impl<D> Started<D> {
 /// `last_final` is the certificate of the commit of the last final block in the archive, or `Start`. A member without its
 /// record goes on from there, and not from genesis. `floor` is what the operator says of a member that
 /// lost its record: 0 if its key never signed anything on this chain, and else a view above all in which it may have
-/// signed. Without one, the member abstains until the others' reports give it a floor.
+/// signed. Without one, the member abstains until the others' reports give it a floor. `parent_of` reads the parent's hash
+/// out of a block's bytes.
 pub fn start<D: Disk>(
     disk: D,
     owner: Owner,
     blocks: &[Found],
+    parent_of: &dyn Fn(&[u8]) -> Option<Hash>,
     last_final: &Certificate,
     floor: Option<u64>,
 ) -> Result<Started<D>, StartError> {
@@ -62,13 +66,14 @@ pub fn start<D: Disk>(
     let known = blocks.iter().map(|block| block.view).max().unwrap_or(0).max(last_final.view());
     let mut known = known;
     let mut old_lock = None;
+    let (mut halted, mut refused) = (None, Vec::new());
     let lost = match RecordFile::look(&disk, &owner) {
         // A member votes in no view up to its floor, so nothing is hidden there.
         Ok((record, true)) if record.view.max(record.marks.floor) >= checked => {
             // The engine raises any other floor by itself. But it can't tell view 1, where everybody starts, from a view
             // where the member may have signed.
             if record.abstains && floor == Some(0) {
-                return Err(StartError::FloorTooLow { known: record.view.max(1) });
+                return Err(StartError::FloorTooLow { known: record.view.max(record.marks.floor).max(1) });
             }
             let opened = RecordFile::open(disk, owner).map_err(StartError::Record)?;
             // A member that has its record knows better than its operator. The engine takes only a higher floor.
@@ -78,12 +83,11 @@ pub fn start<D: Disk>(
             // What it says is true, but isn't all.
             let sealed = old.sealed.map_or(0, |(view, _)| view);
             known = known.max(old.view).max(sealed).max(old.marks.floor);
-            // Its block has to be here, or it is no lock (ruling 52 a).
-            let is_here = |lock: &Certificate| match lock {
-                Certificate::Start => false,
-                Certificate::Of { block, .. } => blocks.iter().any(|found| found.hash == *block && found.bytes.is_some()),
-            };
-            old_lock = Some(old.lock.clone()).filter(|lock| lock.view() > last_final.view() && is_here(lock));
+            // Its block and all before it have to be here, or it is no lock (ruling 52 a).
+            old_lock = Some(old.lock.clone()).filter(|lock| lock.view() > last_final.view() && is_whole(lock, last_final, &owner, blocks, parent_of));
+            // Who stopped for good stays stopped, and a block that was bad once is bad.
+            halted = old.halted;
+            refused = old.refused.clone();
             Lost::Older
         }
         Err(RecordError::Missing) => {
@@ -98,15 +102,39 @@ pub fn start<D: Disk>(
         Err(error) => return Err(StartError::Record(error)),
     };
     let record = match floor {
-        // It starts in view 1 and joins the others. In the view that is known here it could be ahead of them, with no
-        // certificate to show, and it can't give up a view below its floor for them.
+        // Both start where their certificates lead to, and join the others. In the view that is known here such a member could
+        // be ahead of them with no certificate to show, and it can't give up a view below its floor for them. What it may have
+        // signed is in the floor, and the engine only raises that.
         Some(floor) => Record::with_floor(floor, known).ok_or(StartError::FloorTooLow { known })?,
-        None => Record { view: known, ..Record::lost() },
+        None => {
+            let silent = Record::lost();
+            Record { marks: Marks { floor: known, ..silent.marks }, ..silent }
+        }
     };
     // It is a commit, so the member may be locked on it.
     let committed = last_final.clone();
     let lock = old_lock.unwrap_or(last_final.clone());
-    let record = Record { lock: lock.clone(), highest: lock, committed, ..record };
+    let record = Record { lock: lock.clone(), highest: lock, committed, halted, refused, ..record };
     let file = RecordFile::begin_again(disk, owner, record).map_err(StartError::Record)?;
     Ok(Started { file, lost: Some(lost), is_repaired: false, floor: None })
+}
+
+/// Whether the block of a certificate and all before it, down to the last final one, are here and can be read.
+fn is_whole(lock: &Certificate, last_final: &Certificate, owner: &Owner, blocks: &[Found], parent_of: &dyn Fn(&[u8]) -> Option<Hash>) -> bool {
+    let end = match last_final {
+        Certificate::Start => owner.genesis,
+        Certificate::Of { block, .. } => *block,
+    };
+    let Certificate::Of { block, .. } = lock else { return false };
+    let mut next = *block;
+    // No way is longer than the list, so a loop in it ends too.
+    for _ in 0..=blocks.len() {
+        if next == end {
+            return true;
+        }
+        let bytes = blocks.iter().find(|found| found.hash == next).and_then(|found| found.bytes.as_ref());
+        let Some(parent) = bytes.and_then(|bytes| parent_of(bytes)) else { return false };
+        next = parent;
+    }
+    false
 }
