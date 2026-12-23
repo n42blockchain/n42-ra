@@ -31,6 +31,7 @@ and `tools/make-bls-testdata.sh` the others, except those that name another sour
 | `secp256k1-sign.txt` | Keys and signatures of the crates libp2p-identity 0.3.1 and k256 0.14.0, whose nonces are RFC 6979's. A small Rust program made it, which isn't here | None |
 | `noise.txt` | The vectors of Noise_XX_25519_ChaChaPoly_SHA256 in `cacophony.txt` and `snow.txt` of the crate snow 0.10.0, by the same tool | snow's license, MIT or Apache-2.0 |
 | `peers.txt` | Random keys and the peer ids that the crate libp2p-identity 0.3.1 gives them. The same program made it as `secp256k1-sign.txt` | None |
+| `shared-messages.txt` | `cross_client_h2_v1.json` of `h2-wire` in n42-rs at 4f9115079, which n42-26 and N42-gov5 have too: each message as it is on the topic for consensus, and a vote as published | MIT or Apache-2.0 |
 | `gossip.txt` | The vector V9 of N42's shared standard, by `tools/make-wire-testdata.sh` | As `profile-*.txt` |
 | `status.txt` | Five requests and answers of `/rpc/status/1/ssz_snappy`, from `gov5_status_v1.json` of `h2-net` in n42-rs at 0f3cb36e7, which N42-gov5 made | MIT or Apache-2.0 |
 | `snappy/` | A part of Newton's Opticks, and what the C++ version of Snappy made of it, from golang/snappy v1.0.0, by the same tool. `plain.sz` has the frames that this module's `NewBufferedWriter` makes of the text | The text is in the public domain, and the module under a BSD license |
