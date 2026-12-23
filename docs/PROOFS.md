@@ -8,7 +8,8 @@ and writes only its own memory, with no use after free and no data race. That is
 
 **Not proved**:
 
-- That anything is correct. No function here has a contract yet. Nothing says that decoding inverts encoding, that a member votes
+- That anything else is correct. One function has a contract so far: `for_linux` of `node` gives Linux only paths that end at
+  their first zero and fit. Before that, a path with a zero in it would have been read wrongly. Nothing says that decoding inverts encoding, that a member votes
   once in a view, or that a forged signature is refused. Only the tests speak for that.
 - That the code doesn't panic, end or run for ever. In this dialect an overflow or an index out of bounds panics.
 - What `build.sh` builds. It uses the same sources, but skips the proofs, and so gives no guarantee.
@@ -17,4 +18,4 @@ and writes only its own memory, with no use after free and no data race. That is
 kernel, the front end, the models of x86 and Linux, and the build. There are no axioms, and no `unsafe` code of our own.
 
 Most crates need nothing by hand. Where the compiler leaves a goal, the crate's `proofs/Lib.antt` answers it. So far that is only
-the form of the request of `poll` in `stream` and `peers`.
+the form of the request of `poll` in `stream` and `peers`, and what the loop of `for_linux` keeps.
