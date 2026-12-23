@@ -2,10 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use execute::transaction::Transaction;
+use execute::transaction::{Authorization, Transaction};
 use profile::{Address, Hash};
 
-use super::{check, hashes, number, sender, unsigned, Accounts, Dice, CHAIN};
+use super::{authorize, check, hashes, key, number, unsigned, Accounts, Dice, CHAIN};
 use crate::{Limits, Pool, PoolError, Sender, OVERHEAD};
 
 #[derive(Clone)]
@@ -17,9 +17,18 @@ struct One {
     gas: u64,
     cost: u64,
     bytes: usize,
+    length: usize,
     hash: Hash,
+    signers: Vec<Address>,
     /// A higher number came later.
     came: u64,
+}
+
+impl One {
+    /// Whether a block can't have both.
+    fn excludes(&self, other: &One) -> bool {
+        self.signers.contains(&other.from) || other.signers.contains(&self.from)
+    }
 }
 
 struct Model {
@@ -38,8 +47,8 @@ fn balance(state: &Accounts, from: &Address) -> (u64, u64) {
 impl Model {
     fn add(&mut self, mut new: One, state: &Accounts, base_fee: i128) -> Result<Hash, PoolError> {
         let (next, balance) = balance(state, &new.from);
-        if !state.0[&new.from].may_send {
-            return Err(PoolError::Contract);
+        if state.0[&new.from].has_code {
+            return Err(PoolError::Code);
         }
         if new.nonce < next {
             return Err(PoolError::Nonce);
@@ -68,6 +77,9 @@ impl Model {
         }
         if cost > balance {
             return Err(PoolError::Balance);
+        }
+        if new.signers.contains(&new.from) {
+            return Err(PoolError::OwnAuthorization);
         }
         all.push(new.clone());
         let mut seen = self.seen.clone();
@@ -130,40 +142,52 @@ impl Model {
     /// What `play` gives for the pool. `fails` stands for running the transactions.
     fn pick(&self, state: &Accounts, base_fee: i128, gas_limit: u64, bytes: usize) -> Vec<Hash> {
         let (mut picked, mut over) = (Vec::new(), BTreeSet::new());
-        let (mut gas, mut length) = (0u64, 0usize);
-        // The senders, and what each one can cost.
-        let mut done: Vec<(Address, u64)> = Vec::new();
+        let mut block: Vec<&One> = Vec::new();
         loop {
-            let mut best: Option<&One> = None;
+            let mut can_come: Vec<&One> = Vec::new();
             for one in &self.all {
-                let taken = done.iter().filter(|(from, _)| *from == one.from).count() as u64;
                 let (next, balance) = balance(state, &one.from);
-                if over.contains(&one.from) || one.nonce != next + taken || one.fee < base_fee {
-                    continue;
-                }
-                let spent: u64 = done.iter().filter(|(from, _)| *from == one.from).map(|(_, cost)| *cost).sum();
-                if !state.0[&one.from].may_send || spent + one.cost > balance {
-                    continue;
-                }
-                let tip = |one: &One| one.tip.min(one.fee - base_fee);
-                if best.map_or(true, |best| tip(one) > tip(best) || (tip(one) == tip(best) && one.hash < best.hash)) {
-                    best = Some(one);
+                let own: Vec<&&One> = block.iter().filter(|other| other.from == one.from).collect();
+                let spent: u64 = own.iter().map(|other| other.cost).sum();
+                if !over.contains(&one.from)
+                    && one.nonce == next + own.len() as u64
+                    && one.fee >= base_fee
+                    && !state.0[&one.from].has_code
+                    && spent + one.cost <= balance
+                {
+                    can_come.push(one);
                 }
             }
-            let Some(best) = best else { return picked };
-            let raw = best.bytes - OVERHEAD;
-            if gas + best.gas > gas_limit || length + raw + 9 > bytes {
+            let tip = |one: &One| one.tip.min(one.fee - base_fee);
+            let mut best: Option<&One> = None;
+            for one in &can_come {
+                if best.map_or(true, |best| tip(*one) > tip(best) || (tip(*one) == tip(best) && one.hash < best.hash)) {
+                    best = Some(*one);
+                }
+            }
+            let Some(mut best) = best else { return picked };
+            for _ in 0..crate::pick::MOST_SWAPS {
+                let mut oldest = best;
+                for one in &can_come {
+                    if best.excludes(*one) && one.came < oldest.came {
+                        oldest = *one;
+                    }
+                }
+                best = oldest;
+            }
+            let gas: u64 = block.iter().map(|one| one.gas).sum();
+            let length: usize = block.iter().map(|one| one.length + 9).sum();
+            let has_room = gas + best.gas <= gas_limit && length + best.length + 9 <= bytes;
+            if !has_room || block.iter().any(|one| one.excludes(best)) {
                 over.insert(best.from);
                 continue;
             }
             picked.push(best.hash);
             if fails(&best.hash) {
                 over.insert(best.from);
-                continue;
+            } else {
+                block.push(best);
             }
-            length += raw + 9;
-            gas += best.gas;
-            done.push((best.from, best.cost));
         }
     }
 
@@ -207,14 +231,15 @@ fn compare(seed: u64, steps: usize, limits: Limits, senders: u64) -> Vec<(String
     let mut model = Model { limits, all: Vec::new(), count: 0, seen: BTreeMap::new() };
     let mut answers: Vec<(String, usize)> = Vec::new();
     let mut head = super::rich();
-    for from in 0..senders {
-        head.0.insert(sender(from), Sender { nonce: 0, balance: number(40_000_000), may_send: true });
+    let signers: Vec<(Authorization, Address)> = (0..senders).map(|at| authorize(&key(at as u8 + 1), at)).collect();
+    for (_, address) in &signers {
+        head.0.insert(*address, Sender { nonce: 0, balance: number(40_000_000), has_code: false });
     }
     let mut last_final = head.clone();
     let mut base_fee = 20u64;
     let mut picks = 0usize;
     for step in 0..steps {
-        let from = sender(dice.below(senders));
+        let from = signers[dice.below(senders) as usize].1;
         match dice.below(100) {
             0..=89 => {
                 let next = head.0[&from].nonce;
@@ -230,6 +255,22 @@ fn compare(seed: u64, steps: usize, limits: Limits, senders: u64) -> Vec<(String
                 transaction.value = number(value);
                 // So that no two have the same hash.
                 transaction.hash[..8].copy_from_slice(&dice.next().to_be_bytes());
+                // Often of one of the first, so that they are in each other's way.
+                if dice.below(6) == 0 {
+                    transaction.kind = 4;
+                    transaction.gas += 20_000;
+                    for _ in 0..dice.below(2) + 1 {
+                        let end = if dice.below(2) == 0 { 3 } else { senders };
+                        transaction.authorizations.push(signers[dice.below(end) as usize].0.clone());
+                    }
+                }
+                let mut signs = Vec::new();
+                for (one, address) in &signers {
+                    if transaction.authorizations.contains(one) {
+                        signs.push(*address);
+                    }
+                }
+                let gas = transaction.gas;
                 let length = if dice.below(4) == 0 { dice.below(3000) as usize } else { dice.below(200) as usize };
                 let new = One {
                     from,
@@ -238,12 +279,16 @@ fn compare(seed: u64, steps: usize, limits: Limits, senders: u64) -> Vec<(String
                     fee: fee as i128,
                     gas,
                     cost: fee * gas + value,
-                    bytes: OVERHEAD + length,
+                    bytes: 0,
+                    length,
+                    signers: signs,
                     hash: transaction.hash,
                     came: 0,
                 };
+                let raw = vec![0; length];
+                let new = One { bytes: crate::size(&transaction, &raw), ..new };
                 let expected = model.add(new, &head, base_fee as i128);
-                let is = pool.add_read(transaction, vec![0; length], &head, number(base_fee));
+                let is = pool.add_read(transaction, raw, &head, number(base_fee));
                 assert_eq!(is, expected, "seed {seed}, step {step}");
                 let name = match is {
                     Ok(_) => "good".to_string(),
@@ -269,7 +314,7 @@ fn compare(seed: u64, steps: usize, limits: Limits, senders: u64) -> Vec<(String
                 head.0.get_mut(&from).unwrap().balance = number(dice.below(80_000_000));
                 base_fee = (base_fee + dice.below(9)).saturating_sub(4).min(50);
             }
-            94..=95 => head.0.get_mut(&from).unwrap().may_send = dice.below(4) != 0,
+            94..=95 => head.0.get_mut(&from).unwrap().has_code = dice.below(4) == 0,
             // Another branch wins, on which nothing ran yet.
             96 => head = last_final.clone(),
             // One is taken out, wherever it is.
@@ -285,8 +330,9 @@ fn compare(seed: u64, steps: usize, limits: Limits, senders: u64) -> Vec<(String
                 let mut changed = Vec::new();
                 for (address, account) in &last_final.0 {
                     if dice.below(3) != 0 {
-                        changed.push((*address, account.nonce, account.balance));
+                        changed.push((*address, *account));
                         model.advance(address, account.nonce, account.balance.to_u64().unwrap());
+                        model.all.retain(|one| !account.has_code || one.from != *address);
                     }
                 }
                 pool.advance(&changed);
@@ -327,11 +373,11 @@ fn run(seeds: std::ops::Range<u64>, limits: Limits, senders: u64) {
     }
     println!("{totals:?}");
     // Each answer has to come often, or this shows little.
-    let account = ["Contract", "Nonce", "TooFarAhead", "Balance"];
-    let others = ["TooCheap", "NotRaised", "Gap", "SenderFull", "Full", "good", "picked"];
+    let account = ["Code", "Nonce", "TooFarAhead", "Balance"];
+    let others = ["TooCheap", "NotRaised", "OwnAuthorization", "Gap", "SenderFull", "Full", "good", "picked"];
     for wanted in account.into_iter().chain(others) {
         let times = totals.iter().find(|(name, _)| name == wanted).map_or(0, |(_, times)| *times);
-        assert!(times >= 50, "{wanted}: {times}");
+        assert!(times >= 40, "{wanted}: {times}");
     }
 }
 

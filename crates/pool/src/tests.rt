@@ -10,7 +10,7 @@ use evm::Changes;
 use execute::transaction::{Authorization, Transaction, TransactionError};
 use execute::world::{no_account, to_word, World};
 use profile::account::Account;
-use profile::number::U256;
+use profile::number::{hex_digit, U256};
 use profile::rlp::{RlpError, Writer};
 use profile::{Address, Hash};
 use secp::SecretKey;
@@ -46,7 +46,7 @@ struct Accounts(BTreeMap<Address, Sender>);
 
 impl State for Accounts {
     fn sender(&self, address: &Address) -> Sender {
-        self.0.get(address).copied().unwrap_or(Sender { nonce: 0, balance: number(PLENTY), may_send: true })
+        self.0.get(address).copied().unwrap_or(Sender { nonce: 0, balance: number(PLENTY), has_code: false })
     }
 }
 
@@ -55,7 +55,7 @@ fn rich() -> Accounts {
 }
 
 fn with(sender: Address, nonce: u64, balance: U256) -> Accounts {
-    Accounts(BTreeMap::from([(sender, Sender { nonce, balance, may_send: true })]))
+    Accounts(BTreeMap::from([(sender, Sender { nonce, balance, has_code: false })]))
 }
 
 /// So that most tests can do with small prices.
@@ -379,7 +379,7 @@ fn the_nonce_is_neither_used_nor_far_ahead() {
 }
 
 #[test]
-fn a_contract_cannot_send_but_a_delegated_account_can() {
+fn an_account_with_code_cannot_send() {
     let mut world = World::empty();
     let mut changes = Changes { accounts: Vec::new(), slots: Vec::new(), codes: Vec::new(), logs: Vec::new() };
     let name = |length: usize| [vec![0xef, 0x01, 0x00], vec![9u8; length]].concat();
@@ -394,7 +394,8 @@ fn a_contract_cannot_send_but_a_delegated_account_can() {
     world.set_account(sender(3), Account { nonce: 3, balance: number(PLENTY), ..no_account() });
     let mut pool = Pool::new(CHAIN, limits());
     let mut add = |at: u64| pool.add_read(unsigned(sender(at), 3, 5, 5), Vec::new(), &world, number(1)).err();
-    assert_eq!([add(0), add(1), add(2), add(3)], [Some(PoolError::Contract), None, Some(PoolError::Contract), None]);
+    let refused = Some(PoolError::Code);
+    assert_eq!([add(0), add(1), add(2), add(3)], [refused, refused, refused, None]);
     // An account that doesn't exist has no ether, and its next nonce is 0.
     assert_eq!(add(4), Some(PoolError::Balance));
 }
@@ -635,6 +636,7 @@ fn no_limits_break_it() {
         bytes_each_in_all: 0,
         ahead: 0,
         longest: 0,
+        authorizations: 0,
         gas: 0,
         least_tip: u128::MAX,
         least_fee: u64::MAX,
@@ -688,7 +690,7 @@ fn the_best_tip_comes_first_and_nonces_in_a_row() {
     assert_eq!(picked(&pool, &rich(), 101), all(&[]));
     // On a branch where sender 1 is further, and sender 2 has used all.
     let mut branch = with(sender(1), 3, number(PLENTY));
-    branch.0.insert(sender(2), Sender { nonce: 2, balance: number(PLENTY), may_send: true });
+    branch.0.insert(sender(2), Sender { nonce: 2, balance: number(PLENTY), has_code: false });
     assert_eq!(picked(&pool, &branch, 0), all(&[(1, 3), (4, 0), (3, 0)]));
 }
 
@@ -779,6 +781,11 @@ fn after_a_failure_the_sender_gets_no_more() {
 
 // ---- Final blocks
 
+/// An account after a final block.
+fn after(from: u64, nonce: u64, balance: u64) -> (Address, Sender) {
+    (sender(from), Sender { nonce, balance: number(balance), has_code: false })
+}
+
 #[test]
 fn a_final_block_removes_what_is_used_or_not_paid_for() {
     let mut pool = Pool::new(CHAIN, limits());
@@ -787,22 +794,22 @@ fn a_final_block_removes_what_is_used_or_not_paid_for() {
             put(&mut pool, unsigned(sender(from), nonce, 1, 1), 0).unwrap();
         }
     }
-    pool.advance(&[(sender(1), 2, number(PLENTY)), (sender(2), 1, number(2 * 21_000)), (sender(9), 1, number(0))]);
+    pool.advance(&[after(1, 2, PLENTY), after(2, 1, 2 * 21_000), after(9, 1, 0)]);
     check(&pool);
     assert_eq!(nonces(&pool, &sender(1)), [2, 3, 4]);
     assert_eq!(nonces(&pool, &sender(2)), [1, 2]);
     assert_eq!(nonces(&pool, &sender(3)), [0, 1, 2, 3, 4]);
-    pool.advance(&[(sender(2), 1, number(2 * 21_000 - 1)), (sender(1), u64::MAX, number(0))]);
-    pool.advance(&[(sender(3), 0, number(20_999))]);
+    pool.advance(&[after(2, 1, 2 * 21_000 - 1), after(1, u64::MAX, 0)]);
+    pool.advance(&[after(3, 0, 20_999)]);
     check(&pool);
     assert_eq!((nonces(&pool, &sender(2)), pool.len(), pool.senders.len()), (vec![1], 1, 1));
-    pool.advance(&[(sender(2), 2, number(0))]);
+    pool.advance(&[after(2, 2, 0)]);
     assert_eq!((pool.len(), pool.bytes()), (0, 0));
 
     // A cheap one behind a dear one goes too, as it couldn't run any more.
     put(&mut pool, unsigned(sender(1), 0, 9, 9), 0).unwrap();
     put(&mut pool, unsigned(sender(1), 1, 1, 1), 0).unwrap();
-    pool.advance(&[(sender(1), 0, number(100_000))]);
+    pool.advance(&[after(1, 0, 100_000)]);
     assert_eq!(pool.len(), 0);
 }
 
@@ -920,4 +927,179 @@ fn one_that_failed_can_be_taken_out() {
     // Another one in its place, at any price, and all go on.
     put(&mut pool, unsigned(sender(1), 0, 1, 1), 0).unwrap();
     assert_eq!(picked(&pool, &rich(), 0).len(), 3);
+}
+
+// ---- What no member votes for
+
+/// From `p1_admission_vectors.json` of n42-rs (MIT or Apache-2.0), whose keys are 32 equal bytes. The chain is 4350.
+const OWN_AUTHORIZATION: &str = concat!(
+        "04f8cd8210fe80843b9aca008477359400830186a09477777777777777777777777777777777777777778080c0f85ef8",
+        "5c8210fe9455555555555555555555555555555555555555550101a0e1edeab1ded12afe2986562c2e0ed8c450405a3b",
+        "d09ece657dcebf4cc9629803a005a712d4aa8abe9e2ab9911533748f629815c7bc893f206bea52fdedbf7b96c301a04c",
+        "af81a31275fd7b885a3d12f3672d37d5fe5fdacb3ac8f7b561edef6d82d81ea008f9518a918945732444cb104c09b81b",
+        "54e902ee67f98026e23654359db9d79c",
+    );
+const ANOTHERS_AUTHORIZATION: &str = concat!(
+        "04f8cd8210fe80843b9aca008477359400830186a09477777777777777777777777777777777777777778080c0f85ef8",
+        "5c8210fe9455555555555555555555555555555555555555550101a0e1edeab1ded12afe2986562c2e0ed8c450405a3b",
+        "d09ece657dcebf4cc9629803a005a712d4aa8abe9e2ab9911533748f629815c7bc893f206bea52fdedbf7b96c301a027",
+        "8fcfab235542158045bfaff9b8050f06f653571de90883155ac5969ec15efaa04bc2d8bc76f34527eab1f6b086c08890",
+        "7a90e96c438dd1cb574d1d0d22b66d06",
+    );
+const WITHOUT_CHAIN: &str = concat!(
+        "f86380847735940082520894777777777777777777777777777777777777777701801ca0a859655b9e0ca3e853802470",
+        "f819b0b8df98fca24b6b9f7461428af37bcf0316a042c8bfef8b0de176f224bfdf22657208c60b29cd9d7d0a313fa2ce",
+        "23e2d0f717",
+    );
+const WITH_DELEGATION: &str = concat!(
+        "02f86c8210fe01843b9aca0084773594008252089477777777777777777777777777777777777777770180c001a073c0",
+        "1ad98c7d90a91fd2464a5af32f4a75fa861b1f88835972b28939a0086c3ca05e1eb21bbcf969c592d27c96d981dc223e",
+        "2974f5b8957596aa37c09998c58ca9",
+    );
+
+fn hex(text: &str) -> Vec<u8> {
+    text.as_bytes().chunks(2).map(|pair| hex_digit(pair[0]).unwrap() << 4 | hex_digit(pair[1]).unwrap()).collect()
+}
+
+#[test]
+fn the_pool_admits_what_the_other_clients_admit() {
+    let mut pool = Pool::new(4350, limits());
+    let delegated = {
+        let read = Transaction::read(&hex(WITH_DELEGATION), 4350).unwrap();
+        Accounts(BTreeMap::from([(read.sender, Sender { nonce: 1, balance: number(PLENTY), has_code: true })]))
+    };
+    let mut add = |bytes: &str| pool.add(&hex(bytes), &delegated, number(1_000_000_000)).err();
+    assert_eq!(add(OWN_AUTHORIZATION), Some(PoolError::OwnAuthorization));
+    assert_eq!(add(ANOTHERS_AUTHORIZATION), None);
+    assert_eq!(add(WITHOUT_CHAIN), Some(PoolError::NoChain));
+    assert_eq!(add(WITH_DELEGATION), Some(PoolError::Code));
+    check(&pool);
+}
+
+/// An authorization by this key, and its address.
+fn authorize(key: &SecretKey, nonce: u64) -> (Authorization, Address) {
+    let mut one = Authorization { nonce, ..authorization() };
+    let mut items = Writer::new();
+    items.u256(one.chain);
+    items.string(&one.address);
+    items.u64(one.nonce);
+    let (r, s, is_odd, address) = sign(key, &keccak256(&whole(5, items)));
+    (one.r, one.s, one.parity) = (r, s, is_odd as u8);
+    assert_eq!(one.signer(), Some(address));
+    (one, address)
+}
+
+fn carrier(from: Address, nonce: u64, price: u64, authorization: &Authorization) -> Transaction {
+    let mut transaction = Transaction { kind: 4, gas: 50_000, ..unsigned(from, nonce, price, price) };
+    transaction.authorizations.push(authorization.clone());
+    transaction
+}
+
+#[test]
+fn a_sender_that_got_code_leaves_the_pool() {
+    let mut pool = Pool::new(CHAIN, limits());
+    for (from, nonce) in [(1, 0), (1, 1), (2, 0)] {
+        put(&mut pool, unsigned(sender(from), nonce, 5, 5), 0).unwrap();
+    }
+    let mut branch = rich();
+    branch.0.insert(sender(1), Sender { nonce: 0, balance: number(PLENTY), has_code: true });
+    assert_eq!(picked(&pool, &branch, 0), [(sender(2), 0)]);
+    pool.advance(&[(sender(1), branch.sender(&sender(1)))]);
+    check(&pool);
+    assert_eq!((pool.len(), nonces(&pool, &sender(1)).len()), (1, 0));
+}
+
+#[test]
+fn many_authorizations_are_refused() {
+    let mut pool = Pool::new(CHAIN, Limits { authorizations: 2, ..limits() });
+    let mut transaction = carrier(sender(1), 0, 5, &authorization());
+    transaction.authorizations = vec![authorization(); 2];
+    put(&mut pool, transaction.clone(), 0).unwrap();
+    transaction.authorizations.push(authorization());
+    transaction.sender = sender(2);
+    assert_eq!(put(&mut pool, transaction, 0), Err(PoolError::TooManyAuthorizations));
+}
+
+/// Picks one block after the other, and makes each final. Returns the senders in each.
+fn blocks(pool: &mut Pool, state: &mut Accounts, count: usize) -> Vec<Vec<Address>> {
+    let mut blocks = Vec::new();
+    for _ in 0..count {
+        let block = picked(pool, state, 0);
+        let mut changed = Vec::new();
+        for (from, nonce) in &block {
+            let account = Sender { nonce: nonce + 1, ..state.sender(from) };
+            state.0.insert(*from, account);
+            changed.push((*from, account));
+        }
+        pool.advance(&changed);
+        blocks.push(block.iter().map(|(from, _)| *from).collect());
+    }
+    blocks
+}
+
+/// Whichever pays more, and whichever came first.
+#[test]
+fn who_signed_an_authorization_does_not_send_in_the_same_block() {
+    let (signed, signer) = authorize(&key(1), 7);
+    for prices in [(5, 9), (9, 5), (5, 5)] {
+        for is_carrier_first in [false, true] {
+            let mut pool = Pool::new(CHAIN, limits());
+            let mut both = [unsigned(signer, 0, prices.0, prices.0), carrier(sender(2), 0, prices.1, &signed)];
+            if is_carrier_first {
+                both.swap(0, 1);
+            }
+            for one in &both {
+                put(&mut pool, one.clone(), 0).unwrap();
+            }
+            // The other one comes in the block after it.
+            assert_eq!(blocks(&mut pool, &mut rich(), 3), [vec![both[0].sender], vec![both[1].sender], vec![]]);
+        }
+    }
+}
+
+#[test]
+fn neither_side_waits_for_ever() {
+    let (signed, signer) = authorize(&key(1), 7);
+    // The signer sends a new one for each block, which pays more than the carrier. And the other way round.
+    for is_carrier_waiting in [true, false] {
+        let mut pool = Pool::new(CHAIN, limits());
+        let mut state = rich();
+        let mut came = Vec::new();
+        for block in 0..4u64 {
+            // Two of them are there before the one that waits.
+            for number in if block == 0 { 0..2 } else { block + 1..block + 2 } {
+                let one = if is_carrier_waiting {
+                    unsigned(signer, number, 90, 90)
+                } else {
+                    carrier(sender(100 + number), 0, 90, &signed)
+                };
+                pool.add_read(one, Vec::new(), &state, U256::ZERO).unwrap();
+            }
+            if block == 0 {
+                let one = match is_carrier_waiting {
+                    true => carrier(sender(2), 0, 1, &signed),
+                    false => unsigned(signer, 0, 1, 1),
+                };
+                pool.add_read(one, Vec::new(), &state, U256::ZERO).unwrap();
+            }
+            came.extend(blocks(&mut pool, &mut state, 1));
+        }
+        let waiting = if is_carrier_waiting { sender(2) } else { signer };
+        assert_eq!(came[1], [waiting], "{is_carrier_waiting}");
+        assert!(came.iter().all(|block| !block.is_empty()));
+    }
+}
+
+#[test]
+fn one_that_fails_keeps_nobody_out() {
+    let (signed, signer) = authorize(&key(1), 7);
+    let mut pool = Pool::new(CHAIN, limits());
+    put(&mut pool, carrier(sender(2), 0, 9, &signed), 0).unwrap();
+    put(&mut pool, unsigned(signer, 0, 5, 5), 0).unwrap();
+    let state = rich();
+    let mut pick = pool.pick(&state, number(0), GAS_LIMIT, 1000);
+    assert_eq!(pick.next().unwrap().transaction.sender, sender(2));
+    pick.failed();
+    assert_eq!(pick.next().unwrap().transaction.sender, signer);
+    assert!(pick.next().is_none());
 }

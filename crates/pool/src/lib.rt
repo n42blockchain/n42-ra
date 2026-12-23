@@ -37,8 +37,9 @@ const OVERHEAD: usize = 1024;
 pub struct Sender {
     pub nonce: u64,
     pub balance: U256,
-    /// Whether it has no code, or only the name of another account's (EIP-3607 and EIP-7702).
-    pub may_send: bool,
+    /// Also if that only names another account whose code runs (EIP-7702). Any transaction may call such an account and
+    /// spend its ether, so no member votes for a block in which it sends.
+    pub has_code: bool,
 }
 
 /// The state after a block.
@@ -50,8 +51,8 @@ pub trait State {
 impl State for World {
     fn sender(&self, address: &Address) -> Sender {
         let account = self.account(address);
-        let may_send = account.code_hash == no_account().code_hash || self.is_delegated(&account.code_hash);
-        Sender { nonce: account.nonce, balance: account.balance, may_send }
+        let has_code = account.code_hash != no_account().code_hash;
+        Sender { nonce: account.nonce, balance: account.balance, has_code }
     }
 }
 
@@ -61,6 +62,8 @@ pub struct Limits {
     pub gas: u64,
     /// The bytes of one transaction.
     pub longest: usize,
+    /// How many authorizations one may have. Each costs as much time as a signature.
+    pub authorizations: usize,
     /// How many different nonces a sender can use, from its account's on.
     pub ahead: u64,
     pub count: usize,
@@ -84,6 +87,7 @@ impl Limits {
             gas,
             // The gas for data, for lists and for authorizations allows less than this, so nothing longer is valid.
             longest: 540_000,
+            authorizations: 128,
             ahead: 64,
             count: 65_536,
             bytes: 256 << 20,
@@ -111,13 +115,16 @@ pub enum PoolError {
     Known,
     /// It can't be read, or is wrong in any state.
     Transaction(TransactionError),
-    /// The sender is a contract.
-    Contract,
+    /// The sender has code.
+    Code,
     /// The nonce is used already.
     Nonce,
     TooFarAhead,
     /// Its tip or its fee is below the least one.
     TooCheap,
+    TooManyAuthorizations,
+    /// Its own sender signed one of its authorizations, so no block can have it.
+    OwnAuthorization,
     /// The sender couldn't pay for this one and all its others.
     Balance,
     /// Another one with this nonce waits, and this one doesn't pay 10% more, both as its tip and in all.
@@ -143,6 +150,8 @@ pub struct Waiting {
     size: usize,
     /// Lower for one that came later.
     age: u64,
+    /// Who signed its authorizations, each once.
+    authorities: Vec<Address>,
 }
 
 impl Waiting {
@@ -151,7 +160,7 @@ impl Waiting {
         let cost = transaction.fee.multiply(transaction.gas)?.add(transaction.value)?;
         let (tip, fee) = (small(transaction.tip), small(transaction.fee));
         let size = size(&transaction, &bytes);
-        Some(Waiting { transaction, bytes, tip, fee, cost, size, age })
+        Some(Waiting { transaction, bytes, tip, fee, cost, size, age, authorities: Vec::new() })
     }
 
     fn place(&self) -> Place {
@@ -258,8 +267,8 @@ impl Pool {
         transaction.check(U256::ZERO, self.limits.gas).map_err(PoolError::Transaction)?;
         let hash = transaction.hash;
         let account = state.sender(&transaction.sender);
-        if !account.may_send {
-            return Err(PoolError::Contract);
+        if account.has_code {
+            return Err(PoolError::Code);
         }
         let ahead = transaction.nonce.checked_sub(account.nonce).ok_or(PoolError::Nonce)?;
         if ahead >= self.limits.ahead {
@@ -268,9 +277,17 @@ impl Pool {
         if !self.pays_enough(&transaction, base_fee) {
             return Err(PoolError::TooCheap);
         }
-        let new = Waiting::new(transaction, bytes, self.next_age).ok_or(PoolError::Balance)?;
+        if transaction.authorizations.len() > self.limits.authorizations {
+            return Err(PoolError::TooManyAuthorizations);
+        }
+        let mut new = Waiting::new(transaction, bytes, self.next_age).ok_or(PoolError::Balance)?;
         let place = new.place();
         let is_behind = self.check_with_others(&new, &account)? < ahead;
+        // This takes the most time, so it comes after all that can refuse it for less.
+        new.authorities = authorities(&new.transaction);
+        if new.authorities.contains(&place.0) {
+            return Err(PoolError::OwnAuthorization);
+        }
 
         let nonce_before = self.senders.get(&place.0).map(|own| own.nonce);
         let mut gone = Vec::new();
@@ -450,10 +467,10 @@ impl Pool {
     }
 
     /// To be called with each block that becomes final, and with no other. It takes the accounts that the block
-    /// changed, with their nonces and balances after it, and removes what is used, and the last ones that the sender
-    /// can't pay any more.
-    pub fn advance(&mut self, changed: &[(Address, u64, U256)]) {
-        for (sender, nonce, balance) in changed {
+    /// changed, as they are after it, and removes what is used, the last ones that the sender can't pay any more, and
+    /// all of a sender that has code now.
+    pub fn advance(&mut self, changed: &[(Address, Sender)]) {
+        for (sender, Sender { nonce, balance, has_code }) in changed {
             let Some(own) = self.senders.get(sender) else { continue };
             let mut gone = Vec::new();
             let mut left = Some(*balance);
@@ -461,7 +478,7 @@ impl Pool {
                 if at >= nonce {
                     left = left.and_then(|left| left.subtract(waiting.cost));
                 }
-                if at < nonce || left.is_none() {
+                if at < nonce || left.is_none() || *has_code {
                     gone.push((*sender, *at));
                 }
             }
@@ -496,6 +513,12 @@ fn is_raised(old: u128, new: u128) -> bool {
     }
 }
 
+/// All whose signature is right. Whether an authorization has any effect doesn't matter to those who vote.
+fn authorities(transaction: &Transaction) -> Vec<Address> {
+    let all: BTreeSet<Address> = transaction.authorizations.iter().filter_map(|one| one.signer()).collect();
+    all.into_iter().collect()
+}
+
 /// Prices of transactions have no more than 128 bits. A base fee that has more is above all of them.
 fn small(price: U256) -> u128 {
     let bytes = price.to_bytes();
@@ -512,7 +535,7 @@ fn size(transaction: &Transaction, bytes: &Vec<u8>) -> usize {
     for (_, slots) in &transaction.access {
         size += slots.capacity() * size_of::<Hash>();
     }
-    size + transaction.authorizations.capacity() * size_of::<Authorization>()
+    size + transaction.authorizations.capacity() * (size_of::<Authorization>() + size_of::<Address>())
 }
 
 #[cfg(test)]
