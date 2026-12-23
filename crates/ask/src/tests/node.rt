@@ -1,0 +1,144 @@
+//! Real nodes and real engines on this machine.
+
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use member::keys::Bls;
+use member::member::{Action, Config, Event, Link, Member};
+use member::record::Record;
+use peers::request::{Part, Request};
+use peers::{Node, Settings, Target};
+use profile::genesis::Genesis;
+use profile::views::Timers;
+
+use super::{committee, proof, reports, schedule, secret};
+use crate::{Reports, Time};
+
+const GENESIS: [u8; 32] = [0x42; 32];
+/// The nodes of a test have the ports from its first one on.
+const FIRST_PORT: u16 = 27110;
+
+fn at(port: u16) -> SocketAddr {
+    format!("127.0.0.1:{port}").parse().unwrap()
+}
+
+/// A node that calls these.
+fn node(port: u16, targets: &[u16]) -> Node {
+    let mut settings = Settings::new(secp::SecretKey::from_bytes(&[(port - 27000) as u8; 32]).unwrap(), GENESIS);
+    settings.listen = Some(at(port));
+    settings.targets = targets.iter().map(|port| Target { address: at(*port), id: None }).collect();
+    settings.serves_reports = true;
+    Node::start(settings).unwrap()
+}
+
+/// A member as a program would have it, but with a disk that never fails.
+struct Seat {
+    node: Node,
+    engine: Member<Bls>,
+    reports: Reports<crate::Bls>,
+    durable: Record,
+    floor: Option<u64>,
+}
+
+impl Seat {
+    fn new(me: usize, record: Record, node: Node) -> Seat {
+        let committee = committee(4);
+        let text = std::fs::read_to_string("testdata/genesis/unbound.json").unwrap();
+        let genesis = Genesis::read_unbound(&text).unwrap();
+        let timers = Timers::new(&genesis.settings, genesis.header.time);
+        let hash = committee.genesis;
+        let config = Config { me, genesis: hash, schedule: schedule(4), timers };
+        let head = Link { hash, parent: [0; 32], number: 0, view: 0, time: genesis.header.time };
+        let engine = Member::new(config, Bls { committee, key: secret(me) }, record.clone(), head, true).unwrap();
+        let mut seat = Seat { node, engine, reports: reports(4, me), durable: record, floor: None };
+        seat.step(Event::Start);
+        seat
+    }
+
+    /// Gives the engine an event, and writes the records that it wants.
+    fn step(&mut self, event: Event) {
+        if let Event::Collected { view } = &event {
+            self.floor = Some(*view);
+        }
+        let mut events = vec![event];
+        while let Some(event) = events.pop() {
+            for action in self.engine.step(1, event) {
+                match action {
+                    Action::Record { ticket, record } => {
+                        self.durable = record;
+                        events.push(Event::Recorded { ticket });
+                    }
+                    Action::Send { message, .. } | Action::Broadcast { message } => {
+                        assert!(!self.durable.abstains, "it says {message:?}");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Does what there is to do.
+    fn turn(&mut self, now: Time) {
+        self.reports.tick(now, &self.durable, &self.node);
+        while let Some(event) = self.node.next(Instant::now()) {
+            let engine = &self.engine;
+            for event in self.reports.take(now, &event, &self.durable, || engine.report(), &self.node) {
+                self.step(event);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_member_gets_its_floor_from_real_nodes() {
+    let mut seats = Vec::new();
+    for me in 1..4u16 {
+        seats.push(Seat::new(me as usize, Record::new(), node(FIRST_PORT + me, &[])));
+    }
+    // One of them is further than the others.
+    seats[1].step(Event::Reported { proof: proof(4, 5) });
+    assert_eq!((seats[1].engine.view(), seats[1].durable.view), (6, 6));
+    let ports = [FIRST_PORT + 1, FIRST_PORT + 2, FIRST_PORT + 3];
+    seats.insert(0, Seat::new(0, Record::lost(), node(FIRST_PORT, &ports)));
+
+    let started = Instant::now();
+    while seats[0].floor.is_none() {
+        let now = started.elapsed();
+        assert!(now < Duration::from_secs(40), "there is no floor");
+        for seat in &mut seats {
+            seat.turn(now.as_millis() as Time);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(seats[0].floor, Some(7));
+    // It knows where the others are, but signs nothing before it has a commit above its floor (ruling 52 h).
+    assert!(seats[0].engine.view() == 6 && seats[0].engine.report().is_none() && seats[0].durable.abstains);
+    assert!(seats[1..].iter().all(|seat| seat.floor.is_none() && seat.node.peers().len() == 1));
+}
+
+#[test]
+fn a_peer_that_lies_again_and_again_has_to_go() {
+    let liar = node(FIRST_PORT + 6, &[]);
+    let asker = node(FIRST_PORT + 5, &[FIRST_PORT + 6]);
+    let mut reports = reports(4, 0);
+    let started = Instant::now();
+    let mut lies = 0;
+    let why = loop {
+        let now = started.elapsed();
+        assert!(now < Duration::from_secs(40), "it is still there");
+        reports.tick(now.as_millis() as Time, &Record::lost(), &asker);
+        while let Some(event) = liar.next(Instant::now()) {
+            if let peers::Event::Asked { ticket, peer, request: Request::Report(_) } = event {
+                liar.answer(peer, ticket, &[Part::Report(vec![1; 200])]);
+                lies += 1;
+            }
+        }
+        if let Some(event) = asker.next(Instant::now() + Duration::from_millis(5)) {
+            assert!(reports.take(now.as_millis() as Time, &event, &Record::lost(), || None, &asker).is_empty());
+            if let peers::Event::Went { why, .. } = event {
+                break why;
+            }
+        }
+    };
+    assert_eq!((lies, &why[..]), (4, "it broke the rules of GossipSub"));
+}
