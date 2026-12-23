@@ -41,6 +41,8 @@
   built yet.
 - **Nobody may put back a copy of a member's folder, or of a file in it.** An older record forgets votes, and the member
   could vote twice. Some such copies are noticed, but not all of them.
+- **The pool of `n42` is in memory only.** A member that has just started leads with an empty one, so its blocks are empty until somebody sends it
+  transactions. Gossip brings only new ones.
 - **`pool` can be filled by whoever pays a little.** Only `n42` has it, for throwaway chains. A sender pays for the gas that a
   transaction uses, but a block counts what it declares. So about 15 accounts can fill a block of 480M gas almost for
   nothing, and one account a block of 30M. Only the chain's rules could end that. Anybody can also send in an old
