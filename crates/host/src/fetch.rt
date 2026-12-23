@@ -1,5 +1,11 @@
-//! Asks peers for the blocks that the engine lacks. The engine says again what it needs while it lacks it, so nothing here
-//! has to be asked twice without that. Each peer is trusted in nothing: it gets another turn only after all others.
+//! Asks peers for the blocks that the engine lacks. The engine says again what it needs while it lacks it, within 10 s, and
+//! what it doesn't name any more is forgotten here.
+//!
+//! Each peer is trusted in nothing. For one thing, all others are asked before anybody is asked twice, so whoever has it is
+//! found. Among those that weren't asked yet, the ones come first that answer, and of these the members with a name. How long to
+//! wait is counted for each peer alone, so silent strangers can't make the others wait longer.
+
+use std::cmp::Reverse;
 
 use gossip::router::Peer;
 use member::member::Time;
@@ -9,18 +15,25 @@ use verify::body;
 
 use crate::core::Job;
 
-/// How long a peer may be silent before somebody else is asked for the same. This doubles while nothing comes at all, as
-/// the line may just be slow, and halves with each answer.
+/// How long a peer may be silent before somebody else is asked for the same. This doubles for a peer while nothing comes of
+/// it, as the line may just be slow, and halves with each answer.
 const PATIENCE: Time = 4000;
-const MOST_PATIENCE: Time = 32_000;
+/// How often it doubles at most: up to 32 s.
+const MOST_SILENT: u32 = 3;
 /// How long one answer may take in all, for a peer that gives a little now and then.
 const LONGEST: Time = 60_000;
 /// How many requests may be open at once. The rest comes with the engine's next word.
 const MOST_OPEN: usize = 16;
+/// How many requests a peer with a name has before others are asked too.
+const BUSY: usize = 4;
 /// How many blocks a range has at most. They are all in memory before the engine gets them.
 const RANGE: u64 = 64;
 /// And how many bytes.
 const MOST_BYTES: usize = 128 << 20;
+/// What the engine hasn't named for so long isn't needed. It names each thing again within 10 s.
+const NEEDED: Time = 12_000;
+/// How many things may be sought. The engine needs far fewer.
+const MOST_SOUGHT: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Want {
@@ -36,22 +49,35 @@ struct Open {
     since: Time,
     /// When something came last.
     heard: Time,
+    /// How long to wait for more.
+    patience: Time,
     blocks: Vec<Vec<u8>>,
     bytes: usize,
 }
 
 struct Known {
     peer: Peer,
+    is_named: bool,
     height: u64,
     /// When it was asked last. Whoever wasn't asked for longest comes first.
     asked: u64,
+    /// How often it was silent, less its answers.
+    silent: u32,
+}
+
+struct Sought {
+    want: Want,
+    /// When the engine named it last.
+    named: Time,
+    /// Who was asked for it, once for each time.
+    asked: Vec<Peer>,
 }
 
 pub struct Fetcher {
     peers: Vec<Known>,
     open: Vec<Open>,
+    sought: Vec<Sought>,
     turns: u64,
-    patience: Time,
 }
 
 /// What a peer is at fault for.
@@ -59,11 +85,12 @@ pub type Fault = &'static str;
 
 impl Fetcher {
     pub fn new() -> Fetcher {
-        Fetcher { peers: Vec::new(), open: Vec::new(), turns: 0, patience: PATIENCE }
+        Fetcher { peers: Vec::new(), open: Vec::new(), sought: Vec::new(), turns: 0 }
     }
 
-    pub fn came(&mut self, peer: Peer) {
-        self.peers.push(Known { peer, height: 0, asked: 0 });
+    /// `is_named` says that the operator knows it, as one of the members.
+    pub fn came(&mut self, peer: Peer, is_named: bool) {
+        self.peers.push(Known { peer, is_named, height: 0, asked: 0, silent: 0 });
     }
 
     pub fn height(&mut self, peer: Peer, height: u64) {
@@ -75,44 +102,72 @@ impl Fetcher {
     pub fn went(&mut self, peer: Peer) {
         self.peers.retain(|known| known.peer != peer);
         self.open.retain(|open| open.peer != peer);
+        for sought in &mut self.sought {
+            sought.asked.retain(|other| *other != peer);
+        }
     }
 
-    /// Gives up the request for this if it takes too long. What came of a range until then isn't lost.
+    /// The engine needs this.
+    pub fn seek(&mut self, now: Time, want: Want) {
+        if let Some(sought) = self.sought.iter_mut().find(|sought| sought.want == want) {
+            sought.named = now;
+        } else if self.sought.len() < MOST_SOUGHT {
+            self.sought.push(Sought { want, named: now, asked: Vec::new() });
+        }
+    }
+
+    /// What somebody else has to be asked for now, though the engine hasn't named it again: a request takes too long, or was
+    /// of no use. If all were asked already, it has to wait for the engine's next word.
+    pub fn due(&mut self, now: Time) -> Vec<Want> {
+        self.sought.retain(|sought| now < sought.named.saturating_add(NEEDED));
+        let is_due = |sought: &&Sought| {
+            let is_late = self.open.iter().any(|open| open.want == sought.want && is_over(open, now));
+            is_late || (self.has_room(now, sought.want) && self.peers.iter().any(|known| may_have(known, sought.want) && !sought.asked.contains(&known.peer)))
+        };
+        self.sought.iter().filter(is_due).map(|sought| sought.want).collect()
+    }
+
+    /// Gives up a request for this that takes too long. What came of a range until then isn't lost.
     pub fn give_up(&mut self, now: Time, want: Want) -> Option<Job> {
-        let is_over = |open: &Open| now >= open.heard.saturating_add(self.patience) || now >= open.since.saturating_add(LONGEST);
-        let at = self.open.iter().position(|open| open.want == want && is_over(open))?;
+        let at = self.open.iter().position(|open| open.want == want && is_over(open, now))?;
         let open = self.open.remove(at);
         if open.blocks.is_empty() {
-            self.patience = (self.patience * 2).min(MOST_PATIENCE);
+            self.count(open.peer, |silent| (silent + 1).min(MOST_SILENT));
         }
-        whole(open)
+        self.whole(open)
     }
 
-    /// Whom to ask, and for what. Nothing if it is asked for already, or if nobody can be asked now.
-    pub fn want(&mut self, want: Want) -> Option<(Peer, Request)> {
-        if self.open.iter().any(|open| open.want == want) || self.open.len() >= MOST_OPEN {
+    /// Whom to ask, and for what. Nothing if it isn't sought, if it is asked for already, or if nobody can be asked now.
+    pub fn want(&mut self, now: Time, want: Want) -> Option<(Peer, Request)> {
+        if !self.has_room(now, want) {
             return None;
         }
-        let busy: Vec<Peer> = self.open.iter().map(|open| open.peer).collect();
-        // A block may be asked of anyone, as it needn't be final. A range is only with those that are further.
-        let can = |known: &&mut Known| match want {
-            Want::Block(_) => true,
-            Want::From(start) => known.height >= start,
+        let sought = self.sought.iter().position(|sought| sought.want == want)?;
+        let times = |peer: Peer| self.sought[sought].asked.iter().filter(|other| **other == peer).count();
+        let load = |peer: Peer| self.open.iter().filter(|open| open.peer == peer).count();
+        let rank = |known: &&Known| {
+            let load = load(known.peer);
+            (times(known.peer), known.silent, load >= BUSY, Reverse(known.is_named), load, known.asked)
         };
-        let load = |peer: &Peer| busy.iter().filter(|other| *other == peer).count();
-        let known = self.peers.iter_mut().filter(can).min_by_key(|known| (load(&known.peer), known.asked))?;
+        let (peer, height) = self.peers.iter().filter(|known| may_have(known, want)).min_by_key(rank).map(|known| (known.peer, known.height))?;
+        self.sought[sought].asked.push(peer);
         self.turns += 1;
-        known.asked = self.turns;
+        let turns = self.turns;
+        if let Some(known) = self.peers.iter_mut().find(|known| known.peer == peer) {
+            known.asked = turns;
+        }
         let request = match want {
             Want::Block(hash) => Request::Block(hash),
-            Want::From(start) => Request::Range { start, count: (known.height - start).min(RANGE - 1) + 1 },
+            Want::From(start) => Request::Range { start, count: height.saturating_sub(start).min(RANGE - 1) + 1 },
         };
-        Some((known.peer, request))
+        Some((peer, request))
     }
 
     /// The network took the request, and gave it this ticket.
     pub fn asked(&mut self, now: Time, ticket: u64, peer: Peer, want: Want) {
-        self.open.push(Open { ticket, peer, want, since: now, heard: now, blocks: Vec::new(), bytes: 0 });
+        let silent = self.peers.iter().find(|known| known.peer == peer).map_or(0, |known| known.silent);
+        let patience = PATIENCE << silent;
+        self.open.push(Open { ticket, peer, want, since: now, heard: now, patience, blocks: Vec::new(), bytes: 0 });
     }
 
     /// A part of an answer. A block that was asked for by its hash comes out at once.
@@ -123,8 +178,9 @@ impl Fetcher {
         let header = body::header(&block).map_err(|_| "it gave something else than a block")?;
         match open.want {
             Want::Block(hash) if header.hash() == hash => {
-                self.open.remove(at);
-                self.patience = (self.patience / 2).max(PATIENCE);
+                let peer = open.peer;
+                self.count(peer, |silent| silent.saturating_sub(1));
+                self.found(Want::Block(hash));
                 Ok(Some(Job::Arrived { block }))
             }
             Want::From(start) if Some(header.number) == start.checked_add(open.blocks.len() as u64) => {
@@ -145,13 +201,53 @@ impl Fetcher {
         let at = self.open.iter().position(|open| open.ticket == ticket)?;
         let open = self.open.remove(at);
         if !open.blocks.is_empty() {
-            self.patience = (self.patience / 2).max(PATIENCE);
+            self.count(open.peer, |silent| silent.saturating_sub(1));
         }
-        whole(open)
+        self.whole(open)
+    }
+
+    /// Whether another request for this may begin. A view waits for a single block, so a second peer is asked beside one that is
+    /// slow. A range may be long, and two of them would only share a slow line.
+    fn has_room(&self, now: Time, want: Want) -> bool {
+        let mut same = self.open.iter().filter(|open| open.want == want);
+        let is_free = match (same.next(), same.next()) {
+            (None, _) => true,
+            (Some(open), None) => matches!(want, Want::Block(_)) && now >= open.since.saturating_add(PATIENCE),
+            _ => false,
+        };
+        is_free && self.open.len() < MOST_OPEN
+    }
+
+    fn count(&mut self, peer: Peer, next: impl Fn(u32) -> u32) {
+        if let Some(known) = self.peers.iter_mut().find(|known| known.peer == peer) {
+            known.silent = next(known.silent);
+        }
+    }
+
+    /// Nobody has to give this any more.
+    fn found(&mut self, want: Want) {
+        self.open.retain(|open| open.want != want);
+        self.sought.retain(|sought| sought.want != want);
+    }
+
+    /// The certificate for a block is in a later one, so a single one proves nothing.
+    fn whole(&mut self, open: Open) -> Option<Job> {
+        if open.blocks.len() < 2 {
+            return None;
+        }
+        self.found(open.want);
+        Some(Job::Range { blocks: open.blocks })
     }
 }
 
-/// The certificate for a block is in a later one, so a single one proves nothing.
-fn whole(open: Open) -> Option<Job> {
-    (open.blocks.len() > 1).then_some(Job::Range { blocks: open.blocks })
+/// A block may be asked of anyone, as it needn't be final. A range is only with those that are further.
+fn may_have(known: &Known, want: Want) -> bool {
+    match want {
+        Want::Block(_) => true,
+        Want::From(start) => known.height >= start,
+    }
+}
+
+fn is_over(open: &Open, now: Time) -> bool {
+    now >= open.heard.saturating_add(open.patience) || now >= open.since.saturating_add(LONGEST)
 }

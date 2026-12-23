@@ -1,4 +1,5 @@
-//! What waits for the engine's thread, and what comes next.
+//! What waits for one thread, and what comes next. The engine's thread has such a queue, and so has the one that works with
+//! blocks: there a transaction of a stranger costs a signature too, and a job is what this member's vote waits for.
 //!
 //! Checking a signature takes about 2 ms, and a forged message costs as many checks as a good one. So the order counts:
 //!
@@ -6,13 +7,14 @@
 //! 2. What the network says of its connections and requests, and the messages of peers, by turns.
 //!
 //! Among the peers, the one goes first whose messages took the least of the engine's time lately. So a peer that sends
-//! a lot of rubbish gets the time that is left over, and no more.
+//! a lot of rubbish gets the time that is left over, and no more. While the engine can't use messages, they stay here, each
+//! with the peer that sent it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// Of each peer. More than that isn't taken.
+/// Of each peer, for the engine. More than that isn't taken.
 pub const MOST_OF_ONE: usize = 1024;
 /// After this many milliseconds, half of the time that a peer took is forgotten.
 const HALF_LIFE: u64 = 2000;
@@ -32,11 +34,16 @@ pub struct Order<T> {
     lanes: HashMap<u64, Lane<T>>,
     turns: u64,
     halved: u64,
+    /// How many of each peer may wait.
+    most: usize,
+    /// Peers that were sent away, until they are gone.
+    barred: HashSet<u64>,
 }
 
 impl<T> Order<T> {
-    pub fn new() -> Order<T> {
-        Order { own: VecDeque::new(), notices: VecDeque::new(), lanes: HashMap::new(), turns: 0, halved: 0 }
+    pub fn new(most: usize) -> Order<T> {
+        let (own, notices, lanes) = (VecDeque::new(), VecDeque::new(), HashMap::new());
+        Order { own, notices, lanes, turns: 0, halved: 0, most, barred: HashSet::new() }
     }
 
     pub fn own(&mut self, item: T) {
@@ -47,20 +54,39 @@ impl<T> Order<T> {
         self.notices.push_back(item);
     }
 
-    /// Gives the message back if too many of this peer wait.
+    /// Gives the message back if too many of this peer wait, or if it was sent away.
     pub fn message(&mut self, peer: u64, item: T) -> Result<(), T> {
+        if self.barred.contains(&peer) {
+            return Err(item);
+        }
         // A new peer stands behind equal ones that wait already.
         let turns = self.turns;
         let lane = self.lanes.entry(peer).or_insert_with(|| Lane { waiting: VecDeque::new(), used: 0, last: turns });
-        if lane.waiting.len() >= MOST_OF_ONE {
+        if lane.waiting.len() >= self.most {
             return Err(item);
         }
         lane.waiting.push_back(item);
         Ok(())
     }
 
-    /// The next one, and the peer whose message it is.
-    pub fn next(&mut self) -> Option<(Option<u64>, T)> {
+    /// Takes back what waits of this peer, and nothing more of it gets in until it is `gone`.
+    pub fn bar(&mut self, peer: u64) -> Vec<T> {
+        self.barred.insert(peer);
+        self.empty(peer)
+    }
+
+    /// Takes back what waits of this peer.
+    pub fn empty(&mut self, peer: u64) -> Vec<T> {
+        self.lanes.get_mut(&peer).map_or(Vec::new(), |lane| lane.waiting.drain(..).collect())
+    }
+
+    /// The connection has ended, and its number never comes again. What it had sent before still counts.
+    pub fn gone(&mut self, peer: u64) {
+        self.barred.remove(&peer);
+    }
+
+    /// The next one, and the peer whose message it is. If `hears` is false, no message of a peer comes.
+    pub fn next(&mut self, hears: bool) -> Option<(Option<u64>, T)> {
         if let Some(item) = self.own.pop_front() {
             return Some((None, item));
         }
@@ -70,7 +96,7 @@ impl<T> Order<T> {
                 return Some((None, item));
             }
         }
-        let waiting = self.lanes.iter().filter(|(_, lane)| !lane.waiting.is_empty());
+        let waiting = self.lanes.iter().filter(|(_, lane)| hears && !lane.waiting.is_empty());
         let first = waiting.map(|(peer, lane)| (lane.used, lane.last, *peer)).min();
         if let Some((_, _, peer)) = first {
             if let Some(lane) = self.lanes.get_mut(&peer) {
@@ -111,8 +137,8 @@ pub struct Queue<T> {
 }
 
 impl<T> Queue<T> {
-    pub fn new() -> Queue<T> {
-        Queue { order: Mutex::new(Order::new()), bell: Condvar::new(), began: Instant::now() }
+    pub fn new(most: usize) -> Queue<T> {
+        Queue { order: Mutex::new(Order::new(most)), bell: Condvar::new(), began: Instant::now() }
     }
 
     pub fn own(&self, item: T) {
@@ -131,13 +157,25 @@ impl<T> Queue<T> {
         result
     }
 
+    pub fn bar(&self, peer: u64) -> Vec<T> {
+        self.order.lock().unwrap().bar(peer)
+    }
+
+    pub fn empty(&self, peer: u64) -> Vec<T> {
+        self.order.lock().unwrap().empty(peer)
+    }
+
+    pub fn gone(&self, peer: u64) {
+        self.order.lock().unwrap().gone(peer);
+    }
+
     /// Waits for at most this long. Only one thread may call this.
-    pub fn next(&self, wait: Duration) -> Option<(Option<u64>, T)> {
+    pub fn next(&self, wait: Duration, hears: bool) -> Option<(Option<u64>, T)> {
         let until = Instant::now() + wait;
         let mut order = self.order.lock().unwrap();
         loop {
             order.pass(self.began.elapsed().as_millis() as u64);
-            if let Some(next) = order.next() {
+            if let Some(next) = order.next(hears) {
                 return Some(next);
             }
             let left = until.saturating_duration_since(Instant::now());
