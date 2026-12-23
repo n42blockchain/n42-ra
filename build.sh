@@ -38,6 +38,8 @@ for name in "${names[@]}"; do
   [ "$(head -n 1 "$(root "$name")")" = '#![dialect(Rust)]' ] || die "$(root "$name") must start with #![dialect(Rust)]"
 done
 if grep -rnE 'dialect\((Rattle|[^R])' crates --include='*.rt'; then die "a module leaves the Rust dialect"; fi
+# A chain without real checks of signatures is for tests alone.
+if grep -rn 'with_checks_for_tests' crates --include='*.rt' | grep -v '/tests\(/[a-z]*\)\?\.rt:\|/verify/src/chain\.rt:'; then die "a check is left out"; fi
 
 out=build/$mode; lib=build/library-$(sha256sum "$RATTLE" | cut -c1-16)
 mkdir -p "$out"
