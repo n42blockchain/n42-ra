@@ -8,13 +8,13 @@ it in places. `table.sh` checks that each function below is at the line given, a
 | Paper | Code |
 |---|---|
 | (1) Enter a view, once that is on the disk | member/member.rt:870 `enter`, member/member.rt:907 `begin_view` |
-| (2) Propose on the highest certified block, with the certificate of the last commit | member/member.rt:1934 `build`, member/member.rt:1949 `built` |
+| (2) Propose on the highest certified block, with the certificate of the last commit | member/member.rt:1938 `build`, member/member.rt:1953 `built` |
 | (3) Take the valid proposal of the leader | member/member.rt:1428 `take_proposal` |
-| (3) Vote if its certificate ranks no lower than the lock, or its block extends the lock's | member/member.rt:1861 `may_vote_for`, member/member.rt:1894 `vote_first` |
+| (3) Vote if its certificate ranks no lower than the lock, or its block extends the lock's | member/member.rt:1865 `may_vote_for`, member/member.rt:1898 `vote_first` |
 | (3) Raise the lock to the proposal's certificate | member/member.rt:1107 `adopt`, member/member.rt:1089 `raise` |
-| (3) Commit the block with a certificate of the second round, and its ancestors | member/member.rt:1975 `settle`, member/member.rt:1987 `finalize` |
+| (3) Commit the block with a certificate of the second round, and its ancestors | member/member.rt:1979 `settle`, member/member.rt:1991 `finalize` |
 | (4) Form `C_v(B_k)` from 2t+1 votes and send it to all | member/member.rt:1517 `count_vote` |
-| (5) Raise the lock to `C_v(B_k)`, then send the second vote | member/member.rt:1916 `vote_second`, member/member.rt:796 `release`, member/member.rt:855 `send_vote` |
+| (5) Raise the lock to `C_v(B_k)`, then send the second vote | member/member.rt:1920 `vote_second`, member/member.rt:796 `release`, member/member.rt:855 `send_vote` |
 
 ## Figure 2, the pacemaker
 
@@ -31,9 +31,9 @@ it in places. `table.sh` checks that each function below is at the line given, a
 |---|---|
 | Two certificates of one view share an honest voter | profile/certificate.rt:60 `quorum`, profile/certificate.rt:120 `quorum_has_signed` |
 | An honest member gives one first vote in a view | profile/views.rt:181 `may_vote`, profile/views.rt:198 `vote` |
-| The 2t+1 members behind the second certificate of `B` are locked on `B` | member/member.rt:1916 `vote_second`; the lock is durable with the vote, member/member.rt:796 `release` |
+| The 2t+1 members behind the second certificate of `B` are locked on `B` | member/member.rt:1920 `vote_second`; the lock is durable with the vote, member/member.rt:796 `release` |
 | They stay locked on `B` or a descendant | member/member.rt:1089 `raise` |
-| They vote for no proposal with a lower certificate that doesn't extend the lock | member/member.rt:1861 `may_vote_for`, member/member.rt:1884 `extends_lock` |
+| They vote for no proposal with a lower certificate that doesn't extend the lock | member/member.rt:1865 `may_vote_for`, member/member.rt:1888 `extends_lock` |
 
 ## Where the code departs from the paper
 
