@@ -64,6 +64,7 @@ State of 2026-12-23. "Open" means that nobody has shown it yet.
 | 7 | ra says goodbye and stops by itself at each point of the list above. | `follow --memory 2048` ends by itself, and so does any difference in a block. Written, not run yet. The operator watches the other node's log. |
 | 8 | ra writes a log of all that it sends and receives. | `follow --log FILE` does, but for the handshake and the frames of yamux, and it ends if it can't write. Written, not run yet. |
 | 9 | The names of both nodes are exchanged, and ra's is on the list of the gov5 node. | `follow --name FILE` keeps ra's name in a file, and prints it if nothing else is asked. Written, not run yet. The names have to be exchanged. |
+| 10 | ra has a program for steps 1 to 4 that does only what the step says. | Open. `follow` asks for blocks as soon as it is connected, and hears no votes, so it can begin with step 5 only. What is needed: connect and answer for some minutes, with a right or a wrong genesis hash; ask for one block by hash and for one range, and run it; and hear all three topics, decode each message and check its id and certificate, but judge none as bad to the router. |
 
 ## Before a member of ra joins a mixed fleet
 
@@ -78,4 +79,4 @@ That is after step 6, with throwaway keys, and needs a word of its own.
 | 5 | A Timeout that is sent again reaches a client that doesn't take it directly. | Open. gossip refuses the same bytes for `SEEN_TIME`, 385 s here, and the others are said to have 30 s. |
 | 6 | Each other client takes ra's blocks and votes, and ra takes theirs. | Open. Only recorded blocks and vectors were compared. |
 | 7 | Tenure 1 and 8, a long absence, a lost record, and a loss of power at all members. | A lost record and tenure 8 are tried with real processes. The rest is open there. |
-| 8 | What ra can't run stops the member. It never counts as failed. By reading: `Worker` stops then, and gives no verdict. ra has the precompiles 1 to 17 and 0x100, and the address of deposits has no code in this profile, so no transaction is known that gets there. Hence no test does either. |
+| 8 | What ra can't run stops the member. It never counts as failed. | By reading: `Worker` stops then, and gives no verdict. ra has the precompiles 1 to 17 and 0x100, and the address of deposits has no code in this profile, so no transaction is known that gets there. Hence no test does either. |
