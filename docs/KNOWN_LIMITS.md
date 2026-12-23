@@ -51,5 +51,5 @@
   nothing, and one account a block of 30M. Only the chain's rules could end that. Anybody can also send in an old
   authorization of another account, which keeps that account out of the same block. It gets in after two blocks at most, but
   only if the makers of the blocks pick as `pool` does.
-- **The simulator says little of how fast a member recovers.** It waits as long as the engine's own longest patience
-  allows, so it finds a member that stands still for good, and not one that is only slow.
+- **The simulator says little of how fast a member recovers.** It calls a member stuck after 1120 delays. The slowest that
+  was seen needed 450, so a fault that only makes members slower could pass.

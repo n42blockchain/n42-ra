@@ -245,6 +245,8 @@ pub struct Member<K> {
     entering: Option<Entering>,
     /// What came meanwhile.
     waiting: VecDeque<Message>,
+    /// How many false signatures and certificates came.
+    forged: u64,
     /// It had no record when it started.
     began_lost: bool,
     /// One that came, and doesn't count yet.
@@ -414,6 +416,7 @@ impl<K: Keys> Member<K> {
             view: entry.view.max(1),
             entering: None,
             waiting: VecDeque::new(),
+            forged: 0,
             began_lost: record.abstains,
             floor: None,
             collected: None,
@@ -966,7 +969,7 @@ impl<K: Keys> Member<K> {
     /// sent its second vote there, it would have the block and the lock, and would tell of them. Only a member that knows
     /// all of its votes can say so: not one that abstains, and none up to its floor.
     fn help_behind(&mut self, now: Time, sender: usize, view: u64, signature: &Signature, out: &mut Vec<Action>) {
-        let marks = &self.record.marks;
+        let marks = self.record.marks.clone();
         // Only what all others enter by: Timeouts that made it join show nothing.
         let is_led_by_others = self.lock.view() >= view || self.timeout.as_ref().is_some_and(|timeout| timeout.view >= view);
         let may_say_so = !self.record.abstains && view > marks.floor && view > marks.committed && self.given_up_until >= view;
@@ -975,7 +978,7 @@ impl<K: Keys> Member<K> {
         }
         // It says the same each time that they ask, as a message may get lost, but not more often than a view is given up.
         if self.helped.get(&view).is_some_and(|again| now < *again)
-            || !self.keys.has_signed(sender, Phase::Timeout, view, &NO_BLOCK, signature)
+            || !self.is_from(sender, Phase::Timeout, view, &NO_BLOCK, signature)
         {
             return;
         }
@@ -1121,14 +1124,14 @@ impl<K: Keys> Member<K> {
     fn take_timeout(&mut self, mut certificate: TimeoutCertificate, out: &mut Vec<Action>) {
         let mut lock = None;
         if certificate.highest.view() > self.lock.view() {
-            match self.phase_of(&certificate.highest) {
+            match self.checked_phase(&certificate.highest) {
                 Some(phase) => {
                     self.note_commit(&certificate.highest, phase);
                     lock = Some((certificate.highest.clone(), phase));
                 }
                 None => certificate.highest = Certificate::Start,
             }
-        } else if certificate.highest != self.lock && self.phase_of(&certificate.highest).is_none() {
+        } else if certificate.highest != self.lock && self.checked_phase(&certificate.highest).is_none() {
             certificate.highest = Certificate::Start;
         }
         // Nobody signed that what was there belongs there. The lock is as good, if it isn't of a later view (AM48, 1.4).
@@ -1154,16 +1157,53 @@ impl<K: Keys> Member<K> {
         }
     }
 
-    /// Takes what came along with a message. It is ignored if it is wrong, since anyone on the way can replace it.
-    fn take_relayed(&mut self, timeout: &Option<Relayed>, out: &mut Vec<Action>) {
-        let Some(timeout) = timeout else { return };
+    /// Whether what came along with a message could lead further.
+    fn brings_news(&self, timeout: &Option<Relayed>) -> bool {
+        let Some(timeout) = timeout else { return false };
         let [view, highest] = timeout.views();
         let leads = self.config.schedule.after_timeout(view).is_some_and(|after| after > self.view);
-        if !leads && highest <= self.lock.view() {
+        leads || highest > self.lock.view()
+    }
+
+    /// Whether this member signed that. Anybody can say so, and whoever passes it on should have checked it.
+    fn is_from(&mut self, member: usize, phase: Phase, view: u64, block: &Hash, signature: &Signature) -> bool {
+        let is_right = self.keys.has_signed(member, phase, view, block, signature);
+        self.forged += !is_right as u64;
+        is_right
+    }
+
+    /// A certificate in a message. No signature covers it, so a false one is the fault of whoever brought it.
+    fn checked_phase(&mut self, certificate: &Certificate) -> Option<Phase> {
+        let phase = self.phase_of(certificate);
+        self.forged += phase.is_none() as u64;
+        phase
+    }
+
+    fn is_timeout(&mut self, certificate: &TimeoutCertificate) -> bool {
+        let is_right = self.keys.is_timeout(certificate);
+        self.forged += !is_right as u64;
+        is_right
+    }
+
+    fn proves_itself(&mut self, certificate: &Certificate, phase: Phase) -> bool {
+        let is_right = self.keys.is_valid(certificate, phase);
+        self.forged += !is_right as u64;
+        is_right
+    }
+
+    /// How many false signatures and certificates came until now, by the fault of whoever brought them.
+    pub fn forged(&self) -> u64 {
+        self.forged
+    }
+
+    /// Takes what came along with a message. It is ignored if it is wrong, since anyone on the way can replace it.
+    fn take_relayed(&mut self, timeout: &Option<Relayed>, out: &mut Vec<Action>) {
+        if !self.brings_news(timeout) {
             return;
         }
+        let Some(timeout) = timeout else { return };
         let Some(certificate) = timeout.certificate() else { return };
-        if self.keys.is_timeout(&certificate) {
+        if self.is_timeout(&certificate) {
             self.take_timeout(certificate, out);
         }
     }
@@ -1271,7 +1311,7 @@ impl<K: Keys> Member<K> {
                     if is_late && !has_other && highest <= self.lock.view() {
                         return;
                     }
-                    if !self.keys.has_signed(proposer, Phase::Proposal, view, &block, &signature) {
+                    if !self.is_from(proposer, Phase::Proposal, view, &block, &signature) {
                         return;
                     }
                     if !self.keep_evidence(proposer, Phase::Proposal, view, block, signature, out) && !is_late {
@@ -1280,7 +1320,7 @@ impl<K: Keys> Member<K> {
                 }
                 if let Some(prepared) = prepared.filter(|other| other.view() > self.lock.view()) {
                     // One of the second round has no place here (ruling 49 b).
-                    if self.keys.is_valid(&prepared, Phase::Vote) {
+                    if self.proves_itself(&prepared, Phase::Vote) {
                         self.adopt(&prepared, Phase::Vote, view, out);
                     }
                 }
@@ -1289,22 +1329,31 @@ impl<K: Keys> Member<K> {
             Message::Vote(vote) => self.receive_vote(now, Phase::Vote, vote, out),
             Message::Commit(vote) => self.receive_vote(now, Phase::Commit, vote, out),
             Message::Prepared { view, certificate, .. } => {
-                if view > self.lock.view() && self.keys.is_valid(&certificate, Phase::Vote) {
+                if view > self.lock.view() && self.proves_itself(&certificate, Phase::Vote) {
                     self.adopt(&certificate, Phase::Vote, view, out);
                 }
             }
             Message::Decide { view, certificate, .. } => {
-                if view > self.last_commit() && self.keys.is_valid(&certificate, Phase::Commit) {
+                if view > self.last_commit() && self.proves_itself(&certificate, Phase::Commit) {
                     self.adopt(&certificate, Phase::Commit, view, out);
                 }
             }
             Message::Timeout { view, highest, sender, signature, timeout } => {
                 let sender = sender as usize;
-                // The certificate proves itself, whatever is wrong with the rest (AM38, item 1).
-                if highest.view() > self.lock.view() {
-                    if let Some(phase) = self.phase_of(&highest) {
-                        self.adopt(&highest, phase, view, out);
+                // What a member signed with it is worth nothing if it is wrong, and takes longest to check. So a stranger's
+                // message costs one check. A certificate counts even if the rest is late (AM38, item 1).
+                let mut is_signed = false;
+                if highest.view() > self.lock.view() || self.brings_news(&timeout) {
+                    if !self.is_from(sender, Phase::Timeout, view, &NO_BLOCK, &signature) {
+                        return;
                     }
+                    is_signed = true;
+                }
+                if highest.view() > self.lock.view() {
+                    // The signature doesn't cover it, so this may be another's message with a false one put in. It counts as
+                    // if it never came, and the good one is still taken.
+                    let Some(phase) = self.checked_phase(&highest) else { return };
+                    self.adopt(&highest, phase, view, out);
                 } else if highest.view() == self.lock.view() {
                     // There can't be two for different blocks. That the other member is further may matter.
                     self.adopt(&self.lock.clone(), self.lock_phase, view, out);
@@ -1316,8 +1365,10 @@ impl<K: Keys> Member<K> {
                 } else {
                     ballot.given_up.is_none_or(|(latest, _)| view > latest)
                 };
-                if view >= self.view && is_new && self.keys.has_signed(sender, Phase::Timeout, view, &NO_BLOCK, &signature) {
-                    self.count_timeout(now, sender, view, signature, out);
+                if view >= self.view && is_new {
+                    if is_signed || self.is_from(sender, Phase::Timeout, view, &NO_BLOCK, &signature) {
+                        self.count_timeout(now, sender, view, signature, out);
+                    }
                 } else if view < self.view {
                     self.help_behind(now, sender, view, &signature, out);
                 }
@@ -1328,8 +1379,8 @@ impl<K: Keys> Member<K> {
                 if is_new
                     && self.config.schedule.after_timeout(timeout.view) == Some(view)
                     && leader == self.leader(view)
-                    && self.keys.has_signed(leader, Phase::NewView, view, &NO_BLOCK, &signature)
-                    && self.keys.is_timeout(&timeout)
+                    && self.is_from(leader, Phase::NewView, view, &NO_BLOCK, &signature)
+                    && self.is_timeout(&timeout)
                 {
                     self.take_timeout(timeout, out);
                 }
@@ -1354,7 +1405,7 @@ impl<K: Keys> Member<K> {
                 return;
             }
         }
-        let phase = if justify == self.lock { Some(self.lock_phase) } else { self.phase_of(&justify) };
+        let phase = if justify == self.lock { Some(self.lock_phase) } else { self.checked_phase(&justify) };
         let Some(phase) = phase else { return };
         self.adopt(&justify, phase, view, out);
         if view < self.view {
@@ -1400,8 +1451,15 @@ impl<K: Keys> Member<K> {
     }
 
     fn receive_vote(&mut self, now: Time, phase: Phase, vote: Vote, out: &mut Vec<Action>) {
-        self.take_relayed(&vote.timeout, out);
         let voter = vote.voter as usize;
+        let mut is_signed = false;
+        if self.brings_news(&vote.timeout) {
+            if !self.is_from(voter, phase, vote.view, &vote.block, &vote.signature) {
+                return;
+            }
+            is_signed = true;
+            self.take_relayed(&vote.timeout, out);
+        }
         if self.leader(vote.view) != self.config.me || voter >= self.ballots.len() || voter == self.config.me {
             return;
         }
@@ -1413,7 +1471,7 @@ impl<K: Keys> Member<K> {
         if is_late && first.is_none() {
             return;
         }
-        let is_signed = self.keys.has_signed(voter, phase, vote.view, &vote.block, &vote.signature);
+        let is_signed = is_signed || self.is_from(voter, phase, vote.view, &vote.block, &vote.signature);
         if is_signed && self.keep_evidence(voter, phase, vote.view, vote.block, vote.signature, out) && !is_late {
             self.count_vote(now, voter, phase, vote.view, vote.block, vote.signature, out);
         }
