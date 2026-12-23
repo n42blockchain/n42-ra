@@ -58,3 +58,4 @@
   Timeouts that it repeats to each peer directly. A client that doesn't take those has to wait.
 - **A new name costs a stranger nothing.** `n42` limits what false messages cost by connection and by address. Many addresses at once
   could still slow a member down. Peers named in the command line are never sent away.
+- **`n42` needs a full mesh.** It passes on no message of others, so each member has to be connected with each other one.
