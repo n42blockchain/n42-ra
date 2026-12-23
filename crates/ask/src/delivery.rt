@@ -1,13 +1,20 @@
 //! Timeouts that go to one peer alone (AM42). Gossip drops a message that it has seen. So a Timeout that a member sends
 //! again, or one for a view that it has given up before, would reach nobody that needs it.
 //!
-//! What comes this way counts like the same message from gossip, and is not sent on.
+//! What comes this way counts like the same message from gossip.
+//!
+//! This also says which messages of others go on, for members that aren't connected with each other: only what is proved, and each once. A
+//! Timeout that comes again goes on again, in the same way that a member sends its own again, as gossip would drop it.
+
+use std::collections::BTreeMap;
 
 use gossip::router::Peer;
 use member::member::Event;
 use peers::request::{Part, Request, BUSY, TAKEN, WRONG};
 use profile::certificate::Committee;
 use profile::message::Message;
+use profile::views::Schedule;
+use profile::Hash;
 use stream::identity::PeerId;
 
 use crate::network::Network;
@@ -17,6 +24,20 @@ use crate::Time;
 pub const MOST_OF_ONE: usize = 4;
 /// How many all together may give that aren't known as members. Each costs the check of a signature.
 pub const MOST_OF_STRANGERS: usize = 64;
+
+/// How often the same signed words go on, each time with a higher certificate than before.
+pub const MOST_PASSED: u32 = 3;
+/// After this time a Timeout goes on again, also as it is.
+pub const PASSED_AGAIN: Time = 30_000;
+/// For how many views behind this member's and before it messages go on.
+const VIEWS: u64 = 64;
+
+struct Passed {
+    /// The view of the highest certificate in it.
+    highest: u64,
+    count: u32,
+    at: Time,
+}
 
 pub struct Deliveries {
     members: Vec<PeerId>,
@@ -30,13 +51,15 @@ pub struct Deliveries {
     wrong: u64,
     /// With which of the unknown peers the next message begins, so that each gets one in time.
     turn: usize,
+    /// What went on: the view, the kind, who signed it, and the block. Only what was proved gets in here.
+    passed: BTreeMap<(u64, u8, u32, Hash), Passed>,
 }
 
 impl Deliveries {
     /// `base` is the least time that a view may take, and `members` are the names of the other members' nodes, as far as
     /// they are known.
     pub fn new(base: Time, members: Vec<PeerId>) -> Deliveries {
-        Deliveries { members, window: base / 2, recent: Vec::new(), highest: None, wrong: 0, turn: 0 }
+        Deliveries { members, window: base / 2, recent: Vec::new(), highest: None, wrong: 0, turn: 0, passed: BTreeMap::new() }
     }
 
     /// How many messages were wrong until now. Each may have cost the check of a signature.
@@ -77,6 +100,54 @@ impl Deliveries {
         }
         network.tell(*peer, *ticket, Some(Part::Received { code }));
         message.map(|message| Event::Received { message })
+    }
+
+    /// Whether gossip may pass this message of a peer on. `here` is the view of this member. A Timeout that came directly, or that comes again,
+    /// goes to all the others directly, and then gossip has nothing to do.
+    pub fn pass(&mut self, now: Time, here: u64, schedule: &Schedule, peer: Peer, is_direct: bool, message: &Message, committee: &Committee, network: &impl Network) -> bool {
+        let none = [0; 32];
+        // The certificate's view is said by no signature, and a higher one may be what others lack.
+        let (key, highest, is_in_order) = match message {
+            Message::Proposal { view, block, justify, proposer, prepared, .. } => {
+                let highest = justify.view().max(prepared.as_ref().map_or(0, |prepared| prepared.view()));
+                ((*view, 1, *proposer, *block), highest, schedule.leader(*view) == *proposer as u64)
+            }
+            Message::Vote(vote) => ((vote.view, 2, vote.voter, vote.block), 0, true),
+            Message::Commit(vote) => ((vote.view, 3, vote.voter, vote.block), 0, true),
+            Message::Prepared { view, block, .. } => ((*view, 4, 0, *block), 0, true),
+            Message::Timeout { view, highest, sender, .. } => ((*view, 5, *sender, none), highest.view(), true),
+            Message::NewView { view, timeout, leader, .. } => {
+                let follows = schedule.after_timeout(timeout.view) == Some(*view);
+                ((*view, 6, *leader, none), timeout.highest.view(), follows && schedule.leader(*view) == *leader as u64)
+            }
+            Message::Decide { view, block, .. } => ((*view, 7, 0, *block), 0, true),
+        };
+        let first = here.saturating_sub(VIEWS);
+        self.passed = self.passed.split_off(&(first, 0, 0, none));
+        // A true certificate leads anywhere, but a member can sign any view.
+        let is_near = key.0 >= first && (key.0 <= here.saturating_add(VIEWS) || matches!(message, Message::Prepared { .. } | Message::Decide { .. }));
+        let (is_again, count) = match self.passed.get(&key) {
+            None => (false, 1),
+            Some(passed) if highest > passed.highest && passed.count < MOST_PASSED => (false, passed.count + 1),
+            Some(passed) if key.1 == 5 && highest >= passed.highest && now >= passed.at + PASSED_AGAIN => (true, passed.count),
+            Some(_) => return false,
+        };
+        if !is_near || !is_in_order {
+            return false;
+        }
+        if message.is_signed(committee) == Some(false) || !message.is_certified(committee) {
+            self.wrong += 1;
+            return false;
+        }
+        self.passed.insert(key, Passed { highest, count, at: now });
+        if !is_direct && !is_again {
+            return true;
+        }
+        let bytes = message.seal_for(committee);
+        for (other, _) in network.connected().iter().filter(|(other, _)| *other != peer) {
+            network.ask(*other, Request::Message(bytes.clone()));
+        }
+        false
     }
 
     /// The form comes first, as it says whose message it is. Only what costs the check of a signature uses room up.

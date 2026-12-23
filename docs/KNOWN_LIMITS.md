@@ -60,4 +60,5 @@
   could still slow a member down. A peer that is named in the command line isn't sent away
   for false messages, but it is shut out for a minute if it gives a wrong block or breaks the rules of GossipSub. Whoever shares
   the address of a member can take the 8 places for callers from there.
-- **`n42` needs a full mesh.** It passes on no message of others, so each member has to be connected with each other one.
+- **`n42` works best in a full mesh.** It passes on blocks, transactions and messages of others that it has checked. But one that lost its record asks only
+  those that it is connected with, and needs a quorum of them.

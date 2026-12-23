@@ -5,13 +5,14 @@ use bls::PublicKey;
 use gossip::router::Peer;
 use member::member::Event;
 use peers::request::{Part, Request, BUSY, TAKEN, WRONG};
-use profile::certificate::{Certificate, Committee, Phase};
+use profile::certificate::{Certificate, Committee, Joined, Phase};
 use profile::message::{Message, Vote};
+use profile::views::Schedule;
 use profile::Hash;
 use stream::identity::PeerId;
 
 use super::{committee, name, secret};
-use crate::{Deliveries, Network, Time, MOST_OF_ONE, MOST_OF_STRANGERS};
+use crate::{Deliveries, Network, Time, MOST_OF_ONE, MOST_OF_STRANGERS, PASSED_AGAIN};
 
 /// Writes down what it is told to do. Peer 10 is the node with the name 0, and so on.
 struct Wire {
@@ -206,4 +207,58 @@ fn nobody_gives_more_than_its_share() {
     // Too short, and from one that has gone.
     assert_eq!(give(&mut all, &committee, &net, 6001, 21, &good[..95]), (WRONG, false));
     assert_eq!(give(&mut all, &committee, &net, 6001, 99, &good), (BUSY, false));
+}
+
+/// Signed by all of four.
+fn certificate(committee: &Committee, phase: Phase, view: u64, block: Hash) -> Certificate {
+    let votes: Vec<_> = (0..4).map(|member| (member, secret(member).sign(&committee.signed_bytes(phase, view, &block)))).collect();
+    Certificate::Of { view, block, joined: Joined::new(4, &votes).unwrap() }
+}
+
+#[test]
+fn only_what_is_proved_goes_on_and_once() {
+    let committee = committee(4);
+    let net = wire(0..4);
+    let schedule = Schedule { members: 4, tenure: 8, epoch_length: 0 };
+    let mut all = Deliveries::new(12_000, names(1..4));
+    let mut now = 0;
+    // Member 1 leads views 8 to 15.
+    let mut pass = |now: Time, message: &Message| all.pass(now, 10, &schedule, 11, false, message, &committee, &net);
+    let vote = |view: u64, voter: u32, signer: usize| {
+        let signature = secret(signer).sign(&committee.signed_bytes(Phase::Vote, view, &[1; 32]));
+        Message::Vote(Vote { view, block: [1; 32], voter, signature, timeout: None })
+    };
+    // A false one before it spoils nothing.
+    assert_eq!([(2, 3), (2, 2), (2, 2), (3, 3)].map(|(voter, signer)| pass(now, &vote(10, voter, signer))), [false, true, false, true]);
+    // A true signature for a view that is far away.
+    assert!(!pass(now, &vote(75, 2, 2)));
+    let decide = |phase: Phase, view: u64| Message::Decide { view, block: [1; 32], certificate: certificate(&committee, phase, view, [1; 32]) };
+    assert_eq!([(Phase::Vote, 900), (Phase::Commit, 900), (Phase::Commit, 900)].map(|(phase, view)| pass(now, &decide(phase, view))), [false, true, false]);
+    let proposal = |proposer: u32, justify: Certificate| {
+        let signature = secret(proposer as usize).sign(&committee.signed_bytes(Phase::Proposal, 10, &[1; 32]));
+        Message::Proposal { view: 10, block: [1; 32], justify, proposer, signature, prepared: None, transactions: [0; 32] }
+    };
+    assert_eq!([2, 1].map(|proposer| pass(now, &proposal(proposer, Certificate::Start))), [false, true]);
+    // An older certificate in another's true words holds up no higher one, but there is an end.
+    let rising = [5, 5, 4, 7, 9].map(|view| pass(now, &proposal(1, certificate(&committee, Phase::Vote, view, [2; 32]))));
+    assert_eq!(rising, [true, false, false, true, false]);
+    let Message::Timeout { view, sender, signature, timeout, .. } = timeout(&committee, 10) else { panic!() };
+    let given_up = |highest: Certificate| Message::Timeout { view, highest, sender, signature, timeout: timeout.clone() };
+    let Certificate::Of { joined, .. } = certificate(&committee, Phase::Vote, 6, [2; 32]) else { panic!() };
+    assert_eq!([Certificate::Of { view: 9, block: [2; 32], joined }, Certificate::Start].map(|highest| pass(now, &given_up(highest))), [false, true]);
+    now += PASSED_AGAIN - 1;
+    assert!(!pass(now, &given_up(Certificate::Start)) && net.sent.borrow().is_empty());
+    // Gossip would drop it now, so it goes to all but the one who brought it.
+    now += 1;
+    assert!(!pass(now, &given_up(Certificate::Start)) && !pass(now, &given_up(Certificate::Start)) && !pass(now, &vote(10, 2, 2)));
+    let sent = std::mem::take(&mut *net.sent.borrow_mut());
+    assert_eq!(sent.iter().map(|(peer, _)| *peer).collect::<Vec<Peer>>(), [10, 12, 13]);
+    assert!(sent.iter().all(|(_, bytes)| *bytes == given_up(Certificate::Start).seal_for(&committee)));
+    assert_eq!(all.wrong(), 3);
+    // What came directly goes on directly, and only once too.
+    let mut all = Deliveries::new(12_000, names(1..4));
+    for count in [3, 0] {
+        assert!(!all.pass(now, 10, &schedule, 11, true, &given_up(Certificate::Start), &committee, &net));
+        assert_eq!(std::mem::take(&mut *net.sent.borrow_mut()).len(), count);
+    }
 }
