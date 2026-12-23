@@ -1,0 +1,318 @@
+//! Members that come back with a lost block or a lost record, meet, and have to go on together (ruling 52).
+
+use std::collections::{BTreeMap, VecDeque};
+
+use profile::certificate::{Certificate, Joined, Phase, TimeoutCertificate};
+use profile::message::Message;
+use profile::report::{Collection, Report};
+use profile::views::{Schedule, Timers};
+use profile::Hash;
+
+use crate::keys::{Keys, Signature};
+use crate::member::{Action, Config, Event, Link, Member, Time, Verdict};
+use crate::record::Record;
+use crate::tests::{sign, Plain, GENESIS};
+
+const BEGIN: Time = 1_000_000;
+/// Blocks that nobody has any more.
+const X: Hash = [120; 32];
+const W: Hash = [119; 32];
+const Z: Hash = [122; 32];
+
+struct Meeting {
+    config: Config,
+    all: Vec<Option<Member<Plain>>>,
+    /// The latest record of each.
+    records: Vec<Record>,
+    links: BTreeMap<Hash, Link>,
+    finals: Vec<Vec<Hash>>,
+    /// What each signed: the round, the view and the block.
+    signed: Vec<Vec<(Phase, u64, Hash)>>,
+    /// When each asks the others for reports again.
+    asks: Vec<Time>,
+    now: Time,
+}
+
+fn joined(members: usize, phase: Phase, view: u64, block: &Hash) -> Joined {
+    let quorum = members - (members - 1) / 3;
+    let votes: Vec<(usize, Signature)> = (0..quorum).map(|at| (at, sign(at, phase, view, block))).collect();
+    Plain { me: 0, members }.join(&votes).expect("the votes are right")
+}
+
+fn certificate(members: usize, view: u64, block: Hash) -> Certificate {
+    Certificate::Of { view, block, joined: joined(members, Phase::Vote, view, &block) }
+}
+
+/// A block of view 25 on genesis, which everybody can get.
+fn p() -> Link {
+    Link { hash: [112; 32], parent: GENESIS.hash, number: 1, view: 25, time: GENESIS.time + 200 }
+}
+
+/// In view 26 by the certificate for `p`, with its block.
+fn behind(members: usize) -> Record {
+    let lock = certificate(members, 25, p().hash);
+    Record { view: 26, lock: lock.clone(), highest: lock, ..Record::new() }
+}
+
+/// One view beyond a certificate whose block is lost.
+fn ahead(members: usize, view: u64, block: Hash) -> Record {
+    Record { view: view + 1, highest: certificate(members, view, block), ..Record::new() }
+}
+
+impl Meeting {
+    /// Those with no record are away.
+    fn new(records: Vec<Option<Record>>) -> Meeting {
+        let members = records.len();
+        let config = Config {
+            me: 0,
+            genesis: GENESIS.hash,
+            schedule: Schedule { members: members as u64, tenure: 8, epoch_length: 200 },
+            timers: Timers { genesis_time: 1000, interval: 8000, base: 12_000, most: 60_000, members: members as u64 },
+        };
+        let mut meeting = Meeting {
+            config,
+            all: (0..members).map(|_| None).collect(),
+            records: vec![Record::new(); members],
+            links: BTreeMap::from([(GENESIS.hash, GENESIS), (p().hash, p())]),
+            finals: vec![Vec::new(); members],
+            signed: vec![Vec::new(); members],
+            asks: vec![0; members],
+            now: BEGIN,
+        };
+        let mut events = Vec::new();
+        for (me, record) in records.into_iter().enumerate() {
+            let Some(record) = record else { continue };
+            meeting.records[me] = record;
+            meeting.start(me);
+            events.push((me, Event::Start));
+        }
+        meeting.give(events);
+        meeting
+    }
+
+    fn start(&mut self, me: usize) {
+        let head = match &self.records[me].committed {
+            Certificate::Start => GENESIS,
+            Certificate::Of { block, .. } => self.links[block],
+        };
+        let keys = Plain { me, members: self.all.len() };
+        let config = Config { me, ..self.config };
+        self.all[me] = Some(Member::new(config, keys, self.records[me].clone(), head, true).expect("the record is right"));
+    }
+
+    fn give(&mut self, events: Vec<(usize, Event)>) {
+        let mut queue: VecDeque<(usize, Event)> = events.into();
+        while let Some((me, event)) = queue.pop_front() {
+            let Some(member) = &mut self.all[me] else { continue };
+            for action in member.step(self.now, event) {
+                match action {
+                    Action::Record { ticket, record } => {
+                        self.records[me] = record;
+                        queue.push_back((me, Event::Recorded { ticket }));
+                    }
+                    Action::Send { to, message } => {
+                        self.look(me, &message);
+                        queue.push_back((to, Event::Received { message }));
+                    }
+                    Action::Broadcast { message } => {
+                        self.look(me, &message);
+                        for to in (0..self.finals.len()).filter(|to| *to != me) {
+                            queue.push_back((to, Event::Received { message: message.clone() }));
+                        }
+                    }
+                    Action::Build { view, parent, .. } => {
+                        let parent = self.links[&parent];
+                        let mut bytes = parent.hash.to_vec();
+                        bytes.extend_from_slice(&view.to_le_bytes());
+                        let hash = crypto::sha256(&bytes);
+                        let made = Link { hash, parent: parent.hash, number: parent.number + 1, view, time: self.now.div_ceil(1000) };
+                        self.links.insert(hash, made);
+                        queue.push_back((me, Event::Built { view, block: made }));
+                    }
+                    Action::Publish { block } => {
+                        for to in (0..self.finals.len()).filter(|to| *to != me) {
+                            queue.push_back((to, Event::Arrived { block: self.links[&block] }));
+                        }
+                    }
+                    Action::Check { block } => queue.push_back((me, Event::Checked { block, verdict: Verdict::Good })),
+                    Action::Run { block } => queue.push_back((me, Event::Ran { block, verdict: Verdict::Good })),
+                    Action::Fetch { block } => {
+                        if let Some(link) = self.links.get(&block) {
+                            queue.push_back((me, Event::Arrived { block: *link }));
+                        }
+                    }
+                    Action::Commit { blocks, .. } => self.finals[me].extend(blocks),
+                    Action::Accuse { .. } | Action::Halt { .. } => panic!("{me}: nobody did anything wrong"),
+                    Action::Undecided { .. } | Action::Forget { .. } | Action::FetchRange { .. } => {}
+                }
+            }
+        }
+    }
+
+    /// Whatever a member lets out keeps the rules.
+    fn look(&mut self, me: usize, message: &Message) {
+        let shown = format!("{message:?}");
+        for lost in [X, W, Z] {
+            assert!(!shown.contains(&format!("{lost:?}")), "{me} tells of a block that nobody has");
+        }
+        assert!(!self.records[me].abstains, "{me} signs without its record");
+        let (phase, view, block) = match message {
+            Message::Vote(vote) => (Phase::Vote, vote.view, vote.block),
+            Message::Commit(vote) => (Phase::Commit, vote.view, vote.block),
+            Message::Timeout { view, .. } => (Phase::Timeout, *view, [0; 32]),
+            _ => return,
+        };
+        for (of, before, other) in &self.signed[me] {
+            assert!(*of != phase || *before != view || *other == block, "{me} signs twice in view {view}");
+            assert!(*of != Phase::Timeout || phase == Phase::Timeout || view > *before, "{me} votes in view {view} after it gave up {before}");
+        }
+        self.signed[me].push((phase, view, block));
+    }
+
+    /// Time goes on, and those that lost their records ask the others.
+    fn pass(&mut self, seconds: u64) {
+        for _ in 0..seconds * 2 {
+            self.now += 500;
+            let mut events = Vec::new();
+            for me in 0..self.all.len() {
+                events.push((me, Event::Tick));
+                if self.all[me].is_none() || !self.records[me].abstains || self.now < self.asks[me] {
+                    continue;
+                }
+                let mut collection = Collection::new([0; 32]);
+                for (other, answer) in self.all.iter().enumerate().filter(|(other, _)| *other != me) {
+                    let Some((view, proof)) = answer.as_ref().and_then(|answer| answer.report()) else { continue };
+                    let shown = format!("{proof:?}");
+                    assert!([X, W, Z].iter().all(|lost| !shown.contains(&format!("{lost:?}"))));
+                    let leads_to = proof.leads_to(&self.config.schedule).expect("the view is small");
+                    events.push((me, Event::Reported { proof: proof.clone() }));
+                    if let Some(view) = collection.count(&Report { member: other, view, proof, leads_to }, self.all.len(), &self.config.schedule) {
+                        events.push((me, Event::Collected { view }));
+                        self.asks[me] = Time::MAX;
+                        break;
+                    }
+                }
+                self.asks[me] = self.asks[me].max(self.now + 5000);
+            }
+            self.give(events);
+        }
+        let longest = self.finals.iter().max_by_key(|chain| chain.len()).expect("there are members").clone();
+        for chain in &self.finals {
+            assert_eq!(*chain, longest[..chain.len()], "two histories");
+        }
+    }
+
+    fn restart(&mut self, me: usize) {
+        self.start(me);
+        self.asks[me] = 0;
+        self.give(vec![(me, Event::Start)]);
+    }
+
+    /// All that are here have new blocks, and none withholds or abstains any more.
+    fn goes_on(&self) -> bool {
+        self.all.iter().enumerate().all(|(me, member)| match member {
+            Some(member) => self.finals[me].len() >= 3 && !member.withholds() && !self.records[me].abstains,
+            None => true,
+        })
+    }
+}
+
+/// Just a quorum is there, and one of it withholds what brought it further. Case (a), with 4 and with 7 members.
+#[test]
+fn just_a_quorum_goes_on_though_one_withholds() {
+    for (members, away) in [(4usize, 1usize), (7, 2)] {
+        let mut records = vec![Some(ahead(members, 26, X))];
+        records.resize(members - away, Some(behind(members)));
+        records.resize(members, None);
+        let mut meeting = Meeting::new(records);
+        meeting.pass(600);
+        assert!(meeting.goes_on(), "{members}: {:?}", meeting.finals);
+        assert!(meeting.signed[0].iter().any(|(phase, view, _)| (*phase, *view) == (Phase::Timeout, 26)));
+    }
+}
+
+/// Two members withhold different certificates, and just a quorum is there. Case (b).
+#[test]
+fn two_withhold_different_certificates() {
+    let by_timeout = Record {
+        view: 32,
+        highest: certificate(4, 24, Z),
+        timeout: Some(TimeoutCertificate { view: 26, joined: joined(4, Phase::Timeout, 26, &[0; 32]), highest: certificate(4, 24, Z) }),
+        ..Record::new()
+    };
+    for other in [by_timeout, ahead(4, 28, W)] {
+        let mut meeting = Meeting::new(vec![Some(ahead(4, 26, X)), Some(other), Some(behind(4)), None]);
+        meeting.pass(900);
+        assert!(meeting.goes_on(), "{:?}", meeting.finals);
+    }
+}
+
+/// It stops before and after the record that it gave up its view is durable. Case (c).
+#[test]
+fn a_member_that_withholds_may_stop_at_any_time() {
+    for stops in 1..12u32 {
+        let mut meeting = Meeting::new(vec![Some(ahead(4, 26, X)), Some(behind(4)), Some(behind(4)), None]);
+        for _ in 0..stops {
+            meeting.pass(3 + stops as u64 % 5);
+            meeting.restart(0);
+        }
+        meeting.pass(600);
+        assert!(meeting.goes_on(), "{stops}: {:?}", meeting.finals);
+    }
+}
+
+/// The lost block comes back after the member helped the others. `look` sees that it votes in no view that it gave up, and
+/// the certificate may go now. Case (e).
+#[test]
+fn the_lost_block_comes_after_the_help() {
+    let mut meeting = Meeting::new(vec![Some(ahead(4, 26, X)), Some(behind(4)), Some(behind(4)), None]);
+    let gave_up = |meeting: &Meeting| meeting.signed[0].iter().any(|(phase, view, _)| (*phase, *view) == (Phase::Timeout, 26));
+    while !gave_up(&meeting) {
+        assert!(meeting.now < BEGIN + 300_000);
+        meeting.pass(1);
+    }
+    let member = meeting.all[0].as_mut().unwrap();
+    let withheld = member.withholds();
+    let block = Link { hash: X, parent: p().hash, number: 2, view: 26, time: p().time + 8 };
+    let mut actions = Vec::new();
+    for event in [Event::Arrived { block: p() }, Event::Arrived { block }] {
+        actions.extend(member.step(meeting.now, event));
+    }
+    for hash in [p().hash, X] {
+        for event in [Event::Checked { block: hash, verdict: Verdict::Good }, Event::Ran { block: hash, verdict: Verdict::Good }] {
+            actions.extend(member.step(meeting.now, event));
+        }
+    }
+    let lock = member.lock_view();
+    // An offer in the view that it gave up.
+    let signature = sign(3, Phase::Proposal, 26, &X);
+    let justify = certificate(4, 25, p().hash);
+    let message =
+        Message::Proposal { view: 26, block: X, justify, proposer: 3, signature, prepared: None, transactions: [0; 32] };
+    actions.extend(member.step(meeting.now, Event::Received { message }));
+    assert!(!actions.iter().any(|action| matches!(action, Action::Send { message: Message::Vote(_) | Message::Commit(_), .. })));
+    assert!(withheld && !member.withholds() && lock >= 26, "{withheld} {lock}");
+}
+
+/// It lost its record of votes, and what brought it to its view is for a lost block. It stays silent until it has a commit
+/// above its floor, and the others go on without it. Case (f).
+#[test]
+fn a_member_that_abstains_and_withholds_comes_back() {
+    let lost = Record { view: 27, highest: certificate(4, 26, X), ..Record::lost() };
+    let mut meeting = Meeting::new(vec![Some(lost), Some(behind(4)), Some(behind(4)), Some(behind(4))]);
+    meeting.pass(900);
+    assert!(meeting.goes_on(), "{:?}", meeting.finals);
+}
+
+/// One member lost its record, another one withholds and so gives no report, and a third one is away. The first gets its
+/// floor only once the second is free, and then all go on. Item (f) of the ruling.
+#[test]
+fn one_collects_while_another_withholds() {
+    let mut records = vec![Some(Record::lost()), Some(ahead(7, 26, X))];
+    records.resize(6, Some(behind(7)));
+    records.push(None);
+    let mut meeting = Meeting::new(records);
+    assert!(meeting.all[1].as_ref().unwrap().report().is_none());
+    meeting.pass(900);
+    assert!(meeting.goes_on(), "{:?}", meeting.finals);
+}
