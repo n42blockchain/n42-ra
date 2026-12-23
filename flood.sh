@@ -1,0 +1,38 @@
+#!/bin/bash
+# flood.sh: four members make blocks while strangers with no key send each of them forged messages as fast as they can.
+# The members know each other by name. For 20 s nobody disturbs them, and then for 30 s the strangers do. The members have to go on at two thirds of the speed.
+# BASE is the first of four ports, N42 the program of the members, MODE what the strangers send (see `stranger`), EACH how many there are.
+set -euo pipefail
+cd "$(dirname "$(realpath "$0")")"
+source ./watched.sh "$@"
+
+BASE=${BASE:-27130} MODE=${MODE:-forged} EACH=${EACH:-3}
+N42=${N42:-build/build/n42} STRANGER=${STRANGER:-build/build/stranger}
+folder=$(mktemp -d "${TMPDIR:-/tmp}/flood.XXXX")
+started=()
+trap 'kill -KILL "${started[@]}" 2>/dev/null || true; wait 2>/dev/null; rm -r "$folder"' EXIT
+"$N42" init testdata/genesis/plain.json "$folder/c" 4 7742 3 > /dev/null
+# An older `n42` writes no names.
+names=(); [ ! -e "$folder/c/names" ] || mapfile -t names < "$folder/c/names"
+for me in 0 1 2 3; do
+  others=()
+  for at in 0 1 2 3; do [ $at = $me ] || others+=("127.0.0.1:$((BASE + at))${names[at]:+/${names[at]}}"); done
+  "$N42" "$folder/c/genesis.json" "$folder/m$me" "$folder/c/keys-$me" "127.0.0.1:$((BASE + me))" --floor 0 "${others[@]}" > "$folder/log-$me" 2>&1 &
+  started+=($!)
+done
+# The last final block of the member that is furthest behind.
+last() { for at in 0 1 2 3; do awk '$1 == "final" { n = $2 } END { print n + 0 }' "$folder/log-$at"; done | sort -n | head -n 1; }
+sleep 12
+first=$(last); sleep 20; quiet=$(($(last) - first))
+for at in 0 1 2 3; do
+  "$STRANGER" "$folder/c/genesis.json" "127.0.0.1:$((BASE + at))" "$MODE" "$EACH" 50 > "$folder/stranger-$at" 2>&1 &
+  started+=($!)
+done
+if [ "$MODE" = reused ]; then
+  # Without a quorum the members give up their views, so that there are real Timeouts to use again.
+  sleep 2; kill -STOP "${started[2]}" "${started[3]}"; sleep 10; kill -CONT "${started[2]}" "${started[3]}"; sleep 6
+fi
+sleep 2; first=$(last); sleep 30; loud=$(($(last) - first)); sleep 1
+cat "$folder"/stranger-*
+echo "final blocks: $quiet in 20 quiet seconds, $loud in 30 s under $MODE"
+[ "$quiet" -ge 10 ] && [ $((loud * 20 * 3)) -ge $((quiet * 30 * 2)) ] || { grep -h '^odd\|^view' "$folder"/log-* | tail -n 8; echo "FAILED"; exit 1; }
