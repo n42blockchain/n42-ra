@@ -95,6 +95,8 @@ Each step ends with tests, broken rules that the tests must notice, and a review
 3. **The record on the disk**, with the faulty disk under it.
 4. **The host**, with the engine, in a fleet of ra alone on this machine: tenure 1 and 8, kills at any moment, a member that
    is away for thousands of blocks, one that loses its record.
+   A test must show that no other block gets into the log than those that `Check` or `Run` found good, also when a faulty
+   maker sends blocks of far views, and that each is durable before the vote.
 5. **Building blocks**, with a small pool, so that the fleet makes its own blocks with real transactions.
 6. **Reports of views** over the network. The format, the request and the engine's side exist.
 7. **A mixed fleet** with throwaway keys, by the plan in [FIRST_SESSION.md](FIRST_SESSION.md), only once all of the above has
