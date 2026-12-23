@@ -7,24 +7,24 @@ below is at the line given, and `table.sh fix` corrects the lines.
 
 | Paper | Code |
 |---|---|
-| (1) Enter, leader: propose at once with `C_{v-1}(C_{v-1}(B))`, else wait `P_pc + Δ` | consensus/engine.rt:351 `begin_view`, consensus/engine.rt:385 `knows_highest_lock` |
-| (1) Enter, party: send the locked certificate to the leader | consensus/engine.rt:351 `begin_view` |
-| (2) Propose `B_k` on the highest certified block, with the highest double certificate | consensus/engine.rt:826 `build`, consensus/engine.rt:847 `built`, consensus/engine.rt:865 `send_proposal` |
-| (3) Take the first valid proposal of the leader | consensus/engine.rt:582 `receive_proposal`, consensus/engine.rt:640 `consider_proposal` |
-| (3) Vote if its certificate ranks no lower than the lock | consensus/engine.rt:661 `may_vote_first`, consensus/engine.rt:665 `checked` |
-| (3) Raise the lock to the proposal's certificate | consensus/engine.rt:484 `learn_lock` |
-| (3) Commit the double-certified block and its ancestors | consensus/engine.rt:460 `learn`, consensus/engine.rt:895 `commit_to` |
-| (4) Form `C_v(B_k)` from 2t+1 votes and send it to all | consensus/engine.rt:740 `count` |
-| (5) Raise the lock to `C_v(B_k)`, then send vote2 to the leader of v+1 | consensus/engine.rt:681 `vote_second`, consensus/engine.rt:793 `signed` |
+| (1) Enter, leader: propose at once with `C_{v-1}(C_{v-1}(B))`, else wait `P_pc + Δ` | consensus/engine.rt:354 `begin_view`, consensus/engine.rt:388 `knows_highest_lock` |
+| (1) Enter, party: send the locked certificate to the leader | consensus/engine.rt:354 `begin_view` |
+| (2) Propose `B_k` on the highest certified block, with the highest double certificate | consensus/engine.rt:829 `build`, consensus/engine.rt:850 `built`, consensus/engine.rt:868 `send_proposal` |
+| (3) Take the first valid proposal of the leader | consensus/engine.rt:585 `receive_proposal`, consensus/engine.rt:643 `consider_proposal` |
+| (3) Vote if its certificate ranks no lower than the lock | consensus/engine.rt:664 `may_vote_first`, consensus/engine.rt:668 `checked` |
+| (3) Raise the lock to the proposal's certificate | consensus/engine.rt:487 `learn_lock` |
+| (3) Commit the double-certified block and its ancestors | consensus/engine.rt:463 `learn`, consensus/engine.rt:898 `commit_to` |
+| (4) Form `C_v(B_k)` from 2t+1 votes and send it to all | consensus/engine.rt:743 `count` |
+| (5) Raise the lock to `C_v(B_k)`, then send vote2 to the leader of v+1 | consensus/engine.rt:684 `vote_second`, consensus/engine.rt:796 `signed` |
 
 ## Figure 2, the pacemaker
 
 | Paper | Code |
 |---|---|
-| (1) Timers | consensus/engine.rt:391 `view_length` |
-| (2) After the timer, stop voting in the view; send a wish to enter the next | consensus/engine.rt:446 `time_out` |
-| (2) 2t+1 wishes form a TC | consensus/engine.rt:740 `count` |
-| (3) Enter on a TC or a double certificate | consensus/engine.rt:337 `proven_view`, consensus/engine.rt:398 `advance` |
+| (1) Timers | consensus/engine.rt:394 `view_length` |
+| (2) After the timer, stop voting in the view; send a wish to enter the next | consensus/engine.rt:449 `time_out` |
+| (2) 2t+1 wishes form a TC | consensus/engine.rt:743 `count` |
+| (3) Enter on a TC or a double certificate | consensus/engine.rt:340 `proven_view`, consensus/engine.rt:401 `advance` |
 
 ## Lemma 4.1 (safety)
 
@@ -33,9 +33,9 @@ below is at the line given, and `table.sh fix` corrects the lines.
 | Two certificates of one view share an honest voter | consensus/certificate.rt:28 `quorum`, consensus/certificate.rt:59 `is_valid` |
 | An honest member gives one first-phase vote in a view | store/journal.rt:179 `is_allowed` |
 | A signature fits one chain, kind, view and block | store/signer.rt:11 `vote_message` |
-| The 2t+1 members behind `C_v(C_v(B))` are locked on `B` when view v ends | consensus/engine.rt:681 `vote_second`; the lock is durable with the vote, store/journal.rt:272 `raise_and_record` |
-| They stay locked on `B` or a descendant | consensus/engine.rt:484 `learn_lock` |
-| They vote for no proposal with a lower certificate, in any later view | consensus/engine.rt:661 `may_vote_first`, store/journal.rt:179 `is_allowed` |
+| The 2t+1 members behind `C_v(C_v(B))` are locked on `B` when view v ends | consensus/engine.rt:684 `vote_second`; the lock is durable with the vote, store/journal.rt:272 `raise_and_record` |
+| They stay locked on `B` or a descendant | consensus/engine.rt:487 `learn_lock` |
+| They vote for no proposal with a lower certificate, in any later view | consensus/engine.rt:664 `may_vote_first`, store/journal.rt:179 `is_allowed` |
 
 ## Where the code departs from the paper, and why
 
