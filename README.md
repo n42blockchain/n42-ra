@@ -17,7 +17,8 @@ It uses no library but Rattle's own: cryptography, storage, consensus and networ
 - **Joining the other N42 clients is under way.** gov5 (Go), n42-rs and n42-26 (Rust) share a standard, Profile 1. ra
   reads its genesis files and headers, signs with BLS12-381, and runs its blocks with an EVM of its own. `follow` has run
   recorded chains of the other clients, the longest with 973 blocks and 12,853 transactions, and got every result that
-  they have. It can also follow a chain over the network, which no other client has tried with it yet.
+  they have. On 2026-12-23 it met a running gov5 for the first time: they greeted each other, ra fetched blocks and got
+  gov5's results, and gov5 refused ra with another genesis. Following gov5's chain for an hour comes next.
 - **ra has not voted with other clients.** `n42` is for throwaway chains with throwaway keys. [PROFILE1.md](docs/PROFILE1.md) has
   the steps, and [NODE_DESIGN.md](docs/NODE_DESIGN.md) the design of the node.
 
