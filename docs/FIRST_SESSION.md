@@ -61,9 +61,9 @@ State of 2026-12-23. "Open" means that nobody has shown it yet.
 | 4 | The findings of the reviews of the network layers are mended, each with a test. | Done on `main`, but for what is in [KNOWN_LIMITS.md](KNOWN_LIMITS.md). |
 | 5 | ra's gossip has worked with go-libp2p-pubsub and rust-libp2p, as throwaway peers. | Done |
 | 6 | `follow` has taken a recorded chain from a peer over the same code. | Done, with a peer that is ra too. |
-| 7 | ra says goodbye and stops by itself at each point of the list above. | Open: only the operator watches the memory and the other node's log. |
-| 8 | ra writes a log of all that it sends and receives. | Open: `follow` tells of blocks and peers, and not of each message. |
-| 9 | The names of both nodes are exchanged, and ra's is on the list of the gov5 node. | Open: ra's identity has to be made for the session. |
+| 7 | ra says goodbye and stops by itself at each point of the list above. | `follow --memory 2048` ends by itself, and so does any difference in a block. Written, not run yet. The operator watches the other node's log. |
+| 8 | ra writes a log of all that it sends and receives. | `follow --log FILE` does, but for the handshake and the frames of yamux, and it ends if it can't write. Written, not run yet. |
+| 9 | The names of both nodes are exchanged, and ra's is on the list of the gov5 node. | Open: `follow` has a new name at each start, and prints it. It needs one that stays. |
 
 ## Before a member of ra joins a mixed fleet
 
