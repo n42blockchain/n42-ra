@@ -10,8 +10,8 @@ use profile::report::{read_report, write_report, Proof};
 use profile::Hash;
 use stream::identity::PeerId;
 
-use super::{committee, name, proof, record, reports, schedule, secret};
-use crate::{Bls, Network, Reports, Time, MOST_STRANGERS, PAUSE, ROUND};
+use super::{cheap_proof, cheap_reports, committee, name, proof, record, reports, schedule, secret, write, Plain};
+use crate::{Network, Reports, Signer, Time, MOST_STRANGERS, PAUSE, ROUND};
 
 #[derive(Default)]
 struct Calls {
@@ -62,6 +62,10 @@ impl Network for Wire {
     }
 }
 
+fn names(nodes: usize) -> Vec<PeerId> {
+    (0..nodes).map(|number| name(number)).collect()
+}
+
 fn wire(nodes: usize) -> Wire {
     let connected = (1..nodes).map(|number| (10 + number as Peer, name(number))).collect();
     Wire { connected, has_nonces: true, calls: RefCell::new(Calls::default()) }
@@ -83,16 +87,18 @@ impl Wire {
 }
 
 /// Member 0 of four, which lost its record.
-struct Lost {
-    reports: Reports<Bls>,
+struct Lost<S> {
+    reports: Reports<S>,
     wire: Wire,
 }
 
-impl Lost {
-    fn new() -> Lost {
-        Lost { reports: reports(4, 0), wire: wire(4) }
+impl Lost<Plain> {
+    fn new() -> Lost<Plain> {
+        Lost { reports: cheap_reports(4, 0, &names(4)), wire: wire(4) }
     }
+}
 
+impl<S: Signer> Lost<S> {
     fn tick(&mut self, now: Time) -> Vec<(Peer, u64, Hash)> {
         self.reports.tick(now, &Record::lost(), &self.wire);
         self.wire.asked()
@@ -104,11 +110,12 @@ impl Lost {
     }
 }
 
-/// The report of a member of four for this nonce.
+/// The report of a member for this nonce, that `Plain` takes.
 fn report(member: usize, view: u64, nonce: &Hash) -> Vec<u8> {
-    signed_by(&secret(member), member, view, nonce)
+    write(member, member, view - 1, nonce)
 }
 
+/// A real one, of a member of four.
 fn signed_by(key: &SecretKey, member: usize, view: u64, nonce: &Hash) -> Vec<u8> {
     write_report(&committee(4), member, view, &proof(4, view - 1), nonce, |bytes| key.sign(bytes))
 }
@@ -143,7 +150,7 @@ fn a_round_ends_with_a_floor() {
         let events = lost.give(peer, ticket, &report(at + 1, view, &nonce));
         assert_eq!(floor(&events), expected);
         let Event::Reported { proof: shown } = &events[0] else { panic!() };
-        assert_eq!(*shown, proof(4, view - 1));
+        assert_eq!(*shown, cheap_proof(4, view - 1));
     }
     // One floor is enough. Another one would be higher each time, and the member would never come back.
     assert_eq!(lost.reports.next_deadline(), Time::MAX);
@@ -201,25 +208,26 @@ fn only_faults_are_charged() {
     let Proof::Vote(Certificate::Of { block, joined, .. }) = proof(4, 3) else { panic!() };
     let false_proof = Proof::Vote(Certificate::Of { view: 9, block, joined });
     let false_proof = write_report(&committee(4), 1, 10, &false_proof, &nonce, |bytes| right.sign(bytes));
-    let mut damaged = report(1, 3, &nonce);
+    let good = signed_by(&right, 1, 3, &nonce);
+    let mut damaged = good.clone();
     damaged[70] ^= 1;
     let cases = [
         ("the key of another", signed_by(&secret(2), 1, 3, &nonce), true),
         ("damaged", damaged, true),
         ("a certificate that nobody signed", false_proof, true),
         ("empty", Vec::new(), true),
-        ("an old nonce", report(1, 3, &[9; 32]), true),
-        ("this member's own", report(0, 3, &nonce), false),
+        ("an old nonce", signed_by(&right, 1, 3, &[9; 32]), true),
+        ("this member's own", signed_by(&secret(0), 0, 3, &nonce), false),
         ("a view that isn't shown", far, false),
     ];
     for (what, body, is_fault) in &cases {
-        let mut lost = Lost::new();
+        let mut lost = Lost { reports: reports(4, 0), wire: wire(4) };
         let asked = lost.tick(0);
         assert_eq!(asked[0].2, nonce);
         assert!(lost.give(11, asked[0].1, body).is_empty(), "{what}");
         assert_eq!(lost.wire.blamed().len(), *is_fault as usize, "{what}");
         // It had its chance.
-        assert!(lost.give(11, asked[0].1, &report(1, 3, &nonce)).is_empty(), "{what}");
+        assert!(lost.give(11, asked[0].1, &good).is_empty(), "{what}");
     }
 }
 
@@ -253,8 +261,8 @@ fn without_a_nonce_nobody_is_asked() {
 }
 
 /// What member 1 says to this peer.
-fn asks(
-    reports: &mut Reports<Bls>,
+fn asks<S: Signer>(
+    reports: &mut Reports<S>,
     wire: &Wire,
     now: Time,
     peer: Peer,
@@ -262,7 +270,7 @@ fn asks(
     view: Option<u64>,
 ) -> Option<Vec<u8>> {
     let event = peers::Event::Asked { ticket: 77, peer, request: Request::Report([8; 32]) };
-    let report = || view.map(|view| (view, proof(4, view - 1)));
+    let report = || view.map(|view| (view, cheap_proof(4, view - 1)));
     assert!(reports.take(now, &event, durable, report, wire).is_empty());
     // One answer in any case, or the stream would stay open.
     let mut told = std::mem::take(&mut wire.calls.borrow_mut().told);
@@ -274,7 +282,7 @@ fn asks(
 
 #[test]
 fn nothing_is_told_that_is_not_durable() {
-    let (mut member, wire) = (reports(4, 1), wire(4));
+    let (mut member, wire) = (cheap_reports(4, 1, &names(4)), wire(4));
     let halted = Record { halted: Some(Halt::Refused), ..record(11) };
     // The engine may have ended its abstaining already.
     for durable in [&Record { view: 11, ..Record::lost() }, &halted, &record(10)] {
@@ -282,14 +290,20 @@ fn nothing_is_told_that_is_not_durable() {
     }
     assert_eq!(asks(&mut member, &wire, 0, 12, &record(11), None), None);
     // None of these was an answer, so the next one doesn't have to wait.
-    let answer = asks(&mut member, &wire, 0, 12, &record(11), Some(11)).unwrap();
+    assert_eq!(asks(&mut member, &wire, 0, 12, &record(11), Some(11)), Some(report(1, 11, &[8; 32])));
+}
+
+#[test]
+fn an_answer_has_the_real_signature() {
+    let (mut member, wire) = (reports(4, 1), wire(4));
+    let answer = asks(&mut member, &wire, 0, 12, &record(1), Some(1)).unwrap();
     let read = read_report(&answer, &[8; 32], 0, &committee(4), &schedule(4)).unwrap();
-    assert_eq!((read.member, read.view, read.leads_to), (1, 11, 11));
+    assert_eq!((read.member, read.view, read.leads_to), (1, 1, 1));
 }
 
 #[test]
 fn nobody_makes_a_member_sign_without_end() {
-    let (mut member, durable) = (reports(4, 1), record(2));
+    let (mut member, durable) = (cheap_reports(4, 1, &names(4)), record(2));
     let wire = wire(60);
     let mut answers = |now: Time, peer: Peer| asks(&mut member, &wire, now, peer, &durable, Some(2)).is_some();
     // All strangers together have a limit, and each has one for itself.
@@ -308,7 +322,7 @@ fn nobody_makes_a_member_sign_without_end() {
 
 #[test]
 fn a_new_connection_gives_no_new_allowance() {
-    let (mut member, durable, mut wire) = (reports(4, 1), record(2), wire(20));
+    let (mut member, durable, mut wire) = (cheap_reports(4, 1, &names(4)), record(2), wire(20));
     assert!(asks(&mut member, &wire, 0, 19, &durable, Some(2)).is_some());
     wire.connected.push((500, name(9)));
     assert_eq!(asks(&mut member, &wire, 1, 500, &durable, Some(2)), None);
@@ -317,7 +331,7 @@ fn a_new_connection_gives_no_new_allowance() {
 
 #[test]
 fn what_belongs_to_others_stays_theirs() {
-    let (mut member, wire) = (reports(4, 1), wire(4));
+    let (mut member, wire) = (cheap_reports(4, 1, &names(4)), wire(4));
     let others = [
         peers::Event::Asked { ticket: 1, peer: 12, request: Request::Block([1; 32]) },
         peers::Event::Part { ticket: 1, peer: 12, part: Part::Block(vec![1]) },

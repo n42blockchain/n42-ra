@@ -8,13 +8,11 @@ use gossip::router::Peer;
 use member::member::Event;
 use member::record::Record;
 use peers::request::{Part, Request};
-use profile::report::{Proof, Refusal, Report};
-use profile::views::Schedule;
 use profile::Hash;
 use stream::identity::PeerId;
 
-use super::{name, proof, record, schedule};
-use crate::{Network, Reports, Signer, Time, PAUSE};
+use super::{cheap_proof, cheap_reports, name, record, write, Plain};
+use crate::{Network, Reports, Time, PAUSE};
 
 struct Dice(u64);
 
@@ -140,75 +138,25 @@ const VOTED: u64 = 6;
 /// The longest that a world goes on without a floor.
 const LONGEST: Time = 60_000;
 
-/// What takes long to compute, for all worlds of a plan.
-struct Cast {
-    names: Vec<PeerId>,
-    proofs: Vec<Proof>,
-}
-
-/// Reports that anyone could sign, so that a world takes no time for them: the member, the one who signed, the view of
-/// the certificate, and the nonce. Only `lie` signs for others, and says so.
-struct Plain<'a> {
-    me: usize,
-    members: usize,
-    schedule: Schedule,
-    proofs: &'a [Proof],
-}
-
-fn write(claims: usize, signs: usize, view: u64, nonce: &Hash) -> Vec<u8> {
-    [&[claims as u8, signs as u8, view as u8], &nonce[..]].concat()
-}
-
-impl Signer for Plain<'_> {
-    fn members(&self) -> usize {
-        self.members
-    }
-
-    fn schedule(&self) -> &Schedule {
-        &self.schedule
-    }
-
-    fn write(&self, view: u64, _proof: &Proof, nonce: &Hash) -> Vec<u8> {
-        write(self.me, self.me, view - 1, nonce)
-    }
-
-    fn read(&self, body: &[u8], nonce: &Hash) -> Result<Report, Refusal> {
-        let (member, signed_by, view) = (body[0] as usize, body[1] as usize, body[2] as u64);
-        if member == self.me || member >= self.members {
-            return Err(Refusal::Member);
-        }
-        if member != signed_by || body[3..] != nonce[..] {
-            return Err(Refusal::Signature);
-        }
-        Ok(Report { member, view: view + 1, proof: self.proofs[view as usize].clone(), leads_to: view + 1 })
-    }
-}
-
-fn reports<'a>(members: usize, me: usize, cast: &'a Cast) -> Reports<Plain<'a>> {
-    let others = (0..members).filter(|other| *other != me).map(|other| cast.names[other]).collect();
-    Reports::new(Plain { me, members, schedule: schedule(members), proofs: &cast.proofs }, others)
-}
-
 /// Gives the time at which the floor came.
-fn run(seed: u64, plan: &Plan, cast: &Cast, longest: Time) -> Option<Time> {
+fn run(seed: u64, plan: &Plan, names: &[PeerId], longest: Time) -> Option<Time> {
     let Plan { members, liars, away, strangers, loss, slowest, restarts } = *plan;
     let nodes = members + strangers;
     let first_liar = members - liars;
     let mail = RefCell::new(Mail {
-        now: 0, dice: Dice(seed), loss, slowest, names: cast.names.clone(),
+        now: 0, dice: Dice(seed), loss, slowest, names: names.to_vec(),
         away: (first_liar - away..first_liar).collect(), tickets: 0,
         askers: BTreeMap::new(), queue: Vec::new(), nonces: Vec::new(), blamed: Vec::new(), signed: Vec::new(),
     });
     // The certificate of view 5 led to view 6. All but f members signed it: the lost one, f that may lie, and the next
     // ones. Those had signed in view 5, so they show at least that of view 4. The others may know of nothing at all.
     let honest_signers = members - 2 * ((members - 1) / 3) - 1;
-    let proofs = &cast.proofs;
     let mut dice = Dice(!seed);
     let mut views = vec![0u64; first_liar];
     for member in 1..first_liar {
         views[member] = if member <= honest_signers { VOTED - dice.below(2) } else { 1 + dice.below(VOTED) };
     }
-    let mut all: Vec<Reports<Plain>> = (0..first_liar).map(|me| reports(members, me, cast)).collect();
+    let mut all: Vec<Reports<Plain>> = (0..first_liar).map(|me| cheap_reports(members, me, names)).collect();
     // What the liars asked others only to send the answer on: for which question.
     let mut passing: BTreeMap<u64, (usize, u64)> = BTreeMap::new();
     let (mut result, mut rounds) = (None, 0usize);
@@ -219,7 +167,7 @@ fn run(seed: u64, plan: &Plan, cast: &Cast, longest: Time) -> Option<Time> {
         }
         if restarts && result.is_none() && dice.below(400) == 0 {
             // It starts again in the middle of a round, and knows of nothing. The answers are still on their way.
-            all[0] = reports(members, 0, cast);
+            all[0] = cheap_reports(members, 0, names);
         }
         all[0].tick(now, &Record::lost(), &Port { me: 0, mail: &mail });
         if result.is_some_and(|at| now > at + 10_000) {
@@ -251,7 +199,7 @@ fn run(seed: u64, plan: &Plan, cast: &Cast, longest: Time) -> Option<Time> {
             continue;
         }
         let durable = if to == 0 { Record::lost() } else { record(views[to]) };
-        let report = || Some((views[to], proofs[views[to] as usize - 1].clone()));
+        let report = || Some((views[to], cheap_proof(members, views[to] - 1)));
         for event in all[to].take(now, &event, &durable, report, &Port { me: to, mail: &mail }) {
             if let Event::Collected { view } = event {
                 assert!(result.is_none(), "a second floor");
@@ -267,10 +215,9 @@ fn run(seed: u64, plan: &Plan, cast: &Cast, longest: Time) -> Option<Time> {
     }
     // Each node that asks gets one answer in 0.9 seconds, and there are few of them.
     for member in 1..first_liar {
-        for (_, start) in mail.signed.iter().filter(|(by, _)| *by == member) {
-            let is_close = |at: Time| at >= *start && at < start + PAUSE;
-            let count = mail.signed.iter().filter(|(by, at)| *by == member && is_close(*at)).count();
-            assert!(count < nodes, "{member} signs {count} times");
+        let times: Vec<Time> = mail.signed.iter().filter(|(by, _)| *by == member).map(|(_, at)| *at).collect();
+        for at in nodes - 1..times.len() {
+            assert!(times[at] >= times[at + 1 - nodes] + PAUSE, "{member} signs too often");
         }
     }
     let mut nonces = mail.nonces.clone();
@@ -334,14 +281,11 @@ fn lie(
 }
 
 fn often(seeds: u64, plan: &Plan, most: Time) -> (u64, Time) {
-    let (members, nodes) = (plan.members, plan.members + plan.strangers);
-    let cast = Cast {
-        names: (0..nodes).map(|node| name(node)).collect(),
-        proofs: (0..VOTED).map(|view| proof(members, view)).collect(),
-    };
+    let nodes = plan.members + plan.strangers;
+    let names: Vec<PeerId> = (0..nodes).map(|node| name(node)).collect();
     let (mut floors, mut longest) = (0, 0);
     for seed in 0..seeds {
-        if let Some(time) = run(seed * 1000 + plan.loss, plan, &cast, most) {
+        if let Some(time) = run(seed * 1000 + plan.loss, plan, &names, most) {
             floors += 1;
             longest = longest.max(time);
         }
