@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ask::Reports;
+use ask::{Reports, Ways};
 use gossip::router::{Peer, Verdict};
 use gossip::rpc::Id;
 use execute::transaction::TransactionError;
@@ -24,6 +24,7 @@ use peers::request::{Part, Request, UNAVAILABLE};
 use peers::{Node, Target};
 use profile::certificate::{Certificate, Committee};
 use profile::message::{Message, OpenError};
+use profile::report::read_view_certificate;
 use profile::views::{Schedule, Timers};
 use store::disk::Folder;
 use verify::archive::Sizes;
@@ -111,7 +112,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
     net.forwards = false;
     net.listen = Some(settings.listen);
     net.targets = settings.peers.iter().map(|address| Target { address: *address, id: None }).collect();
-    (net.serves_blocks, net.serves_reports) = (true, true);
+    (net.serves_blocks, net.serves_reports, net.serves_certificates) = (true, true, true);
     let node = Arc::new(Node::start(net).map_err(|error| format!("the network: {error}"))?);
     node.set_height(worker.last_final().number);
     println!("listens on {}, as {}", settings.listen, node.id().to_text());
@@ -138,6 +139,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
     let mut engine = Engine {
         core,
         reports: Reports::new(signer, Vec::new()),
+        ways: Ways::new(committee.len(), Vec::new()),
         fetcher: Fetcher::new(),
         committee,
         node,
@@ -254,6 +256,7 @@ fn write_down(mut file: RecordFile<Folder>, records: &Receiver<(u64, Record)>, e
 struct Engine {
     core: Core<Bls>,
     reports: Reports<ask::Bls>,
+    ways: Ways,
     fetcher: Fetcher,
     committee: Committee,
     node: Arc<Node>,
@@ -263,7 +266,7 @@ struct Engine {
     crowd: Arc<AtomicUsize>,
     /// One for each job that isn't done, in their order.
     sources: VecDeque<Source>,
-    /// The clock of the reports never goes back.
+    /// The clock of what is asked never goes back.
     began: Instant,
     said: Instant,
     /// The last final block that a line told of.
@@ -273,9 +276,13 @@ struct Engine {
 impl Engine {
     fn go_on(&mut self, input: &Receiver<Input>) -> Result<(), String> {
         loop {
+            let member = self.core.member();
+            let is_over = self.core.durable().halted.is_some();
             self.reports.tick(self.steady(), self.core.durable(), &*self.node);
+            self.ways.tick(self.steady(), if is_over { None } else { Some(member.view()) }, &*self.node);
             let wait = self.core.member().next_deadline().saturating_sub(now());
-            let wait = wait.min(self.reports.next_deadline().saturating_sub(self.steady())).min(1000);
+            let asks = self.reports.next_deadline().min(self.ways.next_deadline());
+            let wait = wait.min(asks.saturating_sub(self.steady())).min(1000);
             match input.recv_timeout(Duration::from_millis(wait)) {
                 Ok(Input::Network(event)) => self.hear(event)?,
                 Ok(Input::Done(done)) => self.finish(done)?,
@@ -297,6 +304,10 @@ impl Engine {
                 let member = self.core.member();
                 let (last, peers) = (member.committed(), self.node.peers().len());
                 println!("view {}, final block {} of view {}, {peers} peers", member.view(), last.number, last.view);
+                match self.ways.refused() {
+                    0 => {}
+                    count => println!("odd: {count} questions for a way out of a view came too soon"),
+                }
             }
         }
     }
@@ -318,7 +329,12 @@ impl Engine {
                     self.to_record.send((ticket, record)).map_err(|_| "the thread of the record has ended")?;
                 }
                 // All of them read the same topic, so nothing goes to one alone.
-                Order::Send { message, .. } | Order::Broadcast { message } => self.publish(&message),
+                Order::Send { message, .. } | Order::Broadcast { message } => {
+                    if let Message::Timeout { view, .. } = &message {
+                        self.ways.gave_up(self.steady(), *view);
+                    }
+                    self.publish(&message);
+                }
                 Order::Fetch { block } => self.fetch(Want::Block(block)),
                 Order::FetchRange { from } => self.fetch(Want::From(from)),
                 Order::Undecided { proof } => println!("odd: view {} made a block final that isn't known here", proof.view()),
@@ -381,6 +397,14 @@ impl Engine {
         let (steady, member, durable) = (self.steady(), self.core.member(), self.core.durable());
         let learned = self.reports.take(steady, &event, durable, || member.report(), &*self.node);
         for event in learned {
+            if let Event::Collected { view } = &event {
+                println!("the reports of the others give the floor {view}");
+            }
+            self.step(event)?;
+        }
+        let member = self.core.member();
+        let read = |body: &[u8]| read_view_certificate(body, &self.committee);
+        if let Some(event) = self.ways.take(steady, &event, |view| member.way_out(view), read, &*self.node) {
             self.step(event)?;
         }
         match event {
@@ -421,7 +445,7 @@ impl Engine {
                     self.give(job, Source::Peer(peer))?;
                 }
             }
-            peers::Event::Asked { request: Request::Report(_), .. } => {}
+            peers::Event::Asked { request: Request::Report(_) | Request::Certificate(_), .. } => {}
             peers::Event::Asked { ticket, peer, request } => {
                 self.to_worker.send(Task::Serve { peer, ticket, request }).map_err(|_| "the thread of the blocks has ended")?;
             }
