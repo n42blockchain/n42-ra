@@ -39,6 +39,8 @@
   has the block of its lock, and a floor from its operator doesn't change that, as it may have helped to commit the block.
   If a quorum needs this member, the chain stands. Ruling 52 (i) gives the operator a word for a lost block, which isn't
   built yet.
+- **After a quorum has lost its records, `n42` can't help to start the chain again.** A member without its record waits for a
+  commit above its floor, also if its operator gave the floor, and nobody could make one then.
 - **Nobody may put back a copy of a member's folder, or of a file in it.** An older record forgets votes, and the member
   could vote twice. Some such copies are noticed, but not all of them.
 - **`pool` can be filled by whoever pays a little.** Only `n42` has it, for throwaway chains. A sender pays for the gas that a

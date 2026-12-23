@@ -141,11 +141,11 @@ Each step ends with tests, broken rules that the tests must notice, and a review
    example if the member voted again for a block with an old header. If the whole folder is put back, nobody can notice
    it. So **the operator must never put back a copy, of a file or of the folder.** A member whose record is gone starts
    without one: it abstains until the others' reports give it a floor.
-   The engine gets its first events only from `Started::first_events`, which has each `Stored` before the `Floor`.
-   A floor from reports goes in as `Collected`, one from the operator as `Floor` (ruling 52 h). After `Collected` the member
+   The engine gets its first events only from `Started::first_events`, which has each `Stored` before the floor.
+   A floor goes in as `Collected`, from reports or from the operator (ruling 52 h). After that the member
    signs nothing until it holds a commit of a view above the floor, with its block and all before it, as the reports may not
-   show each lock that it had. After `Floor` it needs no commit: if a quorum lost its records, there would never be one. So
-   the operator answers for the locks too, and gives a floor only when more than f members have lost theirs.
+   show each lock that it had, and the operator's word says nothing of a lock. So if a quorum lost its records, this member
+   can't help to start the chain again. The engine's `Floor`, which needs no commit, is for its tests alone.
    The host has to give it all good blocks above the last commit of the record, also those that are in the archive
    already. Else the engine withholds certificates for blocks that are here.
    A test must show that no other block gets into the log than those that `Check` or `Run` found good, also when a faulty
