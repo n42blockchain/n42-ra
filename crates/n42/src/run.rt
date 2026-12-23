@@ -1,8 +1,9 @@
 //! The threads of a member, and what goes between them.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -11,6 +12,7 @@ use gossip::router::{Peer, Verdict};
 use gossip::rpc::Id;
 use execute::transaction::TransactionError;
 use host::batch;
+use host::clock::Clock;
 use host::core::{work, Core, Done, Job, Order};
 use host::fetch::{Fetcher, Want};
 use host::queue::{Queue, MOST_OF_ONE};
@@ -45,6 +47,10 @@ const MOST_WAITING: usize = 256;
 const MOST_MESSAGES: usize = 16;
 /// More than a list may have, and than any transaction that is valid.
 const LONGEST_MESSAGE: usize = 600_000;
+/// How many bytes of blocks that were asked for may wait for the engine. What comes above that has to be asked for again.
+const MOST_WAITING_BYTES: usize = 256 << 20;
+/// How many requests are remembered that were broken off for that.
+const MOST_BROKEN_OFF: usize = 1024;
 /// How often the program says how it is.
 const REPORT: Duration = Duration::from_secs(10);
 
@@ -153,10 +159,13 @@ pub fn run(settings: Settings) -> Result<(), String> {
     let input = Arc::new(Queue::<Input>::new(MOST_OF_ONE));
     let to_worker = Arc::new(Queue::<Task>::new(MOST_MESSAGES));
     let (to_record, records) = channel::<(u64, Record)>();
+    let held = Arc::new(AtomicUsize::new(0));
     let names: Vec<PeerId> = settings.peers.iter().filter_map(|(_, id)| *id).collect();
-    let (its_node, its_engine, its_names) = (node.clone(), input.clone(), names.clone());
+    let (its_node, its_engine, its_names, its_held) = (node.clone(), input.clone(), names.clone(), held.clone());
     spawn("network", move || {
         let mut named: Vec<Peer> = Vec::new();
+        // Their tickets grow, so the oldest one is the first.
+        let mut broken_off: BTreeSet<u64> = BTreeSet::new();
         loop {
             // A quiet hour isn't the end.
             let Some(event) = its_node.next(Instant::now() + Duration::from_secs(3600)) else { continue };
@@ -164,12 +173,29 @@ pub fn run(settings: Settings) -> Result<(), String> {
             let peer = match &event {
                 peers::Event::Check { peer, .. } | peers::Event::Asked { peer, request: Request::Message(_), .. } => *peer,
                 _ => {
+                    let mut instead = None;
                     match &event {
+                        // The rest of an answer would look wrong without this part.
+                        peers::Event::Part { ticket, .. } if broken_off.contains(ticket) => continue,
+                        peers::Event::Part { ticket, peer, part: Part::Block(block) } => {
+                            if its_held.load(Ordering::SeqCst) + block.len() > MOST_WAITING_BYTES {
+                                let (ticket, peer) = (*ticket, *peer);
+                                its_node.cancel(peer, ticket);
+                                broken_off.insert(ticket);
+                                if broken_off.len() > MOST_BROKEN_OFF {
+                                    broken_off.pop_first();
+                                }
+                                // What came until then still counts.
+                                instead = Some(peers::Event::Done { ticket, peer, result: Err("the engine is too slow for it".to_string()) });
+                            } else {
+                                its_held.fetch_add(block.len(), Ordering::SeqCst);
+                            }
+                        }
                         peers::Event::Came { peer, id, .. } if its_names.contains(id) => named.push(*peer),
                         peers::Event::Went { peer, .. } => named.retain(|other| other != peer),
                         _ => {}
                     }
-                    its_engine.notice(Input::Network(event));
+                    its_engine.notice(Input::Network(instead.unwrap_or(event)));
                     continue;
                 }
             };
@@ -197,6 +223,8 @@ pub fn run(settings: Settings) -> Result<(), String> {
         committee,
         node,
         input,
+        held,
+        clock: Clock::new(),
         to_worker,
         to_record,
         sources: VecDeque::new(),
@@ -332,6 +360,9 @@ struct Engine {
     committee: Committee,
     node: Arc<Node>,
     input: Arc<Queue<Input>>,
+    /// The bytes of blocks from answers that wait in it.
+    held: Arc<AtomicUsize>,
+    clock: Clock,
     to_worker: Arc<Queue<Task>>,
     to_record: Sender<(u64, Record)>,
     /// One for each job that isn't done, in their order.
@@ -363,7 +394,7 @@ impl Engine {
             let is_over = self.core.durable().halted.is_some();
             self.reports.tick(self.steady(), self.core.durable(), &*self.node);
             self.ways.tick(self.steady(), if is_over { None } else { Some(member.view()) }, &*self.node);
-            let wait = self.core.member().next_deadline().saturating_sub(now());
+            let wait = self.core.member().next_deadline().saturating_sub(self.now()?);
             let asks = self.reports.next_deadline().min(self.ways.next_deadline());
             let wait = wait.min(asks.saturating_sub(self.steady())).min(1000);
             // What comes while the member enters a view stays with its peer. The member can't use it before its record is there.
@@ -392,7 +423,7 @@ impl Engine {
                     }
                 }
             }
-            if now() >= self.core.member().next_deadline() {
+            if self.now()? >= self.core.member().next_deadline() {
                 self.step(Event::Tick)?;
             }
             for want in self.fetcher.due(self.steady()) {
@@ -474,8 +505,14 @@ impl Engine {
         self.began.elapsed().as_millis() as u64
     }
 
+    /// The time for the engine.
+    fn now(&mut self) -> Result<Time, String> {
+        self.clock.read(now()).map_err(|back| format!("the clock of this computer went back by {back} ms: set it right, and start again"))
+    }
+
     fn step(&mut self, event: Event) -> Result<(), String> {
-        let orders = self.core.step(now(), event);
+        let now = self.now()?;
+        let orders = self.core.step(now, event);
         self.obey(orders)
     }
 
@@ -573,7 +610,8 @@ impl Engine {
             (Source::Asked { peer: Some(peer), .. }, Some(_)) => self.expel(*peer, "it gave a wrong block"),
             _ => {}
         }
-        let orders = self.core.done(now(), done);
+        let now = self.now()?;
+        let orders = self.core.done(now, done);
         self.obey(orders)
     }
 
@@ -636,6 +674,9 @@ impl Engine {
                 }
             }
             peers::Event::Part { ticket, peer, part } => {
+                if let Part::Block(block) = &part {
+                    self.held.fetch_sub(block.len(), Ordering::SeqCst);
+                }
                 let want = self.fetcher.wanted(ticket);
                 match (self.fetcher.part(steady, ticket, part), want) {
                     (Ok(Some(job)), Some(want)) => self.give(job, Source::Asked { peer: Some(peer), want })?,

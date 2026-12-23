@@ -56,3 +56,5 @@
 - **Strangers can still cost a member of `n42` some time.** Its answers to questions for certificates and reports cost signatures, and
   only their number is limited. How much that is hasn't been measured. Members have to be named in the command line, or false
   messages from their address, also of others there, shut them out for up to a minute.
+- **`n42` ends if the computer's clock goes back by more than a second.** Its deadlines would be too far away. A start with the right time
+  goes on. If it jumps forward, the member gives up its view once.
