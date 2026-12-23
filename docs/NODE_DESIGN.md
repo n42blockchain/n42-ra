@@ -1,7 +1,7 @@
 # A node for Profile 1
 
-Step 7 of [ENGINE_DESIGN.md](ENGINE_DESIGN.md): the engine with the network, the execution and the disk. *Only the
-first step is written.* It is a program of its own, `n42`, so that ra's first chain in `crates/node` stays as it is.
+Step 7 of [ENGINE_DESIGN.md](ENGINE_DESIGN.md): the engine with the network, the execution and the disk. *The parts are
+written, but not the program that joins them.* It is a program of its own, `n42`, so that ra's first chain in `crates/node` stays as it is.
 
 It runs only on throwaway chains with throwaway keys. Whether it ever joins a real network is the owner's decision.
 
@@ -14,7 +14,8 @@ It runs only on throwaway chains with throwaway keys. Whether it ever joins a re
 | `execute`, `evm` | Run a block on a state | Yes |
 | `follow` | Reads and checks blocks, runs them in a row | Yes. The checks move to a crate that both programs use |
 | Branches | Hold the results of blocks that aren't final | Yes, not used yet. A single block can't be dropped yet |
-| Archive | Blocks, results, state and the record on the disk | `store` has the log and the disk with faults |
+| Archive | Final blocks, their results and the state on the disk | Yes, in `follow` |
+| `keep` | The record, the blocks that aren't final, and the rules of a start | Yes, not used yet |
 | Pool | Transactions that wait | No |
 | Host | Turns actions into work, and answers into events | No |
 
@@ -102,13 +103,20 @@ by the same maker is evidence and not work: only the first one is checked before
 Each step ends with tests, broken rules that the tests must notice, and a review by somebody else.
 
 1. **A follower that keeps what it has**: archive, snapshots and a start in `follow --live`. It needs no key.
-   *Done, as `follow --keep`, but not reviewed.*
+   *Done, as `follow --keep`, and reviewed.*
 2. **Branches**, with random trees of blocks against the same blocks run in a row, and the measurement above.
-   *Written and measured, but not reviewed.*
+   *Written, measured and reviewed. A single block can't be dropped yet, which the host needs.*
 3. **The record on the disk**, with the faulty disk under it.
-   *Written, not reviewed.*
-4. **The host**, with the engine, in a fleet of ra alone on this machine: tenure 1 and 8, kills at any moment, a member that
-   is away for thousands of blocks, one that loses its record.
+   *Written. The review's findings are mended, and that isn't reviewed yet.*
+   **Steps 2 and 3 go to main before the host begins,** with the rule for restored certificates (ruling 52), so that no
+   review gets too large.
+4. **The host**, in parts that each go to main alone:
+   - a. The host's own rules, with the engine, `keep` and `Branches`, but with a simulated clock, network and disk. So
+     thousands of kills at any moment can be tried in a minute, and each can be repeated.
+   - b. **Reports of views** over the network. The format, the request and the engine's side exist. This was step 6, but
+     without it a member that lost its record gets no floor, and the test of that in part c could never pass.
+   - c. The program, as a fleet of ra alone on this machine: tenure 1 and 8, kills, a member that is away for thousands of
+     blocks, one that loses its record, and a loss of power at all members.
    The crate `keep` has the log of blocks, the record and the rules of a start. The log says of each block whether it is
    there since a `Check`. A `Check` comes only once the record of that view or a later one is durable, so a record with a
    lower view than such a header is an older one, and the member starts as one that lost its record. The number beside the
@@ -121,7 +129,10 @@ Each step ends with tests, broken rules that the tests must notice, and a review
    maker sends blocks of far views, and that each is durable before the vote.
    `Branches` has no limit of its own, and a member that may run nothing more is stuck for good. So the host has to drop
    blocks that the engine has forgotten, and can't just refuse new ones.
-5. **Building blocks**, with a small pool, so that the fleet makes its own blocks with real transactions.
-6. **Reports of views** over the network. The format, the request and the engine's side exist.
-7. **A mixed fleet** with throwaway keys, by the plan in [FIRST_SESSION.md](FIRST_SESSION.md), only once all of the above has
-   been reviewed and on the word of those who run the other clients.
+5. **Building blocks**, with a small pool, so that the fleet makes its own blocks with real transactions. Until then the
+   fleet makes empty ones. The pool depends on nothing in step 4, and is written beside it.
+6. **A mixed fleet** with throwaway keys, by the plan in [FIRST_SESSION.md](FIRST_SESSION.md), only once all of the above has
+   been reviewed and on the word of those who run the other clients. The first steps of that session need only `follow`,
+   which is on main, so they don't wait for steps 4 and 5.
+
+Left for after that: blobs, the service for phones, forwarding in `follow`, and the proofs (M6 of [PLAN.md](PLAN.md)).
