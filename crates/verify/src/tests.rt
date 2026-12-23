@@ -1,0 +1,161 @@
+//! What a block has to be before its transactions matter, against the vectors that all clients share.
+
+use profile::header::{Header, HeaderError, Rules};
+use profile::json::{parse, Json};
+use profile::number::{hex_digit, U256};
+use profile::rlp::Writer;
+use profile::{Address, Hash};
+
+use crate::body;
+use crate::chain::{Chain, Results};
+
+/// The rules that `execute` checks are left to its own tests.
+const RULES: [&str; 10] = [
+    "block_size", "payload_header", "header_form", "header_link", "deferred_fields", "tx_root", "rewards_root", "rewards_body",
+    "body_verifiers", "body_zkproof",
+];
+
+fn field<'a>(value: &'a Json, name: &str) -> &'a Json {
+    let Json::Object(fields) = value else { panic!("no object with {name}") };
+    &fields.iter().find(|(known, _)| known == name).unwrap_or_else(|| panic!("no {name}")).1
+}
+
+fn text<'a>(value: &'a Json) -> &'a str {
+    let Json::Text(text) = value else { panic!("no text: {value:?}") };
+    text.strip_prefix("0x").unwrap_or(text)
+}
+
+fn list(value: &Json) -> &Vec<Json> {
+    let Json::List(items) = value else { panic!("no list") };
+    items
+}
+
+fn number(value: &Json) -> u64 {
+    let Json::Number(number) = value else { panic!("no number") };
+    *number
+}
+
+fn hex(value: &Json) -> Vec<u8> {
+    let text = text(value);
+    let digits = if text.len() % 2 == 1 { format!("0{text}") } else { text.to_string() };
+    digits.as_bytes().chunks(2).map(|pair| hex_digit(pair[0]).unwrap() << 4 | hex_digit(pair[1]).unwrap()).collect()
+}
+
+fn hash(value: &Json) -> Hash {
+    hex(value).try_into().unwrap()
+}
+
+/// The block as it goes over the network.
+fn whole(header: &[u8], body: &Json) -> Vec<u8> {
+    let (mut transactions, mut verifiers, mut rewards) = (Writer::new(), Writer::new(), Writer::new());
+    for transaction in list(field(body, "transactions")) {
+        transactions.string(&hex(transaction));
+    }
+    for verifier in list(field(body, "verifiers")) {
+        verifiers.encoded(&hex(verifier));
+    }
+    for reward in list(field(body, "rewards")) {
+        let mut one = Writer::new();
+        one.string(&hex(field(reward, "address")));
+        one.u256(U256::from_bytes(&hex(field(reward, "amount"))).unwrap());
+        rewards.list(one);
+    }
+    let mut fields = Writer::new();
+    fields.encoded(header);
+    fields.list(transactions);
+    fields.list(verifiers);
+    fields.list(rewards);
+    if *field(body, "zkproof") != Json::Null {
+        fields.string(&hex(field(body, "zkproof")));
+    }
+    let mut whole = Writer::new();
+    whole.list(fields);
+    whole.finish()
+}
+
+/// The first rule that the block breaks. The seals in the vectors aren't signed, and nothing here looks at them.
+fn broken(chain: &Chain, vector: &Json) -> Option<&'static str> {
+    let bytes = hex(field(vector, "header"));
+    let whole = whole(&bytes, field(vector, "body"));
+    if whole.len() as u64 > number(field(vector, "maxBlockBytes")) {
+        return Some("block_size");
+    }
+    let Ok(header) = Header::decode(&bytes) else { return Some("header_form") };
+    if header.hash() != hash(field(vector, "votedBlockHash")) {
+        return Some("payload_header");
+    }
+
+    // Of the parent the vectors give only what the rules need, so its hash is another one.
+    let given = field(vector, "parent");
+    let mut parent = header.clone();
+    parent.number = number(field(given, "number"));
+    parent.time = number(field(given, "timestamp"));
+    parent.gas_limit = number(field(given, "gasLimit"));
+    parent.gas_used = number(field(given, "gasUsed"));
+    parent.base_fee = U256::from_u64(number(field(given, "baseFeePerGas")));
+    if let Some(view) = parent.extra.get_mut(4) {
+        *view = 1;
+    }
+    if header.parent != hash(field(given, "hash")) {
+        return Some("header_link");
+    }
+    let rules = Rules { genesis_time: 1_763_966_976, interval_ms: 8000, gas_limit: 480_000_000, leader_tenure: 1, makers: vec![header.maker] };
+    match (Header { parent: parent.hash(), ..header.clone() }).check(&parent, &rules) {
+        Ok(()) => {}
+        Err(HeaderError::Extra | HeaderError::GasLimit) => return Some("header_form"),
+        Err(_) => return Some("header_link"),
+    }
+
+    let own = field(given, "executed");
+    let own = Results {
+        state_root: hash(field(own, "stateRoot")),
+        receipts_root: hash(field(own, "receiptsRoot")),
+        requests_hash: hash(field(own, "requestsHash")),
+        bloom: hex(field(own, "logsBloom")).try_into().unwrap(),
+        gas_used: number(field(own, "gasUsed")),
+    };
+    if own != Results::in_header(&header) {
+        return Some("deferred_fields");
+    }
+    let problem = chain.read(&whole, header).err()?;
+    for (words, rule) in [
+        ("transactions have another root", "tx_root"),
+        ("its rewards are", "rewards_body"),
+        ("too many rewards", "rewards_body"),
+        ("rewards have another root", "rewards_root"),
+        ("list that is empty", "body_verifiers"),
+        ("fifth part", "body_zkproof"),
+    ] {
+        if problem.contains(words) {
+            return Some(rule);
+        }
+    }
+    panic!("{problem}")
+}
+
+#[test]
+fn blocks_are_refused_for_the_shared_reasons() {
+    let file = parse(&std::fs::read_to_string("testdata/includability.json").unwrap()).unwrap();
+    let genesis = std::fs::read_to_string("testdata/recorded/contracts-genesis.json").unwrap();
+    let faucet: Address = [0x42, 0xe9, 0x81, 0x90, 0x36, 0xf6, 0x1b, 0xf6, 0x65, 0xd5, 0xf7, 0x27, 0xe8, 0xc0, 0x31, 0x21, 0xf1, 0x2f, 0x58, 0x6e];
+    let chain = Chain::new(&genesis).unwrap().with_rewards(U256::from_u64(1_000_000_000_000_000_000), faucet);
+    let (mut good, mut bad) = (0, 0);
+    for vector in list(field(&file, "vectors")) {
+        let name = text(field(vector, "name"));
+        let rules: Vec<&str> = list(field(vector, "checks")).iter().map(|rule| text(rule)).collect();
+        // The one with a template is a test of `execute`. The evidence of the committee isn't checked yet.
+        if *field(field(vector, "body"), "transactions") == Json::Null || rules == ["committee_evidence"] {
+            continue;
+        }
+        let found = broken(&chain, vector);
+        if rules.iter().any(|rule| RULES.contains(rule)) {
+            assert!(found.is_some_and(|rule| rules.contains(&rule)), "{name}: {found:?} and not {rules:?}");
+            println!("includability {name} {} refuse", found.unwrap_or("accept"));
+            bad += 1;
+        } else {
+            assert_eq!(found, None, "{name}");
+            good += 1;
+        }
+    }
+    assert_eq!((good, bad), (126, 43));
+}

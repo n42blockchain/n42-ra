@@ -1,0 +1,165 @@
+//! The check before the first vote, against the vectors that all clients share.
+
+use crypto::keccak256;
+use profile::account::Account;
+use profile::header::Header;
+use profile::json::{parse, Json};
+use profile::number::U256;
+use profile::Address;
+
+use crate::block::{execute, head_of, read_all, transact, Block, BlockGas, Read, Refusal, CONSOLIDATIONS, WITHDRAWALS};
+use crate::ethereum::{address, hex, number};
+use crate::include::check;
+use crate::transaction::Transaction;
+use crate::world::World;
+
+/// These are about the header, the rewards and the form of the body, which this crate doesn't check.
+const OF_THE_BLOCK: [&str; 11] = [
+    "block_size", "payload_header", "header_form", "header_link", "committee_evidence", "deferred_fields", "tx_root",
+    "rewards_root", "rewards_body", "body_verifiers", "body_zkproof",
+];
+
+fn field<'a>(value: &'a Json, name: &str) -> &'a Json {
+    let Json::Object(fields) = value else { panic!("no object with {name}") };
+    &fields.iter().find(|(known, _)| known == name).unwrap_or_else(|| panic!("no {name}")).1
+}
+
+fn text<'a>(value: &'a Json) -> &'a str {
+    let Json::Text(text) = value else { panic!("no text: {value:?}") };
+    text.strip_prefix("0x").unwrap_or(text)
+}
+
+/// These numbers may have an odd count of digits.
+fn quantity(value: &Json) -> U256 {
+    let digits = text(value);
+    if digits.len() % 2 == 1 { number(&format!("0{digits}")) } else { number(digits) }
+}
+
+fn small(value: &Json) -> u64 {
+    quantity(value).to_u64().unwrap()
+}
+
+fn list(value: &Json) -> &Vec<Json> {
+    let Json::List(items) = value else { panic!("no list") };
+    items
+}
+
+fn world(state: &Json) -> World {
+    let mut world = World::empty();
+    let Json::Object(accounts) = state else { panic!("no state") };
+    let mut add = |at: Address, nonce: u64, balance: U256, code: Vec<u8>| {
+        world.add(at, Account { nonce, balance, code_hash: keccak256(&code) }, code);
+    };
+    // The vectors leave out the contracts that each block calls. These do nothing.
+    for at in [WITHDRAWALS, CONSOLIDATIONS] {
+        add(at, 1, U256::ZERO, vec![0]);
+    }
+    for (at, account) in accounts {
+        let at = address(at.strip_prefix("0x").unwrap());
+        add(at, small(field(account, "nonce")), quantity(field(account, "balance")), hex(text(field(account, "code"))));
+    }
+    world
+}
+
+/// The rule that refuses the vote, and whether an import takes the block.
+fn verdicts(vector: &Json) -> (Option<&'static str>, bool) {
+    let header = Header::decode(&hex(text(field(vector, "header")))).unwrap();
+    let body = field(vector, "body");
+    let transactions: Vec<Vec<u8>> = list(field(body, "transactions")).iter().map(|bytes| hex(text(bytes))).collect();
+    let mut world = world(field(vector, "parentState"));
+    let vote = check(&world, &read_all(&transactions, 1144), header.base_fee, header.gas_limit).err();
+    let mut rewards = Vec::new();
+    for reward in list(field(body, "rewards")) {
+        rewards.push((address(text(field(reward, "address"))), quantity(field(reward, "amount"))));
+    }
+    let block = Block {
+        chain: 1144,
+        parent: header.parent,
+        number: header.number,
+        time: header.time,
+        maker: header.maker,
+        gas_limit: header.gas_limit,
+        base_fee: header.base_fee,
+        evidence_root: header.evidence_root,
+        random: [0; 32],
+        transactions: &transactions,
+        rewards: &rewards,
+    };
+    let result = execute(&mut world, &block);
+    assert!(!matches!(result, Err(Refusal::NotSupported(_) | Refusal::Requests)), "{:?}", result.err());
+    // These two give an account more than the largest number holds.
+    if *field(vector, "expectedPostStateRoot") != Json::Null {
+        let Json::Object(accounts) = field(vector, "parentState") else { panic!("no state") };
+        let mut at = accounts.iter().map(|(at, _)| address(at.strip_prefix("0x").unwrap()));
+        assert!(at.any(|at| world.account(&at).balance == U256::MOST));
+    }
+    (vote.map(|problem| problem.rule), result.is_ok())
+}
+
+fn vectors() -> Json {
+    parse(&std::fs::read_to_string("testdata/includability.json").unwrap()).unwrap()
+}
+
+#[test]
+fn the_vote_and_the_import_agree_with_the_shared_vectors() {
+    let file = vectors();
+    let mut count = 0;
+    for vector in list(field(&file, "vectors")) {
+        let mut rules = Vec::new();
+        for rule in list(field(vector, "checks")) {
+            rules.push(text(rule));
+        }
+        if has_template(vector) || rules.iter().any(|rule| OF_THE_BLOCK.contains(rule)) {
+            continue;
+        }
+        let (vote, is_imported) = verdicts(vector);
+        let name = text(field(vector, "name"));
+        println!("includability {name} {} {}", vote.unwrap_or("accept"), if is_imported { "accept" } else { "refuse" });
+        assert_eq!(vote.is_none(), text(field(vector, "vote")) == "accept", "{name}: {vote:?}");
+        assert!(vote.is_none_or(|rule| rules.contains(&rule)), "{name}: {vote:?} and not {rules:?}");
+        assert_eq!(is_imported, text(field(vector, "import")) == "accept", "{name}: the import");
+        count += 1;
+    }
+    assert_eq!(count, 126);
+}
+
+fn has_template(vector: &Json) -> bool {
+    *field(field(vector, "body"), "transactionTemplate") != Json::Null
+}
+
+/// 22,858 transactions of 12,000 gas each: more than fit if each took 21,000. They differ only in their nonces, so only the
+/// first and the last are read, as each signature takes a while.
+#[test]
+fn a_block_of_the_cheapest_transactions_gets_a_vote() {
+    let file = vectors();
+    let vector = list(field(&file, "vectors")).iter().find(|vector| has_template(vector)).unwrap();
+    let template = field(field(vector, "body"), "transactionTemplate");
+    let read = |name: &str| Transaction::read(&hex(text(field(template, name))), 1144).unwrap();
+    let Json::Number(count) = field(template, "count") else { panic!("no count") };
+    let (first, last) = (read("first"), read("last"));
+    assert!(last == Transaction { nonce: count - 1, hash: last.hash, ..first.clone() });
+    let transactions: Vec<Read> = (0..*count).map(|nonce| Ok(Transaction { nonce, ..first.clone() })).collect();
+    let header = Header::decode(&hex(text(field(vector, "header")))).unwrap();
+    let mut world = world(field(vector, "parentState"));
+    assert_eq!((transactions.len(), check(&world, &transactions, header.base_fee, header.gas_limit)), (22_858, Ok(())));
+
+    let block = Block {
+        chain: 1144,
+        parent: header.parent,
+        number: header.number,
+        time: header.time,
+        maker: header.maker,
+        gas_limit: header.gas_limit,
+        base_fee: header.base_fee,
+        evidence_root: header.evidence_root,
+        random: [0; 32],
+        transactions: &[],
+        rewards: &[],
+    };
+    let head = head_of(&block);
+    let mut gas = BlockGas::default();
+    for (at, transaction) in transactions.into_iter().enumerate() {
+        assert!(transact(&mut world, &block, &head, &mut gas, at, transaction).unwrap().is_good);
+    }
+    assert_eq!(gas.regular, 22_858 * 12_000);
+}
