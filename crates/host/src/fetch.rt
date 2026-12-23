@@ -2,8 +2,11 @@
 //! what it doesn't name any more is forgotten here.
 //!
 //! Each peer is trusted in nothing. For one thing, all others are asked before anybody is asked twice, so whoever has it is
-//! found. Among those that weren't asked yet, the ones come first that answer, and of these the members with a name. How long to
-//! wait is counted for each peer alone, so silent strangers can't make the others wait longer.
+//! found. Among those that weren't asked yet, the ones come first that answer in time, and of these the members with a name. Every
+//! second request goes to a member with a name in any case, or strangers that always come anew could keep all to themselves. How
+//! long to wait is counted for each peer alone, so silent strangers can't make the others wait longer.
+//!
+//! What came counts as found only once the worker has looked at it, as a good header may have a false body.
 
 use std::cmp::Reverse;
 
@@ -61,7 +64,7 @@ struct Known {
     height: u64,
     /// When it was asked last. Whoever wasn't asked for longest comes first.
     asked: u64,
-    /// How often it was silent, less its answers.
+    /// How often it was silent or too slow, less its answers.
     silent: u32,
 }
 
@@ -71,6 +74,8 @@ struct Sought {
     named: Time,
     /// Who was asked for it, once for each time.
     asked: Vec<Peer>,
+    /// Something came, and the worker has it.
+    is_given: bool,
 }
 
 pub struct Fetcher {
@@ -112,7 +117,7 @@ impl Fetcher {
         if let Some(sought) = self.sought.iter_mut().find(|sought| sought.want == want) {
             sought.named = now;
         } else if self.sought.len() < MOST_SOUGHT {
-            self.sought.push(Sought { want, named: now, asked: Vec::new() });
+            self.sought.push(Sought { want, named: now, asked: Vec::new(), is_given: false });
         }
     }
 
@@ -131,10 +136,26 @@ impl Fetcher {
     pub fn give_up(&mut self, now: Time, want: Want) -> Option<Job> {
         let at = self.open.iter().position(|open| open.want == want && is_over(open, now))?;
         let open = self.open.remove(at);
-        if open.blocks.is_empty() {
-            self.count(open.peer, |silent| (silent + 1).min(MOST_SILENT));
-        }
+        self.count(open.peer, |silent| (silent + 1).min(MOST_SILENT));
         self.whole(open)
+    }
+
+    /// The worker found that it is good, whoever it came from. Nobody has to give it any more.
+    pub fn found(&mut self, want: Want) {
+        self.open.retain(|open| open.want != want);
+        self.sought.retain(|sought| sought.want != want);
+    }
+
+    /// The worker found that what came is wrong, so somebody else has to be asked.
+    pub fn failed(&mut self, want: Want) {
+        for sought in self.sought.iter_mut().filter(|sought| sought.want == want) {
+            sought.is_given = false;
+        }
+    }
+
+    /// What a request is for, if it is still open.
+    pub fn wanted(&self, ticket: u64) -> Option<Want> {
+        self.open.iter().find(|open| open.ticket == ticket).map(|open| open.want)
     }
 
     /// Whom to ask, and for what. Nothing if it isn't sought, if it is asked for already, or if nobody can be asked now.
@@ -145,9 +166,11 @@ impl Fetcher {
         let sought = self.sought.iter().position(|sought| sought.want == want)?;
         let times = |peer: Peer| self.sought[sought].asked.iter().filter(|other| **other == peer).count();
         let load = |peer: Peer| self.open.iter().filter(|open| open.peer == peer).count();
+        let is_for_members = self.turns % 2 == 1;
         let rank = |known: &&Known| {
             let load = load(known.peer);
-            (times(known.peer), known.silent, load >= BUSY, Reverse(known.is_named), load, known.asked)
+            let first = Reverse(is_for_members && known.is_named);
+            (times(known.peer), first, known.silent, load >= BUSY, Reverse(known.is_named), load, known.asked)
         };
         let (peer, height) = self.peers.iter().filter(|known| may_have(known, want)).min_by_key(rank).map(|known| (known.peer, known.height))?;
         self.sought[sought].asked.push(peer);
@@ -180,7 +203,7 @@ impl Fetcher {
             Want::Block(hash) if header.hash() == hash => {
                 let peer = open.peer;
                 self.count(peer, |silent| silent.saturating_sub(1));
-                self.found(Want::Block(hash));
+                self.given(Want::Block(hash));
                 Ok(Some(Job::Arrived { block }))
             }
             Want::From(start) if Some(header.number) == start.checked_add(open.blocks.len() as u64) => {
@@ -215,7 +238,8 @@ impl Fetcher {
             (Some(open), None) => matches!(want, Want::Block(_)) && now >= open.since.saturating_add(PATIENCE),
             _ => false,
         };
-        is_free && self.open.len() < MOST_OPEN
+        let is_given = self.sought.iter().any(|sought| sought.want == want && sought.is_given);
+        is_free && !is_given && self.open.len() < MOST_OPEN
     }
 
     fn count(&mut self, peer: Peer, next: impl Fn(u32) -> u32) {
@@ -224,10 +248,12 @@ impl Fetcher {
         }
     }
 
-    /// Nobody has to give this any more.
-    fn found(&mut self, want: Want) {
+    /// Something came that may be this, and nobody else has to be asked until the worker has looked at it.
+    fn given(&mut self, want: Want) {
         self.open.retain(|open| open.want != want);
-        self.sought.retain(|sought| sought.want != want);
+        for sought in self.sought.iter_mut().filter(|sought| sought.want == want) {
+            sought.is_given = true;
+        }
     }
 
     /// The certificate for a block is in a later one, so a single one proves nothing.
@@ -235,7 +261,7 @@ impl Fetcher {
         if open.blocks.len() < 2 {
             return None;
         }
-        self.found(open.want);
+        self.given(open.want);
         Some(Job::Range { blocks: open.blocks })
     }
 }
