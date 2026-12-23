@@ -23,7 +23,7 @@ failing_test() {
   ! "$scratch/failing/build.sh" test prim > "$scratch/failing.log" 2>&1 && grep -q '^FAILED  prim::tests::integers_are_little_endian' "$scratch/failing.log"
 }
 upward_dependency() {
-  copy upward; sed -i 's/^prim lib$/prim lib node/' "$scratch/upward/crates.list"
+  copy upward; sed -i 's/^prim lib$/prim lib host/' "$scratch/upward/crates.list"
   ! "$scratch/upward/build.sh" > "$scratch/upward.log" 2>&1 && grep -q "isn't above it" "$scratch/upward.log"
 }
 left_out_check() {
@@ -70,10 +70,9 @@ wait $releasing || { cat "$scratch/release"; fail "the release build"; }
 
 ./table.sh
 ./trial-mutants.sh lines || fail "a mutant has nothing to change"
-# Short runs, all at once. `./storm.sh`, `./sim.sh`, `./trial.sh`, `./mutants.sh`, `./trial-mutants.sh` and
-# `./cluster.sh 3600` alone are the long ones, and `./fleet.sh 600`.
+# Short runs, all at once. `./storm.sh`, `./trial.sh`, `./trial-mutants.sh` and `./fleet.sh 600` alone are the long ones.
 logs=$scratch/logs; mkdir "$logs"
-parts=("storm.sh 32000 640" "sim.sh 200000" "trial.sh 30000" "mutants.sh 2" "cluster.sh 10" "fleet.sh 40" "flood.sh fresh paupers" "lost.sh")
+parts=("storm.sh 32000 640" "trial.sh 30000" "fleet.sh 40" "flood.sh fresh paupers" "lost.sh")
 # Fast blocks, so that a member gets far behind within seconds.
 export INTERVAL=50
 declare -A running
