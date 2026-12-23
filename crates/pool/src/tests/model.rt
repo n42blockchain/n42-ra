@@ -1,6 +1,6 @@
 //! The same rules in the simplest way: one list, which every question goes through from its start to its end.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use execute::transaction::Transaction;
 use profile::{Address, Hash};
@@ -26,6 +26,8 @@ struct Model {
     limits: Limits,
     all: Vec<One>,
     count: u64,
+    /// The next nonce of each sender, as far as the pool was told.
+    seen: BTreeMap<Address, u64>,
 }
 
 fn balance(state: &Accounts, from: &Address) -> (u64, u64) {
@@ -45,9 +47,12 @@ impl Model {
         if new.nonce >= next + self.limits.ahead {
             return Err(PoolError::TooFarAhead);
         }
+        if new.tip < self.limits.least_tip as i128 || new.fee < base_fee * self.limits.least_fee as i128 / 100 {
+            return Err(PoolError::TooCheap);
+        }
         self.count += 1;
         new.came = self.count;
-        let (mut all, mut cost, mut missing) = (Vec::new(), new.cost, new.nonce - next);
+        let (mut all, mut cost) = (Vec::new(), new.cost);
         for old in &self.all {
             if old.from == new.from && old.nonce == new.nonce {
                 let is_raised = |old: i128, new: i128| new * 10 >= old * 11 && new > old;
@@ -58,30 +63,41 @@ impl Model {
             }
             if old.from == new.from && old.nonce >= next {
                 cost += old.cost;
-                if old.nonce < new.nonce {
-                    missing -= 1;
-                }
             }
             all.push(old.clone());
         }
         if cost > balance {
             return Err(PoolError::Balance);
         }
-        let bytes: usize = self.all.iter().map(|one| one.bytes).sum();
-        if missing > 0 && (self.all.len() >= self.limits.count / 2 || bytes + new.bytes > self.limits.bytes / 2) {
+        all.push(new.clone());
+        let mut seen = self.seen.clone();
+        seen.insert(new.from, next);
+        // Whether a nonce between the account's next one and this one is missing.
+        let is_behind = |one: &One| {
+            (seen[&one.from]..one.nonce).any(|nonce| !all.iter().any(|two| two.from == one.from && two.nonce == nonce))
+        };
+        let behind: Vec<usize> = all.iter().filter(|one| is_behind(*one)).map(|one| one.bytes).collect();
+        let is_too_much = behind.len() > self.limits.count / 2 || behind.iter().sum::<usize>() > self.limits.bytes / 2;
+        if is_behind(&new) && is_too_much {
             return Err(PoolError::Gap);
         }
-        all.push(new.clone());
         loop {
-            let (mut own_count, mut own_bytes, mut bytes) = (0usize, 0usize, 0usize);
+            let (mut open, mut own, mut bytes) = ((0usize, 0usize), (0usize, 0usize), 0usize);
             for one in &all {
                 bytes += one.bytes;
                 if one.from == new.from {
-                    own_count += 1;
-                    own_bytes += one.bytes;
+                    own = (own.0 + 1, own.1 + one.bytes);
+                    if one.nonce >= next {
+                        open = (open.0 + 1, open.1 + one.bytes);
+                    }
                 }
             }
-            let (loser, error) = if own_count > self.limits.count_each || own_bytes > self.limits.bytes_each {
+            let limits = &self.limits;
+            let has_too_many = open.0 > limits.count_each
+                || open.1 > limits.bytes_each
+                || own.0 > limits.count_each_in_all
+                || own.1 > limits.bytes_each_in_all;
+            let (loser, error) = if has_too_many {
                 (new.from, PoolError::SenderFull)
             } else if all.len() > self.limits.count || bytes > self.limits.bytes {
                 let mut least = &all[0];
@@ -107,6 +123,7 @@ impl Model {
             all.retain(|one| one.from != loser || one.nonce != last);
         }
         self.all = all;
+        self.seen = seen;
         Ok(new.hash)
     }
 
@@ -151,6 +168,9 @@ impl Model {
     }
 
     fn advance(&mut self, from: &Address, nonce: u64, balance: u64) {
+        if let Some(seen) = self.seen.get_mut(from) {
+            *seen = (*seen).max(nonce);
+        }
         self.all.retain(|one| one.from != *from || one.nonce >= nonce);
         loop {
             let own: Vec<&One> = self.all.iter().filter(|one| one.from == *from).collect();
@@ -184,7 +204,7 @@ fn play(pool: &Pool, state: &Accounts, base_fee: u64, gas_limit: u64, bytes: usi
 fn compare(seed: u64, steps: usize, limits: Limits, senders: u64) -> Vec<(String, usize)> {
     let mut dice = Dice(seed);
     let mut pool = Pool::new(CHAIN, limits);
-    let mut model = Model { limits, all: Vec::new(), count: 0 };
+    let mut model = Model { limits, all: Vec::new(), count: 0, seen: BTreeMap::new() };
     let mut answers: Vec<(String, usize)> = Vec::new();
     let mut head = super::rich();
     for from in 0..senders {
@@ -252,6 +272,14 @@ fn compare(seed: u64, steps: usize, limits: Limits, senders: u64) -> Vec<(String
             94..=95 => head.0.get_mut(&from).unwrap().may_send = dice.below(4) != 0,
             // Another branch wins, on which nothing ran yet.
             96 => head = last_final.clone(),
+            // One is taken out, wherever it is.
+            97 => {
+                let all = hashes(&pool);
+                if let Some(hash) = all.iter().nth(dice.below(all.len() as u64 + 1) as usize) {
+                    assert!(pool.take_out(hash));
+                    model.all.retain(|one| one.hash != *hash);
+                }
+            }
             _ => {
                 last_final = head.clone();
                 let mut changed = Vec::new();
@@ -279,7 +307,10 @@ fn tight() -> Limits {
         bytes: 40 * OVERHEAD + 12_000,
         count_each: 6,
         bytes_each: 6 * OVERHEAD + 5000,
+        count_each_in_all: 9,
+        bytes_each_in_all: 9 * OVERHEAD + 7000,
         ahead: 9,
+        least_tip: 2,
         ..super::limits()
     }
 }
@@ -296,8 +327,9 @@ fn run(seeds: std::ops::Range<u64>, limits: Limits, senders: u64) {
     }
     println!("{totals:?}");
     // Each answer has to come often, or this shows little.
-    let refusals = ["Contract", "Nonce", "TooFarAhead", "Balance", "NotRaised", "Gap", "SenderFull", "Full"];
-    for wanted in refusals.into_iter().chain(["good", "picked"]) {
+    let account = ["Contract", "Nonce", "TooFarAhead", "Balance"];
+    let others = ["TooCheap", "NotRaised", "Gap", "SenderFull", "Full", "good", "picked"];
+    for wanted in account.into_iter().chain(others) {
         let times = totals.iter().find(|(name, _)| name == wanted).map_or(0, |(_, times)| *times);
         assert!(times >= 50, "{wanted}: {times}");
     }

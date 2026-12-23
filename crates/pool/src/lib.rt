@@ -8,6 +8,10 @@
 //! What a transaction pays is its tip at the current base fee, and less than nothing if it can't pay that fee. None can
 //! run before those of its sender with lower nonces. So when the pool is full, the one that pays least shows which
 //! sender loses one, and that is the one with the sender's highest nonce. No gap comes from that.
+//!
+//! The caller has to limit what each peer may cost. Nothing stays here of a transaction that is refused, so the same
+//! bad one costs a signature each time that it comes, which is most of the work. Nothing gets too old either: one
+//! behind a gap can stay for as long as its sender has the ether for it and others don't pay more.
 
 mod pick;
 
@@ -62,8 +66,16 @@ pub struct Limits {
     pub count: usize,
     /// About how much memory all of them take, which is more than their own bytes.
     pub bytes: usize,
+    /// For one sender, from its account's next nonce on.
     pub count_each: usize,
     pub bytes_each: usize,
+    /// For one sender, with those in blocks that aren't final yet.
+    pub count_each_in_all: usize,
+    pub bytes_each_in_all: usize,
+    /// The least tip, in wei.
+    pub least_tip: u128,
+    /// The least fee, in hundredths of the base fee.
+    pub least_fee: u64,
 }
 
 impl Limits {
@@ -77,6 +89,14 @@ impl Limits {
             bytes: 256 << 20,
             count_each: 64,
             bytes_each: 4 << 20,
+            // Enough for four blocks that take all that one sender may have.
+            count_each_in_all: 256,
+            bytes_each_in_all: 16 << 20,
+            // A thousandth of a gwei. For a transfer that is next to nothing, but no sender gets in without ether, also
+            // when the base fee has fallen to a few wei, as it does while blocks are empty.
+            least_tip: 1_000_000,
+            // The base fee falls by an eighth at most, so what pays less than half of it has to wait for six blocks.
+            least_fee: 50,
         }
     }
 }
@@ -96,11 +116,13 @@ pub enum PoolError {
     /// The nonce is used already.
     Nonce,
     TooFarAhead,
+    /// Its tip or its fee is below the least one.
+    TooCheap,
     /// The sender couldn't pay for this one and all its others.
     Balance,
     /// Another one with this nonce waits, and this one doesn't pay 10% more, both as its tip and in all.
     NotRaised,
-    /// A nonce before it is missing, and the pool is half full.
+    /// A nonce before it is missing, and others like that take half of the pool.
     Gap,
     /// The sender has too many already, and all of them come before this one.
     SenderFull,
@@ -146,6 +168,16 @@ type Rank = (u128, u64, Place);
 struct Own {
     waiting: BTreeMap<u64, Box<Waiting>>,
     bytes: usize,
+    /// The next one of the account, as far as the pool was told.
+    nonce: u64,
+    behind: Behind,
+}
+
+/// How many are behind a gap, and their bytes.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct Behind {
+    count: usize,
+    bytes: usize,
 }
 
 pub struct Pool {
@@ -158,6 +190,7 @@ pub struct Pool {
     by_tip: BTreeSet<Rank>,
     by_fee: BTreeSet<Rank>,
     bytes: usize,
+    behind: Behind,
     next_age: u64,
 }
 
@@ -171,6 +204,7 @@ impl Pool {
             by_tip: BTreeSet::new(),
             by_fee: BTreeSet::new(),
             bytes: 0,
+            behind: Behind::default(),
             next_age: u64::MAX,
         }
     }
@@ -231,18 +265,31 @@ impl Pool {
         if ahead >= self.limits.ahead {
             return Err(PoolError::TooFarAhead);
         }
+        if !self.pays_enough(&transaction, base_fee) {
+            return Err(PoolError::TooCheap);
+        }
         let new = Waiting::new(transaction, bytes, self.next_age).ok_or(PoolError::Balance)?;
         let place = new.place();
-        self.check_with_others(&new, &account, ahead)?;
+        let is_behind = self.check_with_others(&new, &account)? < ahead;
 
+        let nonce_before = self.senders.get(&place.0).map(|own| own.nonce);
         let mut gone = Vec::new();
-        if let Some(old) = self.remove(&place) {
-            gone.push(old);
-        }
-        self.insert(Box::new(new));
-        if let Err(error) = self.make_room(&place, small(base_fee), &mut gone) {
-            for old in gone {
-                self.insert(old);
+        gone.extend(self.remove(&place));
+        self.insert(Box::new(new), account.nonce);
+        // One behind a gap may never run, whatever it says that it pays. So those get at most half of the pool.
+        let is_too_much = self.behind.count > self.limits.count / 2 || self.behind.bytes > self.limits.bytes / 2;
+        let result = if is_behind && is_too_much {
+            Err(PoolError::Gap)
+        } else {
+            self.make_room(&place, small(base_fee), &mut gone)
+        };
+        if let Err(error) = result {
+            self.remove(&place);
+            for (old, nonce) in gone {
+                self.insert(old, nonce);
+            }
+            if let Some(nonce) = nonce_before {
+                self.look_from(&place.0, nonce);
             }
             return Err(error);
         }
@@ -250,8 +297,14 @@ impl Pool {
         Ok(hash)
     }
 
-    /// Checks one beside the others of its sender, of which there are few. `ahead` is how many nonces are before it.
-    fn check_with_others(&self, new: &Waiting, account: &Sender, ahead: u64) -> Result<(), PoolError> {
+    fn pays_enough(&self, transaction: &Transaction, base_fee: U256) -> bool {
+        let least = base_fee.multiply(self.limits.least_fee).and_then(|fee| fee.divide(100));
+        small(transaction.tip) >= self.limits.least_tip
+            && least.map_or(false, |(least, _)| transaction.fee.subtract(least).is_some())
+    }
+
+    /// Checks one beside the others of its sender, of which there are few. Returns how many come before it.
+    fn check_with_others(&self, new: &Waiting, account: &Sender) -> Result<u64, PoolError> {
         let nonce = new.transaction.nonce;
         let mut left = account.balance.subtract(new.cost);
         let mut before = 0u64;
@@ -274,34 +327,47 @@ impl Pool {
         if left.is_none() {
             return Err(PoolError::Balance);
         }
-        // One behind a gap may never run, whatever it says that it pays. So those get at most half of the pool.
-        let is_crowded = self.len() >= self.limits.count / 2
-            || self.bytes.saturating_add(new.size) > self.limits.bytes / 2;
-        if before < ahead && is_crowded {
-            return Err(PoolError::Gap);
+        Ok(before)
+    }
+
+    /// Removes others until all is within the limits, and puts them into `gone`. If the new one has to go, that is the
+    /// error.
+    fn make_room(
+        &mut self,
+        new: &Place,
+        base_fee: u128,
+        gone: &mut Vec<(Box<Waiting>, u64)>,
+    ) -> Result<(), PoolError> {
+        while self.has_too_many(&new.0) {
+            let Some(last) = self.last_of(&new.0) else { break };
+            if last == *new {
+                return Err(PoolError::SenderFull);
+            }
+            gone.extend(self.remove(&last));
+        }
+        while self.len() > self.limits.count || self.bytes > self.limits.bytes {
+            let Some(last) = self.pays_least(base_fee).and_then(|sender| self.last_of(&sender)) else { break };
+            if last == *new {
+                return Err(PoolError::Full);
+            }
+            gone.extend(self.remove(&last));
         }
         Ok(())
     }
 
-    /// Removes others until all is within the limits, and puts them into `gone`. If the new one has to go, that is the
-    /// error, and it isn't here any more.
-    fn make_room(&mut self, new: &Place, base_fee: u128, gone: &mut Vec<Box<Waiting>>) -> Result<(), PoolError> {
-        loop {
-            let has_too_many = self.senders.get(&new.0).map_or(false, |own| {
-                own.waiting.len() > self.limits.count_each || own.bytes > self.limits.bytes_each
-            });
-            let is_too_full = self.len() > self.limits.count || self.bytes > self.limits.bytes;
-            if !has_too_many && !is_too_full {
-                return Ok(());
-            }
-            let loser = if has_too_many { Some(new.0) } else { self.pays_least(base_fee) };
-            let Some(last) = loser.and_then(|sender| self.last_of(&sender)) else { return Ok(()) };
-            let Some(removed) = self.remove(&last) else { return Ok(()) };
-            if last == *new {
-                return Err(if has_too_many { PoolError::SenderFull } else { PoolError::Full });
-            }
-            gone.push(removed);
+    /// Those in blocks that aren't final have to stay, as another branch may win. But if they counted as the others do,
+    /// a sender with many in such blocks could send no more.
+    fn has_too_many(&self, sender: &Address) -> bool {
+        let Some(own) = self.senders.get(sender) else { return false };
+        let (mut count, mut bytes) = (0usize, 0usize);
+        for (_, waiting) in own.waiting.range(own.nonce..) {
+            count += 1;
+            bytes += waiting.size;
         }
+        count > self.limits.count_each
+            || bytes > self.limits.bytes_each
+            || own.waiting.len() > self.limits.count_each_in_all
+            || own.bytes > self.limits.bytes_each_in_all
     }
 
     /// The sender of the one that pays least, and of the one that came last if several do.
@@ -320,29 +386,62 @@ impl Pool {
         Some((*sender, *nonce))
     }
 
-    fn insert(&mut self, new: Box<Waiting>) {
+    /// `nonce` is the next one of the account.
+    fn insert(&mut self, new: Box<Waiting>, nonce: u64) {
         let place = new.place();
         self.by_tip.insert((new.tip, new.age, place));
         self.by_fee.insert((new.fee, new.age, place));
         self.places.insert(new.transaction.hash, place);
         self.bytes += new.size;
-        let own = self.senders.entry(place.0).or_insert(Own { waiting: BTreeMap::new(), bytes: 0 });
+        let nothing = Own { waiting: BTreeMap::new(), bytes: 0, nonce, behind: Behind::default() };
+        let own = self.senders.entry(place.0).or_insert(nothing);
         own.bytes += new.size;
         own.waiting.insert(place.1, new);
+        self.look_from(&place.0, nonce);
     }
 
-    fn remove(&mut self, place: &Place) -> Option<Box<Waiting>> {
+    /// Returns it with the next nonce of the account, as the pool knew it.
+    fn remove(&mut self, place: &Place) -> Option<(Box<Waiting>, u64)> {
         let own = self.senders.get_mut(&place.0)?;
         let old = own.waiting.remove(&place.1)?;
         own.bytes -= old.size;
-        if own.waiting.is_empty() {
+        let (nonce, is_last) = (own.nonce, own.waiting.is_empty());
+        self.look_from(&place.0, nonce);
+        if is_last {
             self.senders.remove(&place.0);
         }
         self.bytes -= old.size;
         self.places.remove(&old.transaction.hash);
         self.by_tip.remove(&(old.tip, old.age, *place));
         self.by_fee.remove(&(old.fee, old.age, *place));
-        Some(old)
+        Some((old, nonce))
+    }
+
+    /// Finds again which ones of a sender are behind a gap, now that this is the next nonce of its account.
+    fn look_from(&mut self, sender: &Address, nonce: u64) {
+        let Some(own) = self.senders.get_mut(sender) else { return };
+        own.nonce = nonce;
+        let mut behind = Behind::default();
+        let mut next = Some(nonce);
+        for (at, waiting) in own.waiting.range(nonce..) {
+            if next == Some(*at) {
+                next = at.checked_add(1);
+            } else {
+                next = None;
+                behind.count += 1;
+                behind.bytes += waiting.size;
+            }
+        }
+        self.behind.count = self.behind.count - own.behind.count + behind.count;
+        self.behind.bytes = self.behind.bytes - own.behind.bytes + behind.bytes;
+        own.behind = behind;
+    }
+
+    /// Takes one out, for instance after it failed in a block, as `pick` would give it again. Those of its sender with
+    /// higher nonces stay, and wait for another one in its place. `false` if it isn't here.
+    pub fn take_out(&mut self, hash: &Hash) -> bool {
+        let Some(place) = self.places.get(hash).copied() else { return false };
+        self.remove(&place).is_some()
     }
 
     /// Transactions for a block on this state, the best first. The state is the one before the block, on any branch.
@@ -366,9 +465,12 @@ impl Pool {
                     gone.push((*sender, *at));
                 }
             }
+            // The last block may be further than the last final one.
+            let nonce = own.nonce.max(*nonce);
             for place in &gone {
                 self.remove(place);
             }
+            self.look_from(sender, nonce);
         }
     }
 }

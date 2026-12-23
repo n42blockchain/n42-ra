@@ -15,7 +15,7 @@ use profile::rlp::{RlpError, Writer};
 use profile::{Address, Hash};
 use secp::SecretKey;
 
-use crate::{Limits, Pool, PoolError, Sender, State, OVERHEAD};
+use crate::{Behind, Limits, Pool, PoolError, Sender, State, OVERHEAD};
 
 const CHAIN: u64 = 1144;
 const GAS_LIMIT: u64 = 30_000_000;
@@ -58,8 +58,9 @@ fn with(sender: Address, nonce: u64, balance: U256) -> Accounts {
     Accounts(BTreeMap::from([(sender, Sender { nonce, balance, may_send: true })]))
 }
 
+/// So that most tests can do with small prices.
 fn limits() -> Limits {
-    Limits::usual(GAS_LIMIT)
+    Limits { least_tip: 0, ..Limits::usual(GAS_LIMIT) }
 }
 
 /// One without a signature. The pool only sees such ones in tests.
@@ -99,9 +100,10 @@ fn put(pool: &mut Pool, transaction: Transaction, length: usize) -> Result<Hash,
 
 /// All that must be true of a pool at any time.
 fn check(pool: &Pool) {
-    let (mut count, mut bytes) = (0usize, 0usize);
+    let (mut count, mut bytes, mut behind) = (0usize, 0usize, Behind::default());
     for (sender, own) in &pool.senders {
         let mut own_bytes = 0usize;
+        let mut own_behind = Behind::default();
         for (nonce, waiting) in &own.waiting {
             let place = (*sender, *nonce);
             assert_eq!(waiting.place(), place);
@@ -109,15 +111,22 @@ fn check(pool: &Pool) {
             assert!(pool.by_tip.contains(&(waiting.tip, waiting.age, place)));
             assert!(pool.by_fee.contains(&(waiting.fee, waiting.age, place)));
             own_bytes += waiting.size;
+            if (own.nonce..*nonce).any(|before| !own.waiting.contains_key(&before)) {
+                own_behind.count += 1;
+                own_behind.bytes += waiting.size;
+            }
         }
         assert_eq!(own_bytes, own.bytes);
-        assert!(!own.waiting.is_empty() && own.waiting.len() <= pool.limits.count_each);
-        assert!(own_bytes <= pool.limits.bytes_each);
+        assert_eq!(own_behind, own.behind);
+        behind.count += own_behind.count;
+        behind.bytes += own_behind.bytes;
+        assert!(!own.waiting.is_empty() && own.waiting.len() <= pool.limits.count_each_in_all);
+        assert!(own_bytes <= pool.limits.bytes_each_in_all);
         count += own.waiting.len();
         bytes += own_bytes;
     }
     assert_eq!((count, count, count), (pool.places.len(), pool.by_tip.len(), pool.by_fee.len()));
-    assert_eq!(bytes, pool.bytes());
+    assert_eq!((bytes, behind), (pool.bytes(), pool.behind));
     assert!(count <= pool.limits.count && bytes <= pool.limits.bytes);
 }
 
@@ -549,7 +558,12 @@ fn one_that_cannot_pay_the_base_fee_goes_first() {
     assert_eq!(add(7, 50, 101, 100), Some(PoolError::Full));
     assert_eq!(add(7, 50, 103, 100), None);
     assert_eq!(hashes(&pool).len(), 3);
+    check(&pool);
     // A base fee that no transaction can pay.
+    let mut pool = Pool::new(CHAIN, Limits { count: 3, least_fee: 0, ..limits() });
+    for from in 1..=3 {
+        put(&mut pool, unsigned(sender(from), 0, 200, 200), 0).unwrap();
+    }
     let most = U256::from_bytes(&[0xff; 32]).unwrap();
     assert!(pool.add_read(unsigned(sender(8), 0, 300, 300), Vec::new(), &rich(), most).is_ok());
     assert!(pool.pick(&rich(), most, GAS_LIMIT, 1 << 20).next().is_none());
@@ -580,6 +594,7 @@ fn those_behind_a_gap_get_half_of_the_pool() {
         let result = put(&mut pool, unsigned(sender(own), 1, 1000, 1000), 0);
         assert_eq!(result.err(), if own < 50 { None } else { Some(PoolError::Gap) });
     }
+    assert_eq!(put(&mut pool, unsigned(sender(0), 2, 1000, 1000), 0), Err(PoolError::Gap));
     for own in 200..250 {
         put(&mut pool, unsigned(sender(own), 0, 1, 1), 0).unwrap();
     }
@@ -611,7 +626,19 @@ fn memory_is_counted_and_not_only_bytes() {
 
 #[test]
 fn no_limits_break_it() {
-    let nothing = Limits { count: 0, bytes: 0, count_each: 0, bytes_each: 0, ahead: 0, longest: 0, gas: 0 };
+    let nothing = Limits {
+        count: 0,
+        bytes: 0,
+        count_each: 0,
+        bytes_each: 0,
+        count_each_in_all: 0,
+        bytes_each_in_all: 0,
+        ahead: 0,
+        longest: 0,
+        gas: 0,
+        least_tip: u128::MAX,
+        least_fee: u64::MAX,
+    };
     let mut pool = Pool::new(CHAIN, nothing);
     assert!(put(&mut pool, unsigned(sender(1), 0, 5, 5), 0).is_err());
     for limits in [Limits { count: 0, ..limits() }, Limits { bytes: 0, ..limits() }] {
@@ -817,4 +844,80 @@ fn an_old_one_without_a_chain_is_refused() {
         assert_eq!(pool.add(&whole(0, all), &rich(), number(1)), Err(PoolError::NoChain));
     }
     pool.add(&signed(&transaction, CHAIN, &key(1)).0, &rich(), number(1)).unwrap();
+}
+
+#[test]
+fn a_least_tip_and_a_least_fee_are_needed() {
+    let usual = Limits::usual(GAS_LIMIT);
+    let least = usual.least_tip as u64;
+    let gwei = 1_000_000_000;
+    let mut pool = Pool::new(CHAIN, usual);
+    let mut add = |from: u64, tip: u64, fee: u64, base_fee: u64, state: &Accounts| {
+        pool.add_read(unsigned(sender(from), 0, tip, fee), Vec::new(), state, number(base_fee)).err()
+    };
+    assert_eq!(add(1, 0, 0, 0, &rich()), Some(PoolError::TooCheap));
+    assert_eq!(add(1, least - 1, 2 * gwei, gwei, &rich()), Some(PoolError::TooCheap));
+    assert_eq!(add(1, least, gwei / 2 - 1, gwei, &rich()), Some(PoolError::TooCheap));
+    assert_eq!(add(1, least, gwei / 2, gwei, &rich()), None);
+    // Without ether nobody gets in, also when the base fee is nothing.
+    assert_eq!(add(2, least, least, 0, &with(sender(2), 0, number(0))), Some(PoolError::Balance));
+    assert_eq!(add(2, least, least, 0, &rich()), None);
+    let most = U256::from_bytes(&[0xff; 32]).unwrap();
+    let result = pool.add_read(unsigned(sender(3), 0, gwei, gwei), Vec::new(), &rich(), most);
+    assert_eq!(result, Err(PoolError::TooCheap));
+}
+
+/// Gossip can bring the higher nonce first.
+#[test]
+fn one_that_comes_too_early_gets_in_however_many_are_ready() {
+    let mut pool = Pool::new(CHAIN, Limits { count: 100, ..limits() });
+    for own in 0..98 {
+        put(&mut pool, unsigned(sender(own), 0, 5, 5), 0).unwrap();
+    }
+    put(&mut pool, unsigned(sender(100), 1, 5, 5), 0).unwrap();
+    assert_eq!(pool.behind.count, 1);
+    put(&mut pool, unsigned(sender(100), 0, 5, 5), 0).unwrap();
+    assert_eq!((pool.behind.count, pool.len()), (0, 100));
+}
+
+#[test]
+fn those_in_blocks_that_are_not_final_leave_room() {
+    let mut pool = Pool::new(CHAIN, Limits { count_each: 3, count_each_in_all: 7, ..limits() });
+    let mut add = |nonce: u64, next: u64| {
+        let state = with(sender(1), next, number(PLENTY));
+        let result = pool.add_read(unsigned(sender(1), nonce, 5, 5), Vec::new(), &state, number(0));
+        check(&pool);
+        result.err()
+    };
+    let full = Some(PoolError::SenderFull);
+    assert_eq!([add(0, 0), add(1, 0), add(2, 0), add(3, 0)], [None, None, None, full]);
+    assert_eq!([add(3, 3), add(4, 3), add(5, 3), add(6, 3)], [None, None, None, full]);
+    // Seven in all.
+    assert_eq!([add(6, 6), add(7, 6)], [None, full]);
+    assert_eq!(nonces(&pool, &sender(1)), [0, 1, 2, 3, 4, 5, 6]);
+
+    // The same for bytes.
+    let bytes = Limits { bytes_each: 2 * OVERHEAD, bytes_each_in_all: 3 * OVERHEAD, ..limits() };
+    let mut pool = Pool::new(CHAIN, bytes);
+    let mut add = |nonce: u64, next: u64| {
+        let state = with(sender(1), next, number(PLENTY));
+        pool.add_read(unsigned(sender(1), nonce, 5, 5), Vec::new(), &state, number(0)).err()
+    };
+    assert_eq!([add(0, 0), add(1, 0), add(2, 0), add(2, 1), add(3, 2)], [None, None, full, None, full]);
+}
+
+#[test]
+fn one_that_failed_can_be_taken_out() {
+    let mut pool = Pool::new(CHAIN, limits());
+    for nonce in 0..3 {
+        put(&mut pool, unsigned(sender(1), nonce, 5, 5), 0).unwrap();
+    }
+    let bad = unsigned(sender(1), 0, 5, 5).hash;
+    assert!(pool.take_out(&bad) && !pool.take_out(&bad) && pool.get(&bad).is_none());
+    check(&pool);
+    assert_eq!((nonces(&pool, &sender(1)), pool.behind.count), (vec![1, 2], 2));
+    assert_eq!(picked(&pool, &rich(), 0), []);
+    // Another one in its place, at any price, and all go on.
+    put(&mut pool, unsigned(sender(1), 0, 1, 1), 0).unwrap();
+    assert_eq!(picked(&pool, &rich(), 0).len(), 3);
 }
