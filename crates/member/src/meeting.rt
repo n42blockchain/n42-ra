@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use profile::certificate::{Certificate, Joined, Phase, TimeoutCertificate};
+use profile::json::{parse, Json};
 use profile::message::Message;
 use profile::report::{Collection, Report};
 use profile::views::{Schedule, Timers};
@@ -10,8 +11,8 @@ use profile::Hash;
 
 use crate::keys::{Keys, Signature};
 use crate::member::{Action, Config, Event, Link, Member, Time, Verdict};
-use crate::record::Record;
-use crate::tests::{sign, Plain, GENESIS};
+use crate::record::{Halt, Record};
+use crate::tests::{field, number, sign, Plain, GENESIS};
 
 const BEGIN: Time = 1_000_000;
 /// Blocks that nobody has any more.
@@ -22,8 +23,10 @@ const Z: Hash = [122; 32];
 struct Meeting {
     config: Config,
     all: Vec<Option<Member<Plain>>>,
-    /// The latest record of each.
+    /// The latest record of each that is durable.
     records: Vec<Record>,
+    /// This member stops at the record after so many, once that is durable or just before.
+    stop: Option<(usize, u32, bool)>,
     links: BTreeMap<Hash, Link>,
     finals: Vec<Vec<Hash>>,
     /// What each signed: the round, the view and the block.
@@ -31,6 +34,8 @@ struct Meeting {
     /// When each asks the others for reports again.
     asks: Vec<Time>,
     now: Time,
+    /// Nobody has the lost blocks.
+    is_lost: bool,
 }
 
 fn joined(members: usize, phase: Phase, view: u64, block: &Hash) -> Joined {
@@ -73,11 +78,13 @@ impl Meeting {
             config,
             all: (0..members).map(|_| None).collect(),
             records: vec![Record::new(); members],
+            stop: None,
             links: BTreeMap::from([(GENESIS.hash, GENESIS), (p().hash, p())]),
             finals: vec![Vec::new(); members],
             signed: vec![Vec::new(); members],
             asks: vec![0; members],
             now: BEGIN,
+            is_lost: true,
         };
         let mut events = Vec::new();
         for (me, record) in records.into_iter().enumerate() {
@@ -102,14 +109,35 @@ impl Meeting {
 
     fn give(&mut self, events: Vec<(usize, Event)>) {
         let mut queue: VecDeque<(usize, Event)> = events.into();
-        while let Some((me, event)) = queue.pop_front() {
+        let mut written: VecDeque<(usize, u64, Record)> = VecDeque::new();
+        loop {
+            // A write takes longer than all messages that are on their way.
+            let (me, event) = match queue.pop_front() {
+                Some(next) => next,
+                None => {
+                    let Some((me, ticket, record)) = written.pop_front() else { break };
+                    if self.all[me].is_none() {
+                        continue;
+                    }
+                    if let Some((_, left, is_durable)) = self.stop.filter(|(who, _, _)| *who == me) {
+                        if left == 0 {
+                            if is_durable {
+                                self.records[me] = record;
+                            }
+                            self.all[me] = None;
+                            self.stop = None;
+                            continue;
+                        }
+                        self.stop = Some((me, left - 1, is_durable));
+                    }
+                    self.records[me] = record;
+                    (me, Event::Recorded { ticket })
+                }
+            };
             let Some(member) = &mut self.all[me] else { continue };
             for action in member.step(self.now, event) {
                 match action {
-                    Action::Record { ticket, record } => {
-                        self.records[me] = record;
-                        queue.push_back((me, Event::Recorded { ticket }));
-                    }
+                    Action::Record { ticket, record } => written.push_back((me, ticket, record)),
                     Action::Send { to, message } => {
                         self.look(me, &message);
                         queue.push_back((to, Event::Received { message }));
@@ -153,7 +181,7 @@ impl Meeting {
     fn look(&mut self, me: usize, message: &Message) {
         let shown = format!("{message:?}");
         for lost in [X, W, Z] {
-            assert!(!shown.contains(&format!("{lost:?}")), "{me} tells of a block that nobody has");
+            assert!(!self.is_lost || !shown.contains(&format!("{lost:?}")), "{me} tells of a block that nobody has");
         }
         assert!(!self.records[me].abstains, "{me} signs without its record");
         let (phase, view, block) = match message {
@@ -162,6 +190,13 @@ impl Meeting {
             Message::Timeout { view, .. } => (Phase::Timeout, *view, [0; 32]),
             _ => return,
         };
+        let marks = &self.records[me].marks;
+        let is_durable = match phase {
+            Phase::Vote => marks.voted >= view,
+            Phase::Commit => marks.committed >= view,
+            _ => marks.timed_out >= view,
+        };
+        assert!(is_durable, "{me} signs {phase:?} of view {view} before its record says so");
         for (of, before, other) in &self.signed[me] {
             assert!(*of != phase || *before != view || *other == block, "{me} signs twice in view {view}");
             assert!(*of != Phase::Timeout || phase == Phase::Timeout || view > *before, "{me} votes in view {view} after it gave up {before}");
@@ -247,51 +282,117 @@ fn two_withhold_different_certificates() {
     }
 }
 
-/// It stops before and after the record that it gave up its view is durable. Case (c).
+/// It stops at each of its first records, just before that is durable and just after, with no answer yet. Case (c).
 #[test]
 fn a_member_that_withholds_may_stop_at_any_time() {
-    for stops in 1..12u32 {
-        let mut meeting = Meeting::new(vec![Some(ahead(4, 26, X)), Some(behind(4)), Some(behind(4)), None]);
-        for _ in 0..stops {
-            meeting.pass(3 + stops as u64 % 5);
+    let mut stopped = 0;
+    for at in 0..12u32 {
+        for is_durable in [false, true] {
+            let mut meeting = Meeting::new(vec![None, Some(behind(4)), Some(behind(4)), None]);
+            meeting.records[0] = ahead(4, 26, X);
+            meeting.stop = Some((0, at, is_durable));
             meeting.restart(0);
+            for _ in 0..600u32 {
+                meeting.pass(1);
+                if meeting.all[0].is_none() {
+                    stopped += 1;
+                    meeting.restart(0);
+                }
+            }
+            assert!(meeting.goes_on(), "{at} {is_durable}: {:?}", meeting.finals);
         }
-        meeting.pass(600);
-        assert!(meeting.goes_on(), "{stops}: {:?}", meeting.finals);
     }
+    assert_eq!(stopped, 24);
 }
 
-/// The lost block comes back after the member helped the others. `look` sees that it votes in no view that it gave up, and
-/// the certificate may go now. Case (e).
+/// The lost block comes back after the member helped the others. It votes in no view that it gave up, which `look` sees,
+/// and the certificate may go now. Case (e).
 #[test]
 fn the_lost_block_comes_after_the_help() {
+    let block = Link { hash: X, parent: p().hash, number: 2, view: 26, time: p().time + 8 };
+    let offer = |view: u64| {
+        let justify = certificate(4, if view == 26 { 25 } else { 26 }, if view == 26 { p().hash } else { X });
+        let signature = sign(3, Phase::Proposal, view, &X);
+        Message::Proposal { view, block: X, justify, proposer: 3, signature, prepared: None, transactions: [0; 32] }
+    };
+    // Whoever gave up no view votes for the same offer, so it is a good one.
+    let mut fresh = Meeting::new(vec![None, Some(Record::new()), None, None]);
+    fresh.is_lost = false;
+    fresh.links.insert(X, block);
+    let lead = certificate(4, 25, p().hash);
+    fresh.give(vec![(1, Event::Received { message: Message::Prepared { view: 25, block: p().hash, certificate: lead } })]);
+    fresh.give(vec![(1, Event::Arrived { block: p() }), (1, Event::Arrived { block }), (1, Event::Received { message: offer(26) })]);
+    assert!(fresh.signed[1].contains(&(Phase::Vote, 26, X)), "{:?}", fresh.signed[1]);
+
     let mut meeting = Meeting::new(vec![Some(ahead(4, 26, X)), Some(behind(4)), Some(behind(4)), None]);
     let gave_up = |meeting: &Meeting| meeting.signed[0].iter().any(|(phase, view, _)| (*phase, *view) == (Phase::Timeout, 26));
     while !gave_up(&meeting) {
         assert!(meeting.now < BEGIN + 300_000);
         meeting.pass(1);
     }
-    let member = meeting.all[0].as_mut().unwrap();
-    let withheld = member.withholds();
-    let block = Link { hash: X, parent: p().hash, number: 2, view: 26, time: p().time + 8 };
-    let mut actions = Vec::new();
-    for event in [Event::Arrived { block: p() }, Event::Arrived { block }] {
-        actions.extend(member.step(meeting.now, event));
-    }
-    for hash in [p().hash, X] {
-        for event in [Event::Checked { block: hash, verdict: Verdict::Good }, Event::Ran { block: hash, verdict: Verdict::Good }] {
-            actions.extend(member.step(meeting.now, event));
+    assert!(meeting.all[0].as_ref().unwrap().withholds());
+    // From here on it may be told. The others are away now.
+    meeting.is_lost = false;
+    meeting.links.insert(X, block);
+    (meeting.all[1], meeting.all[2]) = (None, None);
+    let mut events = vec![(0, Event::Arrived { block })];
+    events.extend([26u64, 27].map(|view| (0, Event::Received { message: offer(view) })));
+    meeting.give(events);
+    meeting.pass(30);
+    let member = meeting.all[0].as_ref().unwrap();
+    assert!(!member.withholds() && member.lock_view() >= 26);
+    assert!(!meeting.signed[0].iter().any(|(phase, view, _)| *phase != Phase::Timeout && *view <= 26));
+}
+
+/// The Timeout of a member that is away since then.
+fn given_up(sender: usize, view: u64) -> Event {
+    let signature = sign(sender, Phase::Timeout, view, &[0; 32]);
+    Event::Received { message: Message::Timeout { view, highest: Certificate::Start, sender: sender as u32, signature, timeout: None } }
+}
+
+/// 0, 5 and 6 withhold. 1 joins them by their Timeouts, 5 and 6 go away for good, and 2, 3 and 4 come back a view behind.
+/// 1 withholds nothing itself, but has nothing to show either, so it has to help too. The reviewer found it.
+#[test]
+fn who_joined_one_that_withholds_helps_too() {
+    // The vector says it of one member alone.
+    let value = parse(&std::fs::read_to_string("testdata/withheld-certificate.json").unwrap()).unwrap();
+    let Some(Json::List(vectors)) = field(&value, "with_seven_members") else { panic!() };
+    let of = |name: &str, what: &str| number(field(&vectors[0], name).unwrap(), what).unwrap();
+    let view = of("member_1_record", "view");
+    let mut record = Record { view, ..behind(7) };
+    record.marks.timed_out = of("member_1_record", "gave_up");
+    let mut joined = Meeting::new(vec![None, Some(record), None, None, None, None, None]);
+    let asked = of("member_1_sends_timeout", "view");
+    joined.give(vec![(1, given_up(2, asked)), (1, given_up(3, asked))]);
+    let answers = joined.signed[1].iter().filter(|(phase, view, _)| (*phase, *view) == (Phase::Timeout, asked)).count();
+    assert_eq!((answers as u64, asked), (of("member_1_sends_timeout", "times"), 26));
+    assert_eq!(joined.all[1].as_ref().unwrap().lock_view(), 25);
+    for has_restarted in [false, true] {
+        let mut records = vec![Some(ahead(7, 26, X)), Some(behind(7))];
+        if has_restarted {
+            records[1] = Some(Record { view: 27, ..behind(7) });
         }
+        records.resize(7, None);
+        let mut meeting = Meeting::new(records);
+        for sender in [5, 6] {
+            meeting.give(vec![(0, given_up(sender, 27)), (1, given_up(sender, 27))]);
+        }
+        for me in 2..5 {
+            meeting.records[me] = behind(7);
+            meeting.restart(me);
+        }
+        meeting.pass(900);
+        assert!(meeting.goes_on(), "{has_restarted}: {:?}", meeting.finals);
     }
-    let lock = member.lock_view();
-    // An offer in the view that it gave up.
-    let signature = sign(3, Phase::Proposal, 26, &X);
-    let justify = certificate(4, 25, p().hash);
-    let message =
-        Message::Proposal { view: 26, block: X, justify, proposer: 3, signature, prepared: None, transactions: [0; 32] };
-    actions.extend(member.step(meeting.now, Event::Received { message }));
-    assert!(!actions.iter().any(|action| matches!(action, Action::Send { message: Message::Vote(_) | Message::Commit(_), .. })));
-    assert!(withheld && !member.withholds() && lock >= 26, "{withheld} {lock}");
+}
+
+/// A member whose operator gave a floor starts in view 1, and joins the others wherever they are. If it started where its
+/// blocks say that it had been, it could be ahead of them with nothing to show.
+#[test]
+fn a_member_with_a_floor_joins_the_others() {
+    let mut meeting = Meeting::new(vec![Record::with_floor(40, 27), Some(behind(4)), Some(behind(4)), None]);
+    meeting.pass(900);
+    assert!(meeting.goes_on(), "{:?}", meeting.finals);
 }
 
 /// It lost its record of votes, and what brought it to its view is for a lost block. It stays silent until it has a commit
@@ -315,4 +416,18 @@ fn one_collects_while_another_withholds() {
     assert!(meeting.all[1].as_ref().unwrap().report().is_none());
     meeting.pass(900);
     assert!(meeting.goes_on(), "{:?}", meeting.finals);
+}
+
+/// Who has stopped for good says nothing more, whoever asks.
+#[test]
+fn who_has_stopped_helps_nobody() {
+    for halted in [None, Some(Halt::Conflict), Some(Halt::Refused)] {
+        let mut record = Record { view: 27, halted, ..behind(4) };
+        record.marks.timed_out = 27;
+        let mut meeting = Meeting::new(vec![Some(record), None, None, None]);
+        meeting.give(vec![(0, given_up(1, 26)), (0, given_up(2, 26))]);
+        let has_helped = meeting.signed[0].iter().any(|(_, view, _)| *view == 26);
+        assert_eq!(has_helped, halted.is_none(), "{halted:?}");
+        assert!(halted.is_none() || meeting.signed[0].is_empty());
+    }
 }

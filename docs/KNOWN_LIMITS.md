@@ -40,5 +40,9 @@
   further if 1 GiB of blocks follow each other of which none shows a certificate. If its own line is slow, it may ask up
   to four peers for the same blocks.
 - **No real power loss was tested.** Only the simulated disk has them.
+- **`member` can wait for ever for a block that nobody has.** A member that lost its record of votes signs nothing until it
+  has the block of its lock, and a floor from its operator doesn't change that, as it may have helped to commit the block.
+  If a quorum needs this member, the chain stands. Ruling 52 (i) gives the operator a word for a lost block, which isn't
+  built yet. No program uses `member` so far.
 - **Nobody may put back a copy of a member's folder, or of a file in it.** An older record forgets votes, and the member
   could vote twice. Some such copies are noticed, but not all of them.
