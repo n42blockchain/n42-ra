@@ -32,6 +32,8 @@ enum What {
     /// The engine's deadline.
     Tick,
     Message(Message),
+    /// The same, given by one peer to another without gossip.
+    Direct(Message),
     Work(Job),
     /// The worker does its next job.
     Next,
@@ -72,6 +74,39 @@ struct World {
     crashes: u32,
     ranges: u32,
     lossy: bool,
+    gossip: Option<Gossip>,
+}
+
+/// What the gossip of a program does beyond bringing a message to all.
+struct Gossip {
+    /// For so long the same bytes are taken for a copy, and go no further.
+    seen_time: Time,
+    /// A Timeout that isn't the first of its view also goes to each peer directly (AM42).
+    is_direct: bool,
+    /// How long it takes at most until a member that starts has its peers.
+    connects: Time,
+    /// By member: what it has seen, also of its own, and when.
+    seen: Vec<BTreeMap<String, Time>>,
+    /// By member: the highest view of its own Timeouts since its start, and from when on it has peers.
+    lives: Vec<(Option<u64>, Time)>,
+}
+
+impl Gossip {
+    fn new(seen_time: Time, is_direct: bool, connects: Time) -> Gossip {
+        Gossip { seen_time, is_direct, connects, seen: vec![BTreeMap::new(); MEMBERS], lives: vec![(None, 0); MEMBERS] }
+    }
+
+    /// Whether it is new to this member, which remembers it from now on.
+    fn sees(&mut self, now: Time, me: usize, message: &Message) -> bool {
+        let time = self.seen_time;
+        self.seen[me].retain(|_, since| *since + time > now);
+        let key = format!("{message:?}");
+        if self.seen[me].contains_key(&key) {
+            return false;
+        }
+        self.seen[me].insert(key, now);
+        true
+    }
 }
 
 /// Real seals and evidence would take most of the time.
@@ -100,6 +135,7 @@ impl World {
             crashes: 0,
             ranges: 0,
             lossy: true,
+            gossip: None,
         };
         for at in 0..MEMBERS {
             world.start(at);
@@ -148,6 +184,11 @@ impl World {
             ticks_at: 0,
         });
         self.look(me);
+        if let Some(gossip) = &mut self.gossip {
+            // It connects to the others.
+            gossip.seen[me].clear();
+            gossip.lives[me] = (None, self.now + 1 + self.random.below(gossip.connects));
+        }
         for event in ready.first {
             self.step(me, event);
         }
@@ -172,6 +213,8 @@ impl World {
                         self.later(me, wait, What::Write);
                     }
                 }
+                // The program has no other way than gossip for these two.
+                Order::Send { message, .. } | Order::Broadcast { message } if self.gossip.is_some() => self.publish(me, message),
                 Order::Send { to, message } => self.send(me, to, message),
                 Order::Broadcast { message } => {
                     for to in (0..MEMBERS).filter(|to| *to != me) {
@@ -218,6 +261,42 @@ impl World {
         self.pass(to, What::Message(message));
     }
 
+    fn publish(&mut self, me: usize, message: Message) {
+        let now = self.now;
+        let Some(gossip) = &mut self.gossip else { return };
+        let has_peers = now >= gossip.lives[me].1;
+        if let Message::Timeout { view, .. } = &message {
+            let is_new = gossip.lives[me].0.is_some_and(|highest| *view > highest);
+            gossip.lives[me].0 = gossip.lives[me].0.max(Some(*view));
+            if gossip.is_direct && !is_new && has_peers {
+                for to in (0..MEMBERS).filter(|to| *to != me) {
+                    self.pass(to, What::Direct(message.clone()));
+                }
+            }
+        }
+        // It counts as seen though nobody may have got it.
+        if self.gossip.as_mut().is_some_and(|gossip| gossip.sees(now, me, &message)) && has_peers {
+            for to in (0..MEMBERS).filter(|to| *to != me) {
+                self.send(me, to, message.clone());
+            }
+        }
+    }
+
+    /// Whether what others send reaches it.
+    fn is_connected(&self, me: usize) -> bool {
+        self.nodes[me].alive.is_some() && self.gossip.as_ref().is_none_or(|gossip| self.now >= gossip.lives[me].1)
+    }
+
+    /// The process is killed, and starts again after so long.
+    fn restart(&mut self, me: usize, wait: Time) {
+        self.nodes[me].alive = None;
+        self.nodes[me].life += 1;
+        for disk in &self.nodes[me].disks {
+            disk.restart_after_kill();
+        }
+        self.later(me, wait, What::Start);
+    }
+
     /// Something on its way to a member, which can get lost.
     fn pass(&mut self, to: usize, what: What) {
         if self.lossy && self.random.below(40) == 0 {
@@ -252,7 +331,15 @@ impl World {
                     continue;
                 }
                 What::Message(message) => {
-                    self.step(me, Event::Received { message });
+                    if self.is_connected(me) && self.gossip.as_mut().is_none_or(|gossip| gossip.sees(time, me, &message)) {
+                        self.step(me, Event::Received { message });
+                    }
+                    continue;
+                }
+                What::Direct(message) => {
+                    if self.is_connected(me) {
+                        self.step(me, Event::Received { message });
+                    }
                     continue;
                 }
                 What::Work(job) => {
@@ -409,4 +496,52 @@ fn a_member_that_was_away_for_long_comes_back() {
     world.run(world.now + 100_000);
     let heights = world.heights();
     assert!(world.ranges > 0 && heights[1] + 2 >= *heights.iter().max().unwrap(), "{heights:?}, {} ranges", world.ranges);
+}
+
+/// As `fleet.sh` does it: for half a minute one member after the other is killed and started again within seconds. Then nobody disturbs them.
+/// How long it takes until five more blocks are final, ten minutes at the most.
+fn stands_still(seed: u64, seen_time: Time, is_direct: bool, connects: Time) -> Time {
+    let mut world = World::new(seed);
+    world.lossy = false;
+    world.gossip = Some(Gossip::new(seen_time, is_direct, connects));
+    world.run(world.now + 10_000);
+    let end = world.now + 30_000;
+    while world.now < end {
+        let (me, down, up) = (world.random.below(4) as usize, world.random.below(4000), world.random.below(5000));
+        world.restart(me, down);
+        world.run(world.now + down + up);
+    }
+    let (began, height) = (world.now, *world.finals.keys().max().unwrap());
+    while *world.finals.keys().max().unwrap() < height + 5 && world.now < began + 600_000 {
+        world.run(world.now + 1000);
+    }
+    world.now - began
+}
+
+/// The longest time for WORLDS worlds from SEED on. How long a member takes to connect decides it: with a few ms the bad case never shows.
+fn stand_still(seen_time: Time, is_direct: bool) -> (Time, Time) {
+    let named = |name: &str, usual: u64| std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(usual);
+    let (first, worlds, connects) = (named("SEED", 21), named("WORLDS", 1), named("CONNECTS", 1500));
+    let times: Vec<Time> = (first..first + worlds).map(|seed| stands_still(seed, seen_time, is_direct, connects)).collect();
+    println!("seen {seen_time}, direct {is_direct}, seeds from {first}: {times:?}");
+    (*times.iter().min().unwrap(), *times.iter().max().unwrap())
+}
+
+/// As the program is.
+#[test]
+fn members_that_are_killed_in_turn_go_on() {
+    assert!(stand_still(30_000, true).1 <= 120_000);
+}
+
+/// Without direct delivery the time of the standard is enough, if slower.
+#[test]
+fn members_go_on_by_gossip_alone() {
+    assert!(stand_still(30_000, false).1 <= 120_000);
+}
+
+/// What stood still on 2026-12-23. A member that starts gives up its view before it has peers, its gossip remembers that Timeout as
+/// sent, and so it reaches nobody until it is forgotten. This one shows that the two tests above can fail.
+#[test]
+fn a_long_memory_of_gossip_alone_stops_the_chain() {
+    assert!(stand_still(385_000, false).0 >= 300_000);
 }
