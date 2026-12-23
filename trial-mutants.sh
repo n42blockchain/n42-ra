@@ -1,6 +1,7 @@
 #!/bin/bash
 # trial-mutants.sh: takes one rule at a time out of `crates/member`, and checks that its tests or the simulator notice. It
-# says which of them did, and in how many worlds. It needs `./build.sh release`.
+# says which of them did, and in how many worlds. It needs `./build.sh release`. `trial-mutants.sh lines` only checks that each
+# rule is still where this script looks for it, which takes a second and needs no build.
 set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
 source ./watched.sh "$@"
@@ -37,12 +38,17 @@ mutant() {
   echo "$1: caught by$by"
 }
 
-jobs=() bad=0
+jobs=() bad=0 only=${1:-}
 start() {
+  if [ "$only" = lines ]; then
+    local file=crates/member/src/${3:-member.rt}
+    ! sed "$2" "$file" | cmp -s - "$file" || { echo "$1: the rule is no longer where it was"; bad=1; }
+    return
+  fi
   while [ "$(jobs -rp | wc -l)" -ge "$at_once" ]; do sleep 0.2; done
   mutant "$@" & jobs+=($!)
 }
-mutant nothing '' || exit 1
+[ "$only" = lines ] || mutant nothing '' || exit 1
 start no-vote-rule 's/^        is_safe$/        true/'
 start any-parent 's/^            if self\.block_of(justify) == block\.link\.parent \&\& /            if /'
 start any-header-view 's/^            && self\.config\.schedule\.is_in_order(justify\.view(), block\.link\.view, \*view)$//'
@@ -58,11 +64,11 @@ start lock-not-in-the-record 's/^                self\.record\.lock = self\.lock
 start lock-of-a-block-not-here 's/self\.lock\.view() > self\.record\.lock\.view() \&\& self\.has_run.*{$/self.lock.view() > self.record.lock.view() {/'
 start two-blocks-in-a-view 's/ || is_taken || / || /'
 start commit-anything 's/^            Ancestry::Conflict => {$/            Ancestry::Conflict => { return true;/'
-start unchecked-prepared 's/if view > self\.lock\.view() \&\& self\.keys\.is_valid(&certificate, Phase::Vote) {/if view > self.lock.view() {/'
-start unchecked-decide 's/if view > self\.last_commit() \&\& self\.keys\.is_valid(&certificate, Phase::Commit) {/if view > self.last_commit() {/'
-start first-round-commits 's/self\.keys\.is_valid(&certificate, Phase::Commit) {/(self.keys.is_valid(\&certificate, Phase::Commit) || self.keys.is_valid(\&certificate, Phase::Vote)) {/'
-start unchecked-timeout-certificate 's/^        if self\.keys\.is_timeout(&certificate) {$/        if true {/'
-start unchecked-votes 's/^        let is_signed = self\.keys\.has_signed(voter, .*$/        let is_signed = true;/'
+start unchecked-prepared 's/ \&\& self\.proves_itself(&certificate, Phase::Vote) {$/ {/'
+start unchecked-decide 's/ \&\& self\.proves_itself(&certificate, Phase::Commit) {$/ {/'
+start first-round-commits 's/self\.proves_itself(&certificate, Phase::Commit) {$/(self.proves_itself(\&certificate, Phase::Commit) || self.proves_itself(\&certificate, Phase::Vote)) {/'
+start unchecked-timeout-certificate 's/^        if self\.is_timeout(&certificate) {$/        if true {/;s/^                    \&\& self\.is_timeout(&timeout)$//'
+start unchecked-votes 's/^        let is_signed = is_signed || self\.is_from(voter, .*$/        let is_signed = true;/'
 start propose-again-after-a-start 's/ \&\& self\.saved\.may_propose(view) {/ {/'
 start no-join 's/^        } else if view == self\.view {$/        } else if false {/'
 start no-hold 's/^        let owes = .*$/        let owes = false;/'
@@ -72,7 +78,7 @@ start no-retry-of-records 's/^                self\.record_again = now\.saturati
 start no-second-timeout 's/^            self\.send_timeout(now, out);$//'
 start no-fetch 's/^        self\.fetch(now, out);$//'
 start no-announcement 's/^        if is_start \&\& (self\.saved\.view > 0 .*$/        if false {/'
-start timeout-certificate-not-in-the-record 's/^        self\.record\.timeout = self\.timeout\.clone();$//'
+start timeout-certificate-not-in-the-record 's/^            (None, timeout) => timeout\.clone(),$/            (None, _) => None,/'
 start forget-refusals 's/^                        self\.record\.refused\.push(hash);$//'
 start vote-for-a-refused-block 's/^            && block\.ran != Progress::Bad$//'
 start no-stop-after-a-refusal 's/^                self\.halt(Halt::Refused, out);$//'
@@ -102,12 +108,12 @@ start reports-by-view 's/^            if after > leads_to || .*{$/            if
 start reports-too-little 's/ || self\.record\.abstains || leads_to < signed / || self.record.abstains /'
 start reports-below-the-floor 's/\.max(sealed)\.max(marks\.floor);$/.max(sealed);/'
 start reports-below-its-own-block 's/^        let sealed = self\.record\.sealed\.map_or.*$/        let sealed = 0;/'
-start reports-a-damaged-lock 's/^            _ if !is_right(\&self\.lock) => .*$//'
-start reports-a-damaged-certificate 's/ \&\& is_right(known) {$/ {/'
+start reports-a-damaged-lock 's/^            _ if self\.phase_of(&self\.lock)\.is_none() => .*$//'
+start reports-a-damaged-certificate 's/ \&\& self\.phase_of(known)\.is_some() {$/ {/'
 start reports-without-a-floor 's/ || self\.record\.abstains || leads_to < signed / || leads_to < signed /'
-start reports-a-later-certificate 's/^                    if known\.view() < timeout\.view \&\& /                    if /'
-start reports-no-lock 's/^                for known in \[\&timeout\.highest, \&self\.lock\] {$/                for known in [\&timeout.highest] {/'
-start lower-floor 's/^                let floor = self\.record\.marks\.floor\.max(view);$/                let floor = view;/'
+start reports-a-later-certificate 's/^            if known\.view() < timeout\.view \&\& /            if /'
+start reports-no-lock 's/^        for known in \[\&timeout\.highest, \&self\.lock\] {$/        for known in [\&timeout.highest] {/'
+start lower-floor 's/^        let mut floor = given\.max(self\.record\.marks\.floor);$/        let mut floor = given;/'
 start reports-move-nobody 's/^            Proof::Vote(certificate) => self\.adopt(.*$/            Proof::Vote(_) => {}/'
 start owes-without-a-floor 's/^\(        let owes = .*\) \&\& !self\.record\.abstains;$/\1;/'
 start stored-is-ignored 's/^            block\.is_stored |= is_stored;$/            let _ = block;/'
@@ -116,4 +122,4 @@ start range-from-anywhere 's/^        if !starts_right || /        if /'
 start start-on-any-chain 's/^        if !is_halted \&\& (.*$/        if false {/'
 for job in "${jobs[@]}"; do wait "$job" || bad=1; done
 [ $bad = 0 ] || { echo "MUTANTS FAILED: something was missed" >&2; exit 1; }
-echo "all mutants caught"
+[ "$only" = lines ] && echo "each rule is where its mutant looks" || echo "all mutants caught"

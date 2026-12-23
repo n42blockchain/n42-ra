@@ -69,6 +69,7 @@ wait $releasing || { cat "$scratch/release"; fail "the release build"; }
 [ "$(./build/release/bench check)" = "913 verdicts, 128 signatures, 10 of BLS, 2749 of ECDSA, 852 of links and 10 of evidence hold" ] || fail "the optimized cryptography is wrong"
 
 ./table.sh
+./trial-mutants.sh lines || fail "a mutant has nothing to change"
 # Short runs, all at once. `./storm.sh`, `./sim.sh`, `./trial.sh`, `./mutants.sh`, `./trial-mutants.sh` and
 # `./cluster.sh 3600` alone are the long ones, and `./fleet.sh 600`.
 logs=$scratch/logs; mkdir "$logs"
