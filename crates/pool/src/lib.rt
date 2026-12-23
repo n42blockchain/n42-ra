@@ -65,6 +65,11 @@ impl State for World {
 pub struct Limits {
     /// The gas limit of the chain's blocks.
     pub gas: u64,
+    /// The most gas that one transaction may declare, and all of one sender in a block together. A block counts what is
+    /// declared, but what isn't used costs nothing. So without this one sender could fill blocks for nearly nothing.
+    /// One transaction has to keep to both, as it could never be in a block else. Blocks of others may have more.
+    pub gas_one: u64,
+    pub gas_each: u64,
     /// The bytes of one transaction.
     pub longest: usize,
     /// How many authorizations one may have. Each costs as much time as a signature.
@@ -90,6 +95,10 @@ impl Limits {
     pub fn usual(gas: u64) -> Limits {
         Limits {
             gas,
+            // Enough for a deployment with 30 million, and a fourteenth of a block with 480 million. In a chain with
+            // small blocks one sender can still fill them.
+            gas_one: 1 << 25,
+            gas_each: 1 << 25,
             // The gas for data, for lists and for authorizations allows less than this, so nothing longer is valid.
             longest: 540_000,
             authorizations: 128,
@@ -127,6 +136,8 @@ pub enum PoolError {
     TooFarAhead,
     /// Its tip or its fee is below the least one.
     TooCheap,
+    /// It may use more gas than one is allowed to here, though a block could have it.
+    TooMuchGas,
     TooManyAuthorizations,
     /// Its own sender signed one of its authorizations, so no block can have it.
     OwnAuthorization,
@@ -149,7 +160,7 @@ impl PoolError {
             // These are found before the signature.
             PoolError::Transaction(TransactionError::Rlp(_) | TransactionError::Type) => false,
             PoolError::Transaction(TransactionError::Chain) => false,
-            PoolError::Transaction(_) | PoolError::NoChain => true,
+            PoolError::Transaction(_) | PoolError::NoChain | PoolError::TooMuchGas => true,
             PoolError::TooManyAuthorizations | PoolError::OwnAuthorization => true,
             _ => false,
         }
@@ -184,6 +195,10 @@ impl Waiting {
 
     fn place(&self) -> Place {
         (self.transaction.sender, self.transaction.nonce)
+    }
+
+    fn is_carrier(&self) -> bool {
+        !self.transaction.authorizations.is_empty()
     }
 }
 
@@ -220,6 +235,8 @@ pub struct Pool {
     bytes: usize,
     behind: Behind,
     next_age: u64,
+    /// How many of them have authorizations.
+    carriers: usize,
     refused: BTreeMap<Hash, PoolError>,
     /// The same, the oldest first.
     refused_order: VecDeque<Hash>,
@@ -237,6 +254,7 @@ impl Pool {
             bytes: 0,
             behind: Behind::default(),
             next_age: u64::MAX,
+            carriers: 0,
             refused: BTreeMap::new(),
             refused_order: VecDeque::new(),
         }
@@ -311,6 +329,9 @@ impl Pool {
         }
         // It may wait until the base fee is low enough.
         transaction.check(U256::ZERO, self.limits.gas).map_err(PoolError::Transaction)?;
+        if transaction.gas > self.limits.gas_one.min(self.limits.gas_each) {
+            return Err(PoolError::TooMuchGas);
+        }
         if transaction.authorizations.len() > self.limits.authorizations {
             return Err(PoolError::TooManyAuthorizations);
         }
@@ -462,6 +483,7 @@ impl Pool {
         self.by_fee.insert((new.fee, new.age, place));
         self.places.insert(new.transaction.hash, place);
         self.bytes += new.size;
+        self.carriers += new.is_carrier() as usize;
         let nothing = Own { waiting: BTreeMap::new(), bytes: 0, nonce, behind: Behind::default() };
         let own = self.senders.entry(place.0).or_insert(nothing);
         own.bytes += new.size;
@@ -480,6 +502,7 @@ impl Pool {
             self.senders.remove(&place.0);
         }
         self.bytes -= old.size;
+        self.carriers -= old.is_carrier() as usize;
         self.places.remove(&old.transaction.hash);
         self.by_tip.remove(&(old.tip, old.age, *place));
         self.by_fee.remove(&(old.fee, old.age, *place));
@@ -513,9 +536,17 @@ impl Pool {
         self.remove(&place).is_some()
     }
 
-    /// Transactions for a block on this state, the best first. The state is the one before the block, on any branch.
-    pub fn pick<S: State>(&self, state: &S, base_fee: U256, gas_limit: u64, bytes: usize) -> Pick<'_> {
-        Pick::new(self, state, base_fee, gas_limit, bytes)
+    /// Transactions for the block with this number on this state, the best first. The state is the one before the
+    /// block, on any branch.
+    pub fn pick<S: State>(
+        &self,
+        state: &S,
+        number: u64,
+        base_fee: U256,
+        gas_limit: u64,
+        bytes: usize,
+    ) -> Pick<'_> {
+        Pick::new(self, state, number, base_fee, gas_limit, bytes)
     }
 
     /// To be called with each block that becomes final, and with no other. It takes the accounts that the block

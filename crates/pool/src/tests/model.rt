@@ -46,6 +46,9 @@ fn balance(state: &Accounts, from: &Address) -> (u64, u64) {
 
 impl Model {
     fn add(&mut self, mut new: One, state: &Accounts, base_fee: i128) -> Result<Hash, PoolError> {
+        if new.gas > self.limits.gas_one || new.gas > self.limits.gas_each {
+            return Err(PoolError::TooMuchGas);
+        }
         let (next, balance) = balance(state, &new.from);
         if state.0[&new.from].has_code {
             return Err(PoolError::Code);
@@ -139,51 +142,75 @@ impl Model {
         Ok(new.hash)
     }
 
-    /// What `play` gives for the pool. `fails` stands for running the transactions.
-    fn pick(&self, state: &Accounts, base_fee: i128, gas_limit: u64, bytes: usize) -> Vec<Hash> {
+    /// What `play` gives for the pool.
+    fn pick(&self, state: &Accounts, block: u64, base_fee: i128, gas_limit: u64, bytes: usize) -> Vec<Hash> {
+        let limits = (base_fee, gas_limit, bytes);
+        let trial = self.choose(state, limits, None);
+        let mut sorted = trial.clone();
+        sorted.sort_by_key(|one| {
+            let is_later = match block % 3 {
+                0 => trial.iter().any(|other| one.signers.contains(&other.from)),
+                1 => trial.iter().any(|other| other.signers.contains(&one.from)),
+                _ => false,
+            };
+            (is_later, one.came)
+        });
+        let mut first: Vec<&One> = Vec::new();
+        for one in sorted {
+            if !first.iter().any(|other| other.excludes(one)) {
+                first.push(one);
+            }
+        }
+        self.choose(state, limits, Some(first)).iter().map(|one| one.hash).collect()
+    }
+
+    /// The trial is without those that come first: nothing excludes another, and nothing fails. Else `fails` stands for
+    /// running the transactions.
+    fn choose(&self, state: &Accounts, limits: (i128, u64, usize), first: Option<Vec<&One>>) -> Vec<&One> {
+        let (base_fee, gas_limit, bytes) = limits;
+        let is_trial = first.is_none();
+        let mut first = first.unwrap_or(Vec::new());
         let (mut picked, mut over) = (Vec::new(), BTreeSet::new());
         let mut block: Vec<&One> = Vec::new();
         loop {
-            let mut can_come: Vec<&One> = Vec::new();
+            let (mut best, mut is_aside): (Option<&One>, bool) = (None, false);
+            let tip = |one: &One| one.tip.min(one.fee - base_fee);
             for one in &self.all {
                 let (next, balance) = balance(state, &one.from);
                 let own: Vec<&&One> = block.iter().filter(|other| other.from == one.from).collect();
                 let spent: u64 = own.iter().map(|other| other.cost).sum();
-                if !over.contains(&one.from)
+                let gas: u64 = own.iter().map(|other| other.gas).sum();
+                let can_come = !over.contains(&one.from)
                     && one.nonce == next + own.len() as u64
                     && one.fee >= base_fee
                     && !state.0[&one.from].has_code
                     && spent + one.cost <= balance
-                {
-                    can_come.push(one);
+                    && gas + one.gas <= self.limits.gas_each;
+                if !can_come {
+                    continue;
+                }
+                if first.iter().any(|other| other.excludes(one)) {
+                    is_aside = true;
+                } else if best.map_or(true, |best| (tip(best), one.hash) < (tip(one), best.hash)) {
+                    best = Some(one);
                 }
             }
-            let tip = |one: &One| one.tip.min(one.fee - base_fee);
-            let mut best: Option<&One> = None;
-            for one in &can_come {
-                if best.map_or(true, |best| tip(*one) > tip(best) || (tip(*one) == tip(best) && one.hash < best.hash)) {
-                    best = Some(*one);
+            let Some(best) = best else {
+                if !is_aside {
+                    return picked;
                 }
-            }
-            let Some(mut best) = best else { return picked };
-            for _ in 0..crate::pick::MOST_SWAPS {
-                let mut oldest = best;
-                for one in &can_come {
-                    if best.excludes(*one) && one.came < oldest.came {
-                        oldest = *one;
-                    }
-                }
-                best = oldest;
-            }
+                first.clear();
+                continue;
+            };
             let gas: u64 = block.iter().map(|one| one.gas).sum();
             let length: usize = block.iter().map(|one| one.length + 9).sum();
             let has_room = gas + best.gas <= gas_limit && length + best.length + 9 <= bytes;
-            if !has_room || block.iter().any(|one| one.excludes(best)) {
+            if !has_room || (!is_trial && block.iter().any(|one| one.excludes(best))) {
                 over.insert(best.from);
                 continue;
             }
-            picked.push(best.hash);
-            if fails(&best.hash) {
+            picked.push(best);
+            if !is_trial && fails(&best.hash) {
                 over.insert(best.from);
             } else {
                 block.push(best);
@@ -212,18 +239,18 @@ fn fails(hash: &Hash) -> bool {
 }
 
 /// Picks from the pool as a builder of blocks would.
-fn play(pool: &Pool, state: &Accounts, base_fee: u64, gas_limit: u64, bytes: usize) -> Vec<Hash> {
-    let mut pick = pool.pick(state, number(base_fee), gas_limit, bytes);
-    let (mut picked, mut block) = (Vec::new(), Vec::new());
+fn play(pool: &Pool, state: &Accounts, block: u64, base_fee: u64, gas_limit: u64, bytes: usize) -> Vec<Hash> {
+    let mut pick = pool.pick(state, block, number(base_fee), gas_limit, bytes);
+    let (mut picked, mut good) = (Vec::new(), Vec::new());
     while let Some(waiting) = pick.next() {
         picked.push(waiting.transaction.hash);
         if fails(&waiting.transaction.hash) {
             pick.failed();
         } else {
-            block.push(waiting.transaction.clone());
+            good.push(waiting.transaction.clone());
         }
     }
-    check_votes(state, block, base_fee, gas_limit);
+    check_votes(state, good, base_fee, gas_limit);
     picked
 }
 
@@ -309,8 +336,10 @@ fn compare(seed: u64, steps: usize, limits: Limits, senders: u64) -> Vec<(String
             90..=93 => {
                 // A block that isn't final, with ether that comes and goes.
                 let (gas, bytes) = (dice.below(2_000_000), dice.below(20_000) as usize);
-                let picked = play(&pool, &head, base_fee, gas, bytes);
-                assert_eq!(picked, model.pick(&head, base_fee as i128, gas, bytes), "seed {seed}, step {step}");
+                let block = dice.next();
+                let picked = play(&pool, &head, block, base_fee, gas, bytes);
+                let expected = model.pick(&head, block, base_fee as i128, gas, bytes);
+                assert_eq!(picked, expected, "seed {seed}, step {step}");
                 picks += picked.len();
                 for hash in picked.iter().filter(|hash| !fails(hash)) {
                     let one = model.all.iter().find(|one| one.hash == *hash).unwrap();
@@ -364,6 +393,8 @@ fn tight() -> Limits {
         bytes_each_in_all: 9 * OVERHEAD + 7000,
         ahead: 9,
         least_tip: 2,
+        gas_one: 170_000,
+        gas_each: 400_000,
         ..super::limits()
     }
 }
@@ -381,8 +412,8 @@ fn run(seeds: std::ops::Range<u64>, limits: Limits, senders: u64) {
     println!("{totals:?}");
     // Each answer has to come often, or this shows little.
     let account = ["Code", "Nonce", "TooFarAhead", "Balance"];
-    let others = ["TooCheap", "NotRaised", "OwnAuthorization", "Gap", "SenderFull", "Full", "good", "picked"];
-    for wanted in account.into_iter().chain(others) {
+    let others = ["TooCheap", "TooMuchGas", "NotRaised", "OwnAuthorization", "Gap", "SenderFull", "Full", "good"];
+    for wanted in account.into_iter().chain(others).chain(["picked"]) {
         let times = totals.iter().find(|(name, _)| name == wanted).map_or(0, |(_, times)| *times);
         assert!(times >= 40, "{wanted}: {times}");
     }
