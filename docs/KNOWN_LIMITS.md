@@ -13,8 +13,8 @@
   such a failure, but nothing here checks that.
 - **`n42` doesn't watch how full its disk is.** It goes on until a write fails, and then it ends. The first chain's node ended while there was still room.
 - **Nothing removes old blocks from the disk,** and the hash of each final block stays in memory.
-- **Evidence of double votes is incomplete.** A message with a false certificate isn't looked at, though its signature may be true. Only the member that receives both votes can see them, it doesn't compare
-  votes from a view before the voter's latest, and it keeps what it finds in a file, once for each member. Nothing acts
+- **Evidence of double votes is incomplete.** A message with a false certificate isn't looked at, though its signature may be true. Only the member that receives both votes can see them, it compares
+  them only if the first came in time and the view is one of the last twelve, and it keeps what it finds in a file, once for each member. Nothing acts
   on that.
 - **Profile 1's genesis files don't prove that members hold their BLS keys.** Without that one member can forge joined
   signatures. The standard's draft 2 of `blsPop` fixes it; `bls` can make and check such proofs, `profile` can't read them.
