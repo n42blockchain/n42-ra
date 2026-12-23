@@ -1,6 +1,7 @@
 # Known limits
 
-- **No proofs.** Every build is `--unproved`, so correctness rests on tests alone until M6.
+- **Nothing about consensus is proved.** The branch `proofs` shows with Bazel that the crates have no undefined behaviour. What
+  `build.sh` builds has no such guarantee, and that a member votes, locks and commits rightly rests on tests alone.
 - **Signing may leak through timing.** The source of `crypto`, `bls` and `secret.rt` of `secp` takes the same steps for
   every secret, but nothing checks the compiled code. Use throwaway test keys only.
 - **Secret keys stay in memory.** Nothing wipes them after use.
@@ -53,3 +54,7 @@
   only if the makers of the blocks pick as `pool` does.
 - **The simulator says little of how fast a member recovers.** It calls a member stuck after 1120 delays. The slowest that
   was seen needed 450, so a fault that only makes members slower could pass.
+- **The same message can't go out twice by gossip within 385 s.** A member that starts meanwhile doesn't get it. `n42` gives
+  Timeouts that it repeats to each peer directly. A client that doesn't take those has to wait.
+- **A new name costs a stranger nothing.** `n42` limits what false messages cost by connection and by address. Many addresses at once
+  could still slow a member down. Peers named in the command line are never sent away.

@@ -51,5 +51,31 @@ that node's log, and an RPC to compare with.
 
 ## Before step 1
 
-The findings of the review of the network layers are fixed, ra's gossip has worked with go-libp2p-pubsub and rust-libp2p
-as throwaway peers, and `follow` has taken a recorded chain from a peer of its own over the same code.
+State of 2026-12-23. "Open" means that nobody has shown it yet.
+
+| | What has to be true | State |
+| --- | --- | --- |
+| 1 | The coordinator gives the word, and no run or rehearsal of the other clients is on this machine. | Open |
+| 2 | The other side has a finished throwaway chain with the contents named above, and gives ra its files and addresses. | Open |
+| 3 | ra uses `follow` from `main`, at a commit that passed the full CI and a review. | `main` has one. If the session is to use a later one, that has to get there first. |
+| 4 | The findings of the reviews of the network layers are mended, each with a test. | Done on `main`, but for what is in [KNOWN_LIMITS.md](KNOWN_LIMITS.md). |
+| 5 | ra's gossip has worked with go-libp2p-pubsub and rust-libp2p, as throwaway peers. | Done |
+| 6 | `follow` has taken a recorded chain from a peer over the same code. | Done, with a peer that is ra too. |
+| 7 | ra says goodbye and stops by itself at each point of the list above. | Open: only the operator watches the memory and the other node's log. |
+| 8 | ra writes a log of all that it sends and receives. | Open: `follow` tells of blocks and peers, and not of each message. |
+| 9 | The names of both nodes are exchanged, and ra's is on the list of the gov5 node. | Open: ra's identity has to be made for the session. |
+
+## Before a member of ra joins a mixed fleet
+
+That is after step 6, with throwaway keys, and needs a word of its own.
+
+| | What has to be true | State |
+| --- | --- | --- |
+| 1 | `host` is on `main`, after a review of all of it. | The CI passed at d5dc774. The review isn't done. |
+| 2 | The evidence and vote checks run in the road that a real member takes, and not only in tests. | The shared vectors go through `Worker`: 168 as expected, 3 left out. Not reviewed. |
+| 3 | Kills at random moments lead to no fork and to no member that stays behind. | Fleets of ra alone, of one to ten minutes. None with other clients. |
+| 4 | It is known what made fleets stand still on 2026-12-23. | Open. Without the direct delivery of repeated Timeouts 4 of 5 fleets failed, with it none of 5. But those were two branches, which differ in more than that. |
+| 5 | A Timeout that is sent again reaches a client that doesn't take it directly. | Open. gossip refuses the same bytes for `SEEN_TIME`, 385 s here, and the others are said to have 30 s. |
+| 6 | Each other client takes ra's blocks and votes, and ra takes theirs. | Open. Only recorded blocks and vectors were compared. |
+| 7 | Tenure 1 and 8, a long absence, a lost record, and a loss of power at all members. | A lost record and tenure 8 are tried with real processes. The rest is open there. |
+| 8 | What ra can't run stops the member. It never counts as failed. By reading: `Worker` stops then, and gives no verdict. ra has the precompiles 1 to 17 and 0x100, and the address of deposits has no code in this profile, so no transaction is known that gets there. Hence no test does either. |
