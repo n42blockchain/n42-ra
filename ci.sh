@@ -66,7 +66,7 @@ check_guards > "$scratch/guards" 2>&1 & guarding=$!
 wait $releasing || { cat "$scratch/release"; fail "the release build"; }
 
 # The tests use the baseline code generator, so this checks the optimized cryptography.
-[ "$(./build/release/bench check)" = "913 verdicts, 128 signatures, 10 of BLS, 2749 of ECDSA, 852 of links and 10 of evidence hold" ] || fail "the optimized cryptography is wrong"
+[ "$(./build/release/bench)" = "913 verdicts, 128 signatures, 10 of BLS, 2749 of ECDSA, 852 of links and 10 of evidence hold" ] || fail "the optimized cryptography is wrong"
 
 ./table.sh
 ./trial-mutants.sh lines || fail "a mutant has nothing to change"
