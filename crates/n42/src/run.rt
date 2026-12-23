@@ -32,18 +32,17 @@ use profile::views::{Schedule, Timers};
 use store::disk::Folder;
 use stream::identity::PeerId;
 use verify::archive::Sizes;
+use verify::body;
 use verify::chain::Chain;
 use verify::read::text;
-use wire::gossip::Topic;
+use wire::gossip::{unpack_start, Topic};
 
 use crate::settings::Settings;
 
 /// How much one answer to a request for a range has at most.
 const RANGE_BLOCKS: u64 = 256;
 const RANGE_BYTES: usize = 32 << 20;
-/// How many blocks of others wait for the worker. While more do, new ones are left out, and the engine asks for what it needs.
-const MOST_WAITING: usize = 256;
-/// How many messages with transactions wait of each peer. Whose don't get in has to try again.
+/// How many blocks, and how many messages with transactions, wait of each peer. Whose don't get in has to try again.
 const MOST_MESSAGES: usize = 16;
 /// More than a list may have, and than any transaction that is valid.
 const LONGEST_MESSAGE: usize = 600_000;
@@ -58,11 +57,15 @@ const REPORT: Duration = Duration::from_secs(10);
 const MOST_FORGED: u64 = 16;
 /// And all peers of one address, as a new name costs nothing.
 const MOST_FORGED_THERE: u64 = 64;
+/// For how many false messages a wrong block counts, as it costs much more time.
+const WRONG_BLOCK: u64 = 4;
 
 /// What the engine's thread hears.
 enum Input {
     Network(peers::Event),
     Done(Done),
+    /// What came of a block that a peer has sent unasked.
+    Brought { peer: Peer, id: Id, done: Done },
     Written { ticket: u64 },
     /// A thread can't go on.
     Broken(String),
@@ -70,7 +73,10 @@ enum Input {
 
 /// What the worker's thread hears.
 enum Task {
-    Job(Job),
+    /// From the engine, with its time.
+    Job { job: Job, time: Time },
+    /// A block that nobody asked for, as it came.
+    Block { peer: Peer, id: Id, data: Vec<u8> },
     Serve { peer: Peer, ticket: u64, request: Request },
     /// A message with transactions.
     Transactions { id: Id, message: Vec<u8> },
@@ -81,7 +87,7 @@ enum Source {
     Nobody,
     /// It was asked for. Nobody is at fault for it if there is no peer.
     Asked { peer: Option<Peer>, want: Want },
-    Gossip(Id),
+    Gossip { peer: Peer, id: Id },
 }
 
 fn now() -> Time {
@@ -260,19 +266,34 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> Result<(), String>
     thread.map(|_| ()).map_err(|error| format!("a thread: {error}"))
 }
 
-/// Does what has to be done with blocks, one after the other. The engine's jobs come first, and one message with
-/// transactions is the most that one of them waits for. Each peer gets its share of the time that is left.
+/// Does what has to be done with blocks, one after the other. The engine's jobs come first, and the most that one of them waits
+/// for is one block of a peer, one message with transactions, or one answer of up to `RANGE_BYTES` from the disk. Then come
+/// blocks that peers send, and then transactions. Each peer gets its share of the time that is left.
 fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine: &Queue<Input>, key: &bls::SecretKey) {
     loop {
         let Some((peer, task)) = tasks.next(Duration::from_secs(3600), true) else { continue };
-        let job = match task {
-            Task::Job(job) => job,
+        let began = Instant::now();
+        let mut from = None;
+        let (job, time) = match task {
+            Task::Job { job, time } => (job, time),
+            Task::Block { peer, id, data } => {
+                // Anybody can put a false body of any length behind an old header. As this program passes nothing on, it needn't say if
+                // the body is right.
+                let start = unpack_start(Topic::Block, &data, body::START);
+                if start.is_ok_and(|start| worker.knows(&start)) {
+                    node.judge(&id, Verdict::Ignore);
+                    tasks.took(peer, began.elapsed());
+                    continue;
+                }
+                from = Some((peer, id));
+                // What can't be unpacked is no block either.
+                (Job::Arrived { block: Topic::Block.unpack(&data).unwrap_or_default() }, 0)
+            }
             Task::Serve { peer, ticket, request } => {
                 node.answer(peer, ticket, &serve(&worker, request));
                 continue;
             }
             Task::Transactions { id, message } => {
-                let began = Instant::now();
                 node.judge(&id, take_in(&mut worker, &message));
                 if let Some(peer) = peer {
                     tasks.took(peer, began.elapsed());
@@ -280,15 +301,20 @@ fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine:
                 continue;
             }
         };
-        let done = work(&mut worker, job, now(), &|hash| key.sign(hash));
+        // The engine's time never goes back, and the computer's may, by a little.
+        let done = work(&mut worker, job, now().max(time), &|hash| key.sign(hash));
+        if let Some((peer, _)) = from {
+            tasks.took(peer, began.elapsed());
+        }
         for refusal in worker.refusals.drain(..) {
             println!("odd: {refusal}");
         }
         node.set_height(worker.last_final().number);
         // Nothing that comes of a disk that failed may count.
-        let answer = match worker.problem() {
-            Some(problem) => Input::Broken(problem.to_string()),
-            None => Input::Done(done),
+        let answer = match (worker.problem(), from) {
+            (Some(problem), _) => Input::Broken(problem.to_string()),
+            (None, Some((peer, id))) => Input::Brought { peer, id, done },
+            (None, None) => Input::Done(done),
         };
         engine.own(answer);
         if worker.problem().is_some() {
@@ -367,7 +393,8 @@ struct Engine {
     to_record: Sender<(u64, Record)>,
     /// One for each job that isn't done, in their order.
     sources: VecDeque<Source>,
-    /// The names of the peers in the command line. They are never sent away for what they bring, only heard later.
+    /// The names of the peers in the command line. They are never sent away for false messages, only heard later. For a wrong
+    /// answer they are, as for anything that breaks the rules of the network, and may come again.
     names: Vec<PeerId>,
     here: HashSet<Peer>,
     /// The other peers, and where they are.
@@ -404,7 +431,11 @@ impl Engine {
                 let (began, before) = (Instant::now(), self.wrong());
                 match next {
                     Input::Network(event) => self.hear(event)?,
-                    Input::Done(done) => self.finish(done)?,
+                    Input::Done(done) => {
+                        let source = self.sources.pop_front().unwrap_or(Source::Nobody);
+                        self.finish(source, done)?
+                    }
+                    Input::Brought { peer, id, done } => self.finish(Source::Gossip { peer, id }, done)?,
                     Input::Written { ticket } => {
                         let was_silent = self.core.durable().abstains;
                         self.step(Event::Recorded { ticket })?;
@@ -463,6 +494,11 @@ impl Engine {
         self.node.expel(peer, why);
         let rest = if self.here.contains(&peer) { self.input.bar(peer) } else { self.input.empty(peer) };
         rest.into_iter().for_each(|message| pass_by(&self.node, message));
+        for task in self.to_worker.empty(peer) {
+            if let Task::Block { id, .. } | Task::Transactions { id, .. } = task {
+                self.node.leave_out(&id, peer);
+            }
+        }
     }
 
     fn blame(&mut self, peer: Peer, forged: u64) {
@@ -550,8 +586,9 @@ impl Engine {
     }
 
     fn give(&mut self, job: Job, source: Source) -> Result<(), String> {
+        let time = self.now()?;
         self.sources.push_back(source);
-        self.to_worker.own(Task::Job(job));
+        self.to_worker.own(Task::Job { job, time });
         Ok(())
     }
 
@@ -585,8 +622,7 @@ impl Engine {
         Ok(())
     }
 
-    fn finish(&mut self, mut done: Done) -> Result<(), String> {
-        let source = self.sources.pop_front().unwrap_or(Source::Nobody);
+    fn finish(&mut self, source: Source, mut done: Done) -> Result<(), String> {
         if let Some(block) = done.publish.take() {
             match Topic::Block.pack(&block) {
                 Some(data) => {
@@ -605,8 +641,11 @@ impl Engine {
             _ => {}
         }
         match (&source, &wrong) {
-            (Source::Gossip(id), Some(_)) => self.judge(id, Verdict::Reject),
-            (Source::Gossip(id), None) => self.judge(id, Verdict::Accept),
+            (Source::Gossip { peer, id }, Some(_)) => {
+                self.judge(id, Verdict::Reject);
+                self.blame(*peer, WRONG_BLOCK);
+            }
+            (Source::Gossip { id, .. }, None) => self.judge(id, Verdict::Accept),
             (Source::Asked { peer: Some(peer), .. }, Some(_)) => self.expel(*peer, "it gave a wrong block"),
             _ => {}
         }
@@ -647,11 +686,11 @@ impl Engine {
                 }
             }
             peers::Event::Height { peer, height } => self.fetcher.height(peer, height),
-            peers::Event::Check { topic: Topic::Block, id, data, .. } => match Topic::Block.unpack(&data) {
-                Ok(_) if self.sources.len() >= MOST_WAITING => self.judge(&id, Verdict::Ignore),
-                Ok(block) => self.give(Job::Arrived { block }, Source::Gossip(id))?,
-                Err(_) => self.judge(&id, Verdict::Reject),
-            },
+            peers::Event::Check { topic: Topic::Block, id, data, peer } => {
+                if self.to_worker.urgent(peer, Task::Block { peer, id, data }).is_err() {
+                    self.node.leave_out(&id, peer);
+                }
+            }
             peers::Event::Check { topic: Topic::Transactions, id, data, peer } => match Topic::Transactions.unpack(&data) {
                 Ok(message) if message.len() > LONGEST_MESSAGE => self.judge(&id, Verdict::Reject),
                 Ok(message) => {
