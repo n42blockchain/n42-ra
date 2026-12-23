@@ -59,6 +59,8 @@ check_guards() {
 }
 
 ./build.sh build
+# The tests and fleets open fixed ports, which the connections of nodes that were killed hold for a minute.
+for _ in {1..90}; do [ -n "$(ss -Htan 'sport >= :27000 and sport <= :27139')" ] || break; sleep 1; done
 # Each has a folder of its own, so they don't disturb each other.
 ./build.sh test > "$scratch/test" 2>&1 & testing=$!
 ./build.sh release > "$scratch/release" 2>&1 & releasing=$!
