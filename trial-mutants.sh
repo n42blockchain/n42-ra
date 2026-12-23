@@ -42,7 +42,7 @@ jobs=() bad=0 only=${1:-}
 start() {
   if [ "$only" = lines ]; then
     local file=crates/member/src/${3:-member.rt}
-    ! sed "$2" "$file" | cmp -s - "$file" || { echo "$1: the rule is no longer where it was"; bad=1; }
+    { sed "$2" "$file" > "$scratch/line" && ! cmp -s "$scratch/line" "$file"; } || { echo "$1: the rule is no longer where it was"; bad=1; }
     return
   fi
   while [ "$(jobs -rp | wc -l)" -ge "$at_once" ]; do sleep 0.2; done
