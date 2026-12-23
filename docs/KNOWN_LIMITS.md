@@ -13,7 +13,7 @@
   such a failure, but nothing here checks that.
 - **`n42` doesn't watch how full its disk is.** It goes on until a write fails, and then it ends. The first chain's node ended while there was still room.
 - **Nothing removes old blocks from the disk,** and the hash of each final block stays in memory.
-- **Evidence of double votes is incomplete.** Only the member that receives both votes can see them, it doesn't compare
+- **Evidence of double votes is incomplete.** A message with a false certificate isn't looked at, though its signature may be true. Only the member that receives both votes can see them, it doesn't compare
   votes from a view before the voter's latest, and it keeps what it finds in a file, once for each member. Nothing acts
   on that.
 - **Profile 1's genesis files don't prove that members hold their BLS keys.** Without that one member can forge joined
@@ -48,6 +48,8 @@
   has the block of its lock, and a floor from its operator doesn't change that, as it may have helped to commit the block.
   If a quorum needs this member, the chain stands. Ruling 52 (i) gives the operator a word for a lost block, which isn't
   built yet.
+- **After a quorum has lost its records, `n42` can't help to start the chain again.** A member without its record waits for a
+  commit above its floor, also if its operator gave the floor, and nobody could make one then.
 - **Nobody may put back a copy of a member's folder, or of a file in it.** An older record forgets votes, and the member
   could vote twice. Some such copies are noticed, but not all of them.
 - **`pool` can be filled by whoever pays a little.** Only `n42` has it, for throwaway chains. A sender pays for the gas that a
@@ -60,6 +62,13 @@
 - **Strangers can still cost a member of `n42` some time.** Its answers to questions for certificates and reports cost signatures, and
   only their number is limited. How much that is hasn't been measured. Members have to be named in the command line, or false
   messages from their address, also of others there, shut them out for up to a minute.
+- **A record that an earlier version of `n42` made isn't taken.** The member doesn't start then. The version that made it can go on with
+  it. To change to the new one, stop the member, move the folder `record` out of the member's folder, leave `blocks` and `archive`, and start without
+  `--new` and without `--floor`. It has then lost its record: it signs nothing until it has a commit above the floor that the others give it. So do it
+  with one member at a time, and with the next one only when that one votes again, as a quorum without records stops the chain. Never put the old record back. Never do it with a
+  member that has stopped for good, as only the old record says so: keep its folder and look for the cause.
+- **An answer with blocks is unpacked up to 64 MiB a block,** though the chain's gas allows about 1 MB. `n42` has at most 16 such questions open at
+  once, so peers that answer falsely can fill 1 GiB, beside the 256 MiB of whole blocks that may wait.
 - **`n42` ends if the computer's clock goes back by more than a second.** Its deadlines would be too far away. A start with the right time
   goes on. If it jumps forward, the member gives up its view once.
 - **The same message can't go out twice by gossip within 30 s,** as the standard has it. A member that connects
@@ -67,6 +76,7 @@
   view can take about 30 s longer after a start.
 - **A new name costs a stranger nothing.** `n42` limits what false messages cost by connection and by address. Many addresses at once
   could still slow a member down. A peer that is named in the command line isn't sent away
-  for false messages, but it is shut out for a minute if it gives a wrong block or breaks the rules of GossipSub. Whoever shares
+  for false messages, as it may only have passed them on. But it is shut out for a minute if it gives a wrong block as an answer, or breaks the rules of GossipSub. Whoever shares
   the address of a member can take the 8 places for callers from there.
-- **`n42` needs a full mesh.** It passes on no message of others, so each member has to be connected with each other one.
+- **`n42` works best in a full mesh.** It passes on blocks, transactions and messages of others that it has checked. But one that lost its record asks only
+  those that it is connected with, and needs a quorum of them.

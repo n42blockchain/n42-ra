@@ -3,6 +3,8 @@
 # second. For most of the time one member after the other is killed without a warning, at random moments that follow from
 # SEED, and started again. All have to agree on every final block and to come together in the end, and `follow` has to find
 # the same results.
+# With LINE=1 each member knows only the ones before and after it, only the first gets the transfers, and only the last is killed. So all that others hear
+# was passed on.
 # It needs `./build.sh release`, and as many ports from BASE on (27120).
 set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
@@ -24,21 +26,21 @@ mapfile -t names < "$folder/names"
 # start MEMBER [OPTION...]
 start() {
   local me=$1 others=() at; shift
-  for at in "${all[@]}"; do [ "$at" = "$me" ] || others+=("127.0.0.1:$((base + at))${names[at]:+/${names[at]}}"); done
+  for at in "${all[@]}"; do [ "$at" = "$me" ] || { [ -n "${LINE:-}" ] && [ $(((at - me) ** 2)) -gt 1 ]; } || others+=("127.0.0.1:$((base + at))${names[at]:+/${names[at]}}"); done
   "$program" "$folder/genesis.json" "$folder/member-$me" "$folder/keys-$me" "127.0.0.1:$((base + me))" --open "$@" "${others[@]}" \
     >> "$folder/log-$me" 2>&1 & members[me]=$!
 }
 last() { awk '$1 == "final" { n = $2 } END { print n + 0 }' "$folder/log-$1"; }
 
 for me in "${all[@]}"; do start $me --new; done
-# A member passes no transfer on, so each leader has to get them all itself.
-"$program" load "$folder" "$rate" $((seconds / 2)) $((seconds * 7 / 20)) $(for at in "${all[@]}"; do echo "127.0.0.1:$((base + at))"; done) \
+# All get them, as any may be dead for a while.
+"$program" load "$folder" "$rate" $((seconds / 2)) $((seconds * 7 / 20)) $(for at in $([ -n "${LINE:-}" ] && echo 0 || echo "${all[@]}"); do echo "127.0.0.1:$((base + at))"; done) \
   > "$folder/log-load" 2>&1 & load=$!
 sleep 10
 for me in "${all[@]}"; do [ "$(last $me)" -gt 0 ] || fail "no block is final"; done
 kills=0
 while [ $SECONDS -lt $((seconds * 3 / 4)) ]; do
-  me=$((RANDOM % many))
+  me=$([ -n "${LINE:-}" ] && echo $((many - 1)) || echo $((RANDOM % many)))
   kill -KILL "${members[me]}" 2> /dev/null || fail "member $me has ended by itself"
   wait "${members[me]}" 2> /dev/null || true
   before[me]=$(last $me) kills=$((kills + 1))
@@ -66,6 +68,6 @@ for me in "${all[@]}"; do
   [ $((newest - heights[me])) -le 5 ] || fail "member $me is behind"
 done
 [ "$newest" -ge $((seconds / 5)) ] || fail "the chain is slow"
-grep -h '^odd' "$folder"/log-* | sort | uniq -c | head -n 20
+{ grep -h '^odd' "$folder"/log-* || true; } | sort | uniq -c | head -n 20
 cat "$folder/log-load"; grep "transactions" "$folder/log-follow" | tail -n 1
 echo "no fork"
