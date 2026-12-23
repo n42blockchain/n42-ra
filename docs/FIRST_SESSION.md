@@ -63,7 +63,7 @@ State of 2026-12-23. "Open" means that nobody has shown it yet.
 | 6 | `follow` has taken a recorded chain from a peer over the same code. | Done, with a peer that is ra too. |
 | 7 | ra says goodbye and stops by itself at each point of the list above. | `follow --memory 2048` ends by itself, and so does any difference in a block. Written, not run yet. The operator watches the other node's log. |
 | 8 | ra writes a log of all that it sends and receives. | `follow --log FILE` does, but for the handshake and the frames of yamux, and it ends if it can't write. Written, not run yet. |
-| 9 | The names of both nodes are exchanged, and ra's is on the list of the gov5 node. | Open: `follow` has a new name at each start, and prints it. It needs one that stays. |
+| 9 | The names of both nodes are exchanged, and ra's is on the list of the gov5 node. | `follow --name FILE` keeps ra's name in a file, and prints it if nothing else is asked. Written, not run yet. The names have to be exchanged. |
 
 ## Before a member of ra joins a mixed fleet
 
