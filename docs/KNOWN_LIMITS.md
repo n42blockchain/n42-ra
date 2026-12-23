@@ -59,8 +59,8 @@
   messages from their address, also of others there, shut them out for up to a minute.
 - **`n42` ends if the computer's clock goes back by more than a second.** Its deadlines would be too far away. A start with the right time
   goes on. If it jumps forward, the member gives up its view once.
-- **The same message can't go out twice by gossip within 30 s,** as the standard has it. That also holds for one that a member gave to its gossip
-  before it had a peer. `n42` gives Timeouts that it repeats to each peer directly. With a client that doesn't take those, the way out of a
+- **The same message can't go out twice by gossip within 30 s,** as the standard has it. A member that connects
+  meanwhile doesn't get it, unless nobody at all was there to get it. `n42` gives Timeouts that it repeats to each peer directly. With a client that doesn't take those, the way out of a
   view can take about 30 s longer after a start.
 - **A new name costs a stranger nothing.** `n42` limits what false messages cost by connection and by address. Many addresses at once
   could still slow a member down. Peers named in the command line are never sent away.
