@@ -12,17 +12,25 @@ use secp::SecretKey;
 use stream::link::random;
 use wire::gossip::Topic;
 
-const USAGE: &str = "usage: n42 load FOLDER RATE SECONDS MORE PEER...
+const USAGE: &str = "usage: n42 load [--work] FOLDER RATE SECONDS MORE PEER...
 FOLDER is that of `n42 init`, whose accounts send RATE transfers per second. They start with their first nonces, so this
 works once for a chain. A member forgets what waits when it ends, so for MORE seconds after that all of them come again and
-again. Each PEER is an address with a port, and all of them get everything.";
+again. Each PEER is an address with a port, and all of them get everything.
+With --work it sends contracts, calls, failing ones and requests too, writes each transaction as a line of hex, and sends
+the latest ones again all the time.";
 
 /// The time for the peers to say which topics they want.
 const GREETING: Duration = Duration::from_secs(3);
 const AGAIN: Duration = Duration::from_secs(3);
 const PACE: Duration = Duration::from_millis(50);
+/// How many seconds of its work come again.
+const LATEST: u64 = 30;
 
 pub fn load(arguments: &[String]) -> Result<(), String> {
+    let (is_work, arguments) = match arguments {
+        [word, rest @ ..] if word == "--work" => (true, rest),
+        all => (false, all),
+    };
     let [folder, rate, seconds, more, peers @ ..] = arguments else { return Err(USAGE.to_string()) };
     let number = |text: &String| text.parse::<u64>().map_err(|_| format!("{text} is no number"));
     let (rate, seconds, more) = (number(rate)?, number(seconds)?, number(more)?);
@@ -51,31 +59,45 @@ pub fn load(arguments: &[String]) -> Result<(), String> {
 
     let to: Address = random().map_err(|error| error.to_string())?[..20].try_into().map_err(|_| "no address")?;
     let (began, mut sent, mut all) = (Instant::now(), 0u64, Vec::new());
+    let (mut round, mut next) = (0, Instant::now() + AGAIN);
     while began.elapsed() < Duration::from_secs(seconds) {
         let due = (began.elapsed().as_millis() as u64).saturating_mul(rate) / 1000;
         let mut batch = Vec::new();
         while sent < due {
             let at = (sent % accounts.len() as u64) as usize;
-            batch.push(accounts[at].transfer(genesis.settings.chain, &to).ok_or("a signature failed")?);
+            let one = if is_work { accounts[at].work(genesis.settings.chain) } else { accounts[at].transfer(genesis.settings.chain, &to).map(|one| vec![one]) };
+            let one = one.ok_or("a signature failed")?;
+            if is_work {
+                one.iter().for_each(|one| println!("0x{}", verify::read::text(one)));
+            }
+            batch.extend(one);
             sent += 1;
         }
         publish(&node, &batch)?;
         all.append(&mut batch);
+        if is_work && Instant::now() >= next {
+            round += 1;
+            next = Instant::now() + AGAIN;
+            again(&node, &all[all.len().saturating_sub((rate * LATEST) as usize)..], round)?;
+        }
         drain(&node, Instant::now() + Duration::from_millis(100));
     }
-    let mut round = 0;
     while began.elapsed() < Duration::from_secs(seconds.saturating_add(more)) {
-        // Gossip passes nothing on that it has seen, so each round is cut in other places.
         round += 1;
-        let (first, rest) = all.split_at(all.len().min(round));
-        publish(&node, first)?;
-        publish(&node, rest)?;
+        again(&node, &all, round)?;
         drain(&node, Instant::now() + AGAIN);
     }
     // What is still on its way gets out.
     drain(&node, Instant::now() + Duration::from_secs(1));
-    println!("sent {sent} transfers to {} peers", node.peers().len());
+    eprintln!("sent {sent} transfers to {} peers", node.peers().len());
     Ok(())
+}
+
+/// Gossip passes nothing on that it has seen, so each round is cut in other places.
+fn again(node: &Node, all: &[Vec<u8>], round: usize) -> Result<(), String> {
+    let (first, rest) = all.split_at(all.len().min(round % 64));
+    publish(node, first)?;
+    publish(node, rest)
 }
 
 fn publish(node: &Node, transactions: &[Vec<u8>]) -> Result<(), String> {
