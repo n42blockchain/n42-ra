@@ -113,7 +113,7 @@ start reports-by-view 's/^            if after > leads_to || .*{$/            if
 start reports-too-little 's/ || self\.record\.abstains || leads_to < signed / || self.record.abstains /'
 start reports-below-the-floor 's/\.max(sealed)\.max(marks\.floor);$/.max(sealed);/'
 start reports-below-its-own-block 's/^        let sealed = self\.record\.sealed\.map_or.*$/        let sealed = 0;/'
-start reports-a-damaged-lock 's/^            _ if self\.phase_of(&self\.lock)\.is_none() => .*$//'
+start starts-with-a-damaged-lock 's/^        if !is_halted \&\& record\.lock != Certificate::Start \&\& .*$/        if false {/'
 start reports-a-damaged-certificate 's/ \&\& self\.phase_of(known)\.is_some() {$/ {/'
 start reports-without-a-floor 's/ || self\.record\.abstains || leads_to < signed / || leads_to < signed /'
 start reports-a-later-certificate 's/^            if known\.view() < timeout\.view \&\& /            if /'
