@@ -1,0 +1,157 @@
+//! Asks peers for the blocks that the engine lacks. The engine says again what it needs while it lacks it, so nothing here
+//! has to be asked twice without that. Each peer is trusted in nothing: it gets another turn only after all others.
+
+use gossip::router::Peer;
+use member::member::Time;
+use peers::request::{Part, Request};
+use profile::Hash;
+use verify::body;
+
+use crate::core::Job;
+
+/// How long a peer may be silent before somebody else is asked for the same. This doubles while nothing comes at all, as
+/// the line may just be slow, and halves with each answer.
+const PATIENCE: Time = 4000;
+const MOST_PATIENCE: Time = 32_000;
+/// How long one answer may take in all, for a peer that gives a little now and then.
+const LONGEST: Time = 60_000;
+/// How many requests may be open at once. The rest comes with the engine's next word.
+const MOST_OPEN: usize = 16;
+/// How many blocks a range has at most. They are all in memory before the engine gets them.
+const RANGE: u64 = 64;
+/// And how many bytes.
+const MOST_BYTES: usize = 128 << 20;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Want {
+    Block(Hash),
+    /// Final blocks from this number on.
+    From(u64),
+}
+
+struct Open {
+    ticket: u64,
+    peer: Peer,
+    want: Want,
+    since: Time,
+    /// When something came last.
+    heard: Time,
+    blocks: Vec<Vec<u8>>,
+    bytes: usize,
+}
+
+struct Known {
+    peer: Peer,
+    height: u64,
+    /// When it was asked last. Whoever wasn't asked for longest comes first.
+    asked: u64,
+}
+
+pub struct Fetcher {
+    peers: Vec<Known>,
+    open: Vec<Open>,
+    turns: u64,
+    patience: Time,
+}
+
+/// What a peer is at fault for.
+pub type Fault = &'static str;
+
+impl Fetcher {
+    pub fn new() -> Fetcher {
+        Fetcher { peers: Vec::new(), open: Vec::new(), turns: 0, patience: PATIENCE }
+    }
+
+    pub fn came(&mut self, peer: Peer) {
+        self.peers.push(Known { peer, height: 0, asked: 0 });
+    }
+
+    pub fn height(&mut self, peer: Peer, height: u64) {
+        if let Some(known) = self.peers.iter_mut().find(|known| known.peer == peer) {
+            known.height = height;
+        }
+    }
+
+    pub fn went(&mut self, peer: Peer) {
+        self.peers.retain(|known| known.peer != peer);
+        self.open.retain(|open| open.peer != peer);
+    }
+
+    /// Gives up the request for this if it takes too long. What came of a range until then isn't lost.
+    pub fn give_up(&mut self, now: Time, want: Want) -> Option<Job> {
+        let is_over = |open: &Open| now >= open.heard.saturating_add(self.patience) || now >= open.since.saturating_add(LONGEST);
+        let at = self.open.iter().position(|open| open.want == want && is_over(open))?;
+        let open = self.open.remove(at);
+        if open.blocks.is_empty() {
+            self.patience = (self.patience * 2).min(MOST_PATIENCE);
+        }
+        whole(open)
+    }
+
+    /// Whom to ask, and for what. Nothing if it is asked for already, or if nobody can be asked now.
+    pub fn want(&mut self, want: Want) -> Option<(Peer, Request)> {
+        if self.open.iter().any(|open| open.want == want) || self.open.len() >= MOST_OPEN {
+            return None;
+        }
+        let busy: Vec<Peer> = self.open.iter().map(|open| open.peer).collect();
+        // A block may be asked of anyone, as it needn't be final. A range is only with those that are further.
+        let can = |known: &&mut Known| match want {
+            Want::Block(_) => true,
+            Want::From(start) => known.height >= start,
+        };
+        let load = |peer: &Peer| busy.iter().filter(|other| *other == peer).count();
+        let known = self.peers.iter_mut().filter(can).min_by_key(|known| (load(&known.peer), known.asked))?;
+        self.turns += 1;
+        known.asked = self.turns;
+        let request = match want {
+            Want::Block(hash) => Request::Block(hash),
+            Want::From(start) => Request::Range { start, count: (known.height - start).min(RANGE - 1) + 1 },
+        };
+        Some((known.peer, request))
+    }
+
+    /// The network took the request, and gave it this ticket.
+    pub fn asked(&mut self, now: Time, ticket: u64, peer: Peer, want: Want) {
+        self.open.push(Open { ticket, peer, want, since: now, heard: now, blocks: Vec::new(), bytes: 0 });
+    }
+
+    /// A part of an answer. A block that was asked for by its hash comes out at once.
+    pub fn part(&mut self, now: Time, ticket: u64, part: Part) -> Result<Option<Job>, Fault> {
+        let Some(at) = self.open.iter().position(|open| open.ticket == ticket) else { return Ok(None) };
+        let open = &mut self.open[at];
+        let Part::Block(block) = part else { return Ok(None) };
+        let header = body::header(&block).map_err(|_| "it gave something else than a block")?;
+        match open.want {
+            Want::Block(hash) if header.hash() == hash => {
+                self.open.remove(at);
+                self.patience = (self.patience / 2).max(PATIENCE);
+                Ok(Some(Job::Arrived { block }))
+            }
+            Want::From(start) if Some(header.number) == start.checked_add(open.blocks.len() as u64) => {
+                open.bytes = open.bytes.saturating_add(block.len());
+                if open.blocks.len() as u64 >= RANGE || open.bytes > MOST_BYTES {
+                    return Err("it gave more than it was asked for");
+                }
+                open.blocks.push(block);
+                open.heard = now;
+                Ok(None)
+            }
+            _ => Err("it gave another block than it was asked for"),
+        }
+    }
+
+    /// The answer is over, whole or not.
+    pub fn done(&mut self, ticket: u64) -> Option<Job> {
+        let at = self.open.iter().position(|open| open.ticket == ticket)?;
+        let open = self.open.remove(at);
+        if !open.blocks.is_empty() {
+            self.patience = (self.patience / 2).max(PATIENCE);
+        }
+        whole(open)
+    }
+}
+
+/// The certificate for a block is in a later one, so a single one proves nothing.
+fn whole(open: Open) -> Option<Job> {
+    (open.blocks.len() > 1).then_some(Job::Range { blocks: open.blocks })
+}

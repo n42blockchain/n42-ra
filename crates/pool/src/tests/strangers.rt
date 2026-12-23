@@ -1,0 +1,302 @@
+//! What a stranger can do to others, at the gas limit of the profile. A review found it.
+
+use std::collections::BTreeSet;
+
+use execute::transaction::{Authorization, Transaction};
+use execute::world::{no_account, World};
+use profile::account::Account;
+use profile::Address;
+
+use super::before::{accounts, run_block, world_of, BASE_FEE};
+use super::{
+    authorization, authorize, carrier, check, key, limits, number, put, rich, sender, signed, unsigned, with, CHAIN,
+    PLENTY,
+};
+use crate::{Limits, Pool, PoolError, State, MOST_REFUSED};
+
+const GAS: u64 = 480_000_000;
+/// The most that one sender may have in a block.
+const EACH: u64 = 1 << 25;
+
+struct Chain {
+    pool: Pool,
+    world: World,
+    number: u64,
+}
+
+impl Chain {
+    fn new(accounts: &[(Authorization, Address)], number_of: u64) -> Chain {
+        let mut world = world_of(accounts, &vec![PLENTY; accounts.len()]);
+        // The one that all pay to.
+        world.set_account([7; 20], Account { balance: number(1), ..no_account() });
+        Chain { pool: Pool::new(CHAIN, Limits { least_tip: 0, ..Limits::usual(GAS) }), world, number: number_of }
+    }
+
+    fn add(&mut self, one: Transaction) {
+        self.pool.add_read(one, Vec::new(), &self.world, number(BASE_FEE)).unwrap();
+    }
+
+    /// Builds and runs the next block, which is final at once. Returns who sent its transactions.
+    fn block(&mut self) -> Vec<Address> {
+        let senders = run_block(&self.pool, &mut self.world, self.number, GAS);
+        let changed: Vec<_> = senders.iter().map(|from| (*from, self.world.sender(from))).collect();
+        self.pool.advance(&changed);
+        self.number += 1;
+        senders
+    }
+
+    fn next_nonce(&self, from: &Address) -> u64 {
+        self.world.account(from).nonce
+    }
+}
+
+/// One by a key that has no effect, as it is for another nonce.
+fn stale(by: u8) -> Authorization {
+    authorize(&key(by), 99).0
+}
+
+// ---- Who keeps whom out
+
+/// The bait pays the most, but others carry its authorization. These are older, pay least and declare the most gas.
+#[test]
+fn a_bait_brings_nothing_cheap_into_a_block() {
+    let accounts = accounts(50);
+    let (bait, bad, honest) = (accounts[0].1, &accounts[1..21], &accounts[21..]);
+    for first_block in 0..3 {
+        let mut chain = Chain::new(&accounts, first_block);
+        for (_, from) in bad {
+            for nonce in 0..3 {
+                chain.add(Transaction { gas: EACH, ..carrier(*from, nonce, BASE_FEE + 1, &stale(1)) });
+            }
+        }
+        for (_, from) in honest {
+            chain.add(Transaction { gas: 1_000_000, ..unsigned(*from, 0, 1000, 2000) });
+        }
+        chain.add(unsigned(bait, 0, 1001, 2000));
+        let senders = chain.block();
+        assert!(honest.iter().all(|(_, from)| senders.contains(from)), "{first_block}");
+    }
+}
+
+/// Adds dear ones that can't come yet, as the first one of each sender is missing. So later there is an old one for
+/// each block, by `release`.
+fn stock(chain: &mut Chain, accounts: &[(Authorization, Address)], one: impl Fn(Address) -> Transaction) {
+    for (_, from) in accounts {
+        chain.add(Transaction { nonce: 1, ..one(*from) });
+    }
+}
+
+fn release(chain: &mut Chain, from: Address) {
+    chain.add(unsigned(from, 0, 5000, 5000));
+}
+
+/// Strangers have many that carry what somebody once signed. They pay more than all others, and are older.
+#[test]
+fn an_old_authorization_holds_its_signer_up_for_two_blocks_at_most() {
+    let accounts = accounts(30);
+    let victim = accounts[0].1;
+    for first_block in 0..3 {
+        let mut chain = Chain::new(&accounts, first_block);
+        stock(&mut chain, &accounts[1..], |from| carrier(from, 0, 5000, &stale(1)));
+        let (mut waits, mut most) = (0, 0);
+        for (_, stranger) in &accounts[1..] {
+            release(&mut chain, *stranger);
+            let nonce = chain.next_nonce(&victim);
+            if chain.pool.at(&(victim, nonce)).is_none() {
+                chain.add(unsigned(victim, nonce, 100, 200));
+            }
+            waits = if chain.block().contains(&victim) { 0 } else { waits + 1 };
+            most = waits.max(most);
+        }
+        assert_eq!(most, 2, "{first_block}");
+    }
+}
+
+/// Those whose authorizations it carries send too. They pay more, and are older.
+#[test]
+fn who_carries_authorizations_waits_for_two_blocks_at_most() {
+    let accounts = accounts(30);
+    let one = accounts[0].1;
+    let all: Vec<Authorization> = (2..=30).map(|by| stale(by)).collect();
+    for first_block in 0..3 {
+        let mut chain = Chain::new(&accounts, first_block);
+        stock(&mut chain, &accounts[1..], |from| unsigned(from, 0, 5000, 5000));
+        let (mut waits, mut most) = (0, 0);
+        for (_, signer) in &accounts[1..] {
+            release(&mut chain, *signer);
+            let nonce = chain.next_nonce(&one);
+            if chain.pool.at(&(one, nonce)).is_none() {
+                let transaction = carrier(one, nonce, 100, &all[0]);
+                chain.add(Transaction { gas: 1_000_000, authorizations: all.clone(), ..transaction });
+            }
+            waits = if chain.block().contains(&one) { 0 } else { waits + 1 };
+            most = waits.max(most);
+        }
+        assert_eq!(most, 2, "{first_block}");
+    }
+}
+
+/// This one carries an authorization of somebody who sends all the time, and strangers carry one of its own.
+#[test]
+fn new_ones_do_not_hold_up_one_that_is_in_between() {
+    let accounts = accounts(40);
+    let (one, busy) = (accounts[0].1, accounts[1].1);
+    for first_block in 0..3 {
+        let mut chain = Chain::new(&accounts, first_block);
+        chain.add(carrier(one, 0, 100, &stale(2)));
+        let mut waits = 0usize;
+        while chain.next_nonce(&one) == 0 {
+            let nonce = chain.pool.last_of(&busy).map_or(chain.next_nonce(&busy), |(_, last)| last + 1);
+            chain.add(unsigned(busy, nonce, 5000, 5000));
+            chain.add(carrier(accounts[2 + waits].1, 0, 5000, &stale(1)));
+            if chain.block().contains(&one) {
+                break;
+            }
+            waits += 1;
+            assert!(waits <= 2, "{first_block}");
+        }
+    }
+}
+
+// ---- Gas that is only declared
+
+#[test]
+fn one_sender_does_not_fill_blocks_with_gas_that_it_only_declares() {
+    let accounts = accounts(22);
+    let (bad, large) = (accounts[0].1, accounts[1].1);
+    let mut chain = Chain::new(&accounts, 1);
+    for (_, from) in &accounts[2..] {
+        chain.add(unsigned(*from, 0, 100, 200));
+    }
+    for nonce in 0..64 {
+        let gas = if nonce < 32 { EACH } else { EACH / 4 };
+        chain.add(Transaction { gas, ..unsigned(bad, nonce, 101, 201) });
+    }
+    chain.add(Transaction { gas: 30_000_000, to: None, ..unsigned(large, 0, 50, 200) });
+    let senders = chain.block();
+    // All others are in the first one, also a large one that pays less.
+    assert_eq!(senders.len(), 22);
+    for (_, from) in &accounts[1..] {
+        assert!(senders.contains(from));
+    }
+    // It goes on with one in each block, and with four once they are smaller.
+    let counts: Vec<usize> = (0..33).map(|_| chain.block().len()).collect();
+    assert_eq!((counts[..31].to_vec(), counts[31], counts[32]), (vec![1; 31], 4, 4));
+}
+
+#[test]
+fn one_transaction_declares_no_more_than_a_sender_may_have() {
+    let add = |gas: u64, limits: Limits| {
+        put(&mut Pool::new(CHAIN, limits), Transaction { gas, ..unsigned(sender(1), 0, 5, 5) }, 0)
+    };
+    let usual = Limits { least_tip: 0, ..Limits::usual(GAS) };
+    assert!(add(30_000_000, usual).is_ok() && add(EACH, usual).is_ok());
+    assert_eq!(add(EACH + 1, usual), Err(PoolError::TooMuchGas));
+    for limits in [Limits { gas_one: 100_000, ..usual }, Limits { gas_each: 100_000, ..usual }] {
+        assert!(add(100_000, limits).is_ok());
+        assert_eq!(add(100_001, limits), Err(PoolError::TooMuchGas));
+    }
+}
+
+// ---- The cost of a refusal
+
+/// Each of these carries one by its own sender. That another reason is given shows that nobody looked for it.
+#[test]
+fn the_signers_are_looked_for_last() {
+    let (own, from) = authorize(&key(1), 0);
+    let bad = |nonce: u64, price: u64| carrier(from, nonce, price, &own);
+    let mut pool = Pool::new(CHAIN, Limits { count: 2, count_each: 1, ..limits() });
+    assert_eq!(put(&mut pool, bad(0, 5), 0), Err(PoolError::OwnAuthorization));
+    put(&mut pool, unsigned(sender(2), 1, 9, 9), 0).unwrap();
+    assert_eq!(put(&mut pool, bad(1, 5), 0), Err(PoolError::Gap));
+    put(&mut pool, unsigned(sender(3), 0, 9, 9), 0).unwrap();
+    assert_eq!(put(&mut pool, bad(0, 5), 0), Err(PoolError::Full));
+    // It pays more than others, but they are still there after it is refused.
+    let before = super::hashes(&pool);
+    assert_eq!(put(&mut pool, bad(0, 20), 0), Err(PoolError::OwnAuthorization));
+    assert_eq!(super::hashes(&pool), before);
+    put(&mut pool, unsigned(from, 0, 20, 20), 0).unwrap();
+    assert_eq!(put(&mut pool, bad(1, 50), 0), Err(PoolError::SenderFull));
+}
+
+#[test]
+fn the_search_ends_at_the_sender() {
+    let all: Vec<Authorization> = (0..9).map(|nonce| Authorization { nonce, ..authorization() }).collect();
+    let mut asked = Vec::new();
+    let mut signer_of = |one: &Authorization| {
+        asked.push(one.nonce);
+        // Two by the same one, and one that nobody signed.
+        let signers = [Some(5), Some(4), Some(5), None, Some(6)];
+        signers[one.nonce as usize].map(|at| sender(at))
+    };
+    assert_eq!(crate::authorities(&sender(4), &all, &mut signer_of), None);
+    let found = crate::authorities(&sender(9), &all[..5], &mut signer_of);
+    assert_eq!(found, Some(vec![sender(4), sender(5), sender(6)]));
+    assert_eq!(asked, [0, 1, 0, 1, 2, 3, 4]);
+}
+
+#[test]
+fn what_never_gets_in_is_remembered() {
+    let mut pool = Pool::new(CHAIN, limits());
+    let (own, from) = authorize(&key(1), 0);
+    let (bytes, by) = signed(&carrier([0; 20], 0, 5, &own), CHAIN, &key(1));
+    assert_eq!(by, from);
+    let mut add = |bytes: &[u8], state: &super::Accounts| pool.add(bytes, state, number(1)).err();
+    assert_eq!(add(&bytes, &rich()), Some(PoolError::OwnAuthorization));
+    // Without its memory the pool would find now that the sender has no ether.
+    let poor = with(from, 0, number(0));
+    assert_eq!(add(&bytes, &poor), Some(PoolError::OwnAuthorization));
+
+    // What another state can change isn't remembered.
+    let (bytes, _) = signed(&unsigned([0; 20], 0, 5, 5), CHAIN, &key(1));
+    assert_eq!(add(&bytes, &poor), Some(PoolError::Balance));
+    assert_eq!(add(&bytes, &with(from, 1, number(PLENTY))), Some(PoolError::Nonce));
+    assert_eq!(add(&bytes, &rich()), None);
+    assert_eq!(pool.refused.len(), 1);
+
+    // Nor is what costs no signature.
+    assert!(pool.add(&[1, 2, 3], &rich(), number(1)).is_err());
+    assert_eq!(pool.refused.len(), 1);
+    // The oldest go first.
+    for at in 0..2 * MOST_REFUSED {
+        let mut hash = [0u8; 32];
+        hash[..8].copy_from_slice(&at.to_be_bytes());
+        pool.remember(hash, PoolError::NoChain);
+        assert_eq!(pool.refused.len(), pool.refused_order.len());
+    }
+    assert_eq!(pool.refused.len(), MOST_REFUSED);
+    let mut last = [0u8; 32];
+    last[..8].copy_from_slice(&MOST_REFUSED.to_be_bytes());
+    assert_eq!(pool.refused.keys().next(), Some(&last));
+    check(&pool);
+}
+
+// ---- The cost of a choice
+
+/// A pool full of authorizations. Only those that a block has room for are looked at.
+#[test]
+fn a_choice_looks_at_no_more_than_a_block_has() {
+    let mut pool = Pool::new(CHAIN, Limits { bytes: 1 << 40, ..Limits::usual(GAS) });
+    let price = 10_000_000;
+    for from in 0..8000u64 {
+        let one = Transaction { gas: 3_300_000, ..unsigned(sender(from), 0, price + from, price + from) };
+        pool.add_read(one, Vec::new(), &rich(), number(0)).unwrap();
+        // As if it had 128 signers. To make them would take minutes.
+        let waiting = pool.senders.get_mut(&sender(from)).unwrap().waiting.get_mut(&0).unwrap();
+        waiting.transaction.authorizations.push(authorization());
+        waiting.authorities = (0..128).map(|at| sender(1_000_000 + from * 128 + at)).collect();
+        pool.carriers += 1;
+    }
+    let state = rich();
+    let begun = std::time::Instant::now();
+    let mut pick = pool.pick(&state, 0, number(0), GAS, 1 << 20);
+    let ready = begun.elapsed();
+    let kept = pick.first.authorities.len();
+    let mut came = BTreeSet::new();
+    while let Some(waiting) = pick.next() {
+        came.insert(waiting.transaction.sender);
+    }
+    println!("{ready:?} to begin, {:?} in all", begun.elapsed());
+    assert_eq!(came.len() as u64, GAS / 3_300_000);
+    assert_eq!(kept, 128 * came.len());
+}

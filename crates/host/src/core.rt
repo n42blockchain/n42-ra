@@ -1,0 +1,207 @@
+//! The engine with what the host has to remember beside it. It does no work itself: each step gives orders for the
+//! network, the record and the worker, which may be done at the same time and answer with events.
+
+use std::collections::VecDeque;
+
+use member::keys::{Keys, Signature};
+use member::member::{Action, Event, Link, Member, Time};
+use member::record::{Halt, Record};
+use profile::certificate::{Certificate, Phase};
+use profile::message::Message;
+use profile::Hash;
+use store::disk::Disk;
+
+use crate::worker::{Seal, Worker};
+
+/// Work with blocks. It has to be done one after the other, in the order in which it was given.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Job {
+    /// A block that somebody sent.
+    Arrived { block: Vec<u8> },
+    /// Blocks that somebody sent for a range, each the parent of the next.
+    Range { blocks: Vec<Vec<u8>> },
+    Check { block: Hash },
+    Run { block: Hash },
+    Build { view: u64, parent: Hash, proof: Certificate },
+    Publish { block: Hash },
+    Commit { blocks: Vec<Hash>, proof: Certificate },
+    Forget { blocks: Vec<Hash> },
+}
+
+#[derive(Clone, Debug)]
+pub enum Order {
+    Work(Job),
+    /// `Event::Recorded` has to come once it is durable. Only the newest one matters, and its ticket stands for all before.
+    Write { ticket: u64, record: Record },
+    Send { to: usize, message: Message },
+    Broadcast { message: Message },
+    Fetch { block: Hash },
+    FetchRange { from: u64 },
+    /// The rest is for the operator.
+    Undecided { proof: Certificate },
+    Accuse { member: usize, phase: Phase, view: u64, first: (Hash, Signature), second: (Hash, Signature) },
+    Halt { reason: Halt },
+}
+
+/// What came of a job.
+#[derive(Clone, Default, Debug)]
+pub struct Done {
+    pub event: Option<Event>,
+    /// Blocks that came. Those that the engine doesn't take have to go again.
+    pub arrived: Vec<Hash>,
+    /// The engine asked for this block, but the worker doesn't have it.
+    pub missing: Option<Hash>,
+    /// A block to send to all.
+    pub publish: Option<Vec<u8>>,
+    /// What was sent is no block of this chain, so whoever sent it is at fault.
+    pub wrong: Option<String>,
+}
+
+pub struct Core<K> {
+    member: Member<K>,
+    /// Final blocks that aren't in the archive yet, since no durable record says that they are final.
+    finals: Vec<Hash>,
+    /// Those that aren't durable yet.
+    records: VecDeque<(u64, Record)>,
+    durable: Record,
+}
+
+impl<K: Keys> Core<K> {
+    /// `durable` is the record that the member starts with.
+    pub fn new(member: Member<K>, durable: Record) -> Core<K> {
+        Core { member, finals: Vec::new(), records: VecDeque::new(), durable }
+    }
+
+    /// The last record that is on the disk for sure.
+    pub fn durable(&self) -> &Record {
+        &self.durable
+    }
+
+    pub fn member(&self) -> &Member<K> {
+        &self.member
+    }
+
+    pub fn step(&mut self, now: Time, event: Event) -> Vec<Order> {
+        let mut orders = Vec::new();
+        if let Event::Recorded { ticket } = &event {
+            self.recorded(*ticket, &mut orders);
+        }
+        for action in self.member.step(now, event) {
+            orders.push(match action {
+                Action::Send { to, message } => Order::Send { to, message },
+                Action::Broadcast { message } => Order::Broadcast { message },
+                Action::Build { view, parent, proof } => Order::Work(Job::Build { view, parent, proof }),
+                Action::Publish { block } => Order::Work(Job::Publish { block }),
+                Action::Check { block } => Order::Work(Job::Check { block }),
+                Action::Run { block } => Order::Work(Job::Run { block }),
+                Action::Record { ticket, record } => {
+                    self.records.push_back((ticket, record.clone()));
+                    Order::Write { ticket, record }
+                }
+                Action::Fetch { block } => Order::Fetch { block },
+                Action::FetchRange { from } => Order::FetchRange { from },
+                Action::Undecided { proof } => Order::Undecided { proof },
+                Action::Forget { blocks } => Order::Work(Job::Forget { blocks }),
+                // It waits for a record. The certificate comes from there too, as a record may name an earlier block.
+                Action::Commit { blocks, .. } => {
+                    self.finals.extend(blocks);
+                    continue;
+                }
+                Action::Accuse { member, phase, view, first, second } => Order::Accuse { member, phase, view, first, second },
+                Action::Halt { reason } => Order::Halt { reason },
+            });
+        }
+        orders
+    }
+
+    /// The archive may not get ahead of the record, as a start goes on from the commit in the record.
+    fn recorded(&mut self, ticket: u64, orders: &mut Vec<Order>) {
+        let mut newest = None;
+        while self.records.front().is_some_and(|(of, _)| *of <= ticket) {
+            newest = self.records.pop_front().map(|(_, record)| record);
+        }
+        let Some(record) = newest else { return };
+        self.durable = record;
+        let proof = self.durable.committed.clone();
+        let Certificate::Of { block, .. } = &proof else { return };
+        if let Some(at) = self.finals.iter().position(|hash| hash == block) {
+            let rest = self.finals.split_off(at + 1);
+            let blocks = std::mem::replace(&mut self.finals, rest);
+            orders.push(Order::Work(Job::Commit { blocks, proof }));
+        }
+    }
+
+    /// Takes what came of a job. `wrong` and `publish` are for the caller.
+    pub fn done(&mut self, now: Time, done: Done) -> Vec<Order> {
+        let mut orders = Vec::new();
+        if let Some(block) = done.missing {
+            orders.push(Order::Fetch { block });
+        }
+        if let Some(event) = done.event {
+            orders.extend(self.step(now, event));
+        }
+        let spare: Vec<Hash> =
+            done.arrived.into_iter().filter(|hash| !self.member.has(hash) && !self.finals.contains(hash)).collect();
+        if !spare.is_empty() {
+            orders.push(Order::Work(Job::Forget { blocks: spare }));
+        }
+        orders
+    }
+}
+
+/// Does one job. After it the caller has to look at `Worker::problem`, and end the program if there is one.
+pub fn work<D: Disk>(worker: &mut Worker<D>, job: Job, now: Time, seal: &Seal<'_>) -> Done {
+    let mut done = Done::default();
+    match job {
+        Job::Arrived { block } => match worker.arrived(&block) {
+            Ok(link) => (done.event, done.arrived) = (Some(Event::Arrived { block: link }), vec![link.hash]),
+            Err(what) => done.wrong = Some(what),
+        },
+        Job::Range { blocks } => {
+            let mut links: Vec<Link> = Vec::new();
+            for block in &blocks {
+                match worker.arrived(block) {
+                    Ok(link) => links.push(link),
+                    Err(what) => {
+                        done.wrong = Some(what);
+                        break;
+                    }
+                }
+            }
+            done.arrived = links.iter().map(|link| link.hash).collect();
+            // The last of them that a later one shows to be final.
+            let mut last: Option<(usize, Certificate)> = None;
+            for link in &links {
+                let Some(shown) = worker.shown(&link.hash) else { continue };
+                let Certificate::Of { block, .. } = &shown else { continue };
+                if let Some(at) = links.iter().position(|link| link.hash == *block) {
+                    if last.as_ref().is_none_or(|(before, _)| *before < at) {
+                        last = Some((at, shown));
+                    }
+                }
+            }
+            if let Some((at, certificate)) = last {
+                links.truncate(at + 1);
+                done.event = Some(Event::Range { blocks: links, certificate });
+            }
+        }
+        Job::Check { block } => {
+            done.missing = (!worker.has(&block)).then_some(block);
+            done.event = Some(Event::Checked { block, verdict: worker.check(&block, now) });
+        }
+        Job::Run { block } => {
+            done.missing = (!worker.has(&block)).then_some(block);
+            done.event = Some(Event::Ran { block, verdict: worker.run(&block) });
+        }
+        // Without a block the view ends by its timeout.
+        Job::Build { view, parent, proof } => match worker.build(view, &parent, &proof, now, seal) {
+            Ok(link) => done.event = Some(Event::Built { view, block: link }),
+            Err(what) => worker.refusals.push(format!("no block of its own for view {view}: {what}")),
+        },
+        Job::Publish { block } => done.publish = worker.bytes(&block),
+        // What fails here is in `Worker::problem`.
+        Job::Commit { blocks, proof } => drop(worker.commit(&blocks, &proof)),
+        Job::Forget { blocks } => drop(worker.forget(&blocks)),
+    }
+    done
+}

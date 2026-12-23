@@ -1,0 +1,92 @@
+//! The start of a member, by what its three folders have.
+
+use keep::record::{Owner, RecordFile};
+use keep::start::{start as start_record, Lost};
+use member::keys::Keys;
+use member::member::{Config, Event, Link, Member};
+use profile::certificate::{Certificate, Phase};
+use profile::Hash;
+use store::disk::Disk;
+use verify::archive::Sizes;
+use verify::body;
+use verify::chain::Chain;
+use verify::read::text;
+
+use crate::core::Core;
+use crate::worker::{Opened, Worker};
+
+pub struct Disks<D> {
+    pub record: D,
+    pub blocks: D,
+    pub archive: D,
+}
+
+pub struct Ready<K, D> {
+    pub core: Core<K>,
+    pub worker: Worker<D>,
+    pub file: RecordFile<D>,
+    /// What the engine has to hear first, in this order.
+    pub first: Vec<Event>,
+    pub lost: Option<Lost>,
+    /// One of the two copies of the record was damaged.
+    pub is_repaired: bool,
+    /// How many final blocks of the log went into the archive now.
+    pub moved: usize,
+}
+
+/// `chain` is at genesis. `floor` is the operator's word, as in `keep::start`.
+pub fn start<K: Keys, D: Disk>(
+    disks: Disks<D>,
+    chain: Chain,
+    sizes: Sizes,
+    config: Config,
+    keys: K,
+    owner: Owner,
+    floor: Option<u64>,
+) -> Result<Ready<K, D>, String> {
+    if chain.genesis() != owner.genesis || config.genesis != owner.genesis {
+        return Err("the settings are of another chain".to_string());
+    }
+    let Opened { mut worker, blocks, .. } = Worker::open(disks.archive, disks.blocks, chain, sizes)?;
+    let parent_of = |bytes: &[u8]| body::header(bytes).ok().map(|header| header.parent);
+    let is_commit = |certificate: &Certificate| keys.is_valid(certificate, Phase::Commit);
+    let started = start_record(disks.record, owner, &blocks, &parent_of, &is_commit, worker.proof(), floor)
+        .map_err(|error| format!("the record: {error:?}"))?;
+    let record = started.file.record().clone();
+    // A crash may have come between a record and the archive.
+    let mut moved = 0;
+    if let (Certificate::Of { block, .. }, None) = (&record.committed, record.halted) {
+        let path = path(&worker, block)?;
+        for hash in &path {
+            if worker.run(hash) != member::member::Verdict::Good {
+                let why = worker.problem().map(|why| why.to_string()).or(worker.refusals.pop()).unwrap_or_default();
+                return Err(format!("the final block {} doesn't run again: {why}", text(hash)));
+            }
+        }
+        worker.commit(&path, &record.committed)?;
+        moved = path.len();
+    }
+    let head = worker.last_final();
+    // Those can't become final any more, and the engine wouldn't take them.
+    let (over, stored): (Vec<Link>, Vec<Link>) =
+        worker.links().into_iter().partition(|link| link.number <= head.number || link.view <= head.view);
+    worker.forget(&over.iter().map(|link| link.hash).collect::<Vec<Hash>>())?;
+    let member = Member::new(config, keys, record.clone(), head, true).map_err(|error| format!("the record doesn't fit the chain: {error:?}"))?;
+    let first = started.first_events(&stored);
+    let (lost, is_repaired) = (started.lost, started.is_repaired);
+    Ok(Ready { core: Core::new(member, record), worker, file: started.into_file(), first, lost, is_repaired, moved })
+}
+
+/// The blocks after the last one of the archive, up to this one.
+fn path<D: Disk>(worker: &Worker<D>, last: &Hash) -> Result<Vec<Hash>, String> {
+    let links = worker.links();
+    let (end, mut at, mut path) = (worker.last_final().hash, *last, Vec::new());
+    while at != end {
+        let link = links.iter().find(|link| link.hash == at);
+        let link = link.ok_or_else(|| format!("the final block {} is neither in the log nor the last one of the archive", text(&at)))?;
+        path.push(at);
+        at = link.parent;
+    }
+    path.reverse();
+    Ok(path)
+}

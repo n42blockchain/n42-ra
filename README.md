@@ -75,12 +75,15 @@ Each member answers on its own port, to this machine only: `GET /height`, `/bloc
 | `member` | The consensus engine for Profile 1, also as a state machine |
 | `keep` | What a member of Profile 1 has on its disk: its record, the blocks that aren't final, and the rules of a start |
 | `inspect` | A program for the operator: whether this member's word counts that a block is lost |
+| `host` | Turns the actions of `member` into work, and answers into events |
+| `n42` | A member of a throwaway chain of Profile 1 |
 | `state` | Accounts, transfers, their pool, and the state tree of ra's own chain |
 | `net` | Links between members |
 | `wire` | Snappy, and the topics and names of messages on the network of Profile 1 |
 | `stream` | Connections as libp2p has them: Noise, yamux and identify over TCP |
 | `gossip` | GossipSub as the network of Profile 1 has it, as a state machine without input or output |
 | `peers` | A node among many peers: connections, gossip, and requests for blocks |
+| `ask` | Asks other members for reports of their views, and answers them, as a state machine |
 | `node` | The program: genesis, member, HTTP interface, replay and load |
 | `sim`, `trial`, `storm`, `bench` | The simulators of both engines, the crash test of the store, and the benchmark |
 

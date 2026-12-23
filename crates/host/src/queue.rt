@@ -1,0 +1,154 @@
+//! What waits for the engine's thread, and what comes next.
+//!
+//! Checking a signature takes about 2 ms, and a forged message costs as many checks as a good one. So the order counts:
+//!
+//! 1. What this member's own threads say. A vote waits for it, so it may never stand behind messages of others.
+//! 2. What the network says of its connections and requests, and the messages of peers, by turns.
+//!
+//! Among the peers, the one goes first whose messages took the least of the engine's time lately. So a peer that sends
+//! a lot of rubbish gets the time that is left over, and no more.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// Of each peer. More than that isn't taken.
+pub const MOST_OF_ONE: usize = 1024;
+/// After this many milliseconds, half of the time that a peer took is forgotten.
+const HALF_LIFE: u64 = 2000;
+
+struct Lane<T> {
+    waiting: VecDeque<T>,
+    /// Microseconds of the engine's time.
+    used: u64,
+    /// When its turn was, so that equal ones take turns.
+    last: u64,
+}
+
+/// The order alone, with no clock and no lock.
+pub struct Order<T> {
+    own: VecDeque<T>,
+    notices: VecDeque<T>,
+    lanes: HashMap<u64, Lane<T>>,
+    turns: u64,
+    halved: u64,
+}
+
+impl<T> Order<T> {
+    pub fn new() -> Order<T> {
+        Order { own: VecDeque::new(), notices: VecDeque::new(), lanes: HashMap::new(), turns: 0, halved: 0 }
+    }
+
+    pub fn own(&mut self, item: T) {
+        self.own.push_back(item);
+    }
+
+    pub fn notice(&mut self, item: T) {
+        self.notices.push_back(item);
+    }
+
+    /// Gives the message back if too many of this peer wait.
+    pub fn message(&mut self, peer: u64, item: T) -> Result<(), T> {
+        // A new peer stands behind equal ones that wait already.
+        let turns = self.turns;
+        let lane = self.lanes.entry(peer).or_insert_with(|| Lane { waiting: VecDeque::new(), used: 0, last: turns });
+        if lane.waiting.len() >= MOST_OF_ONE {
+            return Err(item);
+        }
+        lane.waiting.push_back(item);
+        Ok(())
+    }
+
+    /// The next one, and the peer whose message it is.
+    pub fn next(&mut self) -> Option<(Option<u64>, T)> {
+        if let Some(item) = self.own.pop_front() {
+            return Some((None, item));
+        }
+        self.turns += 1;
+        if self.turns % 2 == 0 {
+            if let Some(item) = self.notices.pop_front() {
+                return Some((None, item));
+            }
+        }
+        let waiting = self.lanes.iter().filter(|(_, lane)| !lane.waiting.is_empty());
+        let first = waiting.map(|(peer, lane)| (lane.used, lane.last, *peer)).min();
+        if let Some((_, _, peer)) = first {
+            if let Some(lane) = self.lanes.get_mut(&peer) {
+                lane.last = self.turns;
+                if let Some(item) = lane.waiting.pop_front() {
+                    return Some((Some(peer), item));
+                }
+            }
+        }
+        self.notices.pop_front().map(|item| (None, item))
+    }
+
+    /// A message of this peer took so many microseconds.
+    pub fn took(&mut self, peer: u64, time: u64) {
+        if let Some(lane) = self.lanes.get_mut(&peer) {
+            lane.used = lane.used.saturating_add(time);
+        }
+    }
+
+    /// Forgets what is long ago. `now` is in milliseconds.
+    pub fn pass(&mut self, now: u64) {
+        let halvings = now.saturating_sub(self.halved) / HALF_LIFE;
+        if halvings == 0 {
+            return;
+        }
+        self.halved += halvings * HALF_LIFE;
+        for lane in self.lanes.values_mut() {
+            lane.used = if halvings < 64 { lane.used >> halvings } else { 0 };
+        }
+        self.lanes.retain(|_, lane| lane.used > 0 || !lane.waiting.is_empty());
+    }
+}
+
+pub struct Queue<T> {
+    order: Mutex<Order<T>>,
+    bell: Condvar,
+    began: Instant,
+}
+
+impl<T> Queue<T> {
+    pub fn new() -> Queue<T> {
+        Queue { order: Mutex::new(Order::new()), bell: Condvar::new(), began: Instant::now() }
+    }
+
+    pub fn own(&self, item: T) {
+        self.order.lock().unwrap().own(item);
+        self.bell.notify_one();
+    }
+
+    pub fn notice(&self, item: T) {
+        self.order.lock().unwrap().notice(item);
+        self.bell.notify_one();
+    }
+
+    pub fn message(&self, peer: u64, item: T) -> Result<(), T> {
+        let result = self.order.lock().unwrap().message(peer, item);
+        self.bell.notify_one();
+        result
+    }
+
+    /// Waits for at most this long. Only one thread may call this.
+    pub fn next(&self, wait: Duration) -> Option<(Option<u64>, T)> {
+        let until = Instant::now() + wait;
+        let mut order = self.order.lock().unwrap();
+        loop {
+            order.pass(self.began.elapsed().as_millis() as u64);
+            if let Some(next) = order.next() {
+                return Some(next);
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            order = self.bell.wait_timeout(order, left).unwrap().0;
+        }
+    }
+
+    pub fn took(&self, peer: u64, time: Duration) {
+        self.order.lock().unwrap().took(peer, time.as_micros() as u64);
+    }
+}

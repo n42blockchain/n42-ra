@@ -1,0 +1,90 @@
+#![dialect(Rust)]
+
+//! Reports of views between the engine and the network (AM43, V14-1). A member that lost its record asks the others
+//! where they are until it has a floor, and every member answers such questions.
+//!
+//! `Reports` is a state machine that gets the time and the network from outside. It has no thread and never waits. It
+//! belongs to the engine's thread, as it signs with the member's key and needs what the engine says right then.
+//!
+//! Who is connected says nothing of who is a member, and this doesn't ask. The key that signed a report decides which
+//! member it counts for, whoever brought it.
+
+mod answers;
+mod collector;
+mod network;
+mod signer;
+
+#[cfg(test)]
+mod tests;
+
+use member::member::Event;
+use member::record::Record;
+use peers::request::{Part, Request};
+use profile::report::Proof;
+use stream::identity::PeerId;
+
+use crate::answers::Answers;
+use crate::collector::Collector;
+
+pub use crate::answers::{MOST_STRANGERS, PAUSE};
+pub use crate::collector::ROUND;
+pub use crate::network::Network;
+pub use crate::signer::{Bls, Signer};
+
+/// Milliseconds of a clock that never goes back.
+pub type Time = u64;
+
+pub struct Reports<S> {
+    signer: S,
+    collector: Collector,
+    answers: Answers,
+}
+
+impl<S: Signer> Reports<S> {
+    /// `members` are the names of the other members' nodes, as far as they are known. They get their answers however
+    /// many strangers ask.
+    pub fn new(signer: S, members: Vec<PeerId>) -> Reports<S> {
+        Reports { signer, collector: Collector::new(), answers: Answers::new(members) }
+    }
+
+    /// Begins or ends a round of questions if it is time for that. `durable` is the last record that is on the disk for
+    /// sure. To be called at the start, at `next_deadline`, and when another record is durable.
+    pub fn tick(&mut self, now: Time, durable: &Record, network: &impl Network) {
+        self.collector.tick(now, durable.abstains && durable.halted.is_none(), network);
+    }
+
+    /// When it wants `tick`.
+    pub fn next_deadline(&self) -> Time {
+        self.collector.next_deadline()
+    }
+
+    /// Takes an event of the network, and gives what the engine has to hear, in this order. All events may come here,
+    /// as those that belong to others change nothing. Only this answers `Request::Report`.
+    ///
+    /// `report` is `Member::report` of this moment. It is only asked if there may be an answer.
+    pub fn take(
+        &mut self,
+        now: Time,
+        event: &peers::Event,
+        durable: &Record,
+        report: impl FnOnce() -> Option<(u64, Proof)>,
+        network: &impl Network,
+    ) -> Vec<Event> {
+        match event {
+            peers::Event::Asked { ticket, peer, request: Request::Report(nonce) } => {
+                let who = network.connected().iter().find(|(other, _)| other == peer).map(|(_, who)| *who);
+                let answer = who.and_then(|who| self.answers.answer(now, who, nonce, durable, report, &self.signer));
+                network.tell(*peer, *ticket, answer);
+                Vec::new()
+            }
+            peers::Event::Part { ticket, peer, part: Part::Report(body) } => {
+                self.collector.take(*ticket, *peer, body, &self.signer, network)
+            }
+            peers::Event::Done { ticket, .. } => {
+                self.collector.forget(*ticket);
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+}
