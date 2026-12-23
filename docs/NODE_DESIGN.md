@@ -13,7 +13,7 @@ It runs only on throwaway chains with throwaway keys. Whether it ever joins a re
 | `peers` | Connections, gossip, requests | Yes. Forwarding is a setting |
 | `execute`, `evm` | Run a block on a state | Yes |
 | `verify` | Reads and checks blocks, runs them in a row | Yes, for `follow` and the node |
-| Branches | Hold the results of blocks that aren't final | Yes, not used yet. A single block can't be dropped yet |
+| Branches | Hold the results of blocks that aren't final | Yes, not used yet |
 | Archive | Final blocks, their results and the state on the disk | Yes, in `verify` |
 | `keep` | The record, the blocks that aren't final, and the rules of a start | Yes, not used yet |
 | Pool | Transactions that wait | No |
@@ -47,6 +47,15 @@ It runs only on throwaway chains with throwaway keys. Whether it ever joins a re
    blocks after it again.
 5. **The key's name.** The record names the chain and the member's public key. Another key or another chain is refused.
 
+Two orders follow from the parts as they are:
+
+- **The archive never gets ahead of the record.** The engine starts from the last commit in the record, and the state of a
+  snapshot can't go back. So a block that became final moves from the log of blocks to the archive only once a record that
+  names it, or a later one, is durable. It leaves the log only once it is durable in the archive. Between those two it is
+  in both, and a start takes the way from the archive's last block to the record's last commit out of the log.
+- **The archive keeps the certificate of its last commit.** A member that lost its record starts from there. Without the
+  certificate it would have to begin at genesis, and its own state would be of no use.
+
 What refers to something is written after it: the block before the record that locks it, the block and its results before
 the second vote, the final certificate last. A test with the faulty disk stops between any two writes.
 
@@ -78,7 +87,8 @@ would take about 0.2 s to put again, but none was measured. While nothing become
    - the operator gave a floor: find the highest view of all headers and certificates on the disk, and refuse a floor that
      isn't above it. 0 says that the chain is new;
    - else start with `Record::lost`, write that at once, and ask the others.
-3. Find the last final block of the record in the log. If it isn't there, refuse to start.
+3. Find the way from the archive's last block to the last commit of the record in the log of blocks. If it isn't there, refuse
+   to start.
 4. Load the snapshot, and run the final blocks after it. They must give the recorded results.
 5. `Start`, and then `Stored` for each block above it.
 
@@ -105,7 +115,7 @@ Each step ends with tests, broken rules that the tests must notice, and a review
 1. **A follower that keeps what it has**: archive, snapshots and a start in `follow --live`. It needs no key.
    *Done, as `follow --keep`, and reviewed.*
 2. **Branches**, with random trees of blocks against the same blocks run in a row, and the measurement above.
-   *Written, measured and reviewed. A single block can't be dropped yet, which the host needs.*
+   *Written, measured and reviewed. `forget`, which drops a single block, is newer than the review.*
 3. **The record on the disk**, with the faulty disk under it.
    *Written. The review's findings are mended, and that isn't reviewed yet.*
    **Steps 2 and 3 go to main before the host begins,** with the rule for restored certificates (ruling 52), so that no
@@ -125,12 +135,21 @@ Each step ends with tests, broken rules that the tests must notice, and a review
    it. So **the operator must never put back a copy, of a file or of the folder.** A member whose record is gone starts
    without one: it abstains until the others' reports give it a floor.
    The engine gets its first events only from `Started::first_events`, which has each `Stored` before the `Floor`.
+   A floor from reports goes in as `Collected`, one from the operator as `Floor` (ruling 52 h). After `Collected` the member
+   signs nothing until it holds a commit of a view above the floor, with its block and all before it, as the reports may not
+   show each lock that it had. After `Floor` it needs no commit: if a quorum lost its records, there would never be one. So
+   the operator answers for the locks too, and gives a floor only when more than f members have lost theirs.
+   The host has to give it all good blocks above the last commit of the record, also those that are in the archive
+   already. Else the engine withholds certificates for blocks that are here.
    A test must show that no other block gets into the log than those that `Check` or `Run` found good, also when a faulty
    maker sends blocks of far views, and that each is durable before the vote.
-   `Branches` has no limit of its own, and a member that may run nothing more is stuck for good. So the host has to drop
-   blocks that the engine has forgotten, and can't just refuse new ones.
+   `Branches` has no limit of its own, and a member that may run nothing more is stuck for good. So the host calls
+   `forget` for each block that the engine has forgotten, and can't just refuse new ones.
 5. **Building blocks**, with a small pool, so that the fleet makes its own blocks with real transactions. Until then the
    fleet makes empty ones. The pool depends on nothing in step 4, and is written beside it.
+   Two things are missing in `execute` for it, found by reading. A transaction that ends with `NotSupported` may have changed
+   the state already, and there is no way to undo a single one. And the pool has to hear which accounts a final block
+   changed, but `Outcome` has only the hashes of their keys.
 6. **A mixed fleet** with throwaway keys, by the plan in [FIRST_SESSION.md](FIRST_SESSION.md), only once all of the above has
    been reviewed and on the word of those who run the other clients. The first steps of that session need only `follow`,
    which is on main, so they don't wait for steps 4 and 5.

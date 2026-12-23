@@ -41,6 +41,8 @@ const MOST_WAITING: usize = 1024;
 const MOST_LATER: usize = 16;
 /// For so many views, votes and proposals are kept as evidence.
 const KEPT_VIEWS: u64 = 3;
+/// A member gives up no view for others that is further below its own, so that a faulty one can't make it sign without end.
+const MOST_BEHIND: u64 = 50;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -100,6 +102,11 @@ pub enum Event {
     /// In no later view may this member have signed before it lost its record. The member raises it if it has learned
     /// more, and it counts once a record says so that doesn't abstain.
     Floor { view: u64 },
+    /// The same, from the reports of others. They may not show each lock that this member had. So the member stays silent
+    /// until it has a commit of a later view, as that extends all that it may have helped to commit (ruling 52 h).
+    /// `Floor` is for the word of the operator only, who may give one to all members at once. If they all waited for a
+    /// commit then, there would never be one.
+    Collected { view: u64 },
     /// The answer to `Action::Record`. A write that failed has none.
     Recorded { ticket: u64 },
 }
@@ -222,7 +229,11 @@ struct Entering {
 #[derive(Clone)]
 struct Ballot {
     latest: [Option<(u64, Hash, Signature)>; 2],
+    /// The highest view that it gave up.
     given_up: Option<(u64, Signature)>,
+    /// The same for the view that this member is in. One that withholds a certificate gives up a lower view after a higher
+    /// one, for those who can't follow it, and may repeat the higher one then (ruling 52).
+    given_up_here: Option<(u64, Signature)>,
 }
 
 pub struct Member<K> {
@@ -238,6 +249,8 @@ pub struct Member<K> {
     began_lost: bool,
     /// One that came, and doesn't count yet.
     floor: Option<u64>,
+    /// One that the reports of others gave. It waits for a commit of a later view.
+    collected: Option<u64>,
     /// The highest view of the blocks that were on the disk at the start.
     stored: u64,
     /// Proposals for views that no certificate led to yet.
@@ -269,6 +282,17 @@ pub struct Member<K> {
     first: Hash,
     /// The certificate of a commit whose block isn't known to extend the last one yet.
     undecided: Option<Certificate>,
+    /// The highest certificate that the record had at the start. If all members lost their power, its block may be gone
+    /// everywhere, and nobody could ever extend a lock on it. So it is no lock, and nobody hears of it, until it is known
+    /// that this member has the block. Who voted to commit the block has it, and tells the others (ruling 52).
+    withheld: Option<(Certificate, Phase)>,
+    /// The timeout certificate that the record had, if the one in it is above the lock. It is sent as it was made or not at
+    /// all.
+    withheld_timeout: Option<TimeoutCertificate>,
+    /// The lower views that it gave up for others, and when it may say so again.
+    helped: BTreeMap<u64, Time>,
+    /// A durable record says that it gave up this view.
+    given_up_until: u64,
     blocks: BTreeMap<Hash, Block>,
     /// What is missing: how often it was asked for, and when to do so next.
     missing: BTreeMap<Hash, (u32, Time)>,
@@ -337,17 +361,26 @@ impl<K: Keys> Member<K> {
         let phase_of = |certificate: &Certificate| {
             [Phase::Vote, Phase::Commit].into_iter().find(|phase| keys.is_valid(certificate, *phase))
         };
-        let mut lock = record.lock.clone();
-        let mut lock_phase = if keys.is_valid(&lock, Phase::Commit) { Phase::Commit } else { Phase::Vote };
-        let mut undecided = None;
+        let lock = record.lock.clone();
+        let lock_phase = if keys.is_valid(&lock, Phase::Commit) { Phase::Commit } else { Phase::Vote };
+        let (mut undecided, mut withheld) = (None, None);
         if record.highest != lock && record.highest.view() >= lock.view() && record.highest.view() <= entry.view {
             let phase = phase_of(&record.highest);
             // Of two for the same view, the one of the commit says more.
             if let Some(phase) = phase.filter(|phase| record.highest.view() > lock.view() || *phase == Phase::Commit) {
-                (lock, lock_phase) = (record.highest.clone(), phase);
-                undecided = Some(lock.clone()).filter(|_| phase == Phase::Commit);
+                withheld = Some((record.highest.clone(), phase));
+                undecided = Some(record.highest.clone()).filter(|_| phase == Phase::Commit);
             }
         }
+        // The certificate in it may be for a lost block too. It can't be left out, as nobody signed that it belongs there:
+        // the next leader would miss a lock, and nobody could notice. One that isn't above the lock does no harm, as this
+        // member has the block of its lock, and tells of that too.
+        let timeout = record.timeout.clone().filter(|timeout| keys.is_timeout(timeout));
+        let (timeout, withheld_timeout) = match timeout {
+            // Nobody has a block for a damaged one, so there is nothing to wait for.
+            Some(timeout) if timeout.highest.view() > lock.view() && phase_of(&timeout.highest).is_some() => (None, Some(timeout)),
+            other => (other, None),
+        };
         let mut record = record;
         if entry.is_progress {
             record.timeouts = 0;
@@ -366,11 +399,16 @@ impl<K: Keys> Member<K> {
             waiting: VecDeque::new(),
             began_lost: record.abstains,
             floor: None,
+            collected: None,
             stored: 0,
             later: BTreeMap::new(),
             deadline: Time::MAX,
             held: None,
-            timeout: record.timeout.clone().filter(|timeout| keys.is_timeout(timeout)),
+            timeout,
+            withheld,
+            withheld_timeout,
+            helped: BTreeMap::new(),
+            given_up_until: record.marks.timed_out,
             lock_phase,
             lock,
             proof: record.committed.clone(),
@@ -392,7 +430,7 @@ impl<K: Keys> Member<K> {
             propose_at: None,
             building: false,
             prepared: false,
-            ballots: vec![Ballot { latest: [None, None], given_up: None }; members],
+            ballots: vec![Ballot { latest: [None, None], given_up: None, given_up_here: None }; members],
             accused: vec![false; members],
             signed: BTreeMap::new(),
             recorded: record_commit,
@@ -482,6 +520,7 @@ impl<K: Keys> Member<K> {
             Event::Range { blocks, certificate } => self.take_range(&blocks, &certificate, &mut out),
             Event::Reported { proof } => self.take_report(proof, &mut out),
             Event::Floor { view } => self.floor = Some(self.floor.unwrap_or(0).max(view)),
+            Event::Collected { view } => self.collected = Some(self.collected.unwrap_or(0).max(view)),
             Event::Built { view, block } => self.built(view, block, &mut out),
             Event::Checked { block, verdict } => {
                 if let Some(block) = self.blocks.get_mut(&block) {
@@ -505,10 +544,20 @@ impl<K: Keys> Member<K> {
             }
             Event::Recorded { ticket } => self.recorded(now, ticket, &mut out),
         }
+        self.take_withheld();
         self.take_floor(&mut out);
         self.go_on(now, &mut out);
         self.expect_record(now, &out);
         out
+    }
+
+    /// Whether a restart would bring the lock back. A member that lost its record may have sent its second vote for the block
+    /// of the lock that others told it. If it ended its abstaining first, and stopped before it had the block, it would tell
+    /// a lower lock then, and nobody could know (ruling 52 h). So its floor waits until the block has run and the record can
+    /// name it.
+    fn has_kept_lock(&mut self) -> bool {
+        self.update_record();
+        self.withheld.is_none() && self.withheld_timeout.is_none() && self.record.lock.view() >= self.lock.view()
     }
 
     /// Ends the abstaining with the floor that came. What this member has learned meanwhile may show that it had been
@@ -520,11 +569,28 @@ impl<K: Keys> Member<K> {
         if self.record.abstains && self.entering.is_some() {
             return;
         }
-        let Some(given) = self.floor.take() else { return };
+        if self.record.abstains {
+            self.update_record();
+            // Its block and all before it have run here, and the record that ends the abstaining names it. Looked at anew each
+            // time, as a later answer can be higher while the block of the lock is still missing.
+            let committed = self.record.committed.view();
+            let has_later_commit = self.collected.is_some_and(|collected| committed > collected);
+            if !(self.floor.is_some() || has_later_commit) || !self.has_kept_lock() {
+                return;
+            }
+        }
+        // What the reports said counts too if the operator said less, and also if it comes late.
+        let Some(given) = self.floor.take().max(self.collected.take()) else { return };
         let mut floor = given.max(self.record.marks.floor);
         if self.record.abstains {
             let schedule = &self.config.schedule;
             let mut led_to = self.record.view.max(self.view).max(self.lock.view().saturating_add(1));
+            if let Some((certificate, _)) = &self.withheld {
+                led_to = led_to.max(certificate.view().saturating_add(1));
+            }
+            if let Some(timeout) = &self.withheld_timeout {
+                led_to = led_to.max(schedule.after_timeout(timeout.view).unwrap_or(0));
+            }
             // The rest has always moved the view or the lock already, as far as the tests can tell.
             if let Some(timeout) = &self.timeout {
                 led_to = led_to.max(schedule.after_timeout(timeout.view).unwrap_or(0));
@@ -539,8 +605,15 @@ impl<K: Keys> Member<K> {
         }
         self.record.marks.floor = floor;
         self.saved.marks.floor = floor;
+        let was_silent = self.record.abstains;
         self.record.abstains = false;
-        self.write(out);
+        if was_silent && self.record.marks.timed_out >= self.view {
+            // Now its Timeout may go, with the lock of now, and only once this record is durable.
+            self.after.retain(|(_, then)| !matches!(then, Then::GiveUp { .. }));
+            self.record(Then::GiveUp { view: self.view }, out);
+        } else {
+            self.write(out);
+        }
     }
 
     /// Does whatever has become possible.
@@ -623,6 +696,11 @@ impl<K: Keys> Member<K> {
             Some(Entering { lock: Some((lock, _)), .. }) if lock.view() > self.lock.view() => lock.clone(),
             _ => self.lock.clone(),
         };
+        if let Some((certificate, _)) = &self.withheld {
+            if certificate.view() >= self.record.highest.view() {
+                self.record.highest = certificate.clone();
+            }
+        }
         if self.record.committed.view() > self.record.lock.view() {
             self.record.lock = self.record.committed.clone();
         }
@@ -698,6 +776,7 @@ impl<K: Keys> Member<K> {
                 }
             }
             Then::GiveUp { view } => {
+                self.given_up_until = self.given_up_until.max(view);
                 if self.view == view && self.entering.is_none() {
                     self.send_timeout(now, out);
                 }
@@ -751,7 +830,11 @@ impl<K: Keys> Member<K> {
         }
         let view = next.view;
         self.record.view = self.record.view.max(view);
-        self.record.timeout = self.timeout.clone();
+        self.record.timeout = match (&self.withheld_timeout, &self.timeout) {
+            (Some(withheld), Some(timeout)) if timeout.view >= withheld.view => Some(timeout.clone()),
+            (Some(withheld), _) => Some(withheld.clone()),
+            (None, timeout) => timeout.clone(),
+        };
         if is_progress {
             self.record.timeouts = 0;
         }
@@ -773,7 +856,7 @@ impl<K: Keys> Member<K> {
         if let Some(timeout) = timeout {
             // The leader that the certificate leads to says so, even if another one took this member further.
             if let Some(after) = self.config.schedule.after_timeout(timeout.view) {
-                if self.leader(after) == self.config.me {
+                if self.leader(after) == self.config.me && !self.record.abstains {
                     let signature = self.keys.sign(Phase::NewView, after, &NO_BLOCK);
                     let leader = self.config.me as u32;
                     let message = Message::NewView { view: after, timeout: timeout.clone(), leader, signature };
@@ -839,7 +922,13 @@ impl<K: Keys> Member<K> {
         self.record(Then::GiveUp { view: self.view }, out);
     }
 
+    /// A member without its record sends none before it has its floor (ruling 52 h). It may have had a higher lock than the
+    /// one that it would tell. A Timeout is good for ever, so it would still count when this member is sound again and
+    /// another one has lost its record. Nothing is lost by that: whoever can give it a floor makes a quorum without it.
     fn send_timeout(&mut self, now: Time, out: &mut Vec<Action>) {
+        if self.record.abstains {
+            return;
+        }
         let (view, sender) = (self.view, self.config.me);
         let signature = self.keys.sign(Phase::Timeout, view, &NO_BLOCK);
         let highest = self.lock.clone();
@@ -848,19 +937,52 @@ impl<K: Keys> Member<K> {
         self.count_timeout(now, sender, view, signature, out);
     }
 
+    /// Others are in a lower view, and what led this member further is withheld. If just a quorum is there, they can't end
+    /// their view without this member. So it gives up that view too (ruling 52 e). It never votes there again. If it had
+    /// sent its second vote there, it would have the block and the lock, and would tell of them. Only a member that knows
+    /// all of its votes can say so: not one that abstains, and none up to its floor.
+    fn help_behind(&mut self, now: Time, sender: usize, view: u64, signature: &Signature, out: &mut Vec<Action>) {
+        let marks = &self.record.marks;
+        let is_withholding = self.withheld.is_some() || self.withheld_timeout.is_some();
+        let is_led_by_others = self.lock.view() >= view || self.timeout.as_ref().is_some_and(|timeout| timeout.view >= view);
+        let may_say_so = !self.record.abstains && view > marks.floor && view > marks.committed && self.given_up_until >= view;
+        if !is_withholding || is_led_by_others || !may_say_so || view.saturating_add(MOST_BEHIND) < self.view {
+            return;
+        }
+        // It says the same each time that they ask, as a message may get lost, but not more often than a view is given up.
+        if self.helped.get(&view).is_some_and(|again| now < *again)
+            || !self.keys.has_signed(sender, Phase::Timeout, view, &NO_BLOCK, signature)
+        {
+            return;
+        }
+        let lowest = self.view.saturating_sub(MOST_BEHIND);
+        self.helped.retain(|view, _| *view >= lowest);
+        self.helped.insert(view, self.config.timers.again(now));
+        let me = self.config.me;
+        let signature = self.keys.sign(Phase::Timeout, view, &NO_BLOCK);
+        let highest = self.lock.clone();
+        let message = Message::Timeout { view, highest, sender: me as u32, signature, timeout: self.relayed() };
+        out.push(Action::Broadcast { message });
+    }
+
     fn relayed(&self) -> Option<Relayed> {
         self.timeout.as_ref().map(Relayed::new)
     }
 
     /// The signature is right, and the view isn't over here.
     fn count_timeout(&mut self, now: Time, member: usize, view: u64, signature: Signature, out: &mut Vec<Action>) {
-        self.ballots[member].given_up = Some((view, signature));
+        let ballot = &mut self.ballots[member];
+        if ballot.given_up.as_ref().is_none_or(|(latest, _)| view >= *latest) {
+            ballot.given_up = Some((view, signature));
+        }
+        if view == self.view {
+            ballot.given_up_here = Some((view, signature));
+        }
         let mut votes = Vec::new();
         for (member, ballot) in self.ballots.iter().enumerate() {
-            if let Some((of, signature)) = ballot.given_up {
-                if of == view && votes.len() < self.keys.quorum() {
-                    votes.push((member, signature));
-                }
+            let given = [ballot.given_up, ballot.given_up_here].into_iter().flatten().find(|(of, _)| *of == view);
+            if let (Some((_, signature)), true) = (given, votes.len() < self.keys.quorum()) {
+                votes.push((member, signature));
             }
         }
         if votes.len() >= self.keys.quorum() {
@@ -1024,10 +1146,19 @@ impl<K: Keys> Member<K> {
 
     // Reports.
 
+    /// Whether it keeps a certificate back as its block is missing. It gives no report then.
+    pub fn withholds(&self) -> bool {
+        self.withheld.is_some() || self.withheld_timeout.is_some()
+    }
+
     /// What this member can tell one that lost its record (V14-1): its view, and the certificate that leads furthest. `None`
     /// if none leads to where it has signed, as after it joined others that gave up. Then its word would be worth nothing.
     /// The same goes for one that lost its own record: below its floor it may have signed, and without one anywhere.
     pub fn report(&self) -> Option<(u64, Proof)> {
+        // A lower certificate would hide how far this member has been, and the other one builds its floor on that.
+        if self.withheld.is_some() || self.withheld_timeout.is_some() {
+            return None;
+        }
         // A start takes a damaged lock that moves nobody, but it proves nothing to others.
         let is_right = |known: &Certificate| self.phase_of(known).is_some();
         let mut best = match self.lock_phase {
@@ -1131,9 +1262,15 @@ impl<K: Keys> Member<K> {
                 }
                 self.take_relayed(&timeout, out);
                 let Some(ballot) = self.ballots.get(sender) else { return };
-                let is_new = ballot.given_up.is_none_or(|(latest, _)| view > latest);
+                let is_new = if view == self.view {
+                    ![ballot.given_up, ballot.given_up_here].into_iter().flatten().any(|(of, _)| of == view)
+                } else {
+                    ballot.given_up.is_none_or(|(latest, _)| view > latest)
+                };
                 if view >= self.view && is_new && self.keys.has_signed(sender, Phase::Timeout, view, &NO_BLOCK, &signature) {
                     self.count_timeout(now, sender, view, signature, out);
+                } else if view < self.view {
+                    self.help_behind(now, sender, view, &signature, out);
                 }
             }
             Message::NewView { view, timeout, leader, signature } => {
@@ -1381,6 +1518,7 @@ impl<K: Keys> Member<K> {
     /// The blocks that something here leads to, and their ancestors down to the last commit.
     fn needed(&self) -> Vec<Hash> {
         let mut goals = vec![self.block_of(&self.lock), self.block_of(&self.record.lock)];
+        goals.extend(self.withheld_blocks());
         if let Some(proof) = &self.undecided {
             goals.push(self.block_of(proof));
         }
@@ -1420,6 +1558,47 @@ impl<K: Keys> Member<K> {
         self.blocks.get(hash).is_some_and(|block| block.ran == Progress::Good)
     }
 
+    /// Takes the certificates of before the start, once their blocks and all before them are on this disk and good.
+    fn take_withheld(&mut self) {
+        if let Some((certificate, phase)) = self.withheld.clone() {
+            // Another member may have told of it, or of a later one.
+            if certificate.view() <= self.lock.view() || self.is_block_here(&certificate) {
+                self.withheld = None;
+                self.raise(certificate, phase);
+            }
+        }
+        if let Some(timeout) = &self.withheld_timeout {
+            let is_old = self.timeout.as_ref().is_some_and(|other| other.view >= timeout.view);
+            if is_old {
+                self.withheld_timeout = None;
+            } else if timeout.highest.view() <= self.lock.view() || self.is_block_here(&timeout.highest) {
+                self.timeout = self.withheld_timeout.take();
+            }
+        }
+    }
+
+    /// Another member may still have them. Then this one asks for them and runs them, and what it withheld goes on. If it
+    /// only waited, one member that is away could keep the others from ever reaching its view.
+    fn withheld_blocks(&self) -> Vec<Hash> {
+        let mut blocks = Vec::new();
+        if let Some((certificate, _)) = &self.withheld {
+            blocks.push(self.block_of(certificate));
+        }
+        if let Some(timeout) = &self.withheld_timeout {
+            blocks.push(self.block_of(&timeout.highest));
+        }
+        blocks
+    }
+
+    fn is_block_here(&self, certificate: &Certificate) -> bool {
+        let mut hash = self.block_of(certificate);
+        while hash != self.committed.hash {
+            let Some(block) = self.blocks.get(&hash).filter(|block| block.is_stored) else { return false };
+            hash = block.link.parent;
+        }
+        true
+    }
+
     /// Whether a block leads down to the last commit.
     fn ancestry(&self, block: &Hash) -> Ancestry {
         let mut hash = *block;
@@ -1437,6 +1616,7 @@ impl<K: Keys> Member<K> {
     /// Asks for the highest missing block on the way from each block that matters. Its ancestors follow one by one.
     fn fetch(&mut self, now: Time, out: &mut Vec<Action>) {
         let mut goals = vec![self.block_of(&self.lock)];
+        goals.extend(self.withheld_blocks());
         if let Some(proof) = &self.undecided {
             goals.push(self.block_of(proof));
         }
@@ -1495,6 +1675,7 @@ impl<K: Keys> Member<K> {
     /// passed.
     fn run_blocks(&mut self, now: Time, out: &mut Vec<Action>) {
         let mut goals = vec![self.committed.hash, self.block_of(&self.lock)];
+        goals.extend(self.withheld_blocks());
         if let Some(proposal) = &self.proposal {
             if self.blocks.get(&proposal.block).is_some_and(|block| block.checked == Progress::Good) {
                 goals.push(proposal.block);
