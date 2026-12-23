@@ -1,0 +1,285 @@
+#![dialect(Rust)]
+
+//! visit [--name FILE] [--log FILE] STEP GENESIS PEER ...: does one of the first four steps of docs/FIRST_SESSION.md with one other node, and
+//! nothing that isn't in the step. PEER is ADDRESS/NAME.
+//!
+//! visit greet GENESIS PEER SECONDS: connects, tells its status and answers, for so long. It fails if the connection ends.
+//! visit stranger GENESIS PEER SECONDS: the same with a wrong hash of genesis. It fails if the other side keeps the connection, or if
+//!   either side calls again within 5 s.
+//! visit fetch GENESIS PEER HASH: asks for the block with this hash, for one that nobody has, and for the blocks 1 to 10, and runs those.
+//! visit listen GENESIS PEER SECONDS: takes blocks, votes and decisions, and says what each kind is and what is wrong with any. The other node isn't
+//!   blamed for anything, as the fault may be here.
+//!
+//! It has no key of a member, signs and publishes nothing, and nobody can call it. It is the program for a session with another client, so all
+//! that is wrong ends in status 1, and the log of messages has what is needed to find out why.
+
+mod hear;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
+use std::fs::read_to_string;
+use std::time::{Duration, Instant};
+
+use gossip::router::{Peer, Verdict};
+use peers::name::{kept_name, new_name, target};
+use peers::request::{Part, Request};
+use peers::{Event, Node, Settings};
+use profile::Hash;
+use verify::body;
+use verify::chain::Chain;
+use wire::gossip::Topic;
+
+/// How long it may take until the other node is there, and how long an answer may take.
+const PATIENCE: Duration = Duration::from_secs(20);
+/// How long nobody may call again after a node of another chain was sent away.
+const QUIET: Duration = Duration::from_secs(5);
+const LONGEST_LOG: u64 = 1 << 30;
+/// How many wrong messages are told one by one.
+const MOST_TOLD: usize = 20;
+/// The range that `fetch` asks for.
+const RANGE: u64 = 10;
+
+fn main() -> u8 {
+    let mut arguments: Vec<String> = std::env::args().skip(1).collect();
+    let (mut name, mut log) = (None, None);
+    while arguments.len() > 1 {
+        match arguments[0].as_str() {
+            "--name" => name = Some(arguments[1].clone()),
+            "--log" => log = Some(arguments[1].clone()),
+            _ => break,
+        }
+        arguments.drain(..2);
+    }
+    let [step, genesis, peer, last] = arguments.as_slice() else {
+        eprintln!("usage: visit [--name FILE] [--log FILE] greet|stranger|listen GENESIS ADDRESS/NAME SECONDS, or ... fetch GENESIS ADDRESS/NAME HASH");
+        return 2;
+    };
+    match run(step, genesis, peer, last, name, log) {
+        Ok(()) => {
+            println!("passed");
+            0
+        }
+        Err(problem) => {
+            eprintln!("FAILED: {problem}");
+            1
+        }
+    }
+}
+
+fn run(step: &str, genesis: &str, peer: &str, last: &str, name: Option<String>, log: Option<String>) -> Result<(), String> {
+    let text = read_to_string(genesis).map_err(|error| format!("{genesis}: {error}"))?;
+    let chain = Chain::new(&text)?;
+    let key = match &name {
+        Some(path) => kept_name(path)?,
+        None => new_name()?,
+    };
+    let mut hash = chain.genesis();
+    if step == "stranger" {
+        // The topics of gossip have the first four bytes in their names, but it asks for none here.
+        hash[31] ^= 1;
+    }
+    let mut settings = Settings::new(key, hash);
+    settings.forwards = false;
+    let target = target(peer)?;
+    if target.id.is_none() {
+        return Err(format!("{peer} has no name, so anybody could answer"));
+    }
+    settings.targets = vec![target];
+    settings.diary = log.map(|path| (path, LONGEST_LOG));
+    if step == "listen" {
+        settings.topics = vec![Topic::Block, Topic::Consensus, Topic::Decisions];
+    }
+    let seconds = || last.parse::<u64>().ok().filter(|seconds| *seconds > 0).map(Duration::from_secs).ok_or(format!("{last} is no number of seconds"));
+    // Nothing connects before it is clear that the arguments are right.
+    let what = match step {
+        "greet" => Step::Greet(seconds()?),
+        "stranger" => Step::Stranger(seconds()?),
+        "listen" => Step::Listen(seconds()?),
+        "fetch" => Step::Fetch(hash_of(last).ok_or(format!("{last} is no hash"))?),
+        _ => return Err(format!("there is no step {step}")),
+    };
+    let node = Node::start(settings).map_err(|error| error.to_string())?;
+    println!("this node is {}", node.id().to_text());
+    let result = match what {
+        Step::Greet(time) => greet(&node, time),
+        Step::Stranger(time) => stranger(&node, time),
+        Step::Listen(time) => listen(&node, &chain, time),
+        Step::Fetch(hash) => fetch(&node, chain, hash),
+    };
+    match node.diary_problem() {
+        Some(problem) => Err(format!("the log of messages isn't complete: {problem}")),
+        None => result,
+    }
+}
+
+enum Step {
+    Greet(Duration),
+    Stranger(Duration),
+    Fetch(Hash),
+    Listen(Duration),
+}
+
+fn hash_of(text: &str) -> Option<Hash> {
+    let digits = text.strip_prefix("0x").unwrap_or(text);
+    verify::read::hex(digits).ok()?.try_into().ok()
+}
+
+/// Waits until the other node is there.
+fn meet(node: &Node) -> Result<Peer, String> {
+    let deadline = Instant::now() + PATIENCE;
+    while let Some(event) = node.next(deadline) {
+        match event {
+            Event::Came { peer, id, .. } => {
+                println!("connected to {}", id.to_text());
+                return Ok(peer);
+            }
+            Event::Went { why, .. } => return Err(format!("the connection ended at once: {why}")),
+            _ => {}
+        }
+    }
+    Err(format!("nobody answered within {} s", PATIENCE.as_secs()))
+}
+
+fn greet(node: &Node, time: Duration) -> Result<(), String> {
+    meet(node)?;
+    let (deadline, mut heights) = (Instant::now() + time, Vec::new());
+    while let Some(event) = node.next(deadline) {
+        match event {
+            Event::Height { height, .. } => {
+                println!("it says that its last block is {height}");
+                heights.push(height);
+            }
+            Event::Went { why, .. } => return Err(format!("the connection ended: {why}")),
+            _ => {}
+        }
+    }
+    if heights.is_empty() { Err("it never told its status".to_string()) } else { Ok(()) }
+}
+
+fn stranger(node: &Node, time: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + time;
+    let (mut is_there, mut ended) = (false, None::<Instant>);
+    while let Some(event) = node.next(deadline) {
+        match event {
+            Event::Came { .. } => {
+                if ended.is_some_and(|at| at.elapsed() < QUIET) {
+                    return Err(format!("the two are connected again after {} ms", ended.map_or(0, |at| at.elapsed().as_millis())));
+                }
+                is_there = true;
+            }
+            Event::Went { why, .. } => {
+                println!("the connection ended: {why}");
+                (is_there, ended) = (false, Some(Instant::now()));
+            }
+            Event::Height { height, .. } => println!("odd: it told its height {height}"),
+            _ => {}
+        }
+    }
+    match (is_there, ended) {
+        (true, _) => Err("the connection with a node of another chain is still there".to_string()),
+        (false, None) => Err("there was no connection at all, which says nothing".to_string()),
+        (false, Some(_)) => Ok(()),
+    }
+}
+
+/// All parts of the answer to one request, in their order.
+fn ask(node: &Node, peer: Peer, request: Request) -> Result<Vec<Part>, String> {
+    let mine = node.ask(peer, request).ok_or("the connection is gone")?;
+    let (deadline, mut parts) = (Instant::now() + PATIENCE, Vec::new());
+    while let Some(event) = node.next(deadline) {
+        match event {
+            Event::Part { ticket, part, .. } if ticket == mine => parts.push(part),
+            Event::Done { ticket, result, .. } if ticket == mine => return result.map(|()| parts),
+            Event::Went { why, .. } => return Err(format!("the connection ended: {why}")),
+            _ => {}
+        }
+    }
+    Err("the answer took too long".to_string())
+}
+
+fn fetch(node: &Node, mut chain: Chain, hash: Hash) -> Result<(), String> {
+    let peer = meet(node)?;
+    let parts = ask(node, peer, Request::Block(hash))?;
+    let [Part::Block(bytes)] = parts.as_slice() else { return Err(format!("for the block it gave {}", name_all(&parts))) };
+    let header = body::header(bytes)?;
+    if header.hash() != hash {
+        return Err("it gave another block".to_string());
+    }
+    let number = header.number;
+    chain.checks().check_header(&header)?;
+    chain.checks().read(bytes, header)?;
+    println!("block {number} by its hash: {} bytes, with a right seal and certificate", bytes.len());
+
+    // Nobody has a block with this hash, as nobody can find one.
+    let parts = ask(node, peer, Request::Block([0x42; 32]))?;
+    let [Part::Refused { code, reason }] = parts.as_slice() else { return Err(format!("for a block that nobody has it gave {}", name_all(&parts))) };
+    println!("a block that nobody has: code {code}, {reason:?}");
+
+    let parts = ask(node, peer, Request::Range { start: 1, count: RANGE })?;
+    if parts.len() as u64 != RANGE {
+        return Err(format!("for {RANGE} blocks it gave {}", name_all(&parts)));
+    }
+    for (at, part) in parts.iter().enumerate() {
+        let number = at as u64 + 1;
+        let Part::Block(bytes) = part else { return Err(format!("instead of block {number} it gave {}", name_of(part))) };
+        let header = body::header(bytes)?;
+        if header.number != number {
+            return Err(format!("instead of block {number} it gave block {}", header.number));
+        }
+        let wrong = |what: String| format!("block {number}: {what}");
+        chain.checks().check_header(&header).map_err(wrong)?;
+        let block = chain.checks().read(bytes, header).map_err(wrong)?;
+        chain.add(&block).map_err(|problem| wrong(format!("{}\n{}", problem.what, problem.details)))?;
+        println!("{}", chain.summary());
+    }
+    println!("no block confirms the results of the last one");
+    Ok(())
+}
+
+fn name_of(part: &Part) -> String {
+    match part {
+        Part::Block(bytes) => format!("a block of {} bytes", bytes.len()),
+        Part::Refused { code, reason } => format!("code {code}, {reason:?}"),
+        _ => "something else".to_string(),
+    }
+}
+
+fn name_all(parts: &[Part]) -> String {
+    match parts {
+        [] => "nothing".to_string(),
+        [part] => name_of(part),
+        _ => format!("{} parts", parts.len()),
+    }
+}
+
+fn listen(node: &Node, chain: &Chain, time: Duration) -> Result<(), String> {
+    meet(node)?;
+    let deadline = Instant::now() + time;
+    let (mut kinds, mut wrong) = (BTreeMap::<String, u64>::new(), 0usize);
+    while let Some(event) = node.next(deadline) {
+        match event {
+            Event::Check { topic, id, data, .. } => {
+                match hear::hear(chain.checks(), topic, &data) {
+                    Ok(kind) => *kinds.entry(kind).or_insert(0) += 1,
+                    Err(what) => {
+                        wrong += 1;
+                        if wrong <= MOST_TOLD {
+                            println!("WRONG on {topic:?}: {what}; {} bytes, id {}", data.len(), verify::read::text(&id));
+                        }
+                    }
+                }
+                node.judge(&id, Verdict::Ignore);
+            }
+            Event::Went { why, .. } => return Err(format!("the connection ended: {why}. Until then {kinds:?}, and {wrong} wrong")),
+            _ => {}
+        }
+    }
+    println!("heard {kinds:?}, and {wrong} wrong");
+    let missing: Vec<&str> = ["block", "decide", "proposal", "vote"].into_iter().filter(|kind| !kinds.contains_key(*kind)).collect();
+    if wrong > 0 {
+        return Err(format!("{wrong} messages were wrong"));
+    }
+    if missing.is_empty() { Ok(()) } else { Err(format!("it heard no {}", missing.join(", no "))) }
+}
