@@ -102,7 +102,8 @@ replaces a lost record has to be durable before the member votes again.
 3. Restarts and failed writes. *Done, but for a member without a record, which needs the reports of others.*
 4. Missing blocks: by hash, and ranges. *Done.*
 5. Liars, mutants, and an independent review. *Done.* What the review found is below.
-6. Reports of other members' views, for one that lost its record (AM43, V14-1). *Done, but for asking over the network.*
+6. Reports of other members' views, for one that lost its record (AM43, V14-1). *Done. `ask` asks and answers over the
+   network.*
 7. The engine in a node, by [NODE_DESIGN.md](NODE_DESIGN.md). The node owes the member this:
    - the hash, the form and the maker's seal of a block are checked before `Arrived`;
    - without a record it starts with `Record::lost`, or with `Record::with_floor` if its operator gives a floor, which is 0
@@ -119,6 +120,17 @@ replaces a lost record has to be durable before the member votes again.
 `Record::lost` votes and proposes nothing, and says so to nobody. It gives up views, which is always safe. The node asks
 all other members with a new nonce every two seconds (`profile::report`). Once 2f + 1 of them have answered the same nonce,
 `Collection` gives the floor, and the member votes in later views only. The certificates in the reports count at once.
+This is the crate `ask`:
+
+- It asks every peer, as no peer has to say which member it is. The key that signed a report decides that. A peer may
+  send on what another member said to the same nonce, which is as good.
+- It asks no more once it has a floor. Each new round would give a higher one while the chain goes on, and the engine
+  waits for a commit above the highest that it got, so it would never come back. A restart begins anew.
+- A member tells only what its durable record shows too: nothing while that abstains or has halted, or if the proof
+  leads further than the view in it.
+- Each peer gets one answer in 0.9 s, over all its connections, and all strangers together get 32. The standard forbids a
+  limit that could keep an answer from a member. So the known names of the members' nodes have none in common, and a
+  member whose node isn't known by its name counts as a stranger.
 
 - A member reports the certificate that leads furthest, which with tenure 8 isn't always that of the latest view.
 - One that has signed in a view to which none of its certificates leads gives no report. That happens after it joined

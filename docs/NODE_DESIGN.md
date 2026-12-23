@@ -17,6 +17,7 @@ It runs only on throwaway chains with throwaway keys. Whether it ever joins a re
 | Archive | Final blocks, their results and the state on the disk | Yes, in `verify` |
 | `keep` | The record, the blocks that aren't final, and the rules of a start | Yes, not used yet |
 | Pool | Transactions that wait | Yes, as `pool`. Nothing uses it yet |
+| `ask` | Asks others for reports of their views, and answers them | Yes, not used yet |
 | Host | Turns actions into work, and answers into events | No |
 
 ## Threads
@@ -123,8 +124,8 @@ Each step ends with tests, broken rules that the tests must notice, and a review
 4. **The host**, in parts that each go to main alone:
    - a. The host's own rules, with the engine, `keep` and `Branches`, but with a simulated clock, network and disk. So
      thousands of kills at any moment can be tried in a minute, and each can be repeated.
-   - b. **Reports of views** over the network. The format, the request and the engine's side exist. This was step 6, but
-     without it a member that lost its record gets no floor, and the test of that in part c could never pass.
+   - b. **Reports of views** over the network. *Written, as the crate `ask`, and not reviewed yet.* This was
+     step 6, but without it a member that lost its record gets no floor, and the test of that in part c could never pass.
    - c. The program, as a fleet of ra alone on this machine: tenure 1 and 8, kills, a member that is away for thousands of
      blocks, one that loses its record, and a loss of power at all members.
    The crate `keep` has the log of blocks, the record and the rules of a start. The log says of each block whether it is
