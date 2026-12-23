@@ -31,7 +31,8 @@ start() {
 last() { awk '$1 == "final" { n = $2 } END { print n + 0 }' "$folder/log-$1"; }
 
 for me in "${all[@]}"; do start $me --new; done
-"$program" load "$folder" "$rate" $((seconds / 2)) $((seconds * 7 / 20)) 127.0.0.1:$base "127.0.0.1:$((base + 1))" "127.0.0.1:$((base + 3))" \
+# A member passes no transfer on, so each leader has to get them all itself.
+"$program" load "$folder" "$rate" $((seconds / 2)) $((seconds * 7 / 20)) $(for at in "${all[@]}"; do echo "127.0.0.1:$((base + at))"; done) \
   > "$folder/log-load" 2>&1 & load=$!
 sleep 10
 for me in "${all[@]}"; do [ "$(last $me)" -gt 0 ] || fail "no block is final"; done
