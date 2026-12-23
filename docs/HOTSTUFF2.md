@@ -1,69 +1,47 @@
 # HotStuff-2 in the paper and in the code
 
-The paper is Malkhi and Nayak, "Extended Abstract: HotStuff-2", ePrint 2023/397. `table.sh` checks that each function
-below is at the line given, and `table.sh fix` corrects the lines.
+The paper is Malkhi and Nayak, "Extended Abstract: HotStuff-2", ePrint 2023/397. ra follows Profile 1, which departs from
+it in places. `table.sh` checks that each function below is at the line given, and `table.sh fix` corrects the lines.
 
 ## Figure 1, the protocol of a view
 
 | Paper | Code |
 |---|---|
-| (1) Enter, leader: propose at once with `C_{v-1}(C_{v-1}(B))`, else wait `P_pc + Δ` | consensus/engine.rt:354 `begin_view`, consensus/engine.rt:388 `knows_highest_lock` |
-| (1) Enter, party: send the locked certificate to the leader | consensus/engine.rt:354 `begin_view` |
-| (2) Propose `B_k` on the highest certified block, with the highest double certificate | consensus/engine.rt:829 `build`, consensus/engine.rt:850 `built`, consensus/engine.rt:868 `send_proposal` |
-| (3) Take the first valid proposal of the leader | consensus/engine.rt:585 `receive_proposal`, consensus/engine.rt:643 `consider_proposal` |
-| (3) Vote if its certificate ranks no lower than the lock | consensus/engine.rt:664 `may_vote_first`, consensus/engine.rt:668 `checked` |
-| (3) Raise the lock to the proposal's certificate | consensus/engine.rt:487 `learn_lock` |
-| (3) Commit the double-certified block and its ancestors | consensus/engine.rt:463 `learn`, consensus/engine.rt:898 `commit_to` |
-| (4) Form `C_v(B_k)` from 2t+1 votes and send it to all | consensus/engine.rt:743 `count` |
-| (5) Raise the lock to `C_v(B_k)`, then send vote2 to the leader of v+1 | consensus/engine.rt:684 `vote_second`, consensus/engine.rt:796 `signed` |
+| (1) Enter a view, once that is on the disk | member/member.rt:835 `enter`, member/member.rt:872 `begin_view` |
+| (2) Propose on the highest certified block, with the certificate of the last commit | member/member.rt:1903 `build`, member/member.rt:1918 `built` |
+| (3) Take the valid proposal of the leader | member/member.rt:1399 `take_proposal` |
+| (3) Vote if its certificate ranks no lower than the lock | member/member.rt:1830 `may_vote_for`, member/member.rt:1863 `vote_first` |
+| (3) Raise the lock to the proposal's certificate | member/member.rt:1076 `adopt`, member/member.rt:1058 `raise` |
+| (3) Commit the block with a certificate of the second round, and its ancestors | member/member.rt:1944 `settle`, member/member.rt:1956 `finalize` |
+| (4) Form `C_v(B_k)` from 2t+1 votes and send it to all | member/member.rt:1488 `count_vote` |
+| (5) Raise the lock to `C_v(B_k)`, then send the second vote | member/member.rt:1885 `vote_second`, member/member.rt:761 `release`, member/member.rt:820 `send_vote` |
 
 ## Figure 2, the pacemaker
 
 | Paper | Code |
 |---|---|
-| (1) Timers | consensus/engine.rt:394 `view_length` |
-| (2) After the timer, stop voting in the view; send a wish to enter the next | consensus/engine.rt:449 `time_out` |
-| (2) 2t+1 wishes form a TC | consensus/engine.rt:743 `count` |
-| (3) Enter on a TC or a double certificate | consensus/engine.rt:340 `proven_view`, consensus/engine.rt:401 `advance` |
+| (1) Timers | profile/views.rt:141 `deadline`, member/member.rt:923 `pass_time` |
+| (2) After the timer, stop voting in the view; send a wish to enter the next | member/member.rt:939 `give_up`, member/member.rt:955 `send_timeout` |
+| (2) 2t+1 wishes form a TC | member/member.rt:1000 `count_timeout` |
+| (3) Enter on a TC or a certificate | member/member.rt:1124 `take_timeout`, member/member.rt:1093 `enter_after` |
 
 ## Lemma 4.1 (safety)
 
 | What the proof uses | Code |
 |---|---|
-| Two certificates of one view share an honest voter | consensus/certificate.rt:28 `quorum`, consensus/certificate.rt:59 `is_valid` |
-| An honest member gives one first-phase vote in a view | store/journal.rt:179 `is_allowed` |
-| A signature fits one chain, kind, view and block | store/signer.rt:11 `vote_message` |
-| The 2t+1 members behind `C_v(C_v(B))` are locked on `B` when view v ends | consensus/engine.rt:684 `vote_second`; the lock is durable with the vote, store/journal.rt:272 `raise_and_record` |
-| They stay locked on `B` or a descendant | consensus/engine.rt:487 `learn_lock` |
-| They vote for no proposal with a lower certificate, in any later view | consensus/engine.rt:664 `may_vote_first`, store/journal.rt:179 `is_allowed` |
+| Two certificates of one view share an honest voter | profile/certificate.rt:60 `quorum`, profile/certificate.rt:120 `quorum_has_signed` |
+| An honest member gives one first vote in a view | profile/views.rt:181 `may_vote`, profile/views.rt:198 `vote` |
+| The 2t+1 members behind the second certificate of `B` are locked on `B` | member/member.rt:1885 `vote_second`; the lock is durable with the vote, member/member.rt:761 `release` |
+| They stay locked on `B` or a descendant | member/member.rt:1058 `raise` |
+| They vote for no proposal with a lower certificate that doesn't extend the lock | member/member.rt:1830 `may_vote_for`, member/member.rt:1853 `extends_lock` |
 
-## Where the code departs from the paper, and why
+## Where the code departs from the paper
 
-- **A certificate is a list of signatures,** not a threshold signature, since Ed25519 has none. Messages are O(n) in size.
-- **No epochs.** Every view that fails ends by its own timeout certificate, from votes sent to everyone. It costs O(n²)
-  messages for each failed view, where the paper's pacemaker needs that for t+1 views. With at most 31 members this is
-  cheap, and simpler. Views that succeed stay linear.
-- **`P_pc` is Δ** and not 2Δ, since whoever enters by a timeout certificate sends it to everyone.
+[ENGINE_DESIGN.md](ENGINE_DESIGN.md) compares it with an engine closer to the paper. In short:
+
+- **The leader stays** for its tenure, and a timeout ends its time. It collects the second votes too, and sends `Decide`.
+- **A leader after a timeout** proposes on the highest certificate at once, and doesn't wait for the locks of others.
+- **No epochs.** Every view that fails ends by its own timeout certificate, from votes sent to everyone.
 - **t+1 timeouts make a member give up too,** so that members which entered at different times come together.
-- **A certificate leads into its own view,** as a quorum voted there.
-- **Timers double** with each view in a row that fails, up to a limit, because the real Δ is unknown.
-- **A block's hash covers its view,** so a certificate must be from the view in which its block was proposed.
-- **A member doesn't vote below its last commit,** even if it never saw that block's certificate.
-- **The note is durable with each vote,** as the paper doesn't treat members that start again. Between votes a member may
-  forget a higher lock, which is safe: only a second-phase vote promises a lock, and it stores it.
-- **Votes only go forward,** by view and then by kind, for the same reason: nothing in memory outlasts a crash.
-
-If the leader of the next view is down, nobody forms the second certificate. Then the view ends by a timeout, and its
-block is committed with a later one. That is as in the paper.
-
-## Liveness
-
-Once the network is good, an honest member commits a new block within 2n views. In any n views there are two honest
-leaders in a row, which is what a commit takes; the other n are for members to come together, and for the timers to grow
-to the real delay. The simulator enforces this, with real delays of up to 12 times the configured one.
-
-A member may give a second vote for a block that it does not have. A quorum gave the first vote, so at least t+1 honest
-members have the block and can hand it on.
-
-What no test shows: that the leader's wait for the locks of others is needed. Without it the simulator still sees new
-blocks within the bound.
+- **Timers double** with each group of views that fail, up to a limit.
+- **The record is durable before each signature,** as the paper doesn't treat members that start again.

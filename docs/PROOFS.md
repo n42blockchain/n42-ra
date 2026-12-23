@@ -19,8 +19,7 @@ and writes only its own memory, with no use after free and no data race. That is
 - **That a member votes rightly.** `Member` asks `vote` and `commit` before it signs, but no contract says so, nor that it signs only once the marks are
   durable, that a start finds the marks that it wrote, or what `merge` gives. The rules for locks, for certificates and for finality have no contract either, so
   neither safety nor progress of the chain is proved. The tests, the simulators and `trial-mutants.sh` speak for them.
-- That anything else is correct. One more function has a contract: `for_linux` of `node` gives Linux only paths that end at
-  their first zero and fit. Before that, a path with a zero in it would have been read wrongly. Nothing says that decoding inverts encoding, or that a forged
+- That anything else is correct. No other function has a contract. Nothing says that decoding inverts encoding, or that a forged
   signature is refused. Only the tests speak for that.
 - That the code doesn't panic, end or run for ever. In this dialect an overflow or an index out of bounds panics.
 - What `build.sh` builds. It uses the same sources, but skips the proofs, and so gives no guarantee.
@@ -29,4 +28,4 @@ and writes only its own memory, with no use after free and no data race. That is
 kernel, the front end, the models of x86 and Linux, and the build. There are no axioms, and no `unsafe` code of our own.
 
 `bazel-rules.sh` writes the file of a new crate. Most crates need nothing by hand. Where the compiler leaves a goal, the crate's `proofs/Lib.antt` answers it. So far that is only
-the form of the request of `poll` in `stream` and `peers`, and what the loop of `for_linux` keeps.
+the form of the request of `poll` in `stream` and `peers`.

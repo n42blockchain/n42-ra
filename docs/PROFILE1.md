@@ -27,8 +27,7 @@ reference. ra is written from the standard and the vectors, and takes no code fr
 | Network | TCP with ra's own frames | libp2p: Noise, yamux, GossipSub, and requests in SSZ and Snappy |
 | Phones | None | Each member serves the phones that check blocks |
 
-ra's consensus engine, simulator, vote journal and storage stay useful: the rules of voting are the same HotStuff-2.
-The standard's amendments on timers, locks and restarts must be compared with the engine one by one.
+ra's own chain was removed on 2026-12-23, once seven members ran on Profile 1. Only its storage and cryptography are still in use.
 
 ## Steps
 

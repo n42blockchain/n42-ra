@@ -11,15 +11,7 @@
   sign twice. Never copy one, and never restore a backup of it.
 - **A failed sync of a folder's names is trusted when the process starts again.** File systems with a journal stop after
   such a failure, but nothing here checks that.
-- **Views from peers need a certificate before they reach the journal.** A vote at the highest possible view would block
-  that kind of vote for good.
-- **Links aren't encrypted.** The listener knows who dials, but whoever can change packets can change messages. Votes
-  and proposals have signatures, so that can stop the chain, and not split it.
-- **A member that catches up gives no votes for blocks.** So it counts as one of the t members that may fail.
-- **Nothing removes old blocks from the disk,** and the hash of each final block stays in memory. See M5_DESIGN.md for
-  the numbers.
-- **A snapshot holds up the thread that runs consensus** while it is written. With many accounts that can cost a view.
-- **The first accounts of `node init` are for tests.** All their keys follow from one secret in the network's folder.
+- **Nothing removes old blocks from the disk,** and the hash of each final block stays in memory.
 - **Evidence of double votes is incomplete.** Only the member that receives both votes can see them, it doesn't compare
   votes from a view before the voter's latest, and it keeps what it finds in a file, once for each member. Nothing acts
   on that.

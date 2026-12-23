@@ -1,15 +1,15 @@
 # The consensus engine for Profile 1
 
-Step 5 of [PROFILE1.md](PROFILE1.md). *`crates/member` has all of it, but it isn't in a node yet. `trial.sh` runs it in simulated time, and `trial-mutants.sh` breaks
+Step 5 of [PROFILE1.md](PROFILE1.md). *`crates/member` has all of it, and `n42` runs it. `trial.sh` runs it in simulated time, and `trial-mutants.sh` breaks
 its rules one by one.*
 
-## A new engine beside the old one
+## How it differs from ra's first engine
 
-`crates/consensus` follows the paper with rules of its own, and the first chain of ra uses it. Profile 1 differs in most
-places, so it gets a crate of its own, `member`, with the same shape: a state machine without IO, whose `step` takes the
-time and an event and gives actions. The old one stays as it is until the node runs on Profile 1.
+ra's first chain had an engine that followed the paper with rules of its own. It was removed on 2026-12-23, and git still has it.
+Profile 1 differs in most places. `member` has the same shape: a state machine without IO, whose `step` takes the time and
+an event and gives actions.
 
-| | `consensus` | `member` |
+| | The first engine | `member` |
 |---|---|---|
 | Signatures | Lists of Ed25519 signatures | Joined BLS signatures, on the messages of `profile::message` |
 | Leader | Another one in each view | Stays for the tenure. A timeout ends its time (A15, A22) |

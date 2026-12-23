@@ -1,7 +1,7 @@
 # A node for Profile 1
 
-Step 7 of [ENGINE_DESIGN.md](ENGINE_DESIGN.md): the engine with the network, the execution and the disk. *The parts are
-written, but not the program that joins them.* It is a program of its own, `n42`, so that ra's first chain in `crates/node` stays as it is.
+Step 7 of [ENGINE_DESIGN.md](ENGINE_DESIGN.md): the engine with the network, the execution and the disk. The program is
+`n42`. *It has run only among members of ra.*
 
 It runs only on throwaway chains with throwaway keys. Whether it ever joins a real network is the owner's decision.
 
