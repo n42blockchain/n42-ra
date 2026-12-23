@@ -1,7 +1,7 @@
 # Known limits
 
-- **Nothing about consensus is proved.** The branch `proofs` shows with Bazel that the crates have no undefined behaviour. What
-  `build.sh` builds has no such guarantee, and that a member votes, locks and commits rightly rests on tests alone.
+- **The safety of the consensus isn't proved.** Proved is one small part: the marks of a member's votes allow no two votes in one view. That a member asks them,
+  and that it locks and commits rightly, rests on tests alone. [PROOFS.md](PROOFS.md) says what is covered. What `build.sh` builds has no guarantee.
 - **Signing may leak through timing.** The source of `crypto`, `bls` and `secret.rt` of `secp` takes the same steps for
   every secret, but nothing checks the compiled code. Use throwaway test keys only.
 - **Secret keys stay in memory.** Nothing wipes them after use.
