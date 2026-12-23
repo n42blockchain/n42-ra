@@ -2,12 +2,15 @@
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ask::Reports;
 use gossip::router::{Peer, Verdict};
 use gossip::rpc::Id;
+use execute::transaction::TransactionError;
+use host::batch;
 use host::core::{work, Core, Done, Job, Order};
 use host::fetch::{Fetcher, Want};
 use host::start::{start, Disks, Ready};
@@ -16,6 +19,7 @@ use keep::record::{Owner, RecordFile};
 use member::keys::{Bls, Keys};
 use member::member::{Config, Event, Time};
 use member::record::Record;
+use pool::PoolError;
 use peers::request::{Part, Request, UNAVAILABLE};
 use peers::{Node, Target};
 use profile::certificate::{Certificate, Committee};
@@ -34,6 +38,10 @@ const RANGE_BLOCKS: u64 = 256;
 const RANGE_BYTES: usize = 32 << 20;
 /// How many blocks of others wait for the worker. While more do, new ones are left out, and the engine asks for what it needs.
 const MOST_WAITING: usize = 256;
+/// The same for messages with transactions, whose senders have to try again.
+const MOST_MESSAGES: usize = 64;
+/// More than a list may have, and than any transaction that is valid.
+const LONGEST_MESSAGE: usize = 600_000;
 /// How often the program says how it is.
 const REPORT: Duration = Duration::from_secs(10);
 
@@ -50,6 +58,8 @@ enum Input {
 enum Task {
     Job(Job),
     Serve { peer: Peer, ticket: u64, request: Request },
+    /// A message with transactions.
+    Transactions { id: Id, message: Vec<u8> },
 }
 
 /// Who sent what a job is about.
@@ -97,7 +107,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
     println!("member {me} starts after block {}, and {moved} blocks went into the archive now", worker.last_final().number);
 
     let mut net = peers::Settings::new(settings.network, genesis);
-    net.topics = vec![Topic::Block, Topic::Consensus, Topic::Decisions];
+    net.topics = vec![Topic::Block, Topic::Consensus, Topic::Decisions, Topic::Transactions];
     net.forwards = false;
     net.listen = Some(settings.listen);
     net.targets = settings.peers.iter().map(|address| Target { address: *address, id: None }).collect();
@@ -108,6 +118,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
 
     let (to_engine, input) = channel::<Input>();
     let (to_worker, tasks) = channel::<Task>();
+    let crowd = Arc::new(AtomicUsize::new(0));
     let (to_record, records) = channel::<(u64, Record)>();
     let (its_node, its_engine) = (node.clone(), to_engine.clone());
     spawn("network", move || {
@@ -120,7 +131,8 @@ pub fn run(settings: Settings) -> Result<(), String> {
         }
     })?;
     let (its_node, its_engine) = (node.clone(), to_engine.clone());
-    spawn("blocks", move || work_on(worker, &tasks, &its_node, &its_engine, &seal_key))?;
+    let its_crowd = crowd.clone();
+    spawn("blocks", move || work_on(worker, &tasks, &its_node, &its_engine, &seal_key, &its_crowd))?;
     spawn("record", move || write_down(file, &records, &to_engine))?;
 
     let mut engine = Engine {
@@ -131,6 +143,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
         node,
         to_worker,
         to_record,
+        crowd,
         sources: VecDeque::new(),
         began: Instant::now(),
         said: Instant::now(),
@@ -148,12 +161,24 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> Result<(), String>
 }
 
 /// Does what has to be done with blocks, one after the other.
-fn work_on(mut worker: Worker<Folder>, tasks: &Receiver<Task>, node: &Node, engine: &Sender<Input>, key: &bls::SecretKey) {
+fn work_on(
+    mut worker: Worker<Folder>,
+    tasks: &Receiver<Task>,
+    node: &Node,
+    engine: &Sender<Input>,
+    key: &bls::SecretKey,
+    crowd: &AtomicUsize,
+) {
     while let Ok(task) = tasks.recv() {
         let job = match task {
             Task::Job(job) => job,
             Task::Serve { peer, ticket, request } => {
                 node.answer(peer, ticket, &serve(&worker, request));
+                continue;
+            }
+            Task::Transactions { id, message } => {
+                crowd.fetch_sub(1, Ordering::SeqCst);
+                node.judge(&id, take_in(&mut worker, &message));
                 continue;
             }
         };
@@ -171,6 +196,18 @@ fn work_on(mut worker: Worker<Folder>, tasks: &Receiver<Task>, node: &Node, engi
             return;
         }
     }
+}
+
+/// Only what can't be read is the peer's fault (AM36, items 5 and 8).
+fn take_in(worker: &mut Worker<Folder>, message: &[u8]) -> Verdict {
+    let Ok(transactions) = batch::unpack(message) else { return Verdict::Reject };
+    for transaction in &transactions {
+        match worker.add_transaction(transaction) {
+            Err(PoolError::Transaction(TransactionError::Rlp(_))) => return Verdict::Reject,
+            _ => {}
+        }
+    }
+    Verdict::Accept
 }
 
 fn serve(worker: &Worker<Folder>, request: Request) -> Vec<Part> {
@@ -222,6 +259,8 @@ struct Engine {
     node: Arc<Node>,
     to_worker: Sender<Task>,
     to_record: Sender<(u64, Record)>,
+    /// How many messages with transactions the worker still has to look at.
+    crowd: Arc<AtomicUsize>,
     /// One for each job that isn't done, in their order.
     sources: VecDeque<Source>,
     /// The clock of the reports never goes back.
@@ -351,6 +390,16 @@ impl Engine {
             peers::Event::Check { topic: Topic::Block, id, data } => match Topic::Block.unpack(&data) {
                 Ok(_) if self.sources.len() >= MOST_WAITING => self.node.judge(&id, Verdict::Ignore),
                 Ok(block) => self.give(Job::Arrived { block }, Source::Gossip(id))?,
+                Err(_) => self.node.judge(&id, Verdict::Reject),
+            },
+            peers::Event::Check { topic: Topic::Transactions, id, data } => match Topic::Transactions.unpack(&data) {
+                Ok(message) if message.len() > LONGEST_MESSAGE => self.node.judge(&id, Verdict::Reject),
+                Ok(_) if self.crowd.load(Ordering::SeqCst) >= MOST_MESSAGES => self.node.judge(&id, Verdict::Ignore),
+                Ok(message) => {
+                    self.crowd.fetch_add(1, Ordering::SeqCst);
+                    let task = Task::Transactions { id, message };
+                    self.to_worker.send(task).map_err(|_| "the thread of the blocks has ended")?;
+                }
                 Err(_) => self.node.judge(&id, Verdict::Reject),
             },
             peers::Event::Check { topic, id, data } => {
