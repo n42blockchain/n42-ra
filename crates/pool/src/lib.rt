@@ -9,15 +9,19 @@
 //! run before those of its sender with lower nonces. So when the pool is full, the one that pays least shows which
 //! sender loses one, and that is the one with the sender's highest nonce. No gap comes from that.
 //!
-//! The caller has to limit what each peer may cost. Nothing stays here of a transaction that is refused, so the same
-//! bad one costs a signature each time that it comes, which is most of the work. Nothing gets too old either: one
-//! behind a gap can stay for as long as its sender has the ether for it and others don't pay more.
+//! The caller has to limit what each peer may cost. Most of the work is to find who signed. That is one signature for
+//! each transaction, and one more for each of its authorizations, but those only if nothing else refuses it. The last
+//! ones that were refused for something that never changes are remembered, and cost nothing when they come again. Those
+//! refused because of the state or the pool cost one signature each time.
+//!
+//! Nothing gets too old: one behind a gap can stay for as long as its sender has the ether for it and others don't pay
+//! more.
 
 mod pick;
 
 pub use crate::pick::Pick;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::mem::size_of;
 
 use crypto::keccak256;
@@ -30,6 +34,8 @@ use profile::{Address, Hash};
 const BLOBS: u8 = 3;
 /// About what a transaction takes here besides its lists: its fields, and its places in the maps.
 const OVERHEAD: usize = 1024;
+/// How many refused ones are remembered.
+const MOST_REFUSED: usize = 4096;
 
 /// What the pool has to know of an account.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -136,6 +142,20 @@ pub enum PoolError {
     Full,
 }
 
+impl PoolError {
+    /// Whether it stays so in any state, and took a signature to find.
+    fn is_worth_keeping(self) -> bool {
+        match self {
+            // These are found before the signature.
+            PoolError::Transaction(TransactionError::Rlp(_) | TransactionError::Type) => false,
+            PoolError::Transaction(TransactionError::Chain) => false,
+            PoolError::Transaction(_) | PoolError::NoChain => true,
+            PoolError::TooManyAuthorizations | PoolError::OwnAuthorization => true,
+            _ => false,
+        }
+    }
+}
+
 /// A transaction in the pool.
 pub struct Waiting {
     pub transaction: Transaction,
@@ -200,6 +220,9 @@ pub struct Pool {
     bytes: usize,
     behind: Behind,
     next_age: u64,
+    refused: BTreeMap<Hash, PoolError>,
+    /// The same, the oldest first.
+    refused_order: VecDeque<Hash>,
 }
 
 impl Pool {
@@ -214,6 +237,8 @@ impl Pool {
             bytes: 0,
             behind: Behind::default(),
             next_age: u64::MAX,
+            refused: BTreeMap::new(),
+            refused_order: VecDeque::new(),
         }
     }
 
@@ -245,11 +270,33 @@ impl Pool {
             return Err(PoolError::Blobs);
         }
         // Gossip brings most of them more than once, and the signature takes much longer than this.
-        if self.places.contains_key(&keccak256(bytes)) {
+        let hash = keccak256(bytes);
+        if self.places.contains_key(&hash) {
             return Err(PoolError::Known);
         }
-        let transaction = Transaction::read(bytes, self.chain).map_err(PoolError::Transaction)?;
-        self.add_read(transaction, bytes.to_vec(), state, base_fee)
+        if let Some(error) = self.refused.get(&hash) {
+            return Err(*error);
+        }
+        let result = match Transaction::read(bytes, self.chain) {
+            Ok(transaction) => self.add_read(transaction, bytes.to_vec(), state, base_fee),
+            Err(error) => Err(PoolError::Transaction(error)),
+        };
+        if let Err(error) = result {
+            if error.is_worth_keeping() {
+                self.remember(hash, error);
+            }
+        }
+        result
+    }
+
+    fn remember(&mut self, hash: Hash, error: PoolError) {
+        self.refused.insert(hash, error);
+        self.refused_order.push_back(hash);
+        if self.refused_order.len() > MOST_REFUSED {
+            if let Some(oldest) = self.refused_order.pop_front() {
+                self.refused.remove(&oldest);
+            }
+        }
     }
 
     fn add_read<S: State>(
@@ -264,6 +311,9 @@ impl Pool {
         }
         // It may wait until the base fee is low enough.
         transaction.check(U256::ZERO, self.limits.gas).map_err(PoolError::Transaction)?;
+        if transaction.authorizations.len() > self.limits.authorizations {
+            return Err(PoolError::TooManyAuthorizations);
+        }
         let hash = transaction.hash;
         let account = state.sender(&transaction.sender);
         if account.has_code {
@@ -276,17 +326,9 @@ impl Pool {
         if !self.pays_enough(&transaction, base_fee) {
             return Err(PoolError::TooCheap);
         }
-        if transaction.authorizations.len() > self.limits.authorizations {
-            return Err(PoolError::TooManyAuthorizations);
-        }
-        let mut new = Waiting::new(transaction, bytes, self.next_age).ok_or(PoolError::Balance)?;
+        let new = Waiting::new(transaction, bytes, self.next_age).ok_or(PoolError::Balance)?;
         let place = new.place();
         let is_behind = self.check_with_others(&new, &account)? < ahead;
-        // This takes the most time, so it comes after all that can refuse it for less.
-        new.authorities = authorities(&new.transaction);
-        if new.authorities.contains(&place.0) {
-            return Err(PoolError::OwnAuthorization);
-        }
 
         let nonce_before = self.senders.get(&place.0).map(|own| own.nonce);
         let mut gone = Vec::new();
@@ -297,7 +339,8 @@ impl Pool {
         let result = if is_behind && is_too_much {
             Err(PoolError::Gap)
         } else {
-            self.make_room(&place, small(base_fee), &mut gone)
+            // This takes the most time, so it comes after all that can refuse it for less.
+            self.make_room(&place, small(base_fee), &mut gone).and_then(|_| self.find_authorities(&place))
         };
         if let Err(error) = result {
             self.remove(&place);
@@ -311,6 +354,16 @@ impl Pool {
         }
         self.next_age -= 1;
         Ok(hash)
+    }
+
+    fn find_authorities(&mut self, place: &Place) -> Result<(), PoolError> {
+        let waiting = self.senders.get_mut(&place.0).and_then(|own| own.waiting.get_mut(&place.1));
+        if let Some(waiting) = waiting {
+            let authorizations = &waiting.transaction.authorizations;
+            let found = authorities(&place.0, authorizations, |one| one.signer());
+            waiting.authorities = found.ok_or(PoolError::OwnAuthorization)?;
+        }
+        Ok(())
     }
 
     fn pays_enough(&self, transaction: &Transaction, base_fee: U256) -> bool {
@@ -500,10 +553,23 @@ fn is_raised(old: u128, new: u128) -> bool {
     }
 }
 
-/// All whose signature is right. Whether an authorization has any effect doesn't matter to those who vote.
-fn authorities(transaction: &Transaction) -> Vec<Address> {
-    let all: BTreeSet<Address> = transaction.authorizations.iter().filter_map(|one| one.signer()).collect();
-    all.into_iter().collect()
+/// All whose signature is right, each once, or `None` as soon as one is the sender. Whether an authorization has any
+/// effect doesn't matter to those who vote.
+fn authorities(
+    sender: &Address,
+    authorizations: &[Authorization],
+    mut signer_of: impl FnMut(&Authorization) -> Option<Address>,
+) -> Option<Vec<Address>> {
+    let mut all = BTreeSet::new();
+    for one in authorizations {
+        if let Some(signer) = signer_of(one) {
+            if signer == *sender {
+                return None;
+            }
+            all.insert(signer);
+        }
+    }
+    Some(all.into_iter().collect())
 }
 
 /// Prices of transactions have no more than 128 bits. A base fee that has more is above all of them.
