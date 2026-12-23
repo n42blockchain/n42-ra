@@ -53,3 +53,6 @@
   only if the makers of the blocks pick as `pool` does.
 - **The simulator says little of how fast a member recovers.** It calls a member stuck after 1120 delays. The slowest that
   was seen needed 450, so a fault that only makes members slower could pass.
+- **Strangers can still cost a member of `n42` some time.** Its answers to questions for certificates and reports cost signatures, and
+  only their number is limited. How much that is hasn't been measured. Members have to be named in the command line, or false
+  messages from their address, also of others there, shut them out for up to a minute.

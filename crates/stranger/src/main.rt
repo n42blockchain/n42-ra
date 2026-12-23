@@ -8,12 +8,17 @@
 //! - `fresh`: the same as `forged`, but under a new name after each time that it is sent away.
 //! - `range`: requests for blocks, as many as may be open.
 //! - `zeros`: blocks of 60 MiB that take next to no room on the way.
+//! - `paupers`: transfers with good signatures, from accounts that have nothing. Nobody has done wrong who passes them on.
+//! - `burst`: 250 messages as of `forged` at once, under a new name each time.
+//! - `silent`: says that it has more blocks than anybody, and never answers.
 //!
 //! PAUSE is how many milliseconds an identity waits between two messages.
 
 use std::time::{Duration, Instant};
 
 use gossip::router::Verdict;
+use host::batch;
+use host::transfer::Account;
 use peers::request::Request;
 use peers::{Event, Node, Settings, Target};
 use profile::certificate::{Certificate, Committee, Joined};
@@ -31,12 +36,14 @@ fn main() {
     let seconds: u64 = words[4].parse().unwrap();
     let hash = genesis.header.hash();
     let members = genesis.settings.members.len();
+    let chain = genesis.settings.chain;
+    assert!(chain != 94, "never the real chain");
     let end = Instant::now() + Duration::from_secs(seconds);
     let mut threads = Vec::new();
     for at in 0..count {
         let committee = Committee::new(&genesis).unwrap();
         let mode = mode.clone();
-        threads.push(std::thread::spawn(move || one(at, hash, members, committee, target, mode, end)));
+        threads.push(std::thread::spawn(move || one(at, hash, chain, members, committee, target, mode, end)));
     }
     let mut total = 0u64;
     for thread in threads {
@@ -45,16 +52,33 @@ fn main() {
     println!("{mode}: {total} in {seconds} s from {count} identities");
 }
 
-fn enter(hash: [u8; 32], target: std::net::SocketAddr) -> Node {
+fn enter(hash: [u8; 32], target: std::net::SocketAddr, mode: &str) -> Node {
     let mut settings = Settings::new(secp::SecretKey::from_bytes(&random().unwrap()).unwrap(), hash);
-    settings.topics = vec![Topic::Consensus, Topic::Decisions, Topic::Block];
+    settings.topics = vec![Topic::Consensus, Topic::Decisions, Topic::Block, Topic::Transactions];
     settings.targets = vec![Target { address: target, id: None }];
     settings.forwards = false;
-    Node::start(settings).unwrap()
+    settings.serves_blocks = mode == "silent";
+    let node = Node::start(settings).unwrap();
+    if mode == "silent" {
+        node.set_height(1 << 40);
+    }
+    node
 }
 
-fn one(at: usize, hash: [u8; 32], members: usize, committee: Committee, target: std::net::SocketAddr, mode: String, end: Instant) -> u64 {
-    let mut node = enter(hash, target);
+/// Transfers of accounts that nobody has ever given anything.
+fn paupers(chain: u64, count: usize) -> Vec<Vec<u8>> {
+    let mut all = Vec::new();
+    while all.len() < count {
+        let key = secp::SecretKey::from_bytes(&random().unwrap()).unwrap();
+        all.extend(Account::new(key).and_then(|mut account| account.transfer(chain, &[1; 20])));
+    }
+    all
+}
+
+fn one(at: usize, hash: [u8; 32], chain: u64, members: usize, committee: Committee, target: std::net::SocketAddr, mode: String, end: Instant) -> u64 {
+    let mut transfers = if mode == "paupers" { paupers(chain, 2048) } else { Vec::new() };
+    let mut node = enter(hash, target, &mode);
+    let is_new_each_time = mode == "fresh" || mode == "burst";
     // The signature is a real point, but of another key.
     let signature = bls::SecretKey::from_bytes(&[7; 32]).unwrap().sign(b"nothing");
     let mut heard: Option<Message> = None;
@@ -63,14 +87,14 @@ fn one(at: usize, hash: [u8; 32], members: usize, committee: Committee, target: 
     let mut next = Instant::now();
     let pause: u64 = std::env::var("PAUSE").ok().and_then(|text| text.parse().ok()).unwrap_or(10);
     while Instant::now() < end {
-        if mode == "fresh" && peer.is_none() && went > 0 {
+        if is_new_each_time && peer.is_none() && went > 0 {
             went = 0;
-            node = enter(hash, target);
+            node = enter(hash, target, &mode);
         }
         while let Some(event) = node.next(Instant::now() + Duration::from_millis(1)) {
             match event {
                 Event::Came { peer: it, .. } => { peer = Some(it); open = 0; next = Instant::now() + Duration::from_secs(2); }
-                Event::Went { why, .. } => { peer = None; went += 1; if went < 3 && mode != "fresh" { println!("{at}: went: {why}"); } }
+                Event::Went { why, .. } => { peer = None; went += 1; if went < 3 && !is_new_each_time { println!("{at}: went: {why}"); } }
                 Event::Check { topic, id, data, .. } => {
                     node.judge(&id, Verdict::Ignore);
                     if topic == Topic::Consensus {
@@ -118,9 +142,16 @@ fn one(at: usize, hash: [u8; 32], members: usize, committee: Committee, target: 
             if node.publish(Topic::Consensus, Topic::Consensus.pack(&message.seal_for(&committee)).unwrap()) {
                 sent += 1;
             }
-        } else if (mode == "forged" || mode == "fresh") && Instant::now() >= next {
+        } else if mode == "paupers" && Instant::now() >= next {
             next = Instant::now() + Duration::from_millis(pause);
-            {
+            // The pool doesn't remember them, so the same ones in another order cost as much again.
+            transfers.rotate_left(1);
+            for message in batch::pack(&transfers[..256]) {
+                sent += node.publish(Topic::Transactions, Topic::Transactions.pack(&message).unwrap()) as u64;
+            }
+        } else if matches!(mode.as_str(), "forged" | "fresh" | "burst") && Instant::now() >= next {
+            next = Instant::now() + Duration::from_millis(if mode == "burst" { 2000 } else { pause });
+            for _ in 0..if mode == "burst" { 250 } else { 1 } {
                 view += 1;
                 let joined = Joined::with_signature(members, &[0, 1, 2], signature).unwrap();
                 let highest = Certificate::Of { view: view - 1, block: random().unwrap(), joined };

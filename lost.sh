@@ -49,9 +49,21 @@ awk '/^odd: this member goes on without its record/ { lost = NR }
        print "floor " floor ", commit of view " commit ", first signature in view " view " and not up to " above
        exit !(lost && lost < given && given < free && free < signed && commit > floor && above >= commit && view > above)
      }' "$folder/log-again" || fail "it signed too early"
+# The same happens to another one, which first starts without a floor, and then its operator gives one. Its record of the first
+# start knows nothing, so the operator is heard.
+kill -KILL "${members[1]}"; wait "${members[1]}" 2> /dev/null || true
+mv "$folder/member-1/record" "$folder/record-1"
+start 1 log-silent
+within 10 "it doesn't say that its record is gone" grep -q '^odd: this member goes on without its record' "$folder/log-silent"
+kill -KILL "${members[1]}"; wait "${members[1]}" 2> /dev/null || true
+start 1 log-floor --floor $(($(last log-0) + 60))
+within 10 "the operator isn't heard" grep -q '^the operator gives the floor' "$folder/log-floor"
+within 20 "it follows no more" has log-floor $(($(last log-0) + 3))
+! grep -q '^signs for the first time' "$folder/log-floor" || fail "it signed below the floor"
+
 for me in 0 1 2 3; do kill -0 "${members[me]}" 2> /dev/null || fail "member $me has ended"; done
 # The same number with two hashes is a fork.
 [ -z "$(awk '$1 == "final" { print $2, $3 }' "$folder"/log-* | sort -u | awk '{ print $1 }' | uniq -d)" ] || fail "FORK"
-echo "final blocks: $(last log-0) $(last log-1) $(last log-again) $(last log-3); member 2 lost its record after $before"
+echo "final blocks: $(last log-0) $(last log-floor) $(last log-again) $(last log-3); member 2 lost its record after $before"
 grep -h '^odd' "$folder"/log-* | sort | uniq -c | head -n 20
 echo "no fork"

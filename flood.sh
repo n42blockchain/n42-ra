@@ -1,10 +1,12 @@
 #!/bin/bash
-# flood.sh [MODE]: four members make blocks while strangers with no key send each of them forged messages as fast as they can.
+# flood.sh [MODE...]: four members make blocks while strangers with no key send each of them forged messages as fast as they can.
 # The members know each other by name. For 20 s nobody disturbs them, and then for 30 s the strangers do. The members have to go on at two thirds of the speed.
-# MODE is what `stranger` sends, BASE the first of four ports, N42 the program of the members, EACH how many strangers there are.
+# MODE is what `stranger` sends, and several run one after the other, BASE the first of four ports, N42 the program of the members, EACH how many strangers there are.
 set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
 source ./watched.sh "$@"
+
+if [ $# -gt 1 ]; then for mode; do ./flood.sh "$mode"; done; exit; fi
 
 BASE=${BASE:-27130} MODE=${1:-forged} EACH=${EACH:-3}
 N42=${N42:-build/release/n42} STRANGER=${STRANGER:-build/release/stranger}
@@ -33,7 +35,14 @@ if [ "$MODE" = reused ]; then
   # Without a quorum the members give up their views, so that there are real Timeouts to use again.
   sleep 2; kill -STOP "${started[2]}" "${started[3]}"; sleep 10; kill -CONT "${started[2]}" "${started[3]}"; sleep 6
 fi
-sleep 2; first=$(last); sleep 30; loud=$(($(last) - first)); sleep 1
+sleep 2; first=$(last)
+if [ "$MODE" = silent ]; then
+  # It has to catch up while most of those that it may ask say nothing.
+  kill -STOP "${started[3]}"; sleep 12; kill -CONT "${started[3]}"; sleep 18
+else
+  sleep 30
+fi
+ loud=$(($(last) - first)); sleep 1
 cat "$folder"/stranger-*
 echo "final blocks: $quiet in 20 quiet seconds, $loud in 30 s under $MODE"
 [ "$quiet" -ge 10 ] && [ $((loud * 20 * 3)) -ge $((quiet * 30 * 2)) ] || { grep -h '^odd\|^view' "$folder"/log-* | tail -n 8; echo "FAILED"; exit 1; }
