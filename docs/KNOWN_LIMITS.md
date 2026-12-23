@@ -46,8 +46,10 @@
   built yet.
 - **Nobody may put back a copy of a member's folder, or of a file in it.** An older record forgets votes, and the member
   could vote twice. Some such copies are noticed, but not all of them.
-- **`pool` isn't ready for a chain that strangers can use.** Only `n42` has it, for throwaway chains. A stranger can keep others out of the
-  blocks at next to no cost: by a transaction that is never taken but makes room for older ones, or by one that declares
-  far more gas than it uses. It also recovers all signers of a transaction before it looks at cheaper reasons to refuse.
+- **`pool` can be filled by whoever pays a little.** Only `n42` has it, for throwaway chains. A sender pays for the gas that a
+  transaction uses, but a block counts what it declares. So about 15 accounts can fill a block of 480M gas almost for
+  nothing, and one account a block of 30M. Only the chain's rules could end that. Anybody can also send in an old
+  authorization of another account, which keeps that account out of the same block. It gets in after two blocks at most, but
+  only if the makers of the blocks pick as `pool` does.
 - **The simulator says little of how fast a member recovers.** It waits as long as the engine's own longest patience
   allows, so it finds a member that stands still for good, and not one that is only slow.

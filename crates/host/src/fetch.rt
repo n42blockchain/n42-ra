@@ -9,8 +9,12 @@ use verify::body;
 
 use crate::core::Job;
 
-/// How long an answer may take before somebody else is asked for the same.
+/// How long a peer may be silent before somebody else is asked for the same. This doubles while nothing comes at all, as
+/// the line may just be slow, and halves with each answer.
 const PATIENCE: Time = 4000;
+const MOST_PATIENCE: Time = 32_000;
+/// How long one answer may take in all, for a peer that gives a little now and then.
+const LONGEST: Time = 60_000;
 /// How many requests may be open at once. The rest comes with the engine's next word.
 const MOST_OPEN: usize = 16;
 /// How many blocks a range has at most. They are all in memory before the engine gets them.
@@ -30,6 +34,8 @@ struct Open {
     peer: Peer,
     want: Want,
     since: Time,
+    /// When something came last.
+    heard: Time,
     blocks: Vec<Vec<u8>>,
     bytes: usize,
 }
@@ -45,6 +51,7 @@ pub struct Fetcher {
     peers: Vec<Known>,
     open: Vec<Open>,
     turns: u64,
+    patience: Time,
 }
 
 /// What a peer is at fault for.
@@ -52,7 +59,7 @@ pub type Fault = &'static str;
 
 impl Fetcher {
     pub fn new() -> Fetcher {
-        Fetcher { peers: Vec::new(), open: Vec::new(), turns: 0 }
+        Fetcher { peers: Vec::new(), open: Vec::new(), turns: 0, patience: PATIENCE }
     }
 
     pub fn came(&mut self, peer: Peer) {
@@ -70,9 +77,19 @@ impl Fetcher {
         self.open.retain(|open| open.peer != peer);
     }
 
+    /// Gives up the request for this if it takes too long. What came of a range until then isn't lost.
+    pub fn give_up(&mut self, now: Time, want: Want) -> Option<Job> {
+        let is_over = |open: &Open| now >= open.heard.saturating_add(self.patience) || now >= open.since.saturating_add(LONGEST);
+        let at = self.open.iter().position(|open| open.want == want && is_over(open))?;
+        let open = self.open.remove(at);
+        if open.blocks.is_empty() {
+            self.patience = (self.patience * 2).min(MOST_PATIENCE);
+        }
+        whole(open)
+    }
+
     /// Whom to ask, and for what. Nothing if it is asked for already, or if nobody can be asked now.
-    pub fn want(&mut self, now: Time, want: Want) -> Option<(Peer, Request)> {
-        self.open.retain(|open| open.want != want || now < open.since.saturating_add(PATIENCE));
+    pub fn want(&mut self, want: Want) -> Option<(Peer, Request)> {
         if self.open.iter().any(|open| open.want == want) || self.open.len() >= MOST_OPEN {
             return None;
         }
@@ -95,11 +112,11 @@ impl Fetcher {
 
     /// The network took the request, and gave it this ticket.
     pub fn asked(&mut self, now: Time, ticket: u64, peer: Peer, want: Want) {
-        self.open.push(Open { ticket, peer, want, since: now, blocks: Vec::new(), bytes: 0 });
+        self.open.push(Open { ticket, peer, want, since: now, heard: now, blocks: Vec::new(), bytes: 0 });
     }
 
     /// A part of an answer. A block that was asked for by its hash comes out at once.
-    pub fn part(&mut self, ticket: u64, part: Part) -> Result<Option<Job>, Fault> {
+    pub fn part(&mut self, now: Time, ticket: u64, part: Part) -> Result<Option<Job>, Fault> {
         let Some(at) = self.open.iter().position(|open| open.ticket == ticket) else { return Ok(None) };
         let open = &mut self.open[at];
         let Part::Block(block) = part else { return Ok(None) };
@@ -107,6 +124,7 @@ impl Fetcher {
         match open.want {
             Want::Block(hash) if header.hash() == hash => {
                 self.open.remove(at);
+                self.patience = (self.patience / 2).max(PATIENCE);
                 Ok(Some(Job::Arrived { block }))
             }
             Want::From(start) if Some(header.number) == start.checked_add(open.blocks.len() as u64) => {
@@ -115,6 +133,7 @@ impl Fetcher {
                     return Err("it gave more than it was asked for");
                 }
                 open.blocks.push(block);
+                open.heard = now;
                 Ok(None)
             }
             _ => Err("it gave another block than it was asked for"),
@@ -125,7 +144,14 @@ impl Fetcher {
     pub fn done(&mut self, ticket: u64) -> Option<Job> {
         let at = self.open.iter().position(|open| open.ticket == ticket)?;
         let open = self.open.remove(at);
-        // The certificate for a block is in a later one, so a single one proves nothing.
-        (open.blocks.len() > 1).then_some(Job::Range { blocks: open.blocks })
+        if !open.blocks.is_empty() {
+            self.patience = (self.patience / 2).max(PATIENCE);
+        }
+        whole(open)
     }
+}
+
+/// The certificate for a block is in a later one, so a single one proves nothing.
+fn whole(open: Open) -> Option<Job> {
+    (open.blocks.len() > 1).then_some(Job::Range { blocks: open.blocks })
 }
