@@ -1,0 +1,253 @@
+use std::cell::RefCell;
+
+use gossip::router::Peer;
+use member::member::Event;
+use peers::request::{Part, Request, UNAVAILABLE};
+use profile::report::{write_view_certificate, Proof, Refusal};
+use profile::Hash;
+use stream::identity::PeerId;
+
+use super::{cheap_proof, name};
+use crate::{Network, Time, Ways, GAP, LATER, LEAST_PAUSE, STEPS};
+
+/// Writes down what it is told to do. Peer 10 is the node with the name 0, and so on.
+struct Wire {
+    connected: Vec<(Peer, PeerId)>,
+    asked: RefCell<Vec<(Peer, u64)>>,
+    told: RefCell<Vec<(Peer, u64, Option<Part>)>>,
+    blamed: RefCell<Vec<Peer>>,
+}
+
+impl Network for Wire {
+    fn connected(&self) -> Vec<(Peer, PeerId)> {
+        self.connected.clone()
+    }
+
+    fn nonce(&self) -> Option<Hash> {
+        panic!("nothing is signed")
+    }
+
+    /// The ticket is the number of the question.
+    fn ask(&self, peer: Peer, request: Request) -> Option<u64> {
+        let Request::Certificate(view) = request else { panic!("{request:?}") };
+        self.asked.borrow_mut().push((peer, view));
+        Some(self.asked.borrow().len() as u64)
+    }
+
+    fn give_up(&self, _peer: Peer, _ticket: u64) {
+        panic!("a late answer is as good")
+    }
+
+    fn tell(&self, peer: Peer, ticket: u64, answer: Option<Part>) {
+        self.told.borrow_mut().push((peer, ticket, answer));
+    }
+
+    fn blame(&self, peer: Peer) {
+        self.blamed.borrow_mut().push(peer);
+    }
+}
+
+/// Nodes 1 to 3 belong to the other members, and those after them to nobody.
+fn wire(nodes: std::ops::Range<usize>) -> Wire {
+    let connected = nodes.map(|number| (10 + number as Peer, name(number))).collect();
+    Wire { connected, asked: RefCell::default(), told: RefCell::default(), blamed: RefCell::default() }
+}
+
+fn ways() -> Ways {
+    Ways::new(4, (1..4).map(|number| name(number)).collect())
+}
+
+/// Goes on from one deadline to the next, and gives the times at which peers were asked. Each question has to be about
+/// this view.
+fn run(ways: &mut Ways, wire: &Wire, view: u64, from: Time, until: Time) -> Vec<(Time, Peer)> {
+    let (mut now, mut all) = (from, Vec::new());
+    while now < until {
+        let before = wire.asked.borrow().len();
+        ways.tick(now, Some(view), wire);
+        for (peer, of) in &wire.asked.borrow()[before..] {
+            assert_eq!(*of, view);
+            all.push((now, *peer));
+        }
+        assert!(ways.next_deadline() > now, "it wants to be called for ever");
+        now = ways.next_deadline();
+    }
+    all
+}
+
+fn times(asked: &[(Time, Peer)], peer: Peer) -> Vec<Time> {
+    asked.iter().filter(|(_, other)| *other == peer).map(|(at, _)| *at).collect()
+}
+
+/// In another view than its first one.
+fn later() -> Ways {
+    let mut ways = ways();
+    ways.tick(0, Some(4), &wire(0..0));
+    ways.tick(0, Some(5), &wire(0..0));
+    ways
+}
+
+#[test]
+fn everyone_is_asked_once_in_the_first_view() {
+    let (mut ways, mut net) = (ways(), wire(1..3));
+    assert_eq!(run(&mut ways, &net, 5, 0, 60_000), [(0, 11), (0, 12)]);
+    // One that comes later, as its member started later, or whose connection broke.
+    net.connected = wire(1..4).connected;
+    assert_eq!(run(&mut ways, &net, 5, 60_000, 90_000), [(60_000, 13)]);
+    net.connected.remove(0);
+    assert_eq!(run(&mut ways, &net, 5, 90_000, 90_001), []);
+    net.connected.push((99, name(1)));
+    assert_eq!(run(&mut ways, &net, 5, 90_001, 99_000), [(90_001, 99)]);
+    // Not in any later view, and not when it comes back to that number.
+    net.connected.push((14, name(4)));
+    assert_eq!(run(&mut ways, &net, 6, 99_000, 200_000), []);
+    // A member that has stopped for good asks nobody.
+    let mut ways = super::ways::ways();
+    ways.tick(0, None, &net);
+    assert!(net.asked.borrow().len() == 4 && ways.next_deadline() == Time::MAX);
+}
+
+#[test]
+fn many_strangers_are_greeted_in_turns() {
+    let (mut ways, net) = (ways(), wire(1..14));
+    let asked = run(&mut ways, &net, 5, 0, 60_000);
+    let at = |time: Time| asked.iter().filter(|(at, _)| *at == time).count();
+    // The three members, and four others at a time.
+    assert_eq!((at(0), at(GAP), at(2 * GAP), asked.len()), (7, 4, 2, 13));
+    assert!((11..14u64).all(|peer| times(&asked, peer) == [0]));
+}
+
+#[test]
+fn a_member_that_gave_up_asks_again_and_again() {
+    let (mut ways, net) = (later(), wire(1..4));
+    assert_eq!(run(&mut ways, &net, 5, 0, 1000), []);
+    ways.gave_up(1000, 5);
+    let asked = run(&mut ways, &net, 5, 1000, 25_000);
+    for peer in 11..14u64 {
+        assert_eq!(times(&asked, peer), [2000, 4000, 8000, 16_000, 24_000]);
+    }
+    assert_eq!((STEPS, LATER), ([1000, 3000, 7000], 8000));
+    // Its Timeout goes out again, and all begins from there.
+    ways.gave_up(25_000, 5);
+    assert_eq!(times(&run(&mut ways, &net, 5, 25_000, 32_001), 11), [26_000, 28_000, 32_000]);
+    // Another Timeout, for others that are behind, changes nothing here.
+    ways.gave_up(33_000, 3);
+    assert_eq!(times(&run(&mut ways, &net, 5, 33_000, 50_000), 11), [40_000, 48_000]);
+    // After a pause of the whole program it asks once.
+    ways.gave_up(100_000, 5);
+    assert_eq!(times(&run(&mut ways, &net, 5, 150_000, 154_000), 11), [150_000]);
+}
+
+#[test]
+fn a_new_view_ends_all_questions() {
+    let (mut ways, net) = (ways(), wire(1..4));
+    // The last ones would come at the end of the gap.
+    assert_eq!(run(&mut ways, &net, 5, 0, 1).len(), 3);
+    ways.gave_up(0, 5);
+    ways.tick(1000, Some(5), &net);
+    assert_eq!((net.asked.borrow().len(), ways.next_deadline()), (3, GAP));
+    assert_eq!(run(&mut ways, &net, 6, 1010, 90_000), []);
+}
+
+#[test]
+fn nobody_is_asked_too_often() {
+    let (mut ways, net) = (ways(), wire(1..4));
+    let asked = {
+        let mut asked = run(&mut ways, &net, 5, 0, 1);
+        ways.gave_up(10, 5);
+        asked.extend(run(&mut ways, &net, 5, 10, 2000));
+        // Again and again, faster than anyone should.
+        for at in 0..40u64 {
+            ways.gave_up(2000 + 300 * at, 5);
+            asked.extend(run(&mut ways, &net, 5, 2000 + 300 * at, 2300 + 300 * at));
+        }
+        asked.extend(run(&mut ways, &net, 5, 14_000, 60_000));
+        asked
+    };
+    // Late, but not left out.
+    assert_eq!(times(&asked, 11)[..2], [0, GAP]);
+    for peer in 11..14u64 {
+        assert!(times(&asked, peer).windows(2).all(|pair| pair[1] >= pair[0] + GAP), "{asked:?}");
+    }
+}
+
+#[test]
+fn strangers_take_turns() {
+    // Ten strangers, of whom four are asked each time.
+    let (mut ways, net) = (later(), wire(1..14));
+    ways.gave_up(0, 5);
+    let asked = run(&mut ways, &net, 5, 0, 16_000);
+    for time in [1000, 3000, 7000, 15_000] {
+        let peers: Vec<Peer> = asked.iter().filter(|(at, _)| *at == time).map(|(_, peer)| *peer).collect();
+        assert!(peers.len() == 7 && peers[..3] == [11, 12, 13], "{peers:?}");
+    }
+    // Nobody is asked twice before all others were asked once.
+    let counts: Vec<usize> = (14..24u64).map(|peer| times(&asked, peer).len()).collect();
+    assert!(counts.iter().all(|count| *count == 1 || *count == 2) && counts.iter().sum::<usize>() == 16, "{counts:?}");
+}
+
+/// The answer to a question of this peer, and the view that it was for.
+fn answer(ways: &mut Ways, net: &Wire, now: Time, peer: Peer, proof: Option<Proof>) -> Option<Part> {
+    let event = peers::Event::Asked { ticket: 7, peer, request: Request::Certificate(5) };
+    let way_out = |view: u64| {
+        assert_eq!(view, 5);
+        proof
+    };
+    assert!(ways.take(now, &event, way_out, |_| panic!("nobody answered"), net).is_none());
+    let mut told = std::mem::take(&mut *net.told.borrow_mut());
+    // Each question gets one, or the stream would stay open.
+    assert_eq!(told.len(), 1);
+    let (to, ticket, answer) = told.remove(0);
+    assert_eq!((to, ticket), (peer, 7));
+    answer
+}
+
+#[test]
+fn everyone_gets_an_answer_but_not_too_often() {
+    let (mut ways, mut net) = (ways(), wire(1..40));
+    let (proof, none) = (cheap_proof(4, 9), Part::Refused { code: UNAVAILABLE, reason: String::new() });
+    let good = Part::Certificate(write_view_certificate(&proof));
+    assert_eq!(answer(&mut ways, &net, 0, 11, Some(proof.clone())), Some(good.clone()));
+    // Another connection of the same node changes nothing.
+    net.connected.push((99, name(1)));
+    assert_eq!(answer(&mut ways, &net, LEAST_PAUSE - 1, 99, Some(proof.clone())), None);
+    assert_eq!(answer(&mut ways, &net, LEAST_PAUSE, 11, None), Some(none.clone()));
+    // To have nothing to give is an answer too.
+    assert_eq!(answer(&mut ways, &net, LEAST_PAUSE + 1, 11, Some(proof.clone())), None);
+    assert_eq!((ways.refused(), ways.refused()), (2, 0));
+
+    // Fourteen strangers in a second, and each member besides.
+    for peer in 14..28u64 {
+        assert_eq!(answer(&mut ways, &net, 5000, peer, Some(proof.clone())), Some(good.clone()));
+    }
+    assert_eq!(answer(&mut ways, &net, 5000 + LEAST_PAUSE - 1, 28, Some(proof.clone())), None);
+    assert_eq!(answer(&mut ways, &net, 5000 + LEAST_PAUSE - 1, 12, Some(proof.clone())), Some(good.clone()));
+    assert_eq!(answer(&mut ways, &net, 5000 + LEAST_PAUSE, 28, Some(proof.clone())), Some(good));
+    // One that has gone.
+    assert_eq!(answer(&mut ways, &net, 9000, 1000, Some(proof)), None);
+}
+
+#[test]
+fn only_what_was_asked_for_counts() {
+    let (mut ways, net) = (ways(), wire(1..4));
+    run(&mut ways, &net, 5, 0, 1);
+    let proof = cheap_proof(4, 9);
+    let mut give = |ticket: u64, peer: Peer, is_right: bool| {
+        let event = peers::Event::Part { ticket, peer, part: Part::Certificate(vec![1, 2]) };
+        let read = |body: &[u8]| {
+            assert_eq!(body, [1, 2]);
+            if is_right { Ok(proof.clone()) } else { Err(Refusal::Certificate) }
+        };
+        ways.take(1, &event, |_| panic!("nobody asked"), read, &net)
+    };
+    // Somebody else's ticket, one that nobody has, and then its own, but only once.
+    assert!(give(1, 12, true).is_none() && give(9, 11, true).is_none());
+    let Some(Event::Reported { proof: taken }) = give(1, 11, true) else { panic!() };
+    assert_eq!(taken, proof);
+    assert!(give(1, 11, true).is_none() && net.blamed.borrow().is_empty());
+    assert!(give(2, 12, false).is_none() && give(2, 12, false).is_none());
+    assert_eq!(*net.blamed.borrow(), [12]);
+    let done = peers::Event::Done { ticket: 3, peer: 13, result: Ok(()) };
+    assert!(ways.take(1, &done, |_| None, |_| panic!(), &net).is_none());
+    let late = peers::Event::Part { ticket: 3, peer: 13, part: Part::Certificate(vec![1, 2]) };
+    assert!(ways.take(1, &late, |_| None, |_| panic!("it is over"), &net).is_none());
+}
