@@ -15,7 +15,7 @@ It runs only on throwaway chains with throwaway keys. Whether it ever joins a re
 | `follow` | Reads and checks blocks, runs them in a row | Yes. The checks move to a crate that both programs use |
 | Branches | Hold the results of blocks that aren't final | Yes, not used yet |
 | Archive | Blocks, results, state and the record on the disk | `store` has the log and the disk with faults |
-| Pool | Transactions that wait | No |
+| Pool | Transactions that wait | Yes, as `pool`. Nothing uses it yet |
 | Host | Turns actions into work, and answers into events | No |
 
 ## Threads
