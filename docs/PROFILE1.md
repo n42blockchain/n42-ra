@@ -46,7 +46,8 @@ Each ends with the vectors named, the mutants or attacks that belong to it, and 
    V2, V3 (from transactions), V4, V5, V10, V11, and the published Ethereum tests. This is the largest step; its design
    is in [EVM_DESIGN.md](EVM_DESIGN.md). *`crates/secp`,
    `crates/evm` and `crates/execute` run all of it but blobs. Recorded chains of the other clients give the same results,
-   and so do the published Ethereum tests, but for those with blobs.*
+   and so do the published Ethereum tests, but for those with blobs. `crates/evidence` makes the committee's evidence, as in
+   V2 and in 45 recorded headers; nothing checks headers with it yet.*
 4. **Network.** libp2p and its parts, GossipSub with the standard's parameters, SSZ, Snappy, range sync. V9, and a
    session with a running gov5 on this machine. *`crates/wire` has Snappy, the topics, and the names of messages.
    `crates/stream` has all below GossipSub: multistream-select, Noise, yamux and identify. It has talked to rust-libp2p
