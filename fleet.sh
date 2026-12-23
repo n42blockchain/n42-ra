@@ -1,12 +1,12 @@
 #!/bin/bash
 # fleet.sh [SECONDS]: a throwaway chain of four members of Profile 1 on this machine. One of them is killed without a
 # warning and started again. All have to agree on every final block, and the killed one has to get back to the others.
-# It needs `./build.sh release`, and the ports from BASE on (27100).
+# It needs `./build.sh release`, and the ports from BASE on (27120).
 set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
 source ./watched.sh "$@"
 
-seconds=${1:-60} base=${BASE:-27100}
+seconds=${1:-60} base=${BASE:-27120}
 program=$PWD/build/release/n42
 folder=$(mktemp -d "${TMPDIR:-/tmp}/n42-ra-fleet.XXXXXX")
 members=() # process ids
