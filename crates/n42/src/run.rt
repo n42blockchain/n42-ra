@@ -1,9 +1,8 @@
 //! The threads of a member, and what goes between them.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -14,7 +13,7 @@ use execute::transaction::TransactionError;
 use host::batch;
 use host::core::{work, Core, Done, Job, Order};
 use host::fetch::{Fetcher, Want};
-use host::queue::Queue;
+use host::queue::{Queue, MOST_OF_ONE};
 use host::start::{start, Disks, Ready};
 use host::worker::Worker;
 use keep::record::{Owner, RecordFile};
@@ -42,8 +41,8 @@ const RANGE_BLOCKS: u64 = 256;
 const RANGE_BYTES: usize = 32 << 20;
 /// How many blocks of others wait for the worker. While more do, new ones are left out, and the engine asks for what it needs.
 const MOST_WAITING: usize = 256;
-/// The same for messages with transactions, whose senders have to try again.
-const MOST_MESSAGES: usize = 64;
+/// How many messages with transactions wait of each peer. Whose don't get in has to try again.
+const MOST_MESSAGES: usize = 16;
 /// More than a list may have, and than any transaction that is valid.
 const LONGEST_MESSAGE: usize = 600_000;
 /// How often the program says how it is.
@@ -96,10 +95,15 @@ pub fn run(settings: Settings) -> Result<(), String> {
         timers: Timers::new(&settings.genesis.settings, settings.genesis.header.time),
     };
     let base = config.timers.base;
+    // What can fail for another reason comes before the folder is made, as a second try with --new is refused then.
+    let signer = ask::Bls { committee: committee()?, schedule: Schedule::new(&settings.genesis.settings), me, key: secret()? };
+    let keys = Bls { committee: committee()?, key: secret()? };
+    let committee = committee()?;
+    let chain = Chain::start(settings.genesis)?;
     // A folder that a crash could take away would seem to be that of a key that never signed.
     let make = |path: &str| Folder::create(path).map_err(|error| format!("{path}: {error:?}"));
     match (std::path::Path::new(&settings.folder).exists(), settings.is_new) {
-        (true, true) => return Err(format!("{} is there, so this member isn't new: start it without --new", settings.folder)),
+        (true, true) => return Err(format!("{} is there, so this member isn't new: start it without --new. Only if no start ever got as far as to say that it is new, remove the folder and try again", settings.folder)),
         (false, false) if settings.floor.is_none() => {
             return Err(format!("there is no {}. If this key never signed anything on this chain, start with --new. If the folder is lost, make an empty one", settings.folder));
         }
@@ -115,14 +119,13 @@ pub fn run(settings: Settings) -> Result<(), String> {
     };
     let disks = Disks { record: open("record")?, blocks: open("blocks")?, archive: open("archive")? };
     let (owner, floor) = (Owner { genesis, key }, if settings.is_new { Some(0) } else { settings.floor });
-    let signer = ask::Bls { committee: committee()?, schedule: Schedule::new(&settings.genesis.settings), me, key: secret()? };
-    let keys = Bls { committee: committee()?, key: secret()? };
-    let committee = committee()?;
-    let ready = start(disks, Chain::start(settings.genesis)?, Sizes::USUAL, config, keys, owner, floor)?;
+    let ready = start(disks, chain, Sizes::USUAL, config, keys, owner, floor)?;
     let Ready { core, worker, file, first, lost, is_repaired, moved } = ready;
     match lost {
         Some(_) if settings.is_new => println!("this member is new on this chain"),
         Some(lost) => println!("odd: this member goes on without its record: {lost:?}"),
+        // One that lost its record and has no floor yet has a record again, but it knows nothing.
+        None if settings.floor.is_some() && core.durable().abstains => println!("the operator gives the floor"),
         None if settings.floor.is_some() => {
             return Err("this member has its record, which knows better than --floor: start it without".to_string());
         }
@@ -143,9 +146,8 @@ pub fn run(settings: Settings) -> Result<(), String> {
     node.set_height(worker.last_final().number);
     println!("listens on {}, as {}", settings.listen, node.id().to_text());
 
-    let input = Arc::new(Queue::<Input>::new());
-    let (to_worker, tasks) = channel::<Task>();
-    let crowd = Arc::new(AtomicUsize::new(0));
+    let input = Arc::new(Queue::<Input>::new(MOST_OF_ONE));
+    let to_worker = Arc::new(Queue::<Task>::new(MOST_MESSAGES));
     let (to_record, records) = channel::<(u64, Record)>();
     let names: Vec<PeerId> = settings.peers.iter().filter_map(|(_, id)| *id).collect();
     let (its_node, its_engine, its_names) = (node.clone(), input.clone(), names.clone());
@@ -155,9 +157,8 @@ pub fn run(settings: Settings) -> Result<(), String> {
             // A quiet hour isn't the end.
             let Some(event) = its_node.next(Instant::now() + Duration::from_secs(3600)) else { continue };
             // Each of these may cost the engine several signatures. The others cost little, and each peer has only a few open.
-            let (peer, id) = match &event {
-                peers::Event::Check { peer, id, .. } => (*peer, Ok(*id)),
-                peers::Event::Asked { peer, ticket, request: Request::Message(_) } => (*peer, Err(*ticket)),
+            let peer = match &event {
+                peers::Event::Check { peer, .. } | peers::Event::Asked { peer, request: Request::Message(_), .. } => *peer,
                 _ => {
                     match &event {
                         peers::Event::Came { peer, id, .. } if its_names.contains(id) => named.push(*peer),
@@ -168,21 +169,18 @@ pub fn run(settings: Settings) -> Result<(), String> {
                     continue;
                 }
             };
-            if its_engine.message(peer, Input::Network(event)).is_err() {
-                // It sends faster than anybody could check.
-                match id {
-                    Ok(id) => its_node.leave_out(&id, peer),
-                    Err(ticket) => its_node.answer(peer, ticket, &[Part::Received { code: BUSY }]),
-                }
+            if let Err(message) = its_engine.message(peer, Input::Network(event)) {
+                pass_by(&its_node, message);
                 if !named.contains(&peer) {
+                    // It sends faster than anybody could check, or it was sent away already.
                     its_node.expel(peer, "it sent too many messages");
+                    its_engine.bar(peer).into_iter().for_each(|message| pass_by(&its_node, message));
                 }
             }
         }
     })?;
-    let (its_node, its_engine) = (node.clone(), input.clone());
-    let its_crowd = crowd.clone();
-    spawn("blocks", move || work_on(worker, &tasks, &its_node, &its_engine, &seal_key, &its_crowd))?;
+    let (its_node, its_engine, tasks) = (node.clone(), input.clone(), to_worker.clone());
+    spawn("blocks", move || work_on(worker, &tasks, &its_node, &its_engine, &seal_key))?;
     let its_engine = input.clone();
     spawn("record", move || write_down(file, &records, &its_engine))?;
 
@@ -194,12 +192,14 @@ pub fn run(settings: Settings) -> Result<(), String> {
         fetcher: Fetcher::new(),
         committee,
         node,
+        input,
         to_worker,
         to_record,
-        crowd,
         sources: VecDeque::new(),
         names,
+        here: HashSet::new(),
         strangers: HashMap::new(),
+        left: HashMap::new(),
         forged: HashMap::new(),
         forged_there: HashMap::new(),
         forged_since: Instant::now(),
@@ -211,7 +211,16 @@ pub fn run(settings: Settings) -> Result<(), String> {
     for event in first {
         engine.step(event)?;
     }
-    engine.go_on(&input)
+    engine.go_on()
+}
+
+/// Nobody will look at this message of a peer. It counts again if somebody else brings it.
+fn pass_by(node: &Node, message: Input) {
+    match message {
+        Input::Network(peers::Event::Check { peer, id, .. }) => node.leave_out(&id, peer),
+        Input::Network(peers::Event::Asked { peer, ticket, .. }) => node.answer(peer, ticket, &[Part::Received { code: BUSY }]),
+        _ => {}
+    }
 }
 
 fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> Result<(), String> {
@@ -219,16 +228,11 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> Result<(), String>
     thread.map(|_| ()).map_err(|error| format!("a thread: {error}"))
 }
 
-/// Does what has to be done with blocks, one after the other.
-fn work_on(
-    mut worker: Worker<Folder>,
-    tasks: &Receiver<Task>,
-    node: &Node,
-    engine: &Queue<Input>,
-    key: &bls::SecretKey,
-    crowd: &AtomicUsize,
-) {
-    while let Ok(task) = tasks.recv() {
+/// Does what has to be done with blocks, one after the other. The engine's jobs come first, and one message with
+/// transactions is the most that one of them waits for. Each peer gets its share of the time that is left.
+fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine: &Queue<Input>, key: &bls::SecretKey) {
+    loop {
+        let Some((peer, task)) = tasks.next(Duration::from_secs(3600), true) else { continue };
         let job = match task {
             Task::Job(job) => job,
             Task::Serve { peer, ticket, request } => {
@@ -236,8 +240,11 @@ fn work_on(
                 continue;
             }
             Task::Transactions { id, message } => {
-                crowd.fetch_sub(1, Ordering::SeqCst);
+                let began = Instant::now();
                 node.judge(&id, take_in(&mut worker, &message));
+                if let Some(peer) = peer {
+                    tasks.took(peer, began.elapsed());
+                }
                 continue;
             }
         };
@@ -320,16 +327,18 @@ struct Engine {
     fetcher: Fetcher,
     committee: Committee,
     node: Arc<Node>,
-    to_worker: Sender<Task>,
+    input: Arc<Queue<Input>>,
+    to_worker: Arc<Queue<Task>>,
     to_record: Sender<(u64, Record)>,
-    /// How many messages with transactions the worker still has to look at.
-    crowd: Arc<AtomicUsize>,
     /// One for each job that isn't done, in their order.
     sources: VecDeque<Source>,
     /// The names of the peers in the command line. They are never sent away for what they bring, only heard later.
     names: Vec<PeerId>,
+    here: HashSet<Peer>,
     /// The other peers, and where they are.
     strangers: HashMap<Peer, IpAddr>,
+    /// Those of them that went in this minute, as some of their messages may still wait.
+    left: HashMap<Peer, IpAddr>,
     /// How much false each stranger brought in this minute, and each address.
     forged: HashMap<Peer, u64>,
     forged_there: HashMap<IpAddr, u64>,
@@ -343,7 +352,8 @@ struct Engine {
 }
 
 impl Engine {
-    fn go_on(&mut self, input: &Queue<Input>) -> Result<(), String> {
+    fn go_on(&mut self) -> Result<(), String> {
+        let input = self.input.clone();
         loop {
             let member = self.core.member();
             let is_over = self.core.durable().halted.is_some();
@@ -352,8 +362,10 @@ impl Engine {
             let wait = self.core.member().next_deadline().saturating_sub(now());
             let asks = self.reports.next_deadline().min(self.ways.next_deadline());
             let wait = wait.min(asks.saturating_sub(self.steady())).min(1000);
-            if let Some((peer, next)) = input.next(Duration::from_millis(wait)) {
-                let (began, before) = (Instant::now(), self.core.member().forged());
+            // What comes while the member enters a view stays with its peer. The member can't use it before its record is there.
+            let hears = !self.core.member().is_entering();
+            if let Some((peer, next)) = input.next(Duration::from_millis(wait), hears) {
+                let (began, before) = (Instant::now(), self.wrong());
                 match next {
                     Input::Network(event) => self.hear(event)?,
                     Input::Done(done) => self.finish(done)?,
@@ -369,7 +381,7 @@ impl Engine {
                 }
                 if let Some(peer) = peer {
                     input.took(peer, began.elapsed());
-                    let forged = self.core.member().forged() - before;
+                    let forged = self.wrong() - before;
                     if forged > 0 {
                         self.blame(peer, forged);
                     }
@@ -377,6 +389,9 @@ impl Engine {
             }
             if now() >= self.core.member().next_deadline() {
                 self.step(Event::Tick)?;
+            }
+            for want in self.fetcher.due(self.steady()) {
+                self.fetch(want)?;
             }
             let last = self.core.member().committed();
             if last.number > self.told {
@@ -386,6 +401,7 @@ impl Engine {
             if self.forged_since.elapsed() >= Duration::from_secs(60) {
                 self.forged.clear();
                 self.forged_there.clear();
+                self.left.clear();
                 self.forged_since = Instant::now();
             }
             if self.said.elapsed() >= REPORT {
@@ -401,20 +417,36 @@ impl Engine {
         }
     }
 
+    /// How many messages were false until now.
+    fn wrong(&self) -> u64 {
+        self.core.member().forged() + self.deliveries.wrong()
+    }
+
+    /// Sends a peer away. Nobody looks at what still waits of it.
+    fn expel(&self, peer: Peer, why: &str) {
+        self.node.expel(peer, why);
+        let rest = if self.here.contains(&peer) { self.input.bar(peer) } else { self.input.empty(peer) };
+        rest.into_iter().for_each(|message| pass_by(&self.node, message));
+    }
+
     fn blame(&mut self, peer: Peer, forged: u64) {
-        let Some(address) = self.strangers.get(&peer).copied() else { return };
+        let Some(address) = self.strangers.get(&peer).or(self.left.get(&peer)).copied() else { return };
         let count = self.forged.entry(peer).or_insert(0);
         *count += forged;
         let there = self.forged_there.entry(address).or_insert(0);
+        let was_heard = *there <= MOST_FORGED_THERE;
         *there += forged;
         if *there > MOST_FORGED_THERE {
-            for (peer, other) in &self.strangers {
+            if was_heard {
+                println!("odd: no peer without a name is heard from {address} for up to a minute, as false messages came from there");
+            }
+            for (peer, other) in self.strangers.iter().chain(&self.left) {
                 if *other == address {
-                    self.node.expel(*peer, "false messages came from its address");
+                    self.expel(*peer, "false messages came from its address");
                 }
             }
         } else if *count > MOST_FORGED {
-            self.node.expel(peer, "it brought false messages");
+            self.expel(peer, "it brought false messages");
         }
     }
 
@@ -425,7 +457,7 @@ impl Engine {
         }
         self.strangers.insert(peer, address);
         if self.forged_there.get(&address).is_some_and(|there| *there > MOST_FORGED_THERE) {
-            self.node.expel(peer, "false messages came from its address");
+            self.expel(peer, "false messages came from its address");
         }
     }
 
@@ -462,8 +494,8 @@ impl Engine {
                     }
                     self.publish(&message);
                 }
-                Order::Fetch { block } => self.fetch(Want::Block(block))?,
-                Order::FetchRange { from } => self.fetch(Want::From(from))?,
+                Order::Fetch { block } => self.seek(Want::Block(block))?,
+                Order::FetchRange { from } => self.seek(Want::From(from))?,
                 Order::Undecided { proof } => println!("odd: view {} made a block final that isn't known here", proof.view()),
                 Order::Accuse { member, phase, view, first, second } => {
                     let line = format!("member {member} signed {} and {} as {phase:?} of view {view}", text(&first.0), text(&second.0));
@@ -477,7 +509,8 @@ impl Engine {
 
     fn give(&mut self, job: Job, source: Source) -> Result<(), String> {
         self.sources.push_back(source);
-        self.to_worker.send(Task::Job(job)).map_err(|_| "the thread of the blocks has ended".to_string())
+        self.to_worker.own(Task::Job(job));
+        Ok(())
     }
 
     fn publish(&self, message: &Message) {
@@ -490,16 +523,24 @@ impl Engine {
         }
     }
 
+    /// The engine needs this.
+    fn seek(&mut self, want: Want) -> Result<(), String> {
+        self.fetcher.seek(self.steady(), want);
+        self.fetch(want)
+    }
+
     fn fetch(&mut self, want: Want) -> Result<(), String> {
         let now = self.steady();
-        let late = self.fetcher.give_up(now, want);
-        if let Some((peer, request)) = self.fetcher.want(want) {
+        if let Some(job) = self.fetcher.give_up(now, want) {
+            // Whoever gave these was too slow to be told of a fault.
+            return self.give(job, Source::Nobody);
+        }
+        if let Some((peer, request)) = self.fetcher.want(now, want) {
             if let Some(ticket) = self.node.ask(peer, request) {
                 self.fetcher.asked(now, ticket, peer, want);
             }
         }
-        // Whoever gave these was too slow to be told of a fault.
-        late.map_or(Ok(()), |job| self.give(job, Source::Nobody))
+        Ok(())
     }
 
     fn finish(&mut self, mut done: Done) -> Result<(), String> {
@@ -516,7 +557,7 @@ impl Engine {
         match (&source, &wrong) {
             (Source::Gossip(id), Some(_)) => self.judge(id, Verdict::Reject),
             (Source::Gossip(id), None) => self.judge(id, Verdict::Accept),
-            (Source::Peer(peer), Some(_)) => self.node.expel(*peer, "it gave a wrong block"),
+            (Source::Peer(peer), Some(_)) => self.expel(*peer, "it gave a wrong block"),
             _ => {}
         }
         let orders = self.core.done(now(), done);
@@ -542,12 +583,17 @@ impl Engine {
         }
         match event {
             peers::Event::Came { peer, id, address, .. } => {
-                self.fetcher.came(peer);
+                self.here.insert(peer);
+                self.fetcher.came(peer, self.names.contains(&id));
                 self.meet(peer, id, address.ip());
             }
             peers::Event::Went { peer, .. } => {
                 self.fetcher.went(peer);
-                self.strangers.remove(&peer);
+                self.here.remove(&peer);
+                self.input.gone(peer);
+                if let Some(address) = self.strangers.remove(&peer) {
+                    self.left.insert(peer, address);
+                }
             }
             peers::Event::Height { peer, height } => self.fetcher.height(peer, height),
             peers::Event::Check { topic: Topic::Block, id, data, .. } => match Topic::Block.unpack(&data) {
@@ -555,13 +601,12 @@ impl Engine {
                 Ok(block) => self.give(Job::Arrived { block }, Source::Gossip(id))?,
                 Err(_) => self.judge(&id, Verdict::Reject),
             },
-            peers::Event::Check { topic: Topic::Transactions, id, data, .. } => match Topic::Transactions.unpack(&data) {
+            peers::Event::Check { topic: Topic::Transactions, id, data, peer } => match Topic::Transactions.unpack(&data) {
                 Ok(message) if message.len() > LONGEST_MESSAGE => self.judge(&id, Verdict::Reject),
-                Ok(_) if self.crowd.load(Ordering::SeqCst) >= MOST_MESSAGES => self.judge(&id, Verdict::Ignore),
                 Ok(message) => {
-                    self.crowd.fetch_add(1, Ordering::SeqCst);
-                    let task = Task::Transactions { id, message };
-                    self.to_worker.send(task).map_err(|_| "the thread of the blocks has ended")?;
+                    if self.to_worker.message(peer, Task::Transactions { id, message }).is_err() {
+                        self.judge(&id, Verdict::Ignore);
+                    }
                 }
                 Err(_) => self.judge(&id, Verdict::Reject),
             },
@@ -580,7 +625,7 @@ impl Engine {
             peers::Event::Part { ticket, peer, part } => match self.fetcher.part(steady, ticket, part) {
                 Ok(Some(job)) => self.give(job, Source::Peer(peer))?,
                 Ok(None) => {}
-                Err(fault) => self.node.expel(peer, fault),
+                Err(fault) => self.expel(peer, fault),
             },
             peers::Event::Done { ticket, peer, .. } => {
                 if let Some(job) = self.fetcher.done(ticket) {
@@ -589,7 +634,7 @@ impl Engine {
             }
             peers::Event::Asked { request: Request::Report(_) | Request::Certificate(_) | Request::Message(_), .. } => {}
             peers::Event::Asked { ticket, peer, request } => {
-                self.to_worker.send(Task::Serve { peer, ticket, request }).map_err(|_| "the thread of the blocks has ended")?;
+                self.to_worker.notice(Task::Serve { peer, ticket, request });
             }
         }
         Ok(())
