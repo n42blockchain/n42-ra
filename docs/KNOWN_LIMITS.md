@@ -11,6 +11,7 @@
   sign twice. Never copy one, and never restore a backup of it.
 - **A failed sync of a folder's names is trusted when the process starts again.** File systems with a journal stop after
   such a failure, but nothing here checks that.
+- **`n42` doesn't watch how full its disk is.** It goes on until a write fails, and then it ends. The first chain's node ended while there was still room.
 - **Nothing removes old blocks from the disk,** and the hash of each final block stays in memory.
 - **Evidence of double votes is incomplete.** Only the member that receives both votes can see them, it doesn't compare
   votes from a view before the voter's latest, and it keeps what it finds in a file, once for each member. Nothing acts
