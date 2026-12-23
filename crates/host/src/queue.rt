@@ -9,6 +9,9 @@
 //! A message of a peer can be `urgent`, such as a block, for which the members' votes wait. These go before all others of peers, and
 //! what they cost is counted apart, so nobody's block waits for its transactions.
 //!
+//! Peers without a name are held together: while members with a name have messages, all others get a fifth of the time at most, however
+//! many they are.
+//!
 //! Among the peers, the one goes first whose messages took the least of the engine's time lately. So a peer that sends
 //! a lot of rubbish gets the time that is left over, and no more. While the engine can't use messages, they stay here, each
 //! with the peer that sent it.
@@ -22,11 +25,14 @@ pub const MOST_OF_ONE: usize = 1024;
 /// After this many milliseconds, half of the time that a peer took is forgotten.
 const HALF_LIFE: u64 = 2000;
 
+/// Which part of the time all peers without a name get, while others wait: one of so many.
+const OTHERS: u64 = 5;
 /// The lower one goes first. Each peer has a lane in both.
 const URGENT: u8 = 0;
 const USUAL: u8 = 1;
 
 struct Lane<T> {
+    is_named: bool,
     waiting: VecDeque<T>,
     /// Microseconds of the engine's time.
     used: u64,
@@ -45,6 +51,8 @@ pub struct Order<T> {
     halved: u64,
     /// How many of each peer may wait.
     most: usize,
+    /// Peers whom the operator knows, until they are gone.
+    named: HashSet<u64>,
     /// Peers that were sent away, until they are gone.
     barred: HashSet<u64>,
 }
@@ -52,7 +60,7 @@ pub struct Order<T> {
 impl<T> Order<T> {
     pub fn new(most: usize) -> Order<T> {
         let (own, notices, lanes) = (VecDeque::new(), VecDeque::new(), HashMap::new());
-        Order { own, notices, lanes, served: None, turns: 0, halved: 0, most, barred: HashSet::new() }
+        Order { own, notices, lanes, served: None, turns: 0, halved: 0, most, named: HashSet::new(), barred: HashSet::new() }
     }
 
     pub fn own(&mut self, item: T) {
@@ -61,6 +69,11 @@ impl<T> Order<T> {
 
     pub fn notice(&mut self, item: T) {
         self.notices.push_back(item);
+    }
+
+    /// The operator knows this peer. This has to be said before its first message.
+    pub fn know(&mut self, peer: u64) {
+        self.named.insert(peer);
     }
 
     /// Gives the message back if too many of this peer wait, or if it was sent away.
@@ -78,8 +91,8 @@ impl<T> Order<T> {
             return Err(item);
         }
         // A new peer stands behind equal ones that wait already.
-        let turns = self.turns;
-        let lane = self.lanes.entry((rank, peer)).or_insert_with(|| Lane { waiting: VecDeque::new(), used: 0, last: turns });
+        let (turns, is_named) = (self.turns, self.named.contains(&peer));
+        let lane = self.lanes.entry((rank, peer)).or_insert_with(|| Lane { is_named, waiting: VecDeque::new(), used: 0, last: turns });
         if lane.waiting.len() >= self.most {
             return Err(item);
         }
@@ -107,6 +120,7 @@ impl<T> Order<T> {
     /// The connection has ended, and its number never comes again. What it had sent before still counts.
     pub fn gone(&mut self, peer: u64) {
         self.barred.remove(&peer);
+        self.named.remove(&peer);
     }
 
     /// The next one, and the peer whose message it is. If `hears` is false, no message of a peer comes.
@@ -120,9 +134,12 @@ impl<T> Order<T> {
                 return Some((None, item));
             }
         }
+        // What a peer took still counts after it left, or new names would bring more time.
+        let used = |is_named: bool| self.lanes.values().filter(|lane| lane.is_named == is_named).map(|lane| lane.used).sum::<u64>();
+        let is_turn_of_others = used(false).saturating_mul(OTHERS - 1) < used(true);
         let waiting = self.lanes.iter().filter(|(_, lane)| hears && !lane.waiting.is_empty());
-        let first = waiting.map(|((rank, peer), lane)| (*rank, lane.used, lane.last, *peer)).min();
-        if let Some((rank, _, _, peer)) = first {
+        let first = waiting.map(|((rank, peer), lane)| (*rank, lane.is_named == is_turn_of_others, lane.used, lane.last, *peer)).min();
+        if let Some((rank, _, _, _, peer)) = first {
             self.served = Some((rank, peer));
             if let Some(lane) = self.lanes.get_mut(&(rank, peer)) {
                 lane.last = self.turns;
@@ -175,6 +192,10 @@ impl<T> Queue<T> {
     pub fn notice(&self, item: T) {
         self.order.lock().unwrap().notice(item);
         self.bell.notify_one();
+    }
+
+    pub fn know(&self, peer: u64) {
+        self.order.lock().unwrap().know(peer);
     }
 
     pub fn message(&self, peer: u64, item: T) -> Result<(), T> {
