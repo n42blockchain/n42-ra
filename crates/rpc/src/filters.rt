@@ -8,22 +8,111 @@ use profile::json::Json;
 use store::disk::Disk;
 
 use crate::logs::{between, Filter};
-use crate::shape::{data, list, small};
+use crate::shape::{self, data, list, small};
 use crate::{block_at, failed, input, small_number, Hands, Wrong};
 
 const MOST: usize = 1000;
 /// One that nobody asks about for so long goes.
 const PATIENCE: Duration = Duration::from_secs(300);
-/// The most blocks whose hashes one answer has. The next one has more.
+/// From how many blocks one answer has news. The next one has more.
 const MOST_BLOCKS: u64 = 1000;
 
 #[derive(Clone)]
 enum Kind {
     /// With the first block that is new.
     Blocks(u64),
+    /// The same, but whole headers.
+    Heads(u64),
     Logs(Json, u64),
     /// With the pool's mark.
     Waiting(u64),
+}
+
+impl Kind {
+    /// One that begins now. `what` is what it is about, in the words of `eth_subscribe`.
+    fn new<D: Disk + 'static>(hands: &Hands<'_, D>, what: &str, filter: Option<&Json>) -> Result<Kind, Wrong> {
+        let next = hands.on(|worker| Ok((worker.last_final().number + 1, worker.pool().since(0).1)))?;
+        Ok(match what {
+            "blocks" => Kind::Blocks(next.0),
+            "newHeads" => Kind::Heads(next.0),
+            "newPendingTransactions" => Kind::Waiting(next.1),
+            "logs" => {
+                let filter = filter.cloned().unwrap_or(Json::Object(Vec::new()));
+                // What is wrong shows now.
+                Filter::read(&filter)?;
+                Kind::Logs(filter, next.0)
+            }
+            _ => return Err(input("nothing like that to subscribe to")),
+        })
+    }
+
+    /// What is new, from at most so many blocks, and what to ask with the next time.
+    fn news<D: Disk + 'static>(self, hands: &Hands<'_, D>, most: u64) -> Result<(Kind, Vec<String>), Wrong> {
+        let (first, whole) = match &self {
+            Kind::Waiting(mark) => {
+                let mark = *mark;
+                let (new, mark) = hands.on(move |worker| Ok(worker.pool().since(mark)))?;
+                return Ok((Kind::Waiting(mark), new.iter().map(|hash| data(hash)).collect()));
+            }
+            Kind::Blocks(first) => (*first, false),
+            Kind::Heads(first) | Kind::Logs(_, first) => (*first, true),
+        };
+        let last = hands.on(|worker| Ok(worker.last_final().number))?.min(first.saturating_add(most - 1));
+        if last < first {
+            return Ok((self, Vec::new()));
+        }
+        if let Kind::Logs(filter, _) = self {
+            let logs = between(hands, &filter, first, last)?;
+            return Ok((Kind::Logs(filter, last + 1), logs));
+        }
+        let mut all = Vec::new();
+        for number in first..=last {
+            let block = hands.on(move |worker| block_at(worker, number))?;
+            // The header alone says nothing of the chain.
+            all.push(if whole { shape::block(&block, 0, false, false) } else { data(&block.hash) });
+        }
+        Ok((if whole { Kind::Heads(last + 1) } else { Kind::Blocks(last + 1) }, all))
+    }
+}
+
+const MOST_SUBSCRIPTIONS: usize = 100;
+
+/// Those of one connection. They end with it.
+#[derive(Default)]
+pub struct Subscriptions {
+    next: u64,
+    kinds: BTreeMap<u64, Kind>,
+}
+
+impl Subscriptions {
+    pub(crate) fn add<D: Disk + 'static>(&mut self, hands: &Hands<'_, D>, params: &[Json]) -> Result<String, Wrong> {
+        let Some(Json::Text(what)) = params.first() else { return Err(input("nothing to subscribe to")) };
+        if self.kinds.len() >= MOST_SUBSCRIPTIONS {
+            return Err(failed("too many subscriptions"));
+        }
+        let kind = Kind::new(hands, what, params.get(1))?;
+        self.next += 1;
+        self.kinds.insert(self.next, kind);
+        Ok(small(self.next))
+    }
+
+    pub(crate) fn remove(&mut self, id: Option<&Json>) -> Result<String, Wrong> {
+        Ok(self.kinds.remove(&number(id)?).is_some().to_string())
+    }
+
+    /// Whole messages for the caller. It takes one block at a time, so that none is ever too much.
+    pub fn news<D: Disk + 'static>(&mut self, hands: &Hands<'_, D>) -> Vec<String> {
+        let mut all = Vec::new();
+        for (id, kind) in &mut self.kinds {
+            // If too many questions wait now, it comes later.
+            let Ok((next, news)) = kind.clone().news(hands, 1) else { continue };
+            *kind = next;
+            for one in news {
+                all.push(format!("{{\"jsonrpc\":\"2.0\",\"method\":\"eth_subscription\",\"params\":{{\"subscription\":{},\"result\":{one}}}}}", small(*id)));
+            }
+        }
+        all
+    }
 }
 
 #[derive(Default)]
@@ -31,17 +120,12 @@ pub struct Filters(Mutex<(u64, BTreeMap<u64, (Kind, Instant)>)>);
 
 impl Filters {
     pub(crate) fn add<D: Disk + 'static>(&self, hands: &Hands<'_, D>, method: &str, filter: Option<&Json>) -> Result<String, Wrong> {
-        let next = hands.on(|worker| Ok((worker.last_final().number + 1, worker.pool().since(0).1)))?;
-        let kind = match method {
-            "eth_newBlockFilter" => Kind::Blocks(next.0),
-            "eth_newPendingTransactionFilter" => Kind::Waiting(next.1),
-            _ => {
-                let filter = filter.ok_or(input("no filter"))?;
-                // What is wrong shows now.
-                Filter::read(filter)?;
-                Kind::Logs(filter.clone(), next.0)
-            }
+        let what = match method {
+            "eth_newBlockFilter" => "blocks",
+            "eth_newPendingTransactionFilter" => "newPendingTransactions",
+            _ => "logs",
         };
+        let kind = Kind::new(hands, what, filter)?;
         let mut all = self.0.lock().unwrap();
         all.1.retain(|_, (_, asked)| asked.elapsed() < PATIENCE);
         if all.1.len() >= MOST {
@@ -75,26 +159,11 @@ impl Filters {
     /// What is new since the last time.
     pub(crate) fn changes<D: Disk + 'static>(&self, hands: &Hands<'_, D>, id: Option<&Json>) -> Result<String, Wrong> {
         let id = number(id)?;
-        let last = hands.on(|worker| Ok(worker.last_final().number))?;
-        let (kind, answer) = match self.get(id)? {
-            Kind::Blocks(first) => {
-                let last = last.min(first + MOST_BLOCKS - 1);
-                let hashes = (first..=last).map(|number| Ok(data(&hands.on(move |worker| block_at(worker, number))?.hash))).collect::<Result<Vec<_>, Wrong>>()?;
-                (Kind::Blocks(first.max(last + 1)), list(hashes.into_iter()))
-            }
-            Kind::Logs(filter, first) => {
-                let answer = between(hands, &filter, first, last)?;
-                (Kind::Logs(filter, first.max(last + 1)), answer)
-            }
-            Kind::Waiting(mark) => {
-                let (new, mark) = hands.on(move |worker| Ok(worker.pool().since(mark)))?;
-                (Kind::Waiting(mark), list(new.iter().map(|hash| data(hash))))
-            }
-        };
+        let (kind, news) = self.get(id)?.news(hands, MOST_BLOCKS)?;
         if let Some(own) = self.0.lock().unwrap().1.get_mut(&id) {
             own.0 = kind;
         }
-        Ok(answer)
+        Ok(list(news.into_iter()))
     }
 }
 

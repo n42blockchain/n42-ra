@@ -58,7 +58,7 @@ fn worker() -> (Worker<FaultyDisk>, Vec<Recorded>) {
 
 fn ask(worker: &RefCell<Worker<FaultyDisk>>, outside: &Nobody, text: &str) -> String {
     let send = |errand: Errand<FaultyDisk>| errand(&mut *worker.borrow_mut());
-    answer(text, &Hands { send: &send, outside, filters: &Filters::default() })
+    answer(text, &Hands { send: &send, outside, filters: &Filters::default() }, None)
 }
 
 /// The result as text, or the error's number.
@@ -155,12 +155,24 @@ fn wrong_questions_get_the_number_of_their_error() {
     let both = ask(&worker, &nobody, "[{\"id\":1,\"method\":\"net_listening\"},{\"id\":2,\"method\":\"net_peerCount\"}]");
     assert_eq!(both, "[{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":true},{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":\"0x3\"}]");
     // The worker has dropped it.
-    assert!(answer("{\"id\":1,\"method\":\"eth_chainId\"}", &Hands::<FaultyDisk> { send: &|_| (), outside: &nobody, filters: &Filters::default() }).contains("too many questions wait"));
+    assert!(answer("{\"id\":1,\"method\":\"eth_chainId\"}", &Hands::<FaultyDisk> { send: &|_| (), outside: &nobody, filters: &Filters::default() }, None).contains("too many questions wait"));
+}
+
+struct Echo;
+
+impl http::Service for Echo {
+    fn answer(&self, text: &str, _: Option<&mut Subscriptions>) -> String {
+        format!("<{text}>")
+    }
+
+    fn news(&self, _: &mut Subscriptions) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 #[test]
 fn callers_speak_http() {
-    let address = http::listen(0, |text| format!("<{text}>")).unwrap();
+    let address = http::listen(0, Echo).unwrap();
     let head = "POST / HTTP/1.1\r\nContent-Type: application/json\r\n";
     let talk = |pieces: &[&str]| {
         let mut socket = TcpStream::connect(address).unwrap();
@@ -311,7 +323,7 @@ fn filters_tell_each_thing_once() {
     let send = |errand: Errand<FaultyDisk>| errand(&mut *worker.borrow_mut());
     let hands = Hands { send: &send, outside: &nobody, filters: &filters };
     let ask = |method: &str, params: &str| {
-        let text = answer(&format!("{{\"id\":1,\"method\":\"{method}\",\"params\":{params}}}"), &hands);
+        let text = answer(&format!("{{\"id\":1,\"method\":\"{method}\",\"params\":{params}}}"), &hands, None);
         text.split_once("\"id\":1,").unwrap().1.trim_end_matches('}').to_string()
     };
     assert_eq!(ask("eth_newBlockFilter", "[]"), "\"result\":\"0x1\"");
@@ -331,4 +343,69 @@ fn filters_tell_each_thing_once() {
     assert_eq!(ask("eth_uninstallFilter", "[\"0x2\"]"), "\"result\":true");
     assert_eq!(ask("eth_uninstallFilter", "[\"0x2\"]"), "\"result\":false");
     assert!(ask("eth_getFilterChanges", "[\"0x2\"]").contains("filter not found"));
+}
+
+#[test]
+fn callers_speak_websocket() {
+    let address = http::listen(0, Echo).unwrap();
+    let start = "GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    let talk = |bytes: &[u8]| {
+        let mut socket = TcpStream::connect(address).unwrap();
+        socket.write_all(bytes).unwrap();
+        let mut all = Vec::new();
+        socket.read_to_end(&mut all).unwrap();
+        all
+    };
+    let masked = |first: u8, text: &str| {
+        let mut frame = vec![first, 0x80 | text.len() as u8, 1, 2, 3, 4];
+        frame.extend(text.bytes().enumerate().map(|(at, byte)| byte ^ (at % 4 + 1) as u8));
+        frame
+    };
+    // One message in two frames with a ping between them, and the end.
+    let frames = [masked(0x01, "hel"), masked(0x89, "p"), masked(0x80, "lo"), masked(0x88, "")].concat();
+    let all = talk(&[format!("{start}\r\n").as_bytes(), &frames].concat());
+    let at = all.windows(4).position(|four| four == b"\r\n\r\n").unwrap() + 4;
+    // The key and the answer are the example of RFC 6455.
+    assert!(String::from_utf8_lossy(&all[..at]).contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));
+    assert_eq!(&all[at..], b"\x8a\x01p\x81\x07<hello>\x88\x00");
+    assert!(talk(format!("{start}Origin: http://a.example\r\n\r\n").as_bytes()).starts_with(b"HTTP/1.1 403"));
+    // Without a mask, or too long, the connection ends.
+    for bad in [&[0x81u8, 0x01, 0x61][..], &[0x81, 0xff, 0, 0, 0, 1, 0, 0, 0, 0, 1, 2, 3, 4]] {
+        assert!(talk(&[format!("{start}\r\n").as_bytes(), bad].concat()).ends_with(b"\r\n\r\n"));
+    }
+}
+
+#[test]
+fn subscriptions_bring_each_new_block() {
+    let (worker, blocks) = worker();
+    let (worker, nobody, filters) = (RefCell::new(worker), Nobody(RefCell::new(Vec::new())), Filters::default());
+    let send = |errand: Errand<FaultyDisk>| errand(&mut *worker.borrow_mut());
+    let hands = Hands { send: &send, outside: &nobody, filters: &filters };
+    let mut own = Subscriptions::default();
+    for what in ["\"newHeads\"", "\"logs\",{}", "\"newPendingTransactions\""] {
+        assert!(answer(&format!("{{\"id\":1,\"method\":\"eth_subscribe\",\"params\":[{what}]}}"), &hands, Some(&mut own)).contains("\"result\":\"0x"));
+    }
+    // One that can't hear them can't have any.
+    assert!(answer("{\"id\":1,\"method\":\"eth_subscribe\",\"params\":[\"newHeads\"]}", &hands, None).contains("-32601"));
+    assert_eq!(own.news(&hands), Vec::<String>::new());
+    let proof = |hash: Hash| blocks.iter().find_map(|block| {
+        let certificate = Certificate::decode(block.header.extra().unwrap().certificate).ok()?;
+        matches!(certificate, Certificate::Of { block, .. } if block == hash).then_some(certificate)
+    });
+    let last = (FINAL..blocks.len()).find(|at| proof(blocks[*at].hash).is_some()).unwrap();
+    for block in &blocks[FINAL..=last] {
+        worker.borrow_mut().arrived(&body::write(block)).unwrap();
+        assert_eq!(worker.borrow_mut().run(&block.hash), Verdict::Good);
+    }
+    let hashes: Vec<Hash> = blocks[FINAL..=last].iter().map(|block| block.hash).collect();
+    worker.borrow_mut().commit(&hashes, &proof(blocks[last].hash).unwrap()).unwrap();
+    // One block at a time, and its logs in the same turn.
+    for block in &blocks[FINAL..=last] {
+        let news = own.news(&hands);
+        let logs: usize = worker.borrow().receipts().unwrap().of(block.header.number).unwrap().iter().map(|receipt| receipt.logs.len()).sum();
+        assert_eq!(news.len(), 1 + logs);
+        assert!(news[0].contains(&format!("\"subscription\":\"0x1\",\"result\":{{\"number\":{},\"hash\":{}", small(block.header.number), data(&block.hash))));
+    }
+    assert_eq!(own.news(&hands), Vec::<String>::new());
+    assert!(answer("{\"id\":1,\"method\":\"eth_unsubscribe\",\"params\":[\"0x1\"]}", &hands, Some(&mut own)).contains("true"));
 }

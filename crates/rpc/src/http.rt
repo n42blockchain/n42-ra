@@ -1,10 +1,12 @@
-//! As much of HTTP/1.1 as a client of JSON-RPC needs, for programs on this computer only.
+//! As much of HTTP/1.1 as a client of JSON-RPC needs, and WebSocket, for programs on this computer only.
 
 use std::io::{Error, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use crate::filters::Subscriptions;
 
 const MOST_CALLERS: usize = 64;
 const LONGEST_HEAD: usize = 16 << 10;
@@ -12,11 +14,18 @@ const LONGEST_BODY: usize = 5 << 20;
 /// How long a caller may be silent, or not take its answer.
 const PATIENCE: Duration = Duration::from_secs(30);
 
-/// Answers each body that comes with what `answer` makes of it. Each caller has a thread. The address is the one in use.
-pub fn listen(port: u16, answer: impl Fn(&str) -> String + Send + Sync + 'static) -> std::io::Result<SocketAddr> {
+pub trait Service: Send + Sync + 'static {
+    /// Only a caller that can hear news has subscriptions.
+    fn answer(&self, text: &str, subscriptions: Option<&mut Subscriptions>) -> String;
+    /// What is new for them since the last time.
+    fn news(&self, subscriptions: &mut Subscriptions) -> Vec<String>;
+}
+
+/// Each caller has a thread. The address is the one in use.
+pub fn listen(port: u16, service: impl Service) -> std::io::Result<SocketAddr> {
     let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))?;
     let address = listener.local_addr()?;
-    let (answer, callers) = (Arc::new(answer), Arc::new(AtomicUsize::new(0)));
+    let (service, callers) = (Arc::new(service), Arc::new(AtomicUsize::new(0)));
     std::thread::Builder::new().name("rpc".to_string()).spawn(move || loop {
         let Ok((socket, _)) = listener.accept() else {
             // There may be no more descriptors for a while.
@@ -27,10 +36,10 @@ pub fn listen(port: u16, answer: impl Fn(&str) -> String + Send + Sync + 'static
             callers.fetch_sub(1, Ordering::SeqCst);
             continue;
         }
-        let (its_answer, its_callers) = (answer.clone(), callers.clone());
+        let (its_service, its_callers) = (service.clone(), callers.clone());
         let thread = std::thread::Builder::new().name("rpc caller".to_string()).spawn(move || {
             // Whoever leaves early has no use for the reason.
-            let _ = serve(socket, &*its_answer);
+            let _ = serve(socket, &*its_service);
             its_callers.fetch_sub(1, Ordering::SeqCst);
         });
         if thread.is_err() {
@@ -40,7 +49,7 @@ pub fn listen(port: u16, answer: impl Fn(&str) -> String + Send + Sync + 'static
     Ok(address)
 }
 
-fn serve(mut socket: TcpStream, answer: &impl Fn(&str) -> String) -> std::io::Result<()> {
+fn serve(mut socket: TcpStream, service: &impl Service) -> std::io::Result<()> {
     socket.set_read_timeout(Some(PATIENCE))?;
     socket.set_write_timeout(Some(PATIENCE))?;
     socket.set_nodelay(true)?;
@@ -55,14 +64,22 @@ fn serve(mut socket: TcpStream, answer: &impl Fn(&str) -> String) -> std::io::Re
             }
             more(&mut socket, &mut came)?;
         };
-        let head = String::from_utf8_lossy(&came[..end]).to_ascii_lowercase();
+        let head = String::from_utf8_lossy(&came[..end]).to_string();
         came.drain(..end + 4);
-        let field = |name: &str| head.lines().skip(1).find_map(|line| line.split_once(':').filter(|(key, _)| *key == name).map(|(_, value)| value.trim()));
-        if !head.starts_with("post ") {
+        let field = |name: &str| head.lines().skip(1).find_map(|line| line.split_once(':').filter(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.trim()));
+        if field("upgrade").is_some_and(|what| what.eq_ignore_ascii_case("websocket")) {
+            // A browser says whose page asks, and no page gets leave here.
+            let (Some(key), None) = (field("sec-websocket-key"), field("origin")) else { return refuse(&mut socket, "403 Forbidden") };
+            let accept = base64(&crypto::sha1(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes()));
+            let start = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept:";
+            socket.write_all(format!("{start} {accept}\r\n\r\n").as_bytes())?;
+            return talk(socket, came, service);
+        }
+        if !head.starts_with("POST ") {
             return refuse(&mut socket, "405 Method Not Allowed");
         }
         // A page in a browser can't send this kind to another place without asking first, which gets no leave here.
-        if !field("content-type").is_some_and(|kind| kind.starts_with("application/json")) {
+        if !field("content-type").is_some_and(|kind| kind.to_ascii_lowercase().starts_with("application/json")) {
             return refuse(&mut socket, "415 Unsupported Media Type");
         }
         if field("transfer-encoding").is_some() {
@@ -81,8 +98,8 @@ fn serve(mut socket: TcpStream, answer: &impl Fn(&str) -> String) -> std::io::Re
             more(&mut socket, &mut came)?;
         }
         let body: Vec<u8> = came.drain(..length).collect();
-        let text = answer(&String::from_utf8_lossy(&body));
-        let is_last = field("connection") == Some("close") || head.lines().next().is_some_and(|line| line.ends_with("http/1.0"));
+        let text = service.answer(&String::from_utf8_lossy(&body), None);
+        let is_last = field("connection").is_some_and(|what| what.eq_ignore_ascii_case("close")) || head.lines().next().is_some_and(|line| line.ends_with("HTTP/1.0"));
         let connection = if is_last { "close" } else { "keep-alive" };
         let start = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n", text.len());
         socket.write_all(start.as_bytes())?;
@@ -105,4 +122,117 @@ fn more(socket: &mut TcpStream, came: &mut Vec<u8>) -> std::io::Result<()> {
 
 fn refuse(socket: &mut TcpStream, why: &str) -> std::io::Result<()> {
     socket.write_all(format!("HTTP/1.1 {why}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes())
+}
+
+/// How often a caller with subscriptions hears what is new.
+const TURN: Duration = Duration::from_millis(200);
+/// The kinds of WebSocket's frames.
+const TEXT: u8 = 1;
+const CLOSE: u8 = 8;
+const PING: u8 = 9;
+const PONG: u8 = 10;
+
+/// WebSocket (RFC 6455). `came` is what the caller has sent already.
+fn talk(mut socket: TcpStream, mut came: Vec<u8>, service: &impl Service) -> std::io::Result<()> {
+    socket.set_read_timeout(Some(TURN))?;
+    let mut subscriptions = Subscriptions::default();
+    let mut message: Vec<u8> = Vec::new();
+    let (mut heard, mut asked) = (Instant::now(), Instant::now());
+    loop {
+        while let Some((is_last, kind, data)) = frame(&mut came)? {
+            match kind {
+                CLOSE => return send(&mut socket, CLOSE, &data),
+                PING => send(&mut socket, PONG, &data)?,
+                PONG => {}
+                // A text, bytes, or more of either.
+                0..=2 => {
+                    message.extend_from_slice(&data);
+                    if message.len() > LONGEST_BODY {
+                        return Err(wrong("a message that is too long"));
+                    }
+                    if is_last {
+                        let text = service.answer(&String::from_utf8_lossy(&message), Some(&mut subscriptions));
+                        message.clear();
+                        send(&mut socket, TEXT, text.as_bytes())?;
+                    }
+                }
+                _ => return Err(wrong("an unknown kind of frame")),
+            }
+        }
+        for text in service.news(&mut subscriptions) {
+            send(&mut socket, TEXT, text.as_bytes())?;
+        }
+        match more(&mut socket, &mut came) {
+            Ok(()) => heard = Instant::now(),
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(error) => return Err(error),
+        }
+        if heard.elapsed() > PATIENCE * 2 {
+            return Err(wrong("the caller is gone"));
+        }
+        if asked.elapsed() > PATIENCE {
+            asked = Instant::now();
+            send(&mut socket, PING, &[])?;
+        }
+    }
+}
+
+fn wrong(what: &str) -> Error {
+    Error::new(ErrorKind::InvalidData, what)
+}
+
+/// Takes the first frame out, once it is there as a whole: whether it ends a message, its kind, and what it says.
+fn frame(came: &mut Vec<u8>) -> std::io::Result<Option<(bool, u8, Vec<u8>)>> {
+    if came.len() < 2 {
+        return Ok(None);
+    }
+    // Every caller has to mask what it sends.
+    if came[1] & 0x80 == 0 || came[0] & 0x70 != 0 {
+        return Err(wrong("a frame that isn't masked, or has an extension"));
+    }
+    let wide = match came[1] & 0x7f { 126 => 2, 127 => 8, _ => 0 };
+    if came.len() < 6 + wide {
+        return Ok(None);
+    }
+    let length = if wide == 0 { (came[1] & 0x7f) as u64 } else { came[2..2 + wide].iter().fold(0, |sum, byte| sum << 8 | *byte as u64) };
+    if length > LONGEST_BODY as u64 {
+        return Err(wrong("a frame that is too long"));
+    }
+    let (start, length) = (6 + wide, length as usize);
+    if came.len() < start + length {
+        return Ok(None);
+    }
+    let (first, mask) = (came[0], [came[start - 4], came[start - 3], came[start - 2], came[start - 1]]);
+    let data = came[start..start + length].iter().enumerate().map(|(at, byte)| byte ^ mask[at % 4]).collect();
+    came.drain(..start + length);
+    Ok(Some((first & 0x80 != 0, first & 0x0f, data)))
+}
+
+fn send(socket: &mut TcpStream, kind: u8, data: &[u8]) -> std::io::Result<()> {
+    let mut frame = vec![0x80 | kind];
+    match data.len() {
+        length @ 0..=125 => frame.push(length as u8),
+        length @ 126..=0xffff => {
+            frame.push(126);
+            frame.extend_from_slice(&(length as u16).to_be_bytes());
+        }
+        length => {
+            frame.push(127);
+            frame.extend_from_slice(&(length as u64).to_be_bytes());
+        }
+    }
+    frame.extend_from_slice(data);
+    socket.write_all(&frame)
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::new();
+    for three in bytes.chunks(3) {
+        let number = (0..3).fold(0u32, |sum, at| sum << 8 | three.get(at).copied().unwrap_or(0) as u32);
+        for at in 0..4 {
+            text.push(if at <= three.len() { DIGITS[(number >> (18 - 6 * at) & 63) as usize] as char } else { '=' });
+        }
+    }
+    text
 }
