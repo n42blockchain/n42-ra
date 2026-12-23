@@ -12,9 +12,9 @@ It runs only on throwaway chains with throwaway keys. Whether it ever joins a re
 | `member` | Decides. Has no IO | Yes |
 | `peers` | Connections, gossip, requests | Yes. Forwarding is a setting |
 | `execute`, `evm` | Run a block on a state | Yes |
-| `follow` | Reads and checks blocks, runs them in a row | Yes. The checks move to a crate that both programs use |
+| `verify` | Reads and checks blocks, runs them in a row | Yes, for `follow` and the node |
 | Branches | Hold the results of blocks that aren't final | Yes, not used yet. A single block can't be dropped yet |
-| Archive | Final blocks, their results and the state on the disk | Yes, in `follow` |
+| Archive | Final blocks, their results and the state on the disk | Yes, in `verify` |
 | `keep` | The record, the blocks that aren't final, and the rules of a start | Yes, not used yet |
 | Pool | Transactions that wait | No |
 | Host | Turns actions into work, and answers into events | No |

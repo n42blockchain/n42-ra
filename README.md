@@ -66,6 +66,7 @@ Each member answers on its own port, to this machine only: `GET /height`, `/bloc
 | `bn254` | Sums, multiples and pairings on BN254, for the EVM |
 | `evm` | Ethereum's virtual machine with the rules of Amsterdam |
 | `execute` | Transactions, receipts, requests, and whole blocks of Profile 1 |
+| `verify` | Reads, checks and runs the blocks of a Profile 1 chain in a row, and keeps them on the disk |
 | `follow` | A program that runs the blocks of a Profile 1 chain, recorded ones or those of the network, and compares every result |
 | `store` | The log with its snapshots, and the journal of votes |
 | `consensus` | HotStuff-2 as a state machine without input or output, and catching up |
