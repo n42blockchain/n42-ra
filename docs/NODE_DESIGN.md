@@ -102,8 +102,8 @@ A record that says that the member has halted starts nothing but the answers to 
 - `Send`, `Broadcast`: gossip goes to all, also for `Send`, as in the other clients.
 - `Publish`: the topic of blocks. The node publishes nothing else that it didn't get from the engine.
 - `Fetch`, `FetchRange`: a request to one peer, and to another one after a failure. The rules of `follow --live` stay.
-- `Undecided`, `Accuse`, `Halt`: into a file, and a line for the operator. Evidence goes into a block by the rules of the
-  standard, which `execute` has already.
+- `Undecided`, `Accuse`, `Halt`: into a file, and a line for the operator. The proof goes into no
+  block yet. Two sealed headers of one view aren't kept, as nothing that a member signs is in them.
 
 ## Limits
 

@@ -53,6 +53,7 @@
 - **Strangers can still cost a member of `n42` some time.** Its answers to questions for certificates and reports cost signatures, and
   only their number is limited. How much that is hasn't been measured. Members have to be named in the command line, or false
   messages from their address, also of others there, shut them out for up to a minute.
+- **A record that an earlier version of `n42` made isn't taken.** The member doesn't start then. Only the version that made it can go on with it.
 - **`n42` ends if the computer's clock goes back by more than a second.** Its deadlines would be too far away. A start with the right time
   goes on. If it jumps forward, the member gives up its view once.
 - **The same message can't go out twice by gossip within 30 s,** as the standard has it. A member that connects
@@ -60,7 +61,7 @@
   view can take about 30 s longer after a start.
 - **A new name costs a stranger nothing.** `n42` limits what false messages cost by connection and by address. Many addresses at once
   could still slow a member down. A peer that is named in the command line isn't sent away
-  for false messages, but it is shut out for a minute if it gives a wrong block or breaks the rules of GossipSub. Whoever shares
+  for false messages, as it may only have passed them on. But it is shut out for a minute if it gives a wrong block as an answer, or breaks the rules of GossipSub. Whoever shares
   the address of a member can take the 8 places for callers from there.
 - **`n42` works best in a full mesh.** It passes on blocks, transactions and messages of others that it has checked. But one that lost its record asks only
   those that it is connected with, and needs a quorum of them.
