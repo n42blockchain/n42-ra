@@ -1,0 +1,103 @@
+//! What programs asked to be told of. They come for the news themselves.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use profile::json::Json;
+use store::disk::Disk;
+
+use crate::logs::{between, Filter};
+use crate::shape::{data, list, small};
+use crate::{block_at, failed, input, small_number, Hands, Wrong};
+
+const MOST: usize = 1000;
+/// One that nobody asks about for so long goes.
+const PATIENCE: Duration = Duration::from_secs(300);
+/// The most blocks whose hashes one answer has. The next one has more.
+const MOST_BLOCKS: u64 = 1000;
+
+#[derive(Clone)]
+enum Kind {
+    /// With the first block that is new.
+    Blocks(u64),
+    Logs(Json, u64),
+    /// With the pool's mark.
+    Waiting(u64),
+}
+
+#[derive(Default)]
+pub struct Filters(Mutex<(u64, BTreeMap<u64, (Kind, Instant)>)>);
+
+impl Filters {
+    pub(crate) fn add<D: Disk + 'static>(&self, hands: &Hands<'_, D>, method: &str, filter: Option<&Json>) -> Result<String, Wrong> {
+        let next = hands.on(|worker| Ok((worker.last_final().number + 1, worker.pool().since(0).1)))?;
+        let kind = match method {
+            "eth_newBlockFilter" => Kind::Blocks(next.0),
+            "eth_newPendingTransactionFilter" => Kind::Waiting(next.1),
+            _ => {
+                let filter = filter.ok_or(input("no filter"))?;
+                // What is wrong shows now.
+                Filter::read(filter)?;
+                Kind::Logs(filter.clone(), next.0)
+            }
+        };
+        let mut all = self.0.lock().unwrap();
+        all.1.retain(|_, (_, asked)| asked.elapsed() < PATIENCE);
+        if all.1.len() >= MOST {
+            return Err(failed("too many filters"));
+        }
+        all.0 += 1;
+        let id = all.0;
+        all.1.insert(id, (kind, Instant::now()));
+        Ok(small(id))
+    }
+
+    pub(crate) fn remove(&self, id: Option<&Json>) -> Result<String, Wrong> {
+        Ok(self.0.lock().unwrap().1.remove(&number(id)?).is_some().to_string())
+    }
+
+    fn get(&self, id: u64) -> Result<Kind, Wrong> {
+        let mut all = self.0.lock().unwrap();
+        let (kind, asked) = all.1.get_mut(&id).ok_or(failed("filter not found"))?;
+        *asked = Instant::now();
+        Ok(kind.clone())
+    }
+
+    /// The filter as it was written, if it is one for logs.
+    pub(crate) fn wanted(&self, id: Option<&Json>) -> Result<Json, Wrong> {
+        match self.get(number(id)?)? {
+            Kind::Logs(filter, _) => Ok(filter),
+            _ => Err(failed("this filter isn't one for logs")),
+        }
+    }
+
+    /// What is new since the last time.
+    pub(crate) fn changes<D: Disk + 'static>(&self, hands: &Hands<'_, D>, id: Option<&Json>) -> Result<String, Wrong> {
+        let id = number(id)?;
+        let last = hands.on(|worker| Ok(worker.last_final().number))?;
+        let (kind, answer) = match self.get(id)? {
+            Kind::Blocks(first) => {
+                let last = last.min(first + MOST_BLOCKS - 1);
+                let hashes = (first..=last).map(|number| Ok(data(&hands.on(move |worker| block_at(worker, number))?.hash))).collect::<Result<Vec<_>, Wrong>>()?;
+                (Kind::Blocks(first.max(last + 1)), list(hashes.into_iter()))
+            }
+            Kind::Logs(filter, first) => {
+                let answer = between(hands, &filter, first, last)?;
+                (Kind::Logs(filter, first.max(last + 1)), answer)
+            }
+            Kind::Waiting(mark) => {
+                let (new, mark) = hands.on(move |worker| Ok(worker.pool().since(mark)))?;
+                (Kind::Waiting(mark), list(new.iter().map(|hash| data(hash))))
+            }
+        };
+        if let Some(own) = self.0.lock().unwrap().1.get_mut(&id) {
+            own.0 = kind;
+        }
+        Ok(answer)
+    }
+}
+
+fn number(id: Option<&Json>) -> Result<u64, Wrong> {
+    small_number(id.ok_or(input("no filter's number"))?)
+}

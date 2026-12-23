@@ -6,6 +6,7 @@
 
 pub mod http;
 mod calls;
+mod filters;
 mod logs;
 pub mod shape;
 #[cfg(test)]
@@ -29,18 +30,23 @@ use store::disk::Disk;
 use verify::body;
 use verify::read::{hex, Recorded};
 
-use crate::shape::{data, list, number, small};
+pub use crate::filters::Filters;
+use crate::shape::{data, list, number, object, small};
 
 /// How many questions may come together.
 const MOST_TOGETHER: usize = 1000;
 /// After how many bytes the questions that came together get no more answers.
 const LONGEST_ANSWER: usize = 64 << 20;
+/// A node that lacks no more blocks than this isn't catching up. Peers tell their height only now and then.
+const BEHIND: u64 = 8;
 /// What a maker gets at least by the pool's rule, in wei per gas.
 const TIP: u64 = 1_000_000_000;
 
 /// What only the node knows.
 pub trait Outside {
     fn peers(&self) -> usize;
+    /// The number of the last block that a peer told of.
+    fn height(&self) -> u64;
     /// Gives a message with transactions to the network.
     fn publish(&self, message: Vec<u8>);
 }
@@ -67,6 +73,7 @@ pub struct Hands<'a, D: Disk> {
     /// Gives an errand to the worker, or drops it if too many wait.
     pub send: &'a dyn Fn(Errand<D>),
     pub outside: &'a dyn Outside,
+    pub filters: &'a Filters,
 }
 
 impl<D: Disk + 'static> Hands<'_, D> {
@@ -150,7 +157,15 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
         "net_listening" => "true".to_string(),
         "net_peerCount" => small(hands.outside.peers() as u64),
         "eth_chainId" => small(chain()?),
-        "eth_syncing" | "eth_mining" => "false".to_string(),
+        "eth_mining" => "false".to_string(),
+        "eth_syncing" => {
+            let (here, there) = (hands.on(|worker| Ok(worker.last_final().number))?, hands.outside.height());
+            if there <= here + BEHIND {
+                "false".to_string()
+            } else {
+                object(&[("startingBlock", small(0)), ("currentBlock", small(here)), ("highestBlock", small(there))])
+            }
+        }
         "eth_accounts" => "[]".to_string(),
         "eth_blockNumber" => small(hands.on(|worker| Ok(worker.last_final().number))?),
         "eth_maxPriorityFeePerGas" => small(TIP),
@@ -162,17 +177,19 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
         }
         "eth_getBalance" | "eth_getTransactionCount" | "eth_getCode" => {
             let (address, block) = (address(&params, 0)?, at(1));
-            let (account, code) = hands.on(move |worker| {
+            let is_pending = block == Some(Json::Text("pending".to_string()));
+            let (account, code, next) = hands.on(move |worker| {
+                let next = worker.pool().next_nonce(&address).filter(|_| is_pending);
                 let world = world(worker, block.as_ref())?;
                 let account = world.account(&address);
                 // The state has no entry for no code.
                 let code = if account.code_hash == no_account().code_hash { Vec::new() } else { world.code(&account.code_hash) };
-                Ok((account, code))
+                Ok((account, code, next))
             })?;
             match method {
                 "eth_getBalance" => number(account.balance),
                 "eth_getCode" => data(&code),
-                _ => small(account.nonce),
+                _ => small(next.unwrap_or(0).max(account.nonce)),
             }
         }
         "eth_getStorageAt" => {
@@ -235,6 +252,21 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
         "eth_estimateGas" => calls::least_gas(hands, &params)?,
         "eth_createAccessList" => calls::access_list(hands, &params)?,
         "eth_feeHistory" => fees(hands, &params)?,
+        "txpool_status" => {
+            let (all, ready) = hands.on(|worker| {
+                let all = worker.pool().listed();
+                Ok((all.len(), all.iter().filter(|(_, is_ready)| *is_ready).count()))
+            })?;
+            object(&[("pending", small(ready as u64)), ("queued", small((all - ready) as u64))])
+        }
+        "txpool_content" | "txpool_inspect" | "txpool_contentFrom" => {
+            let sender = if method == "txpool_contentFrom" { Some(address(&params, 0)?) } else { None };
+            pool_content(hands, sender, method == "txpool_inspect", chain()?)?
+        }
+        "eth_newFilter" | "eth_newBlockFilter" | "eth_newPendingTransactionFilter" => hands.filters.add(hands, method, params.first())?,
+        "eth_uninstallFilter" => hands.filters.remove(params.first())?,
+        "eth_getFilterChanges" => hands.filters.changes(hands, params.first())?,
+        "eth_getFilterLogs" => logs::find(hands, &hands.filters.wanted(params.first())?)?,
         "eth_getLogs" => logs::find(hands, params.first().ok_or(input("no filter"))?)?,
         "eth_sendRawTransaction" => {
             let bytes = bytes(&params, 0)?;
@@ -251,6 +283,48 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
         }
         _ => return Err(Wrong(-32601, format!("no method {method}"))),
     })
+}
+
+/// How many bytes of waiting transactions one answer may be about.
+const MOST_WAITING: usize = 16 << 20;
+
+fn pool_content<D: Disk + 'static>(hands: &Hands<'_, D>, sender: Option<Address>, is_short: bool, chain: u64) -> Result<String, Wrong> {
+    let all = hands.on(move |worker| {
+        let mut bytes = 0;
+        let mut all: Vec<(Vec<u8>, bool)> = Vec::new();
+        for (waiting, is_ready) in worker.pool().listed() {
+            if sender.is_none_or(|sender| waiting.transaction.sender == sender) {
+                bytes += waiting.bytes.len();
+                if bytes > MOST_WAITING {
+                    return Err(failed("too much waits for one answer"));
+                }
+                all.push((waiting.bytes.clone(), is_ready));
+            }
+        }
+        Ok(all)
+    })?;
+    // Of the senders of one kind, each with its nonces.
+    let mut kinds: [Vec<(Address, Vec<String>)>; 2] = [Vec::new(), Vec::new()];
+    for (bytes, is_ready) in &all {
+        let transaction = Transaction::read(bytes, chain).map_err(|_| failed("a transaction of the pool can't be read"))?;
+        let text = if is_short { shape::summary(&transaction) } else { shape::waiting(bytes, &transaction, transaction.fee, None).ok_or(failed("a transaction can't be read"))? };
+        let kind = &mut kinds[!is_ready as usize];
+        // Those of one sender come one after the other.
+        if kind.last().is_none_or(|(last, _)| *last != transaction.sender) {
+            kind.push((transaction.sender, Vec::new()));
+        }
+        let at = kind.len() - 1;
+        kind[at].1.push(format!("\"{}\":{text}", transaction.nonce));
+    }
+    let [ready, queued] = kinds.map(|kind| {
+        let own = kind.into_iter().map(|(address, all)| {
+            let all = format!("{{{}}}", all.join(","));
+            if sender.is_some() { all } else { format!("{}:{all}", shape::checked(&address)) }
+        });
+        let own = own.collect::<Vec<String>>().join(",");
+        if sender.is_some() && !own.is_empty() { own } else { format!("{{{own}}}") }
+    });
+    Ok(object(&[("pending", ready), ("queued", queued)]))
 }
 
 const MOST_FEES: u64 = 1024;

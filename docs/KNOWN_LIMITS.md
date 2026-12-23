@@ -24,9 +24,9 @@
   that time.
 - **JSON-RPC is there in part, and only with `--http PORT`, on 127.0.0.1.** The state is that of the latest final block:
   a question about an older one gets an error. Receipts and logs are kept from the first start with `--http` on; earlier
-  ones are missing, and a question about them gets an error too. `pending` is the same as `latest`, also for a nonce.
-  `eth_syncing` always says no, even while a member catches up. Not there yet: filters, subscriptions, `eth_getProof`,
-  `txpool_*`, `debug_*` and `trace_*`. Calls with overrides of the state, authorizations or blobs get an error. Nothing here signs, and nothing will.
+  ones are missing, and a question about them gets an error too. `pending` is the same as `latest`, except for a nonce, which
+  counts the pool. `eth_syncing` relies on the heights that peers tell, which may be old. Not there yet: subscriptions,
+  `eth_getProof`, `debug_*` and `trace_*`. Calls with overrides of the state, authorizations or blobs get an error. Nothing here signs, and nothing will.
 - **`peers` has one lock for its router.** RPCs are read and hashed, and long messages framed, outside of it. A vote
   still can't overtake a block that is already on its way on the same stream.
 - **A member that catches up gives no votes for blocks.** It votes only for what it ran itself. So it counts as one of the t members that may fail.
