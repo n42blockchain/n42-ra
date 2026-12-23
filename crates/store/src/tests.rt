@@ -1,14 +1,9 @@
 use crate::disk::{Disk, DiskError};
 use crate::faulty::FaultyDisk;
-use crate::journal::{Journal, JournalError, Owner, VoteKind, KINDS};
 use crate::log::{Log, LogError};
-use crate::signer::{vote_message, Signer};
-use crypto::ed25519::{PublicKey, SecretKey};
 
-const OWNER: Owner = Owner { chain: 4242, key: [1; 32] };
 const LARGE: u64 = 1 << 20;
-/// Where the journal's second copy starts, and the sizes of the headers in the log.
-const COPY: u64 = 1 << 20;
+/// The sizes of the headers.
 const SEGMENT_HEADER: u64 = 80;
 const RECORD_HEADER: u64 = 88;
 const FIRST: &str = "log-0000000000000001";
@@ -124,133 +119,12 @@ fn a_damaged_snapshot_falls_back_to_the_one_before() {
 fn nothing_goes_on_after_a_failure() {
     let disk = FaultyDisk::new(1);
     let (mut log, _) = Log::open(disk.clone(), LARGE).unwrap();
-    let mut journal = Journal::create(FaultyDisk::new(2), OWNER, 1).unwrap();
     disk.crash_after(1);
     log.append(b"one").unwrap();
     assert_eq!(log.commit(), Err(LogError::Disk(DiskError::Crashed)));
     disk.restart_after_kill();
     assert_eq!(log.commit(), Err(LogError::Stopped));
     assert_eq!(log.append(b"two"), Err(LogError::Stopped));
-    assert!(journal.raise_and_record(VoteKind::Timeout, 1, [0; 32], b"note").is_ok());
-}
-
-#[test]
-fn a_failed_vote_stops_the_journal() {
-    for steps in 0..4u64 {
-        let disk = FaultyDisk::new(steps);
-        let mut journal = Journal::create(disk.clone(), OWNER, 1).unwrap();
-        disk.crash_after(steps);
-        assert!(journal.raise_and_record(VoteKind::FirstPhase, 5, [5; 32], b"note").is_err());
-        disk.restart_after_kill();
-        assert!(matches!(journal.raise_and_record(VoteKind::FirstPhase, 6, [6; 32], b"note"), Err(JournalError::Stopped)));
-        assert_eq!(journal.raise_floor(9), Err(JournalError::Stopped));
-    }
-}
-
-#[test]
-fn each_kind_votes_once_in_a_view() {
-    let disk = FaultyDisk::new(1);
-    let mut journal = Journal::create(disk.clone(), OWNER, 3).unwrap();
-    for kind in KINDS {
-        assert!(matches!(journal.raise_and_record(kind, 2, [9; 32], b"note"), Err(JournalError::Refused)));
-        assert!(journal.raise_and_record(kind, 7, [7; 32], b"note").is_ok());
-        for view in [7u64, 6, 3] {
-            assert!(matches!(journal.raise_and_record(kind, view, [8; 32], b"note"), Err(JournalError::Refused)));
-        }
-    }
-    disk.restart_after_power_loss();
-    let mut journal = Journal::open(disk, OWNER, 0).unwrap();
-    assert_eq!(journal.floor(), 3);
-    for kind in KINDS {
-        assert_eq!(journal.last(kind), Some((7, [7; 32])));
-        assert!(matches!(journal.raise_and_record(kind, 7, [8; 32], b"note"), Err(JournalError::Refused)));
-    }
-    journal.raise_floor(20).unwrap();
-    journal.raise_floor(10).unwrap();
-    assert_eq!(journal.floor(), 20);
-    assert!(matches!(journal.raise_and_record(VoteKind::Timeout, 19, [0; 32], b"note"), Err(JournalError::Refused)));
-    assert!(journal.raise_and_record(VoteKind::Timeout, 20, [0; 32], b"note").is_ok());
-}
-
-/// Whoever voted in a later view, or later in the same one, can't go back.
-#[test]
-fn votes_only_go_forward() {
-    let mut journal = Journal::create(FaultyDisk::new(1), OWNER, 1).unwrap();
-    let mut vote = |kind, view, block: u8| journal.raise_and_record(kind, view, [block; 32], b"").is_ok();
-    assert!(!vote(VoteKind::Timeout, 0, 0));
-    assert!(vote(VoteKind::FirstPhase, 7, 7));
-    assert!(vote(VoteKind::FirstPhase, 8, 8));
-    assert!(!vote(VoteKind::SecondPhase, 7, 7));
-    assert!(vote(VoteKind::SecondPhase, 8, 8));
-    assert!(!vote(VoteKind::FirstPhase, 8, 8));
-    assert!(!vote(VoteKind::Proposal, 8, 8));
-    assert!(vote(VoteKind::Timeout, 8, 0));
-    assert!(vote(VoteKind::Timeout, 8, 0));
-    assert!(!vote(VoteKind::Timeout, 8, 1));
-    assert!(!vote(VoteKind::SecondPhase, 8, 8));
-    assert!(vote(VoteKind::Proposal, 9, 9));
-    assert!(!vote(VoteKind::Timeout, 8, 0));
-}
-
-#[test]
-fn the_note_comes_back_with_its_vote() {
-    let disk = FaultyDisk::new(1);
-    let mut journal = Journal::create(disk.clone(), OWNER, 1).unwrap();
-    let note = vec![7u8; crate::journal::MAX_NOTE_BYTES];
-    journal.raise_and_record(VoteKind::FirstPhase, 7, [7; 32], &note).unwrap();
-    let long = vec![7u8; crate::journal::MAX_NOTE_BYTES + 1];
-    assert!(matches!(journal.raise_and_record(VoteKind::Timeout, 7, [0; 32], &long), Err(JournalError::NoteTooLong)));
-    disk.restart_after_power_loss();
-    let journal = Journal::open(disk, OWNER, 0).unwrap();
-    assert_eq!((journal.latest_view(), journal.note()), (7, note.as_slice()));
-}
-
-#[test]
-fn a_journal_is_never_replaced_by_a_new_one() {
-    let mut disk = FaultyDisk::new(1);
-    assert_eq!(Journal::open(disk.clone(), OWNER, 0).err(), Some(JournalError::Missing));
-    Journal::create(disk.clone(), OWNER, 1).unwrap();
-    assert_eq!(Journal::create(disk.clone(), OWNER, 1).err(), Some(JournalError::Disk(DiskError::Exists)));
-    for other in [Owner { chain: 94, ..OWNER }, Owner { key: [2; 32], ..OWNER }] {
-        assert_eq!(Journal::open(disk.clone(), other, 0).err(), Some(JournalError::WrongOwner));
-    }
-    disk.remove("votes").unwrap();
-    assert_eq!(Journal::open(disk, OWNER, 0).err(), Some(JournalError::Missing));
-}
-
-#[test]
-fn either_copy_is_enough_and_none_is_refused() {
-    for damaged in [0u64, COPY] {
-        let disk = FaultyDisk::new(1);
-        let mut journal = Journal::create(disk.clone(), OWNER, 1).unwrap();
-        journal.raise_and_record(VoteKind::SecondPhase, 8, [8; 32], b"note").unwrap();
-        disk.flip("votes", damaged + 70);
-        let journal = Journal::open(disk.clone(), OWNER, 0).unwrap();
-        assert_eq!(journal.last(VoteKind::SecondPhase), Some((8, [8; 32])));
-        disk.flip("votes", 70);
-        disk.flip("votes", COPY + 70);
-        assert_eq!(Journal::open(disk, OWNER, 0).err(), Some(JournalError::Corrupt));
-    }
-}
-
-/// Found by the storm: opening used to write the first copy first, even if it was the only good one.
-#[test]
-fn a_crash_while_repairing_one_copy_spares_the_other() {
-    for damaged in [0u64, COPY] {
-        for steps in 0..8u64 {
-            for seed in 0..40u64 {
-                let disk = FaultyDisk::new(seed);
-                let mut journal = Journal::create(disk.clone(), OWNER, 1).unwrap();
-                journal.raise_and_record(VoteKind::FirstPhase, 8, [8; 32], b"note").unwrap();
-                disk.flip("votes", damaged + 70);
-                disk.crash_after(steps);
-                let _ = Journal::open(disk.clone(), OWNER, 0);
-                disk.restart_after_power_loss();
-                let journal = Journal::open(disk, OWNER, 0).unwrap();
-                assert_eq!(journal.last(VoteKind::FirstPhase), Some((8, [8; 32])));
-            }
-        }
-    }
 }
 
 /// The review's first finding: a payload that holds a whole record, as a client could send.
@@ -321,15 +195,6 @@ fn opening_after_a_failed_sync_makes_durable_what_it_reports() {
         disk.restart_after_power_loss();
         let (log, _) = Log::open(disk, LARGE).unwrap();
         assert_eq!(log.last(), reported + 1);
-
-        let disk = FaultyDisk::new(seed);
-        let mut journal = Journal::create(disk.clone(), OWNER, 1).unwrap();
-        disk.fail_after(1 + seed % 3);
-        let _ = journal.raise_and_record(VoteKind::Timeout, 5, [5; 32], b"note");
-        disk.restart_after_kill();
-        let last = Journal::open(disk.clone(), OWNER, 0).unwrap().last(VoteKind::Timeout);
-        disk.restart_after_power_loss();
-        assert_eq!(Journal::open(disk, OWNER, 0).unwrap().last(VoteKind::Timeout), last);
     }
 }
 
@@ -407,22 +272,4 @@ fn records_behind_the_damage_are_suspicious() {
 fn a_segment_takes_a_record_whatever_its_limit() {
     let (mut log, _) = Log::open(FaultyDisk::new(1), 0).unwrap();
     assert_eq!((log.append(b"one").unwrap(), log.append(b"two").unwrap()), (1, 2));
-}
-
-#[test]
-fn a_signature_is_bound_to_its_place() {
-    let key = SecretKey::from_seed(&[3; 32]);
-    let public = PublicKey::from_bytes(&key.public_bytes()).unwrap();
-    let mut signer = Signer::create(FaultyDisk::new(1), key, 4242, 1).unwrap();
-    let signature = signer.vote(VoteKind::FirstPhase, 5, [5; 32], b"note").unwrap();
-    assert!(public.verify(&vote_message(4242, VoteKind::FirstPhase, 5, &[5; 32]), &signature));
-    for wrong in [
-        vote_message(94, VoteKind::FirstPhase, 5, &[5; 32]),
-        vote_message(4242, VoteKind::SecondPhase, 5, &[5; 32]),
-        vote_message(4242, VoteKind::FirstPhase, 6, &[5; 32]),
-        vote_message(4242, VoteKind::FirstPhase, 5, &[6; 32]),
-    ] {
-        assert!(!public.verify(&wrong, &signature));
-    }
-    assert_eq!(signer.vote(VoteKind::FirstPhase, 5, [6; 32], b"note"), Err(JournalError::Refused));
 }

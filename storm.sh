@@ -16,7 +16,7 @@ simulate() { "$storm" sim $((seed + $1)) $((crashes / workers)) > "$folder/sim.$
 
 kill_often() {
   local here=$folder/real.$1 round status
-  mkdir -p "$here/log" "$here/votes"
+  mkdir -p "$here/log"
   for ((round = 0; round < kills / workers; round++)); do
     status=0
     # Every fourth life is ended from outside by SIGKILL, and the others end themselves at each operation in turn.
@@ -44,7 +44,7 @@ awk '/ ends, /{ c += $1; p += $3; f += $9 } /^  at /{ n = $NF; $NF = ""; at[$0] 
 awk '{ l += $1; p += $3 } END { print l " kills on a real disk, with " p " promises kept" }' "$folder"/kills.*
 
 # Without a sync, the storm has to notice. Otherwise it shows nothing.
-for liar in log votes names snapshot; do
+for liar in log names snapshot; do
   if "$storm" sim "$seed" 20000 $liar > "$folder/liar" 2>&1; then echo "STORM FAILED: it missed that syncs of $liar do nothing" >&2; exit 1; fi
   grep -q '^BROKEN: ' "$folder/liar" || { echo "STORM FAILED: without syncs of $liar it ended without a verdict" >&2; exit 1; }
   echo "without syncs of $liar: $(tail -1 "$folder/liar")"

@@ -27,7 +27,7 @@ reference. ra is written from the standard and the vectors, and takes no code fr
 | Network | TCP with ra's own frames | libp2p: Noise, yamux, GossipSub, and requests in SSZ and Snappy |
 | Phones | None | Each member serves the phones that check blocks |
 
-ra's own chain was removed on 2026-12-23, once seven members ran on Profile 1. Its cryptography and its log on the disk are still in use. The journal of votes in `store` isn't: `n42` has the record in `keep`.
+ra's own chain was removed on 2026-12-23, once seven members ran on Profile 1. Its cryptography and its log on the disk are still in use.
 
 ## Steps
 

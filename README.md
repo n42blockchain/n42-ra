@@ -62,7 +62,7 @@ started by hand.
 | `pool` | Transactions of Profile 1 that wait for a block, without input or output |
 | `follow` | A program that runs the blocks of a Profile 1 chain, recorded ones or those of the network, and compares every result |
 | `visit` | A program for the first session with another client: greets it, asks for blocks, and listens |
-| `store` | The log with its snapshots, and a journal of votes that no member uses any more |
+| `store` | The log with its snapshots |
 | `member` | The consensus engine for Profile 1, also as a state machine |
 | `keep` | What a member of Profile 1 has on its disk: its record, the blocks that aren't final, and the rules of a start |
 | `inspect` | A program for the operator: whether this member's word counts that a block is lost |

@@ -6,7 +6,7 @@
   every secret, but nothing checks the compiled code. Use throwaway test keys only.
 - **Secret keys stay in memory.** Nothing wipes them after use.
 - **The last commit can vanish silently if the disk damages it.** No later record says that it was durable. `Recovered`
-  reports the bytes left out. Consensus must not assume that the log holds all that the journal of votes refers to.
+  reports the bytes left out. Nothing may assume that the log holds all that another file refers to.
 - **A key is guarded by its folder.** The lock is on the folder and not on the key, so a copied or restored folder can
   sign twice. Never copy one, and never restore a backup of it.
 - **A failed sync of a folder's names is trusted when the process starts again.** File systems with a journal stop after
