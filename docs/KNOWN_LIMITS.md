@@ -40,3 +40,5 @@
   further if 1 GiB of blocks follow each other of which none shows a certificate. If its own line is slow, it may ask up
   to four peers for the same blocks.
 - **No real power loss was tested.** Only the simulated disk has them.
+- **Nobody may put back a copy of a member's folder, or of a file in it.** An older record forgets votes, and the member
+  could vote twice. Some such copies are noticed, but not all of them.

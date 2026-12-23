@@ -13,7 +13,7 @@ It runs only on throwaway chains with throwaway keys. Whether it ever joins a re
 | `peers` | Connections, gossip, requests | Yes. Forwarding is a setting |
 | `execute`, `evm` | Run a block on a state | Yes |
 | `follow` | Reads and checks blocks, runs them in a row | Yes. The checks move to a crate that both programs use |
-| Branches | Hold the results of blocks that aren't final | Yes, not used yet |
+| Branches | Hold the results of blocks that aren't final | Yes, not used yet. A single block can't be dropped yet |
 | Archive | Blocks, results, state and the record on the disk | `store` has the log and the disk with faults |
 | Pool | Transactions that wait | No |
 | Host | Turns actions into work, and answers into events | No |
@@ -109,12 +109,18 @@ Each step ends with tests, broken rules that the tests must notice, and a review
    *Written, not reviewed.*
 4. **The host**, with the engine, in a fleet of ra alone on this machine: tenure 1 and 8, kills at any moment, a member that
    is away for thousands of blocks, one that loses its record.
-   The log says of each block whether it is there since a `Check`. A start compares: a `Check` comes only once the record
-   of that view or a later one is durable, so a record with a lower view than such a header is an older one that was put
-   back, and the member starts as one that lost its record. An older copy of the whole folder, or one from which only
-   Timeouts are missing, can't be found out by anybody. The operator must never put one back.
+   The crate `keep` has the log of blocks, the record and the rules of a start. The log says of each block whether it is
+   there since a `Check`. A `Check` comes only once the record of that view or a later one is durable, so a record with a
+   lower view than such a header is an older one, and the member starts as one that lost its record. The number beside the
+   record shows the same if a new record was made since then. An older state of the same record is often not noticed, for
+   example if the member voted again for a block with an old header. If the whole folder is put back, nobody can notice
+   it. So **the operator must never put back a copy, of a file or of the folder.** A member whose record is gone starts
+   without one: it abstains until the others' reports give it a floor.
+   The engine gets its first events only from `Started::first_events`, which has each `Stored` before the `Floor`.
    A test must show that no other block gets into the log than those that `Check` or `Run` found good, also when a faulty
    maker sends blocks of far views, and that each is durable before the vote.
+   `Branches` has no limit of its own, and a member that may run nothing more is stuck for good. So the host has to drop
+   blocks that the engine has forgotten, and can't just refuse new ones.
 5. **Building blocks**, with a small pool, so that the fleet makes its own blocks with real transactions.
 6. **Reports of views** over the network. The format, the request and the engine's side exist.
 7. **A mixed fleet** with throwaway keys, by the plan in [FIRST_SESSION.md](FIRST_SESSION.md), only once all of the above has
