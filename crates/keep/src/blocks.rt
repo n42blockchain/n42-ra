@@ -1,0 +1,216 @@
+//! The blocks on the disk that aren't final yet, each in a file of its own.
+//!
+//! A member's vote makes others rely on it to have the block, so a block is durable here before the answer to the
+//! engine's `Check` or `Run`. No other block may get in. Its maker chooses the view in its header, and a member that lost
+//! its record takes each view here for one where it may have voted (rule 5e). So a far view that nobody checked would
+//! silence it for long.
+//!
+//! The view, and whether the block came by a `Check`, are in the name of the file. So they are known even if the rest is
+//! damaged.
+
+use std::collections::BTreeMap;
+
+use crypto::sha256;
+use prim::{Reader, Writer};
+use profile::Hash;
+use store::disk::{Disk, DiskError};
+
+const TEMPORARY: &str = "block.tmp";
+const PREFIX: &str = "block-";
+const MAGIC: [u8; 8] = *b"n42bloc1";
+/// Magic and length.
+const HEAD_BYTES: usize = 16;
+/// Far above what any rule of the chain allows.
+const MOST_BYTES: u64 = 256 << 20;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum BlocksError {
+    Disk(DiskError),
+    /// A file here has a name that this program didn't give it.
+    Stranger(String),
+    TooLarge,
+    /// An earlier call failed, so this process may not go on.
+    Stopped,
+}
+
+/// What the engine asked for when the block was found good.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Origin {
+    /// This member may have voted for it, in its view or a later one.
+    Check,
+    /// A quorum has signed it, or one after it.
+    Run,
+}
+
+/// A block that a start found.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Found {
+    pub hash: Hash,
+    pub view: u64,
+    pub origin: Origin,
+    /// Nothing if the file is damaged.
+    pub bytes: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Copy)]
+struct Held {
+    view: u64,
+    origin: Origin,
+    is_damaged: bool,
+}
+
+pub struct Blocks<D> {
+    disk: D,
+    held: BTreeMap<Hash, Held>,
+    stopped: bool,
+}
+
+fn name_of(hash: &Hash, view: u64, origin: Origin) -> String {
+    let origin = match origin {
+        Origin::Check => 'c',
+        Origin::Run => 'r',
+    };
+    let mut name = format!("{PREFIX}{view:016x}-{origin}-");
+    for byte in hash {
+        name.push_str(&format!("{byte:02x}"));
+    }
+    name
+}
+
+fn read_name(name: &str) -> Option<(Hash, u64, Origin)> {
+    let mut parts = name.strip_prefix(PREFIX)?.split('-');
+    let (view, origin, digits) = (parts.next()?, parts.next()?, parts.next()?);
+    let view = u64::from_str_radix(view, 16).ok()?;
+    let origin = match origin {
+        "c" => Origin::Check,
+        "r" => Origin::Run,
+        _ => return None,
+    };
+    let mut hash = [0u8; 32];
+    for at in 0..32usize {
+        hash[at] = u8::from_str_radix(digits.get(2 * at..2 * at + 2)?, 16).ok()?;
+    }
+    // Any other way to write the same is a stranger's.
+    (name_of(&hash, view, origin) == name).then_some((hash, view, origin))
+}
+
+/// The checksum covers the name's parts too.
+fn checksum(hash: &Hash, view: u64, bytes: &[u8]) -> Hash {
+    let mut out = Writer::new();
+    out.fixed(&MAGIC);
+    out.fixed(hash);
+    out.u64(view);
+    out.fixed(&sha256(bytes));
+    sha256(&out.finish())
+}
+
+fn read<D: Disk>(disk: &D, name: &str, hash: &Hash, view: u64) -> Result<Option<Vec<u8>>, DiskError> {
+    let length = disk.length(name)?;
+    if length < (HEAD_BYTES + 32) as u64 || length > MOST_BYTES + 48 {
+        return Ok(None);
+    }
+    let all = match disk.read_at(name, 0, length as usize) {
+        Ok(all) => all,
+        Err(DiskError::Crashed) => return Err(DiskError::Crashed),
+        // Part of it can't be read.
+        Err(_) => return Ok(None),
+    };
+    let mut input = Reader::new(&all);
+    let (magic, count) = (input.array::<8>().ok(), input.u64().ok());
+    if magic != Some(MAGIC) || count != Some(length - 48) {
+        return Ok(None);
+    }
+    let bytes = &all[HEAD_BYTES..all.len() - 32];
+    let is_right = checksum(hash, view, bytes)[..] == all[all.len() - 32..];
+    Ok(is_right.then(|| bytes.to_vec()))
+}
+
+impl<D: Disk> Blocks<D> {
+    /// The disk has to be a folder for this alone. Gives all blocks that are there, by their views.
+    pub fn open(mut disk: D) -> Result<(Blocks<D>, Vec<Found>), BlocksError> {
+        let mut found = Vec::new();
+        for name in disk.list().map_err(BlocksError::Disk)? {
+            if name == TEMPORARY {
+                // Nobody relies on it, as it never got its name.
+                disk.remove(TEMPORARY).map_err(BlocksError::Disk)?;
+                continue;
+            }
+            let Some((hash, view, origin)) = read_name(&name) else { return Err(BlocksError::Stranger(name)) };
+            let bytes = read(&disk, &name, &hash, view).map_err(BlocksError::Disk)?;
+            found.push(Found { hash, view, origin, bytes });
+        }
+        // The contents were durable before they got their names. The names may not be, if only the program ended.
+        disk.sync_names().map_err(BlocksError::Disk)?;
+        found.sort_by(|left, right| (left.view, left.hash).cmp(&(right.view, right.hash)));
+        let mut held = BTreeMap::new();
+        for block in &found {
+            let one = Held { view: block.view, origin: block.origin, is_damaged: block.bytes.is_none() };
+            // A name only ever takes the place of another one, so nothing here makes two files of a block.
+            if held.insert(block.hash, one).is_some() {
+                return Err(BlocksError::Stranger(name_of(&block.hash, block.view, block.origin)));
+            }
+        }
+        Ok((Blocks { disk, held, stopped: false }, found))
+    }
+
+    /// Makes a block durable that the engine has asked for and that was found good. If the disk fails, this process may
+    /// answer nothing more that depends on it.
+    pub fn put(&mut self, hash: Hash, view: u64, origin: Origin, bytes: &[u8]) -> Result<(), BlocksError> {
+        if self.stopped {
+            return Err(BlocksError::Stopped);
+        }
+        if bytes.len() as u64 > MOST_BYTES {
+            return Err(BlocksError::TooLarge);
+        }
+        // Once it is known that this member may have voted for it, that stays.
+        let before = self.held.get(&hash).copied();
+        let origin = if before.is_some_and(|before| before.origin == Origin::Check) { Origin::Check } else { origin };
+        self.stopped = true;
+        let name = name_of(&hash, view, origin);
+        if let Some(before) = before.filter(|before| before.origin != origin) {
+            let old = name_of(&hash, before.view, before.origin);
+            self.disk.rename(&old, &name).and_then(|_| self.disk.sync_names()).map_err(BlocksError::Disk)?;
+        }
+        if before.is_none_or(|before| before.is_damaged) {
+            self.write(&name, &hash, view, bytes).map_err(BlocksError::Disk)?;
+        }
+        self.stopped = false;
+        self.held.insert(hash, Held { view, origin, is_damaged: false });
+        Ok(())
+    }
+
+    fn write(&mut self, name: &str, hash: &Hash, view: u64, bytes: &[u8]) -> Result<(), DiskError> {
+        let mut out = Writer::new();
+        out.fixed(&MAGIC);
+        out.u64(bytes.len() as u64);
+        out.fixed(bytes);
+        out.fixed(&checksum(hash, view, bytes));
+        self.disk.create(TEMPORARY)?;
+        self.disk.write_at(TEMPORARY, 0, &out.finish())?;
+        self.disk.sync(TEMPORARY)?;
+        self.disk.rename(TEMPORARY, name)?;
+        self.disk.close(name);
+        self.disk.sync_names()
+    }
+
+    /// The engine has forgotten it, or it is final and durable elsewhere. A crash may bring it back.
+    pub fn remove(&mut self, hash: &Hash) -> Result<(), BlocksError> {
+        if self.stopped {
+            return Err(BlocksError::Stopped);
+        }
+        let Some(Held { view, origin, .. }) = self.held.remove(hash) else { return Ok(()) };
+        self.stopped = true;
+        self.disk.remove(&name_of(hash, view, origin)).map_err(BlocksError::Disk)?;
+        self.stopped = false;
+        Ok(())
+    }
+
+    /// Whether it is here and can be read.
+    pub fn has(&self, hash: &Hash) -> bool {
+        self.held.get(hash).is_some_and(|held| !held.is_damaged)
+    }
+
+    pub fn count(&self) -> usize {
+        self.held.len()
+    }
+}

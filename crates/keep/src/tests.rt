@@ -6,7 +6,9 @@ use profile::views::Marks;
 use store::disk::{Disk, DiskError, Folder};
 use store::faulty::FaultyDisk;
 
+use crate::blocks::{Blocks, BlocksError, Found, Origin};
 use crate::record::{Owner, RecordError, RecordFile};
+use crate::start::{start, Lost, StartError};
 
 const OWNER: Owner = Owner { genesis: [7; 32], key: [9; 48] };
 const COPY: u64 = 1 << 20;
@@ -294,4 +296,229 @@ fn a_real_folder_keeps_it() {
     assert!(!opened.is_repaired && *opened.file.record() == last);
     drop(opened);
     std::fs::remove_dir_all(&path).unwrap();
+}
+
+// Blocks.
+
+fn content(at: u8) -> Vec<u8> {
+    (0..at as usize * 700).map(|byte| (byte as u8).wrapping_mul(at)).collect()
+}
+
+#[test]
+fn blocks_come_back_until_they_are_removed() {
+    let disk = FaultyDisk::new(1);
+    let (mut blocks, found) = Blocks::open(disk.clone()).unwrap();
+    assert!(found.is_empty());
+    blocks.put([1; 32], 9, Origin::Run, &content(1)).unwrap();
+    blocks.put([2; 32], 3, Origin::Check, &content(2)).unwrap();
+    blocks.put([3; 32], u64::MAX, Origin::Run, &[]).unwrap();
+    // The first one is proposed again. The second one gets its certificate, and stays what it was.
+    blocks.put([1; 32], 9, Origin::Check, &content(1)).unwrap();
+    blocks.put([2; 32], 3, Origin::Run, &content(2)).unwrap();
+    assert!(blocks.has(&[1; 32]) && blocks.count() == 3);
+    disk.restart_after_power_loss();
+    let one = |hash: u8, view: u64, origin: Origin, bytes: Vec<u8>| Found { hash: [hash; 32], view, origin, bytes: Some(bytes) };
+    let expected = [
+        one(2, 3, Origin::Check, content(2)),
+        one(1, 9, Origin::Check, content(1)),
+        one(3, u64::MAX, Origin::Run, Vec::new()),
+    ];
+    let (mut blocks, found) = Blocks::open(disk.clone()).unwrap();
+    assert_eq!(found, expected);
+    blocks.remove(&[2; 32]).unwrap();
+    blocks.remove(&[2; 32]).unwrap();
+    assert!(!blocks.has(&[2; 32]));
+    let (_, found) = Blocks::open(disk).unwrap();
+    assert_eq!(found, expected[1..]);
+}
+
+/// A crash or a failure at each step. What was answered is there, whole, and in the name that it had.
+#[test]
+fn a_crash_loses_no_block_that_was_reported() {
+    let (mut crashes, mut kept) = (0, 0);
+    for mode in 0..3u32 {
+        for steps in 0..32u64 {
+            for seed in 0..20u64 {
+                let disk = FaultyDisk::new(seed * 100 + steps);
+                if mode == 2 { disk.fail_after(steps) } else { disk.crash_after(steps) }
+                let mut reported: Vec<(u8, Origin)> = Vec::new();
+                let mut removed: Vec<u8> = Vec::new();
+                let mut run = || -> Result<(), BlocksError> {
+                    let (mut blocks, _) = Blocks::open(disk.clone())?;
+                    for at in 1..5u8 {
+                        for origin in [Origin::Run, Origin::Check] {
+                            if at % 2 == 0 && origin == Origin::Check {
+                                continue;
+                            }
+                            let result = blocks.put([at; 32], at as u64, origin, &content(at));
+                            if result.is_err() {
+                                assert_eq!(blocks.put([9; 32], 9, origin, &[]), Err(BlocksError::Stopped));
+                            }
+                            result?;
+                            reported.push((at, origin));
+                        }
+                        if at == 3 {
+                            removed.push(2);
+                            blocks.remove(&[2; 32])?;
+                        }
+                    }
+                    Ok(())
+                };
+                crashes += run().is_err() as u32;
+                match mode {
+                    0 => disk.restart_after_kill(),
+                    1 => disk.restart_after_power_loss(),
+                    // A failure that is still to come would hit the next start.
+                    _ => disk.fail_after(u64::MAX),
+                }
+                let (_, found) = Blocks::open(disk.clone()).unwrap();
+                for block in &found {
+                    let at = block.hash[0];
+                    assert!(block.view == at as u64 && block.bytes.as_ref() == Some(&content(at)), "{mode} {steps} {seed}");
+                }
+                for (at, origin) in &reported {
+                    if removed.contains(at) {
+                        continue;
+                    }
+                    let block = found.iter().find(|block| block.hash == [*at; 32]);
+                    assert!(block.is_some_and(|block| block.origin == Origin::Check || *origin == Origin::Run), "{mode} {steps} {seed}");
+                    kept += 1;
+                }
+                // What was found stays found, also after another power loss.
+                disk.restart_after_power_loss();
+                assert_eq!(Blocks::open(disk).unwrap().1, found);
+            }
+        }
+    }
+    assert!(crashes > 800 && kept > 1000, "{crashes} {kept}");
+}
+
+#[test]
+fn a_damaged_block_still_shows_its_view() {
+    let name = format!("block-{:016x}-c-{}", 16, "05".repeat(32));
+    for at in [0u64, 8, 16, 500, 3515, 3516, 3547] {
+        let disk = FaultyDisk::new(at);
+        let (mut blocks, _) = Blocks::open(disk.clone()).unwrap();
+        blocks.put([5; 32], 16, Origin::Check, &content(5)).unwrap();
+        disk.flip(&name, at);
+        let (mut blocks, found) = Blocks::open(disk.clone()).unwrap();
+        assert_eq!(found, [Found { hash: [5; 32], view: 16, origin: Origin::Check, bytes: None }]);
+        // It comes again from the others, and is what it was.
+        assert!(!blocks.has(&[5; 32]));
+        blocks.put([5; 32], 16, Origin::Run, &content(5)).unwrap();
+        let (_, found) = Blocks::open(disk).unwrap();
+        assert_eq!(found, [Found { hash: [5; 32], view: 16, origin: Origin::Check, bytes: Some(content(5)) }]);
+    }
+}
+
+#[test]
+fn a_file_that_nobody_put_there_stops_the_start() {
+    let digits = "05".repeat(32);
+    let names = [
+        "notes".to_string(),
+        "block-10-c-05".to_string(),
+        format!("block-{:016x}-x-{digits}", 16),
+        format!("block-{:016X}-c-{digits}", 26),
+        format!("block-{:016x}-c-{digits}-2", 16),
+        format!("block-+{:015x}-c-{digits}", 16),
+    ];
+    for name in names {
+        let mut disk = FaultyDisk::new(1);
+        disk.create(&name).unwrap();
+        assert_eq!(Blocks::open(disk).err(), Some(BlocksError::Stranger(name)));
+    }
+}
+
+// The start.
+
+fn seen(view: u64, origin: Origin) -> Found {
+    Found { hash: [view as u8; 32], view, origin, bytes: None }
+}
+
+fn begin(disk: &FaultyDisk, blocks: &[Found], last: u64, floor: Option<u64>) -> Result<(Record, Option<Lost>), StartError> {
+    start(disk.clone(), OWNER, blocks, last, floor).map(|started| (started.file.record().clone(), started.lost))
+}
+
+#[test]
+fn a_start_goes_on_with_its_record() {
+    let disk = FaultyDisk::new(1);
+    let mut file = RecordFile::create(disk.clone(), OWNER, Record::new()).unwrap();
+    // It is in view 14.
+    let last = record(&joined(4), 5);
+    file.write(&last).unwrap();
+    for blocks in [vec![], vec![seen(14, Origin::Check)], vec![seen(3, Origin::Check), seen(15, Origin::Run)]] {
+        for floor in [None, Some(0), Some(99)] {
+            let started = start(disk.clone(), OWNER, &blocks, 2, floor).unwrap();
+            assert!(*started.file.record() == last && started.lost.is_none() && started.floor == floor);
+        }
+    }
+    let other = Owner { key: [8; 48], ..OWNER };
+    let result = start(disk, other, &[], 0, Some(0)).err();
+    assert_eq!(result, Some(StartError::Record(RecordError::WrongOwner)));
+}
+
+/// It had checked a block of view 15, so its record was in view 15 then.
+#[test]
+fn a_record_older_than_a_checked_block_is_a_lost_one() {
+    let old = record(&joined(4), 5);
+    let blocks = [seen(15, Origin::Check), seen(17, Origin::Run)];
+    let disk = || {
+        let disk = FaultyDisk::new(1);
+        RecordFile::create(disk.clone(), OWNER, old.clone()).unwrap();
+        disk
+    };
+    let (found, lost) = begin(&disk(), &blocks, 2, None).unwrap();
+    assert!(found == Record::lost() && lost == Some(Lost::Older));
+    for floor in [0u64, 14, 15, 17] {
+        let disk = disk();
+        assert_eq!(begin(&disk, &blocks, 2, Some(floor)).err(), Some(StartError::FloorTooLow { known: 17 }));
+        // Nothing was written.
+        assert_eq!(RecordFile::look(&disk, &OWNER), Ok(old.clone()));
+    }
+    let disk = disk();
+    let (found, _) = begin(&disk, &blocks, 2, Some(18)).unwrap();
+    assert!(!found.abstains && found.marks.floor == 18);
+    // The floor isn't needed at the next start, and a wrong one does no harm.
+    let mut file = RecordFile::open(disk.clone(), OWNER).unwrap().file;
+    file.write(&Record { view: 19, ..found.clone() }).unwrap();
+    assert_eq!(begin(&disk, &blocks, 2, Some(0)), Ok((Record { view: 19, ..found }, None)));
+}
+
+#[test]
+fn without_a_record_only_a_right_floor_ends_the_abstaining() {
+    for is_damaged in [false, true] {
+        let disk = || {
+            let disk = FaultyDisk::new(1);
+            if is_damaged {
+                RecordFile::create(disk.clone(), OWNER, record(&joined(4), 5)).unwrap();
+                disk.flip("record", 100);
+                disk.flip("record", COPY + 100);
+            }
+            disk
+        };
+        let lost = Some(if is_damaged { Lost::Damaged } else { Lost::Missing });
+        for blocks in [vec![], vec![seen(1, Origin::Run)], vec![seen(9, Origin::Check)]] {
+            assert_eq!(begin(&disk(), &blocks, 0, None), Ok((Record::lost(), lost)));
+        }
+        // A new chain, and then what speaks against that.
+        assert_eq!(begin(&disk(), &[], 0, Some(0)), Ok((Record::new(), lost)));
+        for (blocks, last, known) in [(vec![], 1, 1), (vec![seen(1, Origin::Run)], 0, 1), (vec![seen(3, Origin::Check)], 9, 9)] {
+            for floor in [0, known] {
+                assert_eq!(begin(&disk(), &blocks, last, Some(floor)).err(), Some(StartError::FloorTooLow { known }));
+            }
+            assert_eq!(begin(&disk(), &blocks, last, Some(known + 1)).unwrap().0.marks.floor, known + 1);
+        }
+    }
+}
+
+/// The floor 0 that is left in a script does no harm after the first start.
+#[test]
+fn an_abstaining_member_stays_one_when_it_starts_again() {
+    let disk = FaultyDisk::new(1);
+    let mut file = start(disk.clone(), OWNER, &[], 0, None).unwrap().file;
+    let later = Record { view: 16, ..Record::lost() };
+    file.write(&later).unwrap();
+    let started = start(disk, OWNER, &[], 0, Some(0)).unwrap();
+    // The engine raises it to the view that the record has.
+    assert!(*started.file.record() == later && started.floor == Some(0));
 }
