@@ -16,7 +16,7 @@ It runs only on throwaway chains with throwaway keys. Whether it ever joins a re
 | Branches | Hold the results of blocks that aren't final | Yes, not used yet |
 | Archive | Final blocks, their results and the state on the disk | Yes, in `verify` |
 | `keep` | The record, the blocks that aren't final, and the rules of a start | Yes, not used yet |
-| Pool | Transactions that wait | No |
+| Pool | Transactions that wait | Yes, as `pool`. Nothing uses it yet |
 | Host | Turns actions into work, and answers into events | No |
 
 ## Threads
