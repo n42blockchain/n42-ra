@@ -34,6 +34,10 @@ It runs only on throwaway chains with throwaway keys. Whether it ever joins a re
    answer. A start takes the newer one that is right. If one is damaged it says so, and if both are, the record is lost.
 2. **Blocks** go into a log when `Check` or `Run` finds them good, before the answer. A final one stays. Others go once
    the engine says `Forget`.
+   This is also a rule of safety, as a member that lost its record takes the views of these headers for views where it may
+   have voted (rule 5e). The maker of a block chooses the view in its header, so nothing may get into this log by another
+   road, such as a block that just arrived. The engine asks for `Check` and `Run` only if a certificate, or the views that
+   others give up, led to the block's view. Its random search has a faulty maker with far views.
 3. **Results** of a block are its changes to the state, and what the next header needs. They can be made again.
 4. **The state** is written as a snapshot now and then, only from final blocks. A start takes the last one, and runs the
    blocks after it again.
