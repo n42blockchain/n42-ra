@@ -501,7 +501,7 @@ fn a_commit_waits_until_its_ancestors_are_known() {
     one.step(Event::Arrived { block: second });
     // Undecided: the lock may rise in memory, but nothing is final, and the durable lock stays.
     let proof = certify(Phase::Commit, 2, second.hash);
-    assert_eq!(one.step(decide(2, second.hash)), [Action::Undecided { proof }]);
+    assert_eq!(one.step(decide(2, second.hash)), [Action::Undecided { proof }, Action::Fetch { block: first.hash }]);
     assert_eq!((one.member.view(), one.member.lock_view(), one.member.committed()), (3, 2, GENESIS));
     assert_eq!(one.records.last().expect("it wrote").lock, Certificate::Start);
     // A wrong sibling of the parent changes nothing.
@@ -654,6 +654,42 @@ fn who_gave_up_a_view_votes_no_more_in_it() {
         // A block of the view can still become final.
         assert!(matches!(one.step(decide(1, first.hash))[0], Action::Commit { .. }));
         assert_eq!((one.member.view(), one.records.last().expect("it wrote").timeouts), (2, 0));
+    }
+}
+
+/// The own Timeout counts once, also after a start, and what this member knows best goes into the certificate that it makes (ruling 59).
+#[test]
+fn the_own_timeout_counts_once_and_brings_the_highest_certificate() {
+    let first = block(GENESIS, 1, 0);
+    let made = |actions: &[Action]| {
+        actions.iter().find_map(|action| match action {
+            Action::Broadcast { message: Message::NewView { view: 8, timeout, .. } } => Some(timeout.highest.view()),
+            _ => None,
+        })
+    };
+    let damaged = Certificate::Of { view: 1, block: first.hash, joined: join(4, &[(0, [1; 96]), (1, [2; 96]), (2, [3; 96])]).unwrap() };
+    for (lock, starts_again, highest) in [(None, false, 1), (Some(certify(Phase::Vote, 1, first.hash)), true, 1), (Some(damaged), true, 0)] {
+        let mut one = One::new(1);
+        one.step(Event::Arrived { block: first });
+        one.step(Event::Ran { block: first.hash, verdict: Verdict::Good });
+        one.now += 100_000;
+        assert_eq!(timeouts(&one.step(Event::Tick)), [(1, 0)]);
+        // The lock rises after the Timeout went out.
+        one.step(prepared(1, first.hash));
+        if starts_again {
+            let mut record = one.records.last().unwrap().clone();
+            if let Some(lock) = lock {
+                (record.lock, record.highest) = (lock.clone(), lock);
+            }
+            one.member = start(1, 8, record, GENESIS).unwrap();
+            assert_eq!(timeouts(&one.steps([Event::Start, Event::Stored { block: first }])).len(), 1);
+        }
+        for _ in 0..3 {
+            one.now += 100_000;
+            assert_eq!(timeouts(&one.step(Event::Tick)).len(), 1);
+        }
+        assert_eq!(made(&one.step(give_up(2, 1, Certificate::Start))), None);
+        assert_eq!(made(&one.step(give_up(3, 1, Certificate::Start))), Some(highest), "{starts_again}");
     }
 }
 
@@ -1746,10 +1782,71 @@ fn a_reported_certificate_leads_on() {
             one.step(new_view(3, 24, timeout(23, Certificate::Start)));
             let certificate = certify(phase, view, first.hash);
             let proof = if phase == Phase::Vote { Proof::Vote(certificate) } else { Proof::Commit(certificate) };
-            one.step(Event::Reported { proof });
+            one.step(Event::Reported { proof: proof.clone() });
+            if (phase, view) == (Phase::Vote, 24) {
+                // It is like the leader's word before the own Timeout, however often it comes, and leads on after it (ruling 60, 2).
+                one.step(Event::Reported { proof: proof.clone() });
+                assert_eq!((one.member.view(), one.member.lock_view()), (24, 24));
+                one.now += 100_000;
+                one.step(Event::Tick);
+                one.step(Event::Reported { proof });
+            }
             assert_eq!((one.member.view(), one.member.lock_view()), (view + 1, view), "{phase:?}");
         }
     }
+}
+
+/// The second votes for a view may come after those for the next one of the same leader (ruling 60, 3).
+#[test]
+fn a_leader_completes_the_second_round_of_a_view_that_it_left() {
+    let first = block(GENESIS, 1, 0);
+    let second = block(first, 2, 0);
+    let commit = |voter: usize, view: u64, block: Hash| vote_of(voter, Phase::Commit, view, block, sign(voter, Phase::Commit, view, &block), None);
+    let mut one = One::new(0);
+    one.steps([prepared(1, first.hash), prepared(2, second.hash)]);
+    assert_eq!(one.member.view(), 3);
+    let early = [commit(1, 2, second.hash), commit(1, 1, first.hash), commit(2, 2, second.hash), commit(2, 1, first.hash)];
+    assert!(!one.steps(early).iter().any(|action| matches!(action, Action::Broadcast { .. })));
+    let end = one.step(commit(3, 1, first.hash));
+    assert!(end.iter().any(|action| matches!(action, Action::Broadcast { message: Message::Decide { view: 1, .. } })), "{end:?}");
+}
+
+/// A commit counts by any road, and one of another chain is never passed over (ruling 60, 4).
+#[test]
+fn an_older_commit_of_another_chain_stops_the_member() {
+    let (first, other) = (block(GENESIS, 1, 0), block(GENESIS, 2, 1));
+    let second = block(first, 3, 0);
+    let stops = |actions: &[Action]| actions.contains(&Action::Halt { reason: Halt::Conflict });
+    let known = [Event::Arrived { block: first }, Event::Arrived { block: second }, decide(3, second.hash)];
+    let mut one = One::new(2);
+    one.steps(known.clone());
+    assert_eq!(one.member.committed(), second);
+    assert!(!stops(&one.steps([decide(1, first.hash), decide(3, second.hash)])));
+    assert!(stops(&one.step(decide(2, other.hash))));
+    // It came first, and its block never did.
+    let mut one = One::new(2);
+    one.step(decide(2, other.hash));
+    assert!(stops(&one.steps(known)));
+}
+
+#[test]
+fn a_commit_of_an_earlier_view_leaves_the_present_one_alone() {
+    let (first, hidden) = (block(GENESIS, 1, 0), block(GENESIS, 1, 7));
+    let mut one = One::new(2);
+    one.now += 100_000;
+    one.steps([Event::Tick, Event::Arrived { block: first }, new_view(1, 8, timeout(7, certify(Phase::Vote, 1, first.hash)))]);
+    one.step(Event::Ran { block: first.hash, verdict: Verdict::Good });
+    one.step(decide(4, first.hash));
+    assert_eq!((one.member.view(), one.member.committed(), one.records.last().unwrap().timeouts), (8, first, 1));
+    // Its block isn't here: it is asked for at once, and nothing else gets a vote.
+    let mut one = One::new(2);
+    one.steps([Event::Arrived { block: first }, new_view(1, 8, timeout(7, certify(Phase::Vote, 1, first.hash)))]);
+    one.step(Event::Ran { block: first.hash, verdict: Verdict::Good });
+    assert!(one.step(decide(4, hidden.hash)).contains(&Action::Fetch { block: hidden.hash }));
+    let next = block(first, 8, 1);
+    let mut all = one.steps([propose(1, 8, next, certify(Phase::Vote, 5, first.hash)), Event::Arrived { block: next }]);
+    all.extend(one.steps(good(next)));
+    assert_eq!(votes(&all), []);
 }
 
 #[test]
