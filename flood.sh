@@ -1,13 +1,13 @@
 #!/bin/bash
-# flood.sh: four members make blocks while strangers with no key send each of them forged messages as fast as they can.
+# flood.sh [MODE]: four members make blocks while strangers with no key send each of them forged messages as fast as they can.
 # The members know each other by name. For 20 s nobody disturbs them, and then for 30 s the strangers do. The members have to go on at two thirds of the speed.
-# BASE is the first of four ports, N42 the program of the members, MODE what the strangers send (see `stranger`), EACH how many there are.
+# MODE is what `stranger` sends, BASE the first of four ports, N42 the program of the members, EACH how many strangers there are.
 set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
 source ./watched.sh "$@"
 
-BASE=${BASE:-27130} MODE=${MODE:-forged} EACH=${EACH:-3}
-N42=${N42:-build/build/n42} STRANGER=${STRANGER:-build/build/stranger}
+BASE=${BASE:-27130} MODE=${1:-forged} EACH=${EACH:-3}
+N42=${N42:-build/release/n42} STRANGER=${STRANGER:-build/release/stranger}
 folder=$(mktemp -d "${TMPDIR:-/tmp}/flood.XXXX")
 started=()
 trap 'kill -KILL "${started[@]}" 2>/dev/null || true; wait 2>/dev/null; rm -r "$folder"' EXIT
