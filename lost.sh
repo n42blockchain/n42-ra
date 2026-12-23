@@ -1,7 +1,7 @@
 #!/bin/bash
 # lost.sh: a throwaway chain of four members like that of fleet.sh, of whom one loses its record. It has to get a floor
-# from the reports of the others, sign nothing before it holds a commit above that, and then make blocks with them again.
-# It needs `./build.sh release`, and the ports from BASE on (27134).
+# from the reports of the others, vote for nothing before it holds a commit above that, and then make blocks with them again.
+# It needs `./build.sh release`, and five ports from BASE on (27134).
 set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
 source ./watched.sh "$@"
@@ -18,8 +18,8 @@ mapfile -t names < "$folder/names"
 # start MEMBER LOG [OPTION...]
 start() {
   local me=$1 log=$2 others=() at; shift 2
-  for at in 0 1 2 3; do [ "$at" = "$me" ] || others+=("127.0.0.1:$((base + at))/${names[at]}"); done
-  "$program" "$folder/genesis.json" "$folder/member-$me" "$folder/keys-$me" "127.0.0.1:$((base + me))" "$@" "${others[@]}" \
+  for at in ${OTHERS-0 1 2 3}; do [ "$at" = "$me" ] || others+=("127.0.0.1:$((base + at))/${names[at]}"); done
+  "$program" "$folder/genesis.json" "$folder/member-$me" "$folder/keys-$me" "127.0.0.1:${AT:-$((base + me))}" "$@" "${others[@]}" \
     > "$folder/$log" 2>&1 & members[me]=$!
 }
 last() { awk '$1 == "final" { n = $2 } END { print n + 0 }' "$folder/$1"; }
@@ -37,14 +37,14 @@ mv "$folder/member-2/record" "$folder/record-2"
 before=$(last log-2)
 sleep 2
 start 2 log-again
-within 60 "it never signs again" grep -q '^signs for the first time' "$folder/log-again"
+within 60 "it never signs again" grep -q '^proposes or votes for the first time' "$folder/log-again"
 within 20 "it makes no blocks with the others" has log-again $((before + 6))
 
 # What it said, in this order: that its record is lost, the floor, the commit above that, and its first signature.
 awk '/^odd: this member goes on without its record/ { lost = NR }
      /^the reports of the others give the floor/ { given = NR; floor = $NF }
      /^may sign above view/ { free = NR; above = $5 + 0; commit = $NF }
-     /^signs for the first time/ { signed = NR; view = $NF }
+     /^proposes or votes for the first time/ { signed = NR; view = $NF }
      END {
        print "floor " floor ", commit of view " commit ", first signature in view " view " and not up to " above
        exit !(lost && lost < given && given < free && free < signed && commit > floor && above >= commit && view > above)
@@ -53,13 +53,14 @@ awk '/^odd: this member goes on without its record/ { lost = NR }
 # start knows nothing, so the operator is heard.
 kill -KILL "${members[1]}"; wait "${members[1]}" 2> /dev/null || true
 mv "$folder/member-1/record" "$folder/record-1"
-start 1 log-silent
+# It knows nobody, and nobody finds it, so that no reports give it a floor before it is stopped.
+OTHERS='' AT=$((base + 4)) start 1 log-silent
 within 10 "it doesn't say that its record is gone" grep -q '^odd: this member goes on without its record' "$folder/log-silent"
 kill -KILL "${members[1]}"; wait "${members[1]}" 2> /dev/null || true
 start 1 log-floor --floor $(($(last log-0) + 60))
 within 10 "the operator isn't heard" grep -q '^the operator gives the floor' "$folder/log-floor"
 within 20 "it follows no more" has log-floor $(($(last log-0) + 3))
-! grep -q '^signs for the first time' "$folder/log-floor" || fail "it signed below the floor"
+! grep -q '^proposes or votes for the first time' "$folder/log-floor" || fail "it voted below the floor"
 
 for me in 0 1 2 3; do kill -0 "${members[me]}" 2> /dev/null || fail "member $me has ended"; done
 # The same number with two hashes is a fork.

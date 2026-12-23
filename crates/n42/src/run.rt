@@ -73,7 +73,8 @@ enum Task {
 /// Who sent what a job is about.
 enum Source {
     Nobody,
-    Peer(Peer),
+    /// It was asked for. Nobody is at fault for it if there is no peer.
+    Asked { peer: Option<Peer>, want: Want },
     Gossip(Id),
 }
 
@@ -125,7 +126,10 @@ pub fn run(settings: Settings) -> Result<(), String> {
         Some(_) if settings.is_new => println!("this member is new on this chain"),
         Some(lost) => println!("odd: this member goes on without its record: {lost:?}"),
         // One that lost its record and has no floor yet has a record again, but it knows nothing.
-        None if settings.floor.is_some() && core.durable().abstains => println!("the operator gives the floor"),
+        None if settings.floor.is_some() && core.durable().abstains => {
+            // The higher one counts.
+            println!("the operator gives the floor {}, and the record had {}", settings.floor.unwrap_or(0), core.durable().marks.floor);
+        }
         None if settings.floor.is_some() => {
             return Err("this member has its record, which knows better than --floor: start it without".to_string());
         }
@@ -363,7 +367,8 @@ impl Engine {
             let asks = self.reports.next_deadline().min(self.ways.next_deadline());
             let wait = wait.min(asks.saturating_sub(self.steady())).min(1000);
             // What comes while the member enters a view stays with its peer. The member can't use it before its record is there.
-            let hears = !self.core.member().is_entering();
+            // One that has stopped for good may stay in that state, and still answers others.
+            let hears = is_over || !self.core.member().is_entering();
             if let Some((peer, next)) = input.next(Duration::from_millis(wait), hears) {
                 let (began, before) = (Instant::now(), self.wrong());
                 match next {
@@ -487,10 +492,10 @@ impl Engine {
                         self.ways.gave_up(self.steady(), *view);
                         self.deliveries.send(*view, &message, &self.committee, &*self.node);
                     }
-                    // The others only pass on what a quorum signed.
-                    if !self.has_signed && !matches!(message, Message::Prepared { .. } | Message::Decide { .. }) {
+                    // A member may always say that it gives up a view, also up to its floor.
+                    if !self.has_signed && matches!(message, Message::Proposal { .. } | Message::Vote(_) | Message::Commit(_)) {
                         self.has_signed = true;
-                        println!("signs for the first time since its start, in view {}", self.core.member().view());
+                        println!("proposes or votes for the first time since its start, in view {}", self.core.member().view());
                     }
                     self.publish(&message);
                 }
@@ -533,7 +538,7 @@ impl Engine {
         let now = self.steady();
         if let Some(job) = self.fetcher.give_up(now, want) {
             // Whoever gave these was too slow to be told of a fault.
-            return self.give(job, Source::Nobody);
+            return self.give(job, Source::Asked { peer: None, want });
         }
         if let Some((peer, request)) = self.fetcher.want(now, want) {
             if let Some(ticket) = self.node.ask(peer, request) {
@@ -554,10 +559,18 @@ impl Engine {
             }
         }
         let wrong = done.wrong.take();
+        for hash in &done.arrived {
+            self.fetcher.found(Want::Block(*hash));
+        }
+        match (&source, &wrong) {
+            (Source::Asked { want, .. }, Some(_)) => self.fetcher.failed(*want),
+            (Source::Asked { want, .. }, None) => self.fetcher.found(*want),
+            _ => {}
+        }
         match (&source, &wrong) {
             (Source::Gossip(id), Some(_)) => self.judge(id, Verdict::Reject),
             (Source::Gossip(id), None) => self.judge(id, Verdict::Accept),
-            (Source::Peer(peer), Some(_)) => self.expel(*peer, "it gave a wrong block"),
+            (Source::Asked { peer: Some(peer), .. }, Some(_)) => self.expel(*peer, "it gave a wrong block"),
             _ => {}
         }
         let orders = self.core.done(now(), done);
@@ -605,7 +618,7 @@ impl Engine {
                 Ok(message) if message.len() > LONGEST_MESSAGE => self.judge(&id, Verdict::Reject),
                 Ok(message) => {
                     if self.to_worker.message(peer, Task::Transactions { id, message }).is_err() {
-                        self.judge(&id, Verdict::Ignore);
+                        self.node.leave_out(&id, peer);
                     }
                 }
                 Err(_) => self.judge(&id, Verdict::Reject),
@@ -622,14 +635,18 @@ impl Engine {
                     self.step(Event::Received { message })?;
                 }
             }
-            peers::Event::Part { ticket, peer, part } => match self.fetcher.part(steady, ticket, part) {
-                Ok(Some(job)) => self.give(job, Source::Peer(peer))?,
-                Ok(None) => {}
-                Err(fault) => self.expel(peer, fault),
-            },
+            peers::Event::Part { ticket, peer, part } => {
+                let want = self.fetcher.wanted(ticket);
+                match (self.fetcher.part(steady, ticket, part), want) {
+                    (Ok(Some(job)), Some(want)) => self.give(job, Source::Asked { peer: Some(peer), want })?,
+                    (Ok(_), _) => {}
+                    (Err(fault), _) => self.expel(peer, fault),
+                }
+            }
             peers::Event::Done { ticket, peer, .. } => {
-                if let Some(job) = self.fetcher.done(ticket) {
-                    self.give(job, Source::Peer(peer))?;
+                let want = self.fetcher.wanted(ticket);
+                if let (Some(job), Some(want)) = (self.fetcher.done(ticket), want) {
+                    self.give(job, Source::Asked { peer: Some(peer), want })?;
                 }
             }
             peers::Event::Asked { request: Request::Report(_) | Request::Certificate(_) | Request::Message(_), .. } => {}
