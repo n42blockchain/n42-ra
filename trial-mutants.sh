@@ -128,6 +128,7 @@ start replaced-commit-is-forgotten '/if self\.is_foreign(view, \&block) {$/s/if 
 start second-votes-beside-a-missing-commit 's/ || !may_commit || self\.undecided\.is_some() {$/ || !may_commit {/'
 start two-blocks-of-one-view 's/any(|lock| is_rival(certificate, lock))/any(|_| false)/'
 start rival-of-the-next-lock 's/^        if \[Some(\&self\.lock), next\]\.into_iter/        let _ = next;\n        if [Some(\&self.lock)].into_iter/'
+start rivals-in-the-record 's/^        if !is_halted \&\& is_rival(\&record\.highest.*$/        if false {/'
 start old-commit-is-not-checked 's/^                if (is_news || is_old) \&\& self\.proves_itself(\&certificate, Phase::Commit) {$/                if is_old || is_news \&\& self.proves_itself(\&certificate, Phase::Commit) {/'
 start votes-of-a-turn-are-lost 's/^pub const KEPT_VIEWS: u64 = 12;$/pub const KEPT_VIEWS: u64 = 4;/'
 start votes-beside-a-missing-commit 's/^            \&\& self\.undecided\.is_none()$//'
