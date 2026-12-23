@@ -1,0 +1,181 @@
+//! Runs transactions that nobody signed, on the latest state, which stays as it is. One costs the worker's thread no more
+//! than a block of a peer.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+
+use evm::{Done, End, Source, Word};
+use execute::block::{call, head_of, Invalid, Refusal};
+use execute::transaction::{Transaction, TransactionError};
+use execute::world::World;
+use profile::json::Json;
+use profile::number::U256;
+use profile::{Address, Hash};
+use store::disk::Disk;
+
+use crate::shape::{data, list, object, small};
+use crate::{address, block_at, bytes, failed, input, member, small_number, word, world, Hands, Wrong, REVERTED};
+
+type Access = Vec<(Address, Vec<Hash>)>;
+
+/// The state, and what was read of it.
+struct Watched<'a> {
+    world: &'a World,
+    read: RefCell<BTreeMap<Address, BTreeSet<Hash>>>,
+}
+
+impl Source for Watched<'_> {
+    fn account(&self, address: &Address) -> evm::Account {
+        self.read.borrow_mut().entry(*address).or_default();
+        Source::account(self.world, address)
+    }
+
+    fn code(&self, hash: &Hash) -> Vec<u8> {
+        self.world.code(hash)
+    }
+
+    fn slot(&self, address: &Address, slot: &Hash) -> Word {
+        self.read.borrow_mut().entry(*address).or_default().insert(*slot);
+        Source::slot(self.world, address, slot)
+    }
+
+    fn block_hash(&self, number: u64) -> Option<Hash> {
+        self.world.block_hash(number)
+    }
+}
+
+/// What the first parameter says. Without a word on the gas it has all that a block has.
+fn read(call: &Json, gas_limit: u64) -> Result<Transaction, Wrong> {
+    if !matches!(call, Json::Object(_)) {
+        return Err(input("no call"));
+    }
+    if member(call, "authorizationList").is_some() || member(call, "blobVersionedHashes").is_some() {
+        return Err(input("calls with authorizations or blobs aren't supported"));
+    }
+    let field = |name: &str| member(call, name).filter(|value| **value != Json::Null).map(|value| [value.clone()]);
+    let value = |name: &str| field(name).map_or(Ok(U256::from_u64(0)), |value| word(&value, 0).map(|word| U256::from_bytes(&word).unwrap_or(U256::from_u64(0))));
+    let who = |name: &str| field(name).map(|value| address(&value, 0)).transpose();
+    let (price, most) = (value("gasPrice")?, value("maxFeePerGas")?);
+    if !price.is_zero() && !most.is_zero() {
+        return Err(input("two kinds of price"));
+    }
+    let (fee, tip) = if price.is_zero() { (most, value("maxPriorityFeePerGas")?) } else { (price, price) };
+    let mut access: Access = Vec::new();
+    if let Some([Json::List(all)]) = field("accessList") {
+        for one in &all {
+            let address = address(&[member(one, "address").cloned().unwrap_or(Json::Null)], 0)?;
+            let Some(Json::List(keys)) = member(one, "storageKeys") else { return Err(input("an access list without keys")) };
+            access.push((address, (0..keys.len()).map(|at| word(keys, at)).collect::<Result<_, _>>()?));
+        }
+    }
+    let data = field("input").or(field("data"));
+    Ok(Transaction {
+        kind: 2,
+        hash: [0; 32],
+        sender: who("from")?.unwrap_or([0; 20]),
+        // The state says it.
+        nonce: 0,
+        tip,
+        fee,
+        gas: field("gas").map_or(Ok(gas_limit), |[gas]| small_number(&gas))?.min(gas_limit),
+        to: who("to")?,
+        value: value("value")?,
+        data: data.map_or(Ok(Vec::new()), |data| bytes(&data, 0))?,
+        access,
+        authorizations: Vec::new(),
+        names_chain: true,
+    })
+}
+
+/// Runs the call of the first two parameters, perhaps with other gas or another access list, and gives what it read too.
+pub fn run<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json], other: Option<(u64, Access)>) -> Result<(Done, Access), Wrong> {
+    let (wanted, block) = (params.first().cloned().ok_or(input("no call"))?, params.get(1).cloned());
+    hands.on(move |worker| {
+        let latest = block_at(worker, worker.last_final().number)?;
+        let head = head_of(&worker.checks().to_run(&latest));
+        let mut transaction = read(&wanted, head.gas_limit)?;
+        if let Some((gas, access)) = other {
+            (transaction.gas, transaction.access) = (gas, access);
+        }
+        let world = world(worker, block.as_ref())?;
+        transaction.nonce = world.account(&transaction.sender).nonce;
+        let (maker, sender) = (head.maker, transaction.sender);
+        let watched = Watched { world, read: RefCell::new(BTreeMap::new()) };
+        let done = call(&watched, &head, transaction).map_err(|refusal| match refusal {
+            Refusal::Transaction(_, Invalid::Balance) => failed("insufficient funds for gas * price + value"),
+            Refusal::Transaction(_, Invalid::Alone(TransactionError::TooLittleGas)) => failed("intrinsic gas too low"),
+            Refusal::Transaction(_, Invalid::Alone(TransactionError::Fee)) => failed("max fee per gas less than block base fee"),
+            other => failed(&format!("it can't run: {other:?}")),
+        })?;
+        let mut read = watched.read.into_inner();
+        // These cost nothing more without slots.
+        let is_known = |address: &Address| *address == maker || *address == sender || address[..18] == [0; 18];
+        read.retain(|address, slots| !slots.is_empty() || !is_known(address));
+        Ok((done, read.into_iter().map(|(address, slots)| (address, slots.into_iter().collect())).collect()))
+    })
+}
+
+pub fn output(done: &Done) -> Result<String, Wrong> {
+    match done.end {
+        End::Good => Ok(data(&done.output)),
+        End::Revert => Err(Wrong(REVERTED, data(&done.output))),
+        End::Halt => Err(failed("the call used up its gas, or did what isn't allowed")),
+    }
+}
+
+/// The least gas with which it succeeds, or a little more than that.
+pub fn least_gas<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<String, Wrong> {
+    let (done, _) = run(hands, params, None)?;
+    output(&done)?;
+    let wanted = wanted(hands, params)?;
+    let is_enough = |gas: u64| match run(hands, params, Some((gas, wanted.access.clone()))) {
+        Ok((done, _)) => Ok(done.end == End::Good),
+        // Only the gas is another one than before.
+        Err(Wrong(-32000, what)) if what == "intrinsic gas too low" => Ok(false),
+        Err(wrong) => Err(wrong),
+    };
+    // Many need just what they pay. Others need more for a while, or get some back.
+    if is_enough(done.paid)? {
+        return Ok(small(done.paid));
+    }
+    let (mut few, mut enough) = (done.paid, wanted.gas);
+    while enough - few > enough / 64 {
+        let middle = few + (enough - few) / 2;
+        if is_enough(middle)? {
+            enough = middle;
+        } else {
+            few = middle;
+        }
+    }
+    Ok(small(enough))
+}
+
+fn wanted<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<Transaction, Wrong> {
+    let limit = hands.on(|worker| Ok(block_at(worker, worker.last_final().number)?.header.gas_limit))?;
+    read(params.first().ok_or(input("no call"))?, limit)
+}
+
+/// How often the list may change what the call does, before this gives up.
+const MOST_TURNS: usize = 8;
+
+pub fn access_list<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<String, Wrong> {
+    let wanted = wanted(hands, params)?;
+    let mut access = wanted.access;
+    for _ in 0..MOST_TURNS {
+        let (done, mut read) = run(hands, params, Some((wanted.gas, access.clone())))?;
+        // The one that is called is warm anyway.
+        read.retain(|(address, slots)| !slots.is_empty() || Some(*address) != wanted.to);
+        if read == access {
+            let list = list(access.iter().map(|(address, slots)| {
+                object(&[("address", data(address)), ("storageKeys", list(slots.iter().map(|slot| data(slot))))])
+            }));
+            let mut fields = vec![("accessList", list), ("gasUsed", small(done.paid))];
+            if done.end != End::Good {
+                fields.push(("error", "\"execution failed\"".to_string()));
+            }
+            return Ok(object(&fields));
+        }
+        access = read;
+    }
+    Err(failed("the list changes with every turn"))
+}

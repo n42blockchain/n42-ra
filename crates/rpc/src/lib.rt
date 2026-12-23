@@ -5,6 +5,7 @@
 //! "latest", "safe", "finalized" and "pending" all are the last final block. The state is there only after that one.
 
 pub mod http;
+mod calls;
 mod logs;
 pub mod shape;
 #[cfg(test)]
@@ -46,6 +47,9 @@ pub trait Outside {
 
 /// Why there is no answer, with the number that JSON-RPC has for it.
 struct Wrong(i64, String);
+
+/// The number for a call that ended with `REVERT`. Its text is the output in hex.
+const REVERTED: i64 = 3;
 
 fn input(what: &str) -> Wrong {
     Wrong(-32602, what.to_string())
@@ -96,6 +100,9 @@ pub fn answer<D: Disk + 'static>(text: &str, hands: &Hands<'_, D>) -> String {
 fn reply(id: &str, result: Result<String, Wrong>) -> String {
     match result {
         Ok(result) => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}"),
+        Err(Wrong(REVERTED, output)) => {
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":3,\"message\":\"execution reverted\",\"data\":{output}}}}}")
+        }
         // Nothing in quotes may end the text.
         Err(Wrong(code, what)) => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":{code},\"message\":\"{}\"}}}}", what.replace('\\', "/").replace('"', "'")),
     }
@@ -224,6 +231,10 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
                 list((0..receipts.len()).map(|at| shape::receipt(&block, &receipts, at, chain).unwrap_or_else(null)))
             })
         }
+        "eth_call" => calls::output(&calls::run(hands, &params, None)?.0)?,
+        "eth_estimateGas" => calls::least_gas(hands, &params)?,
+        "eth_createAccessList" => calls::access_list(hands, &params)?,
+        "eth_feeHistory" => fees(hands, &params)?,
         "eth_getLogs" => logs::find(hands, params.first().ok_or(input("no filter"))?)?,
         "eth_sendRawTransaction" => {
             let bytes = bytes(&params, 0)?;
@@ -240,6 +251,72 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
         }
         _ => return Err(Wrong(-32601, format!("no method {method}"))),
     })
+}
+
+const MOST_FEES: u64 = 1024;
+
+fn fees<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<String, Wrong> {
+    let count = match params.first() {
+        Some(Json::Number(count)) => *count,
+        other => small_number(other.ok_or(input("no number of blocks"))?)?,
+    };
+    let shares: Vec<u64> = match params.get(2) {
+        None | Some(Json::Null) => Vec::new(),
+        Some(Json::List(all)) => {
+            let share = |one: &Json| if let Json::Number(share @ 0..=100) = one { Ok(*share) } else { Err(input("a percentile has to be a whole number up to 100")) };
+            all.iter().map(share).collect::<Result<_, _>>()?
+        }
+        _ => return Err(input("percentiles that are no list")),
+    };
+    if !shares.is_sorted() {
+        return Err(input("percentiles that don't rise"));
+    }
+    let newest = params.get(1).cloned();
+    let last = hands.on(move |worker| match number_of(worker, newest.as_ref())? {
+        Some(number) if number <= worker.last_final().number => Ok(number),
+        _ => Err(failed("this block isn't here")),
+    })?;
+    let first = (last + 1).saturating_sub(count.min(MOST_FEES));
+    let (mut prices, mut used, mut rewards) = (Vec::new(), Vec::new(), Vec::new());
+    for number in first..=last {
+        let wants_tips = !shares.is_empty();
+        let (chain, block, receipts) = hands.on(move |worker| {
+            let (block, receipts) = if wants_tips { with_receipts(worker, number)? } else { (block_at(worker, number)?, Vec::new()) };
+            Ok((worker.checks().genesis.settings.chain, block, receipts))
+        })?;
+        let head = &block.header;
+        prices.push(shape::number(head.base_fee));
+        if number == last {
+            prices.push(shape::number(head.next_base_fee().ok_or(failed("the price is too high"))?));
+        }
+        // In parts of a million, as there are no fractions here.
+        let part = head.gas_used as u128 * 1_000_000 / head.gas_limit.max(1) as u128;
+        used.push(format!("{}.{:06}", part / 1_000_000, part % 1_000_000));
+        let mut tips: Vec<(U256, u64)> = Vec::new();
+        let mut before = 0;
+        for (bytes, receipt) in block.transactions.iter().zip(&receipts) {
+            let tip = Transaction::read(bytes, chain).ok().and_then(|transaction| transaction.price(head.base_fee));
+            tips.push((tip.ok_or(failed("a transaction can't be read"))?.1, receipt.gas_used - before));
+            before = receipt.gas_used;
+        }
+        tips.sort_by_key(|(tip, _)| tip.to_bytes());
+        let mut passed = 0u64;
+        let mut at = tips.iter();
+        let mut tip = U256::from_u64(0);
+        rewards.push(list(shares.iter().map(|share| {
+            // The tip of the one that is there once this share of the gas is used.
+            while tips.len() > 0 && (passed == 0 || (passed as u128) * 100 < before as u128 * *share as u128) {
+                let Some((next, gas)) = at.next() else { break };
+                (tip, passed) = (*next, passed + gas);
+            }
+            shape::number(tip)
+        })));
+    }
+    let mut fields = vec![("oldestBlock", small(first)), ("baseFeePerGas", list(prices.into_iter())), ("gasUsedRatio", list(used.into_iter()))];
+    if !shares.is_empty() {
+        fields.push(("reward", list(rewards.into_iter())));
+    }
+    Ok(shape::object(&fields))
 }
 
 /// A block with its receipts. Genesis has none.
