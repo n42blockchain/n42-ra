@@ -7,7 +7,7 @@
 //! - `release`: the only place that signs. It runs only once the record is durable.
 //! - `settle`: only a certificate of the second round commits, and only what extends the last commit.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use profile::certificate::{Certificate, Phase, TimeoutCertificate};
 use profile::message::{Message, Vote};
@@ -41,7 +41,7 @@ const MOST_WAITING: usize = 1024;
 /// How many proposals for later views are kept, for the nearest of these.
 const MOST_LATER: usize = 16;
 /// For so many views before the present one, votes and proposals are kept: as evidence, and as a leader may still complete the second round. That
-/// is four views, and the rest of a turn, which a timeout certificate leaps over.
+/// is four views, and the rest of a turn of 8, which a timeout certificate leaps over. In a longer turn, votes can come too late.
 pub const KEPT_VIEWS: u64 = 12;
 /// How many of the last final blocks are remembered, to notice a commit of another chain.
 const MOST_FINALS: usize = 256;
@@ -104,7 +104,7 @@ pub enum Event {
     /// Another member's report was checked by `read_report`. Its proof counts like any other certificate.
     Reported { proof: Proof },
     /// The answer to `Action::Compare` if the block isn't final here.
-    Foreign { proof: Certificate },
+    Foreign,
     /// In no later view may this member have signed before it lost its record. This one ends the abstaining without a commit, so only tests send it.
     /// The word of an operator comes as `Collected`.
     Floor { view: u64 },
@@ -139,8 +139,8 @@ pub enum Action {
     FetchRange { from: u64 },
     /// A quorum committed a block of which it isn't known here whether it extends the last commit. For the operator.
     Undecided { proof: Certificate },
-    /// Whether the block of this commit, which may be a false one, is among all final blocks here. The member remembers only the last of them.
-    Compare { proof: Certificate },
+    /// Whether this block, which a quorum committed, is among all final blocks here. The member remembers only the last of them.
+    Compare { block: Hash },
     /// These blocks aren't needed any more, and aren't final. One that is on the disk is only among them if it can't
     /// become final any more, because it doesn't build on the last final block.
     Forget { blocks: Vec<Hash> },
@@ -290,7 +290,7 @@ pub struct Member<K> {
     /// The certificate of a commit whose block isn't known to extend the last one yet.
     undecided: Option<Certificate>,
     /// The commits that were verified and not yet compared with the final blocks, by their views.
-    told: BTreeMap<(u64, Hash), Certificate>,
+    told: BTreeSet<(u64, Hash)>,
     /// The last final blocks, each with the view of the commit that made it final.
     finals: VecDeque<(u64, Hash)>,
     /// The highest certificate that the record had at the start. If all members lost their power, its block may be gone
@@ -396,7 +396,7 @@ impl<K: Keys> Member<K> {
                 withheld = Some((record.highest.clone(), Phase::Vote));
             }
         }
-        let mut told: BTreeMap<(u64, Hash), Certificate> = undecided.iter().filter_map(named).collect();
+        let mut told: BTreeSet<(u64, Hash)> = undecided.iter().filter_map(named).collect();
         // The certificate in it may be for a lost block too. It can't be left out, as nobody signed that it belongs there:
         // the next leader would miss a lock, and nobody could notice. One that isn't above the lock does no harm, as this
         // member has the block of its lock, and tells of that too.
@@ -601,11 +601,7 @@ impl<K: Keys> Member<K> {
             }
             Event::Range { blocks, certificate } => self.take_range(&blocks, &certificate, &mut out),
             Event::Reported { proof } => self.take_report(proof, &mut out),
-            Event::Foreign { proof } => {
-                if proof.view() <= self.proof.view() && self.proves_itself(&proof, Phase::Commit) {
-                    self.halt(Halt::Conflict, &mut out);
-                }
-            }
+            Event::Foreign => self.halt(Halt::Conflict, &mut out),
             Event::Floor { view } => self.floor = Some(self.floor.unwrap_or(0).max(view)),
             Event::Collected { view } => self.collected = Some(self.collected.unwrap_or(0).max(view)),
             Event::Built { view, block } => self.built(view, block, &mut out),
@@ -1133,8 +1129,11 @@ impl<K: Keys> Member<K> {
         self.finals.front().is_some_and(|(oldest, _)| view < *oldest)
     }
 
-    /// Keeps a certificate that was verified in case it makes a block final.
-    fn note_commit(&mut self, certificate: &Certificate, phase: Phase) {
+    /// Keeps a certificate that was verified in case it makes a block final. No view has two blocks with one.
+    fn note_commit(&mut self, certificate: &Certificate, phase: Phase, out: &mut Vec<Action>) {
+        if certificate.view() == self.lock.view() && self.block_of(certificate) != self.block_of(&self.lock) {
+            self.halt(Halt::Conflict, out);
+        }
         let last = self.undecided.as_ref().map(|other| other.view()).unwrap_or(0).max(self.proof.view());
         if phase == Phase::Commit {
             self.told.extend(named(certificate));
@@ -1149,7 +1148,7 @@ impl<K: Keys> Member<K> {
         if *certificate == Certificate::Start {
             return;
         }
-        self.note_commit(certificate, phase);
+        self.note_commit(certificate, phase, out);
         let of = certificate.view();
         if of < self.view || (of == self.view && phase == Phase::Vote) {
             let had_one = self.lock.view() == self.view;
@@ -1198,14 +1197,14 @@ impl<K: Keys> Member<K> {
         if certificate.highest.view() > self.lock.view() {
             match self.checked_phase(&certificate.highest) {
                 Some(phase) => {
-                    self.note_commit(&certificate.highest, phase);
+                    self.note_commit(&certificate.highest, phase, out);
                     lock = Some((certificate.highest.clone(), phase));
                 }
                 None => certificate.highest = Certificate::Start,
             }
         } else if certificate.highest != self.lock {
             match self.checked_phase(&certificate.highest) {
-                Some(phase) => self.note_commit(&certificate.highest, phase),
+                Some(phase) => self.note_commit(&certificate.highest, phase, out),
                 None => certificate.highest = Certificate::Start,
             }
         }
@@ -1409,11 +1408,15 @@ impl<K: Keys> Member<K> {
             }
             Message::Decide { view, certificate, .. } => {
                 let block = self.block_of(&certificate);
-                let is_news = view > self.proof.view() && !self.told.contains_key(&(view, block)) || self.is_foreign(view, &block);
-                if is_news && self.proves_itself(&certificate, Phase::Commit) {
-                    self.adopt(&certificate, Phase::Commit, view, out);
-                } else if self.is_too_old(view) {
-                    out.push(Action::Compare { proof: certificate });
+                let is_news = view > self.proof.view() && !self.told.contains(&(view, block)) || self.is_foreign(view, &block);
+                // Who sends a false one pays for the check, also if it is old.
+                let is_old = self.is_too_old(view);
+                if (is_news || is_old) && self.proves_itself(&certificate, Phase::Commit) {
+                    if is_old {
+                        out.push(Action::Compare { block });
+                    } else {
+                        self.adopt(&certificate, Phase::Commit, view, out);
+                    }
                 }
             }
             Message::Timeout { view, highest, sender, signature, timeout } => {
@@ -2037,12 +2040,12 @@ impl<K: Keys> Member<K> {
                 out.push(Action::Undecided { proof });
             }
         }
-        while self.told.first_key_value().is_some_and(|((view, _), _)| *view <= self.proof.view()) {
-            let Some(((view, block), proof)) = self.told.pop_first() else { return };
+        while self.told.first().is_some_and(|(view, _)| *view <= self.proof.view()) {
+            let Some((view, block)) = self.told.pop_first() else { return };
             if self.is_foreign(view, &block) {
                 self.halt(Halt::Conflict, out);
             } else if self.is_too_old(view) {
-                out.push(Action::Compare { proof });
+                out.push(Action::Compare { block });
             }
         }
     }
@@ -2135,10 +2138,10 @@ impl<K: Keys> Member<K> {
     }
 }
 
-/// A certificate by its view and its block.
-fn named(certificate: &Certificate) -> Option<((u64, Hash), Certificate)> {
+/// The view and the block of a certificate.
+fn named(certificate: &Certificate) -> Option<(u64, Hash)> {
     match certificate {
         Certificate::Start => None,
-        Certificate::Of { view, block, .. } => Some(((*view, *block), certificate.clone())),
+        Certificate::Of { view, block, .. } => Some((*view, *block)),
     }
 }
