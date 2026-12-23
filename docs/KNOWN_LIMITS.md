@@ -58,6 +58,8 @@
   `--new` and without `--floor`. It has then lost its record: it signs nothing until it has a commit above the floor that the others give it. So do it
   with one member at a time, and with the next one only when that one votes again, as a quorum without records stops the chain. Never put the old record back. Never do it with a
   member that has stopped for good, as only the old record says so: keep its folder and look for the cause.
+- **An answer with blocks is unpacked up to 64 MiB a block,** though the chain's gas allows about 1 MB. `n42` has at most 16 such questions open at
+  once, so peers that answer falsely can fill 1 GiB, beside the 256 MiB of whole blocks that may wait.
 - **`n42` ends if the computer's clock goes back by more than a second.** Its deadlines would be too far away. A start with the right time
   goes on. If it jumps forward, the member gives up its view once.
 - **The same message can't go out twice by gossip within 30 s,** as the standard has it. A member that connects
