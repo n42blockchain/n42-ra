@@ -161,4 +161,4 @@ Each step ends with tests, broken rules that the tests must notice, and a review
    been reviewed and on the word of those who run the other clients. The first steps of that session need only `follow`,
    which is on main, so they don't wait for steps 4 and 5.
 
-Left for after that: blobs, the service for phones, forwarding in `follow`, and the proofs (M6 of [PLAN.md](PLAN.md)).
+Left for after that: blobs, the service for phones, forwarding in `follow`, and more proofs ([PROOFS.md](PROOFS.md)).

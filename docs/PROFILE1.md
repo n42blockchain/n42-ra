@@ -8,26 +8,24 @@ gov5's custom chain is defined by a standard that the clients share: `docs/MIXED
 ("profile 1", read at 1025d576e, with amendments up to AM50). gov5 publishes test vectors for it, and its bytes are the
 reference. ra is written from the standard and the vectors, and takes no code from gov5, whose license is the GPL.
 
-## What changes
+## What it asks for
 
-| | ra's own chain (M5) | Profile 1 |
-|---|---|---|
-| Genesis | A file of ra's | Ethereum's genesis JSON with a `hotstuff` section. Block 0 carries a digest of all settings |
-| Header | 4 fields, SHA-256 | RLP of 24 fields (Ethereum's 23, and the root of the phones' registry), Keccak-256 |
-| Results of a block | In the block itself | In the next block: state, receipts, gas used, requests |
-| State | Merkle tree over accounts | QMDB: a forest of twigs, BLAKE3, in the order of writing |
-| Accounts | Ed25519, 64 bits | Ethereum's: secp256k1, 256 bits, with code and storage |
-| Transactions | Transfers | Ethereum's types 0, 1, 2 and 4, on the EVM of Amsterdam |
-| Fees | None | EIP-1559, with a base fee that moves by up to 1/8 |
-| New coins | None | `devBlockReward` for the maker, and as much for a faucet. The genesis file sets it |
-| Time | None | A grid from genesis on: 8 s in the standard's test genesis |
-| Certificates | A list of Ed25519 signatures | One aggregated BLS12-381 signature and a bitmap |
-| Leader | Another in each view | `leaderTenure` views each, and the next one after a timeout |
-| Members | Fixed | Fixed as well. Changes wait for Profile 2 |
-| Network | TCP with ra's own frames | libp2p: Noise, yamux, GossipSub, and requests in SSZ and Snappy |
-| Phones | None | Each member serves the phones that check blocks |
-
-ra's own chain was removed on 2026-12-23, once seven members ran on Profile 1. Its cryptography and its log on the disk are still in use.
+| | Profile 1 |
+|---|---|
+| Genesis | Ethereum's genesis JSON with a `hotstuff` section. Block 0 carries a digest of all settings |
+| Header | RLP of 24 fields (Ethereum's 23, and the root of the phones' registry), Keccak-256 |
+| Results of a block | In the next block: state, receipts, gas used, requests |
+| State | QMDB: a forest of twigs, BLAKE3, in the order of writing |
+| Accounts | Ethereum's: secp256k1, 256 bits, with code and storage |
+| Transactions | Ethereum's types 0, 1, 2 and 4, on the EVM of Amsterdam |
+| Fees | EIP-1559, with a base fee that moves by up to 1/8 |
+| New coins | `devBlockReward` for the maker, and as much for a faucet. The genesis file sets it |
+| Time | A grid from genesis on: 8 s in the standard's test genesis |
+| Certificates | One aggregated BLS12-381 signature and a bitmap |
+| Leader | `leaderTenure` views each, and the next one after a timeout |
+| Members | Fixed as well. Changes wait for Profile 2 |
+| Network | libp2p: Noise, yamux, GossipSub, and requests in SSZ and Snappy |
+| Phones | Each member serves the phones that check blocks |
 
 ## Steps
 

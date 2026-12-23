@@ -3,23 +3,21 @@
 Step 5 of [PROFILE1.md](PROFILE1.md). *`crates/member` has all of it, and `n42` runs it. `trial.sh` runs it in simulated time, and `trial-mutants.sh` breaks
 its rules one by one.*
 
-## How it differs from ra's first engine
+## What Profile 1 asks of it
 
-ra's first chain had an engine that followed the paper with rules of its own. It was removed on 2026-12-23, and git still has it.
-Profile 1 differs in most places. `member` has the same shape: a state machine without IO, whose `step` takes the time and
-an event and gives actions.
+`member` is a state machine without IO, whose `step` takes the time and an event and gives actions.
 
-| | The first engine | `member` |
-|---|---|---|
-| Signatures | Lists of Ed25519 signatures | Joined BLS signatures, on the messages of `profile::message` |
-| Leader | Another one in each view | Stays for the tenure. A timeout ends its time (A15, A22) |
-| Second-phase votes go to | The next leader | The same leader, which sends `Decide` (AM38, item 10) |
-| A certificate of view v leads to | View v | View v + 1, or v if the member still has to vote there (AM48, 1.2) |
-| A block's header | Names its view | The same, but the block may come again in a later view of its leader (AM38, item 6) |
-| Leader after a timeout | Waits for the locks of others | Proposes on the highest certificate at once (AM38, items 1 to 4) |
-| First vote needs | The parent's state | The results of the parent, run here, and transactions that can run (AM19) |
-| Second vote needs | A stored block | A block that ran here and is durable, and then a durable lock (A13, AM35) |
-| Timers | Double with each failure | Double with each group of failures, from the slot that the block belongs to (AM33, AM46a) |
+| | `member` |
+|---|---|
+| Signatures | Joined BLS signatures, on the messages of `profile::message` |
+| Leader | Stays for the tenure. A timeout ends its time (A15, A22) |
+| Second-phase votes go to | The same leader, which sends `Decide` (AM38, item 10) |
+| A certificate of view v leads to | View v + 1, or v if the member still has to vote there (AM48, 1.2) |
+| A block's header | Names its view, but the block may come again in a later view of its leader (AM38, item 6) |
+| Leader after a timeout | Proposes on the highest certificate at once (AM38, items 1 to 4) |
+| First vote needs | The results of the parent, run here, and transactions that can run (AM19) |
+| Second vote needs | A block that ran here and is durable, and then a durable lock (A13, AM35) |
+| Timers | Double with each group of failures, from the slot that the block belongs to (AM33, AM46a) |
 
 ## State
 
