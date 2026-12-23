@@ -1,0 +1,268 @@
+//! The member's record on the disk, which keeps it from ever signing twice.
+//!
+//! It is one small file with two copies of the same record, far apart. Each change writes and syncs one copy and then the
+//! other, and only then may the member act on it. So a crash tears at most one copy, and the other has everything that
+//! was reported. Damage to one copy later loses nothing either. If the two copies took turns instead, a damaged one could
+//! be the newer one, and nobody could tell: the member would go on from the older one, and might vote again.
+//!
+//! Opening writes both copies to a new file, which then takes the place of the old one. After a failed sync, what can be
+//! read may not be on the disk, so the old file is never written again.
+//!
+//! Opening never makes a record. Without the old one nobody knows what this key has signed, and only the caller knows
+//! whether to begin with `Record::lost` or with the floor of the operator.
+
+use crypto::sha256;
+use member::record::{Halt, Record};
+use prim::{Reader, Writer};
+use profile::certificate::{Certificate, TimeoutCertificate, LONGEST_CERTIFICATE};
+use profile::views::Marks;
+use profile::Hash;
+use store::disk::{Disk, DiskError};
+
+const NAME: &str = "record";
+const TEMPORARY: &str = "record.tmp";
+const MAGIC: [u8; 8] = *b"n42reco1";
+/// The distance between the copies, which exceeds the page of a flash disk and the stripe of a usual array.
+const COPY_BYTES: u64 = 1 << 20;
+/// The size of a copy, padded so that it can be read without knowing its length. It is enough for a committee of 4096.
+const SLOT_BYTES: usize = 8 << 10;
+/// More than the member ever remembers.
+const MOST_REFUSED: usize = 64;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum RecordError {
+    Disk(DiskError),
+    /// There is none.
+    Missing,
+    /// Neither copy is right.
+    Damaged,
+    /// It is of another key or another chain.
+    WrongOwner,
+    /// There is one already.
+    Exists,
+    /// It would take back something that is on the disk.
+    Backward,
+    TooLong,
+    /// An earlier call failed, so this process may not go on. Nobody knows what is on the disk.
+    Stopped,
+}
+
+/// Whose record it is: the hash of the genesis block, and the member's public key.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Owner {
+    pub genesis: Hash,
+    pub key: [u8; 48],
+}
+
+pub struct RecordFile<D> {
+    disk: D,
+    owner: Owner,
+    /// Grows with each change, so that the newer copy is known.
+    change: u64,
+    record: Record,
+    stopped: bool,
+}
+
+/// What `open` found.
+pub struct Opened<D> {
+    pub file: RecordFile<D>,
+    /// One copy was damaged. It happens in a crash. If there was none, the disk may be failing.
+    pub is_repaired: bool,
+}
+
+fn encode(owner: &Owner, change: u64, record: &Record) -> Result<Vec<u8>, RecordError> {
+    // Each field by its name, so that a new one can't be forgotten here.
+    let Record { view, marks, sealed, lock, highest, committed, timeout, timeouts, refused, abstains, halted } = record;
+    let Marks { voted, committed: second, timed_out, floor } = marks;
+    let mut out = Writer::new();
+    out.fixed(&MAGIC);
+    out.fixed(&owner.genesis);
+    out.fixed(&owner.key);
+    out.u64(change);
+    for number in [*view, *voted, *second, *timed_out, *floor, *timeouts] {
+        out.u64(number);
+    }
+    out.bool(sealed.is_some());
+    if let Some((view, block)) = sealed {
+        out.u64(*view);
+        out.fixed(block);
+    }
+    for certificate in [lock, highest, committed] {
+        out.bytes(&certificate.encode());
+    }
+    out.bool(timeout.is_some());
+    if let Some(timeout) = timeout {
+        out.bytes(&timeout.encode());
+    }
+    if refused.len() > MOST_REFUSED {
+        return Err(RecordError::TooLong);
+    }
+    out.count(refused.len());
+    for block in refused {
+        out.fixed(block);
+    }
+    out.bool(*abstains);
+    out.u8(match halted {
+        None => 0,
+        Some(Halt::Conflict) => 1,
+        Some(Halt::Refused) => 2,
+    });
+    let mut bytes = out.finish();
+    if bytes.len() + 32 > SLOT_BYTES {
+        return Err(RecordError::TooLong);
+    }
+    let checksum = sha256(&bytes);
+    bytes.extend_from_slice(&checksum);
+    bytes.resize(SLOT_BYTES, 0);
+    Ok(bytes)
+}
+
+fn decode(bytes: &[u8]) -> Option<(Owner, u64, Record)> {
+    let mut input = Reader::new(bytes);
+    if input.array::<8>().ok()? != MAGIC {
+        return None;
+    }
+    let owner = Owner { genesis: input.array::<32>().ok()?, key: input.array::<48>().ok()? };
+    let change = input.u64().ok()?;
+    let mut numbers = [0u64; 6];
+    for at in 0..6usize {
+        numbers[at] = input.u64().ok()?;
+    }
+    let [view, voted, second, timed_out, floor, timeouts] = numbers;
+    let sealed = if input.bool().ok()? { Some((input.u64().ok()?, input.array::<32>().ok()?)) } else { None };
+    let lock = certificate(&mut input)?;
+    let highest = certificate(&mut input)?;
+    let committed = certificate(&mut input)?;
+    let timeout = if input.bool().ok()? {
+        Some(TimeoutCertificate::decode(input.bytes(2 * LONGEST_CERTIFICATE).ok()?).ok()?)
+    } else {
+        None
+    };
+    let mut refused = Vec::new();
+    for _ in 0..input.count(MOST_REFUSED, 32).ok()? {
+        refused.push(input.array::<32>().ok()?);
+    }
+    let abstains = input.bool().ok()?;
+    let halted = match input.u8().ok()? {
+        0 => None,
+        1 => Some(Halt::Conflict),
+        2 => Some(Halt::Refused),
+        _ => return None,
+    };
+    let body = bytes.len() - input.remaining();
+    let checksum = input.array::<32>().ok()?;
+    if sha256(&bytes[..body]) != checksum || bytes[body + 32..].iter().any(|&byte| byte != 0) {
+        return None;
+    }
+    let marks = Marks { voted, committed: second, timed_out, floor };
+    let record =
+        Record { view, marks, sealed, lock, highest, committed, timeout, timeouts, refused, abstains, halted };
+    Some((owner, change, record))
+}
+
+fn certificate(input: &mut Reader) -> Option<Certificate> {
+    Certificate::decode(input.bytes(LONGEST_CERTIFICATE).ok()?).ok()
+}
+
+enum Found {
+    Missing,
+    Damaged,
+    Good { owner: Owner, change: u64, record: Record, is_whole: bool },
+}
+
+fn find<D: Disk>(disk: &D) -> Result<Found, RecordError> {
+    if !disk.list().map_err(RecordError::Disk)?.contains(&NAME.to_string()) {
+        return Ok(Found::Missing);
+    }
+    let (mut newest, mut good): (Option<(Owner, u64, Record)>, u32) = (None, 0);
+    for offset in [0, COPY_BYTES] {
+        // A copy that can't be read counts as damaged, for the other may be fine.
+        let copy = match disk.read_at(NAME, offset, SLOT_BYTES) {
+            Ok(bytes) => decode(&bytes),
+            Err(DiskError::Crashed) => return Err(RecordError::Disk(DiskError::Crashed)),
+            Err(_) => None,
+        };
+        let Some(copy) = copy else { continue };
+        good += 1;
+        if newest.as_ref().map_or(true, |best| copy.1 > best.1) {
+            newest = Some(copy);
+        }
+    }
+    Ok(match newest {
+        None => Found::Damaged,
+        Some((owner, change, record)) => Found::Good { owner, change, record, is_whole: good == 2 },
+    })
+}
+
+impl<D: Disk> RecordFile<D> {
+    /// Both copies are durable when this returns, and a member may send nothing before.
+    pub fn open(disk: D, owner: Owner) -> Result<Opened<D>, RecordError> {
+        match find(&disk)? {
+            Found::Missing => Err(RecordError::Missing),
+            Found::Damaged => Err(RecordError::Damaged),
+            Found::Good { owner: found, .. } if found != owner => Err(RecordError::WrongOwner),
+            Found::Good { change, record, is_whole, .. } => {
+                let mut file = RecordFile { disk, owner, change: change + 1, record, stopped: false };
+                file.write_file()?;
+                Ok(Opened { file, is_repaired: !is_whole })
+            }
+        }
+    }
+
+    /// Makes the first record, or takes the place of one that is damaged in both copies. It refuses if a good one is there,
+    /// whoever's it is.
+    pub fn create(disk: D, owner: Owner, record: Record) -> Result<RecordFile<D>, RecordError> {
+        if let Found::Good { .. } = find(&disk)? {
+            return Err(RecordError::Exists);
+        }
+        let mut file = RecordFile { disk, owner, change: 1, record, stopped: false };
+        file.write_file()?;
+        Ok(file)
+    }
+
+    /// Makes a file with both copies, and then gives it its name.
+    fn write_file(&mut self) -> Result<(), RecordError> {
+        let bytes = encode(&self.owner, self.change, &self.record)?;
+        let write = |disk: &mut D| {
+            // Left from a crash before it had its name, so nobody acted on it.
+            if disk.list()?.contains(&TEMPORARY.to_string()) {
+                disk.remove(TEMPORARY)?;
+            }
+            disk.create(TEMPORARY)?;
+            disk.write_at(TEMPORARY, 0, &bytes)?;
+            disk.write_at(TEMPORARY, COPY_BYTES, &bytes)?;
+            disk.sync(TEMPORARY)?;
+            disk.rename(TEMPORARY, NAME)?;
+            disk.sync_names()
+        };
+        write(&mut self.disk).map_err(RecordError::Disk)
+    }
+
+    /// Makes this record durable in both copies. If the disk fails, this process may write nothing more.
+    pub fn write(&mut self, record: &Record) -> Result<(), RecordError> {
+        if self.stopped {
+            return Err(RecordError::Stopped);
+        }
+        if *record == self.record {
+            return Ok(());
+        }
+        if !record.follows(&self.record) {
+            return Err(RecordError::Backward);
+        }
+        let bytes = encode(&self.owner, self.change + 1, record)?;
+        self.stopped = true;
+        for offset in [0, COPY_BYTES] {
+            self.disk.write_at(NAME, offset, &bytes).map_err(RecordError::Disk)?;
+            self.disk.sync(NAME).map_err(RecordError::Disk)?;
+        }
+        self.stopped = false;
+        self.change += 1;
+        self.record = record.clone();
+        Ok(())
+    }
+
+    /// The one that is durable.
+    pub fn record(&self) -> &Record {
+        &self.record
+    }
+}

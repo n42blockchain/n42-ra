@@ -30,8 +30,11 @@ It runs only on throwaway chains with throwaway keys. Whether it ever joins a re
 
 ## The disk
 
-1. **The record** is written whole into one of two places in turn, with a number and a checksum, and synced before the
-   answer. A start takes the newer one that is right. If one is damaged it says so, and if both are, the record is lost.
+1. **The record** is written whole into two places, one after the other, and each is synced before the answer. A start
+   takes the newer one that is right. If one is damaged it says so, and if both are, the record is lost. An earlier plan
+   had the two places take turns. That isn't safe: if the newer one is damaged later, nobody can tell it from a write that
+   a crash cut off, and the member would go on from the older one, and might vote twice. This is `RecordFile` in
+   `crates/keep`. It also refuses a record that takes back anything.
 2. **Blocks** go into a log when `Check` or `Run` finds them good, before the answer. A final one stays. Others go once
    the engine says `Forget`.
 3. **Results** of a block are its changes to the state, and what the next header needs. They can be made again.
@@ -99,6 +102,7 @@ Each step ends with tests, broken rules that the tests must notice, and a review
 2. **Branches**, with random trees of blocks against the same blocks run in a row, and the measurement above.
    *Written and measured, but not reviewed.*
 3. **The record on the disk**, with the faulty disk under it.
+   *Written, not reviewed.*
 4. **The host**, with the engine, in a fleet of ra alone on this machine: tenure 1 and 8, kills at any moment, a member that
    is away for thousands of blocks, one that loses its record.
 5. **Building blocks**, with a small pool, so that the fleet makes its own blocks with real transactions.

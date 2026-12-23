@@ -1,0 +1,262 @@
+//! The record on a disk that crashes, fails and is damaged.
+
+use member::record::{Halt, Record};
+use profile::certificate::{Certificate, Joined, TimeoutCertificate};
+use profile::views::Marks;
+use store::disk::{Disk, DiskError, Folder};
+use store::faulty::FaultyDisk;
+
+use crate::record::{Owner, RecordError, RecordFile};
+
+const OWNER: Owner = Owner { genesis: [7; 32], key: [9; 48] };
+const COPY: u64 = 1 << 20;
+
+/// With signatures of the right length only, which the disk doesn't care for.
+fn joined(members: usize) -> Joined {
+    let signature = bls::SecretKey::from_bytes(&[1; 32]).unwrap().sign(b"any");
+    // The length depends on the members and not on who signed, and one signature is quick to join.
+    Joined::new(members, &[(members - 1, signature)]).unwrap()
+}
+
+/// All of it is there, and each number makes another one that may follow those before.
+fn record(joined: &Joined, at: u64) -> Record {
+    let certificate = |view: u64| Certificate::Of { view, block: [view as u8; 32], joined: joined.clone() };
+    Record {
+        view: at + 9,
+        marks: Marks { voted: at + 5, committed: at + 4, timed_out: at + 6, floor: at + 1 },
+        sealed: Some((at + 7, [at as u8; 32])),
+        lock: certificate(at + 3),
+        highest: certificate(at + 8),
+        committed: certificate(at + 2),
+        timeout: Some(TimeoutCertificate { view: at + 8, joined: joined.clone(), highest: certificate(at + 1) }),
+        timeouts: at % 3,
+        refused: (0..at % 17).map(|number| [number as u8; 32]).collect(),
+        abstains: false,
+        halted: None,
+    }
+}
+
+#[test]
+fn a_record_comes_back_as_it_was() {
+    let disk = FaultyDisk::new(1);
+    assert_eq!(RecordFile::open(disk.clone(), OWNER).err(), Some(RecordError::Missing));
+    let mut file = RecordFile::create(disk.clone(), OWNER, Record::new()).unwrap();
+    // The largest committee fits, with all that a record can have.
+    for (at, joined) in [joined(4), joined(7), joined(4096)].iter().enumerate() {
+        for number in 0..20u64 {
+            let record = record(joined, at as u64 * 20 + number);
+            file.write(&record).unwrap();
+            assert_eq!(*file.record(), record);
+            disk.restart_after_power_loss();
+            let opened = RecordFile::open(disk.clone(), OWNER).unwrap();
+            assert!(!opened.is_repaired);
+            file = opened.file;
+            assert_eq!(*file.record(), record);
+        }
+    }
+    let halted = Record { halted: Some(Halt::Refused), ..file.record().clone() };
+    file.write(&halted).unwrap();
+    assert_eq!(*RecordFile::open(disk, OWNER).unwrap().file.record(), halted);
+}
+
+/// A crash at each step of making it, of opening it and of some writes. What was reported is there afterwards, or else the
+/// one that was being written.
+#[test]
+fn a_crash_loses_nothing_that_was_reported() {
+    let joined = joined(4);
+    let (mut crashes, mut older, mut newer) = (0, 0, 0);
+    for power in [false, true] {
+        for steps in 0..30u64 {
+            for seed in 0..25u64 {
+                let disk = FaultyDisk::new(seed * 100 + steps);
+                let (mut reported, mut tried) = (None, None);
+                disk.crash_after(steps);
+                let mut write_some = || -> Result<(), RecordError> {
+                    tried = Some(Record::lost());
+                    let mut file = RecordFile::create(disk.clone(), OWNER, Record::lost())?;
+                    reported = Some(Record::lost());
+                    for at in 0..5u64 {
+                        if at == 3 {
+                            file = RecordFile::open(disk.clone(), OWNER)?.file;
+                        }
+                        let next = record(&joined, at);
+                        tried = Some(next.clone());
+                        file.write(&next)?;
+                        reported = Some(next);
+                    }
+                    Ok(())
+                };
+                let result = write_some();
+                assert_eq!(result.is_err(), disk.has_crashed());
+                crashes += result.is_err() as u32;
+                if power { disk.restart_after_power_loss() } else { disk.restart_after_kill() }
+                let found = match RecordFile::open(disk.clone(), OWNER) {
+                    Ok(opened) => Some(opened.file.record().clone()),
+                    Err(RecordError::Missing) => None,
+                    Err(error) => panic!("{error:?} after {steps}"),
+                };
+                assert!(found == reported || found == tried, "{power} {steps} {seed}");
+                if reported != tried {
+                    older += (found == reported) as u32;
+                    newer += (found == tried) as u32;
+                }
+                // It goes on from there, after another crash while it was opened.
+                disk.crash_after(seed % 7);
+                let _ = RecordFile::open(disk.clone(), OWNER);
+                if power { disk.restart_after_power_loss() } else { disk.restart_after_kill() }
+                let again = RecordFile::open(disk, OWNER).ok().map(|opened| opened.file.record().clone());
+                assert!(again == found, "{power} {steps} {seed}");
+            }
+        }
+    }
+    assert!(crashes > 1000 && older > 100 && newer > 100, "{crashes} {older} {newer}");
+}
+
+#[test]
+fn a_write_that_fails_is_the_last_one() {
+    let joined = joined(4);
+    for steps in 0..4u64 {
+        for seed in 0..40u64 {
+            let disk = FaultyDisk::new(seed);
+            let mut file = RecordFile::create(disk.clone(), OWNER, Record::new()).unwrap();
+            file.write(&record(&joined, 1)).unwrap();
+            disk.fail_after(steps);
+            assert!(matches!(file.write(&record(&joined, 2)), Err(RecordError::Disk(_))));
+            assert_eq!(file.write(&record(&joined, 3)), Err(RecordError::Stopped));
+            // Also for one that seems to be there.
+            assert_eq!(file.write(&record(&joined, 1)), Err(RecordError::Stopped));
+            // Another process opens it, and then the power fails.
+            let found = RecordFile::open(disk.clone(), OWNER).unwrap().file.record().clone();
+            assert!(found == record(&joined, 1) || found == record(&joined, 2));
+            disk.restart_after_power_loss();
+            assert_eq!(*RecordFile::open(disk, OWNER).unwrap().file.record(), found);
+        }
+    }
+}
+
+#[test]
+fn damage_to_one_copy_loses_nothing() {
+    let joined = joined(4);
+    let last = record(&joined, 5);
+    // Each byte that counts, and one of the padding.
+    for at in (0..2400u64).step_by(37).chain([8191]) {
+        for copy in [0, COPY] {
+            let disk = FaultyDisk::new(at);
+            let mut file = RecordFile::create(disk.clone(), OWNER, Record::new()).unwrap();
+            file.write(&last).unwrap();
+            disk.flip("record", copy + at);
+            let opened = RecordFile::open(disk.clone(), OWNER).unwrap();
+            assert!(opened.is_repaired && *opened.file.record() == last, "{at}");
+            assert!(!RecordFile::open(disk.clone(), OWNER).unwrap().is_repaired);
+
+            disk.flip("record", at);
+            disk.flip("record", COPY + at);
+            assert_eq!(RecordFile::open(disk.clone(), OWNER).err(), Some(RecordError::Damaged));
+            // Only this may be replaced, and nothing of it comes back.
+            let file = RecordFile::create(disk.clone(), OWNER, Record::lost()).unwrap();
+            assert!(file.record().abstains);
+            assert!(RecordFile::open(disk, OWNER).unwrap().file.record().abstains);
+        }
+    }
+}
+
+/// A disk that lost a write, and said that it is there.
+#[test]
+fn the_newer_copy_counts() {
+    let joined = joined(4);
+    for copy in [0, COPY] {
+        let mut disk = FaultyDisk::new(1);
+        let mut file = RecordFile::create(disk.clone(), OWNER, record(&joined, 4)).unwrap();
+        let old = disk.read_at("record", copy, 8192).unwrap();
+        file.write(&record(&joined, 5)).unwrap();
+        disk.write_at("record", copy, &old).unwrap();
+        assert_eq!(*RecordFile::open(disk, OWNER).unwrap().file.record(), record(&joined, 5));
+    }
+}
+
+#[test]
+fn a_good_record_is_never_replaced() {
+    let disk = FaultyDisk::new(1);
+    let mut file = RecordFile::create(disk.clone(), OWNER, Record::new()).unwrap();
+    let last = record(&joined(4), 5);
+    file.write(&last).unwrap();
+    for owner in [OWNER, Owner { genesis: [8; 32], ..OWNER }, Owner { key: [8; 48], ..OWNER }] {
+        assert_eq!(RecordFile::create(disk.clone(), owner, Record::new()).err(), Some(RecordError::Exists));
+        let expected = if owner == OWNER { None } else { Some(RecordError::WrongOwner) };
+        assert_eq!(RecordFile::open(disk.clone(), owner).err(), expected);
+    }
+    // Also not if one copy is damaged.
+    disk.flip("record", 100);
+    assert_eq!(RecordFile::create(disk.clone(), OWNER, Record::new()).err(), Some(RecordError::Exists));
+    assert_eq!(*RecordFile::open(disk, OWNER).unwrap().file.record(), last);
+}
+
+#[test]
+fn nothing_on_the_disk_is_taken_back() {
+    let joined = joined(4);
+    let disk = FaultyDisk::new(1);
+    let mut file = RecordFile::create(disk.clone(), OWNER, Record::lost()).unwrap();
+    let old = record(&joined, 5);
+    file.write(&old).unwrap();
+    let lower = record(&joined, 4);
+    let marks = |change: &dyn Fn(&mut Marks)| {
+        let mut marks = old.marks;
+        change(&mut marks);
+        Record { marks, ..old.clone() }
+    };
+    let wrong = [
+        Record { view: lower.view, ..old.clone() },
+        marks(&|marks| marks.voted -= 1),
+        marks(&|marks| marks.committed -= 1),
+        marks(&|marks| marks.timed_out -= 1),
+        marks(&|marks| marks.floor -= 1),
+        Record { sealed: None, ..old.clone() },
+        Record { sealed: lower.sealed, ..old.clone() },
+        // Another block of the same view.
+        Record { sealed: Some((12, [99; 32])), ..old.clone() },
+        Record { lock: lower.lock.clone(), ..old.clone() },
+        Record { highest: lower.highest.clone(), ..old.clone() },
+        Record { committed: lower.committed.clone(), ..old.clone() },
+        Record { timeout: lower.timeout.clone(), ..old.clone() },
+        Record { timeout: None, ..old.clone() },
+        Record { abstains: true, ..old.clone() },
+    ];
+    for (at, record) in wrong.iter().enumerate() {
+        assert_eq!(file.write(record), Err(RecordError::Backward), "{at}");
+    }
+    // That stops nothing.
+    let halted = Record { halted: Some(Halt::Conflict), ..old.clone() };
+    file.write(&halted).unwrap();
+    for halt in [None, Some(Halt::Refused)] {
+        assert_eq!(file.write(&Record { halted: halt, ..old.clone() }), Err(RecordError::Backward));
+    }
+    assert_eq!(*RecordFile::open(disk, OWNER).unwrap().file.record(), halted);
+}
+
+/// The same record again needs no write.
+#[test]
+fn what_is_there_already_isnt_written_again() {
+    let disk = FaultyDisk::new(1);
+    let mut file = RecordFile::create(disk.clone(), OWNER, Record::new()).unwrap();
+    let last = record(&joined(4), 5);
+    file.write(&last).unwrap();
+    let before = disk.operations();
+    file.write(&last).unwrap();
+    assert_eq!(disk.operations(), before);
+}
+
+#[test]
+fn a_real_folder_keeps_it() {
+    let path = format!("/tmp/n42-record-{}", std::process::id());
+    Folder::create(&path).unwrap();
+    let last = record(&joined(4), 5);
+    let mut file = RecordFile::create(Folder::open(&path).unwrap(), OWNER, Record::new()).unwrap();
+    // Nobody else has it at the same time.
+    assert!(matches!(Folder::open(&path), Err(DiskError::Locked)));
+    file.write(&last).unwrap();
+    drop(file);
+    let opened = RecordFile::open(Folder::open(&path).unwrap(), OWNER).unwrap();
+    assert!(!opened.is_repaired && *opened.file.record() == last);
+    drop(opened);
+    std::fs::remove_dir_all(&path).unwrap();
+}
