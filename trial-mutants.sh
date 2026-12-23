@@ -121,6 +121,7 @@ start reports-no-lock 's/^        for known in \[\&timeout\.highest, \&self\.loc
 start end-below-what-is-known 's/committed > collected\.max(known)/committed > collected/'
 start unnamed-parent 's/^        proposal\.justifies\.iter()\.any(|justify| Some(self\.block_of(justify)) == parent)$/        true/'
 start report-ends-the-view 's/saturating_add(is_over as u64)/saturating_add(1)/'
+start lock-below-the-last-vote 's/^        if !is_halted \&\& !record\.abstains \&\& record\.lock\.view() < .*$/        if false {/'
 start old-commit-is-ignored 's/ || self\.is_foreign(view, \&block);$/;/'
 start replaced-commit-is-forgotten '/if self\.is_foreign(view, \&block) {$/s/if .*/if false {/'
 start second-votes-beside-a-missing-commit 's/ || !may_commit || self\.undecided\.is_some() {$/ || !may_commit {/'
