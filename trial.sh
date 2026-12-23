@@ -39,7 +39,8 @@ survives() {
   echo "survived $1 with $2 members"
 }
 survives lost-bodies 4 300 helps
-survives lost-bodies 7 150 lost-bodies
+survives lost-bodies 7 1500 helps
+survives lost-bodies 10 150 helps
 survives lost-in-turn 4 200 reports-after-a-loss
 survives lost-in-turn 7 100 reports-by-joining
 survives lost-once 4 200 silent
