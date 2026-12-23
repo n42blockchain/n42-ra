@@ -105,7 +105,7 @@ start deadlines-in-the-past 's/next\.min(if at > self\.now { at } else { Time::M
 start forged-certificate-kept 's/^        } else if certificate\.highest != self\.lock \&\& .*$/        } else if false {/'
 start lock-only-by-rank 's/ || self\.extends_lock(block\.link\.hash);$/;/'
 start any-number 's/^            let is_right = child\.link\.parent != link\.hash.*$/            let is_right = true;/'
-start no-late-evidence 's/^const KEPT_VIEWS: u64 = 3;$/const KEPT_VIEWS: u64 = 0;/'
+start no-late-evidence 's/^pub const KEPT_VIEWS: u64 = 3;$/const KEPT_VIEWS: u64 = 0;/'
 start margin-for-the-leader 's/self\.config\.timers\.proposal_time(parent, now)/self.config.timers.anchor(parent, now)/'
 start votes-without-a-floor 's/self\.view) \&\& !self\.record\.abstains;$/self.view);/;s/may_commit(view, view) \&\& !self\.record\.abstains;$/may_commit(view, view);/'
 start proposes-without-a-floor 's/ \&\& !self\.record\.abstains \&\& self\.saved/ \&\& self.saved/'
