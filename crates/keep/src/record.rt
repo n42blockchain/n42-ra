@@ -8,6 +8,11 @@
 //! Opening writes both copies to a new file, which then takes the place of the old one. After a failed sync, what can be
 //! read may not be on the disk, so the old file is never written again.
 //!
+//! Each record that is made new has a random number, which stays in it. A copy of an earlier one that somebody puts back
+//! has another number. Its count of changes may be higher, so it would win. Two copies with different numbers are taken
+//! for damaged: nobody can tell which one is right, and a member without a record abstains. If the whole file is put back,
+//! nothing here shows it.
+//!
 //! Opening never makes a record. Without the old one nobody knows what this key has signed, and only the caller knows
 //! whether to begin with `Record::lost` or with the floor of the operator.
 
@@ -57,6 +62,8 @@ pub struct Owner {
 pub struct RecordFile<D> {
     disk: D,
     owner: Owner,
+    /// Chosen when the record was made.
+    number: [u8; 32],
     /// Grows with each change, so that the newer copy is known.
     change: u64,
     record: Record,
@@ -70,7 +77,7 @@ pub struct Opened<D> {
     pub is_repaired: bool,
 }
 
-fn encode(owner: &Owner, change: u64, record: &Record) -> Result<Vec<u8>, RecordError> {
+fn encode(owner: &Owner, number: &[u8; 32], change: u64, record: &Record) -> Result<Vec<u8>, RecordError> {
     // Each field by its name, so that a new one can't be forgotten here.
     let Record { view, marks, sealed, lock, highest, committed, timeout, timeouts, refused, abstains, halted } = record;
     let Marks { voted, committed: second, timed_out, floor } = marks;
@@ -78,6 +85,7 @@ fn encode(owner: &Owner, change: u64, record: &Record) -> Result<Vec<u8>, Record
     out.fixed(&MAGIC);
     out.fixed(&owner.genesis);
     out.fixed(&owner.key);
+    out.fixed(number);
     out.u64(change);
     for number in [*view, *voted, *second, *timed_out, *floor, *timeouts] {
         out.u64(number);
@@ -117,12 +125,20 @@ fn encode(owner: &Owner, change: u64, record: &Record) -> Result<Vec<u8>, Record
     Ok(bytes)
 }
 
-fn decode(bytes: &[u8]) -> Option<(Owner, u64, Record)> {
+struct Copy {
+    owner: Owner,
+    number: [u8; 32],
+    change: u64,
+    record: Record,
+}
+
+fn decode(bytes: &[u8]) -> Option<Copy> {
     let mut input = Reader::new(bytes);
     if input.array::<8>().ok()? != MAGIC {
         return None;
     }
     let owner = Owner { genesis: input.array::<32>().ok()?, key: input.array::<48>().ok()? };
+    let number = input.array::<32>().ok()?;
     let change = input.u64().ok()?;
     let mut numbers = [0u64; 6];
     for at in 0..6usize {
@@ -157,7 +173,7 @@ fn decode(bytes: &[u8]) -> Option<(Owner, u64, Record)> {
     let marks = Marks { voted, committed: second, timed_out, floor };
     let record =
         Record { view, marks, sealed, lock, highest, committed, timeout, timeouts, refused, abstains, halted };
-    Some((owner, change, record))
+    Some(Copy { owner, number, change, record })
 }
 
 fn certificate(input: &mut Reader) -> Option<Certificate> {
@@ -167,14 +183,14 @@ fn certificate(input: &mut Reader) -> Option<Certificate> {
 enum Found {
     Missing,
     Damaged,
-    Good { owner: Owner, change: u64, record: Record, is_whole: bool },
+    Good { copy: Copy, is_whole: bool },
 }
 
 fn find<D: Disk>(disk: &D) -> Result<Found, RecordError> {
     if !disk.list().map_err(RecordError::Disk)?.contains(&NAME.to_string()) {
         return Ok(Found::Missing);
     }
-    let (mut newest, mut good): (Option<(Owner, u64, Record)>, u32) = (None, 0);
+    let (mut newest, mut good): (Option<Copy>, u32) = (None, 0);
     for offset in [0, COPY_BYTES] {
         // A copy that can't be read counts as damaged, for the other may be fine.
         let copy = match disk.read_at(NAME, offset, SLOT_BYTES) {
@@ -184,13 +200,16 @@ fn find<D: Disk>(disk: &D) -> Result<Found, RecordError> {
         };
         let Some(copy) = copy else { continue };
         good += 1;
-        if newest.as_ref().map_or(true, |best| copy.1 > best.1) {
+        if newest.as_ref().is_some_and(|best| best.number != copy.number) {
+            return Ok(Found::Damaged);
+        }
+        if newest.as_ref().map_or(true, |best| copy.change > best.change) {
             newest = Some(copy);
         }
     }
     Ok(match newest {
         None => Found::Damaged,
-        Some((owner, change, record)) => Found::Good { owner, change, record, is_whole: good == 2 },
+        Some(copy) => Found::Good { copy, is_whole: good == 2 },
     })
 }
 
@@ -200,9 +219,9 @@ impl<D: Disk> RecordFile<D> {
         match find(&disk)? {
             Found::Missing => Err(RecordError::Missing),
             Found::Damaged => Err(RecordError::Damaged),
-            Found::Good { owner: found, .. } if found != owner => Err(RecordError::WrongOwner),
-            Found::Good { change, record, is_whole, .. } => {
-                let mut file = RecordFile { disk, owner, change: change + 1, record, stopped: false };
+            Found::Good { copy, .. } if copy.owner != owner => Err(RecordError::WrongOwner),
+            Found::Good { copy: Copy { number, change, record, .. }, is_whole } => {
+                let mut file = RecordFile { disk, owner, number, change: change + 1, record, stopped: false };
                 file.write_file()?;
                 Ok(Opened { file, is_repaired: !is_whole })
             }
@@ -211,18 +230,19 @@ impl<D: Disk> RecordFile<D> {
 
     /// Makes the first record, or takes the place of one that is damaged in both copies. It refuses if a good one is there,
     /// whoever's it is.
-    pub fn create(disk: D, owner: Owner, record: Record) -> Result<RecordFile<D>, RecordError> {
+    pub fn create(mut disk: D, owner: Owner, record: Record) -> Result<RecordFile<D>, RecordError> {
         if let Found::Good { .. } = find(&disk)? {
             return Err(RecordError::Exists);
         }
-        let mut file = RecordFile { disk, owner, change: 1, record, stopped: false };
+        let number = disk.random().map_err(RecordError::Disk)?;
+        let mut file = RecordFile { disk, owner, number, change: 1, record, stopped: false };
         file.write_file()?;
         Ok(file)
     }
 
     /// Makes a file with both copies, and then gives it its name.
     fn write_file(&mut self) -> Result<(), RecordError> {
-        let bytes = encode(&self.owner, self.change, &self.record)?;
+        let bytes = encode(&self.owner, &self.number, self.change, &self.record)?;
         let write = |disk: &mut D| {
             // Left from a crash before it had its name, so nobody acted on it.
             if disk.list()?.contains(&TEMPORARY.to_string()) {
@@ -249,7 +269,7 @@ impl<D: Disk> RecordFile<D> {
         if !record.follows(&self.record) {
             return Err(RecordError::Backward);
         }
-        let bytes = encode(&self.owner, self.change + 1, record)?;
+        let bytes = encode(&self.owner, &self.number, self.change + 1, record)?;
         self.stopped = true;
         for offset in [0, COPY_BYTES] {
             self.disk.write_at(NAME, offset, &bytes).map_err(RecordError::Disk)?;
