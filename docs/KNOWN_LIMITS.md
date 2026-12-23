@@ -49,3 +49,5 @@
 - **`pool` isn't ready for a chain that strangers can use.** No program has it yet. A stranger can keep others out of the
   blocks at next to no cost: by a transaction that is never taken but makes room for older ones, or by one that declares
   far more gas than it uses. It also recovers all signers of a transaction before it looks at cheaper reasons to refuse.
+- **The simulator says little of how fast a member recovers.** It calls a member stuck after 1120 delays. The slowest that
+  was seen needed 450, so a fault that only makes members slower could pass.
