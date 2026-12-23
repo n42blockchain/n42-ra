@@ -7,7 +7,7 @@ cd "$(dirname "$(realpath "$0")")"
 source ./watched.sh "$@"
 
 seconds=${1:-60} base=${BASE:-27120}
-program=$PWD/build/release/n42
+program=$PWD/build/release/n42 follow=$PWD/build/release/follow
 folder=$(mktemp -d "${TMPDIR:-/tmp}/n42-ra-fleet.XXXXXX")
 members=() # process ids
 end() { kill -KILL "${members[@]}" 2> /dev/null || true; wait 2> /dev/null || true; [ -n "${KEEP:-}" ] || rm -rf "$folder"; }
@@ -32,6 +32,10 @@ before=$(last 2)
 sleep $((seconds / 6))
 start 2
 sleep $((seconds / 2))
+# Another program runs all blocks again from genesis, and checks every seal, result and root.
+name=$(awk '$1 == "listens" { print $NF; exit }' "$folder/log-1")
+timeout 60 "$follow" --live "$folder/genesis.json" "127.0.0.1:$((base + 1))/$name" "$before" > "$folder/log-follow" 2>&1 \
+  || fail "follow finds something else"
 for me in 0 1 2 3; do kill -0 "${members[me]}" 2> /dev/null || fail "member $me has ended"; done
 
 # The same number with two hashes is a fork.
@@ -42,4 +46,5 @@ echo "final blocks: ${heights[*]}; member 2 was killed after $before"
 [ $((heights[0] - heights[2])) -le 5 ] || fail "member 2 is behind"
 [ "${heights[0]}" -ge $((seconds / 4)) ] || fail "the chain is slow"
 grep -h '^odd' "$folder"/log-* | sort | uniq -c | head -n 20
+tail -n 2 "$folder/log-follow"
 echo "no fork"
