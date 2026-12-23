@@ -52,6 +52,8 @@ pub enum RecordError {
     /// It would take back something that is on the disk.
     Backward,
     TooLong,
+    /// The two copies aren't the same: the member is writing, or it stopped in the middle of that.
+    Unsettled,
     /// An earlier call failed, so this process may not go on. Nobody knows what is on the disk.
     Stopped,
 }
@@ -187,7 +189,8 @@ fn certificate(input: &mut Reader) -> Option<Certificate> {
 enum Found {
     Missing,
     Damaged,
-    Good { copy: Copy, is_whole: bool },
+    /// It is whole if the other copy is good too, and settled if both are the same.
+    Good { copy: Copy, is_whole: bool, is_settled: bool },
     /// Only one from before the last one that was made.
     Older { copy: Copy },
 }
@@ -212,6 +215,7 @@ fn find<D: Disk>(disk: &D) -> Result<Found, RecordError> {
     let current = current(disk).map_err(RecordError::Disk)?;
     let length = disk.length(NAME).map_err(RecordError::Disk)?;
     let (mut best, mut good, mut unread): (Option<(bool, Copy)>, u32, Option<DiskError>) = (None, 0, None);
+    let mut changes = Vec::new();
     for offset in [0, COPY_BYTES] {
         if length < offset + SLOT_BYTES as u64 {
             continue;
@@ -228,13 +232,17 @@ fn find<D: Disk>(disk: &D) -> Result<Found, RecordError> {
         let Some(copy) = decode(&bytes) else { continue };
         let is_current = current == Some(number_name(&copy.number));
         good += is_current as u32;
+        changes.push(copy.change);
         let is_better = best.as_ref().is_none_or(|(known, other)| (is_current, copy.change) > (*known, other.change));
         if is_better {
             best = Some((is_current, copy));
         }
     }
     match (best, unread) {
-        (Some((true, copy)), _) => Ok(Found::Good { copy, is_whole: good == 2 }),
+        (Some((true, copy)), _) => {
+            let is_whole = good == 2;
+            Ok(Found::Good { copy, is_whole, is_settled: is_whole && changes[0] == changes[1] })
+        }
         // The right one may still be there, and may be read the next time. So nothing may take its place.
         (_, Some(error)) => Err(RecordError::Disk(error)),
         (Some((false, copy)), None) => Ok(Found::Older { copy }),
@@ -250,8 +258,7 @@ impl<D: Disk> RecordFile<D> {
         if found == *owner { Ok((record, is_current)) } else { Err(RecordError::WrongOwner) }
     }
 
-    /// The same, whoever it belongs to.
-    pub fn look_at_any(disk: &D) -> Result<(Owner, Record, bool), RecordError> {
+    fn look_at_any(disk: &D) -> Result<(Owner, Record, bool), RecordError> {
         let (copy, is_current) = match find(disk)? {
             Found::Missing => return Err(RecordError::Missing),
             Found::Damaged => return Err(RecordError::Damaged),
@@ -259,6 +266,16 @@ impl<D: Disk> RecordFile<D> {
             Found::Good { copy, .. } => (copy, true),
         };
         Ok((copy.owner, copy.record, is_current))
+    }
+
+    /// For somebody who looks while the member may be writing: the record if a loss of power now can't take it back, and
+    /// whether it is the one that was made last. The second copy is written after the first one is durable, so both have to
+    /// be the same. The second may not be durable, but then the first is.
+    pub fn look_at_durable(disk: &D) -> Result<(Owner, Record, bool), RecordError> {
+        match find(disk)? {
+            Found::Good { is_settled: false, .. } => Err(RecordError::Unsettled),
+            _ => RecordFile::look_at_any(disk),
+        }
     }
 
     /// Whether a record was ever made here, or was about to be.
@@ -273,7 +290,7 @@ impl<D: Disk> RecordFile<D> {
             Found::Damaged => Err(RecordError::Damaged),
             Found::Good { copy, .. } | Found::Older { copy } if copy.owner != owner => Err(RecordError::WrongOwner),
             Found::Older { .. } => Err(RecordError::Older),
-            Found::Good { copy: Copy { number, change, record, .. }, is_whole } => {
+            Found::Good { copy: Copy { number, change, record, .. }, is_whole, .. } => {
                 let mut file = RecordFile { disk, owner, number, change: change + 1, record, stopped: false };
                 file.write_file()?;
                 Ok(Opened { file, is_repaired: !is_whole })
