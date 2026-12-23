@@ -166,6 +166,11 @@ This is `Ways` in the crate `ask`:
   has its own, so strangers can't take that away. The program gets the names with the addresses.
 - An answer counts like the same certificate from gossip, and a false one is a fault of the peer that sent it.
 
+`Deliveries` in the same crate gives a member's own Timeouts to each connected member directly, by AM42's
+`/rpc/consensus_msg/1/ssz_snappy`, if gossip would drop them or may do so: those that it sends again, the first since a
+start, and those for lower views. One that comes this way goes to the engine like one from gossip. A peer may give one
+message of a kind for a view in half a base timeout, 16 in all, and strangers 64 together.
+
 ## What the review and the simulator found
 
 None of it was a fork or a second vote. Most of it could stop a chain for good, and each point has a test.
