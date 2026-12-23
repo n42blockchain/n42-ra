@@ -23,7 +23,7 @@ reference. ra is written from the standard and the vectors, and takes no code fr
 | Time | A grid from genesis on: 8 s in the standard's test genesis |
 | Certificates | One aggregated BLS12-381 signature and a bitmap |
 | Leader | `leaderTenure` views each, and the next one after a timeout |
-| Members | Fixed as well. Changes wait for Profile 2 |
+| Members | Fixed. Changes wait for Profile 2 |
 | Network | libp2p: Noise, yamux, GossipSub, and requests in SSZ and Snappy |
 | Phones | Each member serves the phones that check blocks |
 
@@ -50,15 +50,16 @@ Each ends with the vectors named, the mutants or attacks that belong to it, and 
    `crates/stream` has all below GossipSub: multistream-select, Noise, yamux and identify. It has talked to rust-libp2p
    0.57.1 and go-libp2p 0.50.0, both ways. `crates/gossip` has GossipSub 1.2, which has passed messages between
    go-libp2p-pubsub 0.19.0 and libp2p-gossipsub 0.50.1. `crates/peers` keeps the connections, and has the requests for
-   the status and for blocks. `n42` uses all of this. No session with another N42 client yet.*
+   the status and for blocks. `n42` uses all of this, also with the other N42 clients.*
 5. **Consensus rules of the profile.** Tenure, timers, view synchronisation, restarts. V7, AM33 to AM50, and the
    simulator with the new rules. *The numbers are in `views.rt` of `crates/profile`: leaders, the view after a timeout,
    timers, which votes are still allowed, and the view to restart in, with the vectors V7, AM33, AM36, AM46a and AM48.
    The engine is `crates/member`, by the design in [ENGINE_DESIGN.md](ENGINE_DESIGN.md), which says what it lacks.*
 6. **Phones.** The registry and the service for them, which each member must run.
 7. **A mixed round** on a new test genesis with throwaway keys: first ra follows, then it votes, then it leads.
+   *[FIRST_SESSION.md](FIRST_SESSION.md) has the results.*
 
-ra must not vote in a network with others before step 7, and no real key may ever be given to it: Rattle is a research
+No real key may ever be given to ra: Rattle is a research
 preview, and `--unproved` builds carry no guarantee.
 
 ## What `crates/profile` refuses beyond the standard

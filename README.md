@@ -13,14 +13,14 @@ It uses no library but Rattle's own: cryptography, storage, consensus and networ
 ## Where it stands
 
 - **Seven members make a chain.** They agree on blocks with HotStuff-2 by the rules of Profile 1, run them on an EVM, survive
-  kills and restarts, and catch up when they fall behind. So far that is only among members of ra, on one machine.
-- **Joining the other N42 clients is under way.** gov5 (Go), n42-rs and n42-26 (Rust) share a standard, Profile 1. ra
-  reads its genesis files and headers, signs with BLS12-381, and runs its blocks with an EVM of its own. `follow` has run
-  recorded chains of the other clients, the longest with 973 blocks and 12,853 transactions, and got every result that
-  they have. On 2026-12-23 it met a running gov5 for the first time: they greeted each other, ra fetched blocks and got
-  gov5's results, and gov5 refused ra with another genesis. Following gov5's chain for an hour comes next.
-- **ra has not voted with other clients.** `n42` is for throwaway chains with throwaway keys. [PROFILE1.md](docs/PROFILE1.md) has
-  the steps, and [NODE_DESIGN.md](docs/NODE_DESIGN.md) the design of the node.
+  kills and restarts, and catch up when they fall behind.
+- **ra makes blocks together with the other N42 clients.** gov5 (Go), n42-rs and n42-26 (Rust) share a standard, Profile 1. On
+  2026-12-23 members of ra voted and led on throwaway chains with them, on one machine and for about half an hour each.
+  [FIRST_SESSION.md](docs/FIRST_SESSION.md) has the results, and what they don't show.
+- **`follow` checks chains.** It runs each block again and compares every result. The longest recorded chain of another client
+  had 973 blocks and 12,853 transactions, and all was the same.
+- **`n42` is for throwaway chains with throwaway keys.** [PROFILE1.md](docs/PROFILE1.md) has the steps, and
+  [NODE_DESIGN.md](docs/NODE_DESIGN.md) the design of the node.
 
 ## Building
 
@@ -61,7 +61,7 @@ started by hand.
 | `verify` | Reads, checks and runs the blocks of a Profile 1 chain in a row, and keeps them on the disk |
 | `pool` | Transactions of Profile 1 that wait for a block, without input or output |
 | `follow` | A program that runs the blocks of a Profile 1 chain, recorded ones or those of the network, and compares every result |
-| `visit` | A program for the first session with another client: greets it, asks for blocks, and listens |
+| `visit` | A program for a first meeting with another client: greets it, asks for blocks, and listens |
 | `store` | The log with its snapshots |
 | `member` | The consensus engine for Profile 1, also as a state machine |
 | `keep` | What a member of Profile 1 has on its disk: its record, the blocks that aren't final, and the rules of a start |
@@ -92,8 +92,9 @@ a machine with benchmarks.
 
 ## Documents
 
-- [PLAN.md](docs/PLAN.md) (in Chinese): the goals, choices and milestones
+- [PLAN.md](docs/PLAN.md) (in Chinese): the goals and the rules for the work
 - [PROFILE1.md](docs/PROFILE1.md): what joining the other clients takes
+- [FIRST_SESSION.md](docs/FIRST_SESSION.md): meeting the other clients, and what was shown
 - [HOTSTUFF2.md](docs/HOTSTUFF2.md): where each rule of the paper is in the code
 - [ENGINE_DESIGN.md](docs/ENGINE_DESIGN.md) and [NODE_DESIGN.md](docs/NODE_DESIGN.md): the consensus engine and the node
 - [KNOWN_LIMITS.md](docs/KNOWN_LIMITS.md) and [RATTLE_ISSUES.md](docs/RATTLE_ISSUES.md)
