@@ -1,0 +1,127 @@
+//! The check of a block's transactions before a member's first vote for it (rule AM19, and section 3.2 of n42-rs's
+//! P1_INCLUDABILITY_DRAFT). It only looks at the state before the block, and refuses more than an import does. What it lets
+//! through can always be imported, as nothing in the block but a sender's own transactions can change that sender's nonce
+//! or lower its balance.
+//!
+//! It is no rule for an import: a block that has a certificate counts also if this refuses it.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use profile::number::U256;
+use profile::Address;
+
+use crate::block::{in_parts, Read};
+use crate::gas;
+use crate::transaction::{Transaction, TransactionError};
+use crate::world::{no_account, World};
+
+/// Why a member doesn't vote for a block. The names are those that all clients share.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Problem {
+    pub rule: &'static str,
+    /// Nothing if it is of the block as a whole.
+    pub at: Option<usize>,
+}
+
+/// `world` is the state after the parent.
+pub fn check(world: &World, transactions: &[Read], base_fee: U256, gas_limit: u64) -> Result<(), Problem> {
+    let mut good = Vec::with_capacity(transactions.len());
+    for (at, transaction) in transactions.iter().enumerate() {
+        match transaction {
+            Ok(transaction) if transaction.names_chain => good.push(transaction),
+            // Anybody could repeat it on another chain, or from there.
+            Ok(_) => return Err(Problem { rule: "chain_id", at: Some(at) }),
+            Err(error) => return Err(Problem { rule: rule_of_reading(*error), at: Some(at) }),
+        }
+    }
+    let mut declared = 0u64;
+    for (at, transaction) in good.iter().enumerate() {
+        if let Err(error) = transaction.check(base_fee, gas_limit) {
+            return Err(Problem { rule: rule_alone(transaction, error, base_fee), at: Some(at) });
+        }
+        declared = declared.saturating_add(transaction.gas);
+    }
+    if declared > gas_limit {
+        return Err(Problem { rule: "block_gas", at: None });
+    }
+    check_authorities(&good)?;
+    check_senders(world, &good)
+}
+
+fn rule_of_reading(error: TransactionError) -> &'static str {
+    match error {
+        TransactionError::Type => "tx_type",
+        TransactionError::Chain => "chain_id",
+        TransactionError::Signature => "signature",
+        _ => "tx_decode",
+    }
+}
+
+/// The rule that `Transaction::check` found broken.
+fn rule_alone(transaction: &Transaction, error: TransactionError, base_fee: U256) -> &'static str {
+    match error {
+        TransactionError::Fee if transaction.fee.subtract(base_fee).is_none() => "fee_cap_below_base_fee",
+        TransactionError::Fee => "priority_fee_above_fee_cap",
+        TransactionError::CodeTooLong => "initcode_size",
+        TransactionError::Nonce => "nonce_max",
+        TransactionError::TooMuchGas => "block_gas",
+        TransactionError::TooLittleGas if gas::due_at_start(transaction) > transaction.gas => "intrinsic_gas",
+        TransactionError::TooLittleGas if gas::floor(transaction) > transaction.gas => "floor_gas",
+        TransactionError::TooLittleGas => "execution_gas_cap",
+        // The others see a type 4 that creates a contract as one that can't be read.
+        TransactionError::Authorizations if transaction.to.is_none() => "tx_decode",
+        TransactionError::Authorizations => "empty_authorization_list",
+        _ => "tx_decode",
+    }
+}
+
+/// An authorization raises the nonce of who signed it, and gives it code that others can call. So nobody may both sign one
+/// and send in this block, in whatever order. One that nobody signed does nothing.
+fn check_authorities(transactions: &[&Transaction]) -> Result<(), Problem> {
+    let mut authorizations = Vec::new();
+    for (at, transaction) in transactions.iter().enumerate() {
+        for authorization in &transaction.authorizations {
+            authorizations.push((at, authorization));
+        }
+    }
+    if authorizations.is_empty() {
+        return Ok(());
+    }
+    let senders: BTreeSet<Address> = transactions.iter().map(|transaction| transaction.sender).collect();
+    let signers = in_parts(&authorizations, |(at, authorization)| (*at, authorization.signer()));
+    for (at, signer) in signers {
+        if signer.is_some_and(|signer| senders.contains(&signer)) {
+            return Err(Problem { rule: "authority_is_sender", at: Some(at) });
+        }
+    }
+    Ok(())
+}
+
+/// What a sender needs at most has to be there before the block. Ether that comes in the block doesn't count, as a
+/// transfer can fail and the block still be right.
+fn check_senders(world: &World, transactions: &[&Transaction]) -> Result<(), Problem> {
+    // The next nonce, and what is left.
+    let mut senders: BTreeMap<Address, (u64, U256)> = BTreeMap::new();
+    for (at, transaction) in transactions.iter().enumerate() {
+        let problem = |rule: &'static str| Problem { rule, at: Some(at) };
+        let (nonce, left) = match senders.get(&transaction.sender) {
+            Some(known) => *known,
+            None => {
+                let account = world.account(&transaction.sender);
+                // Also if it is a delegation, which an import allows: others can call that code.
+                if account.code_hash != no_account().code_hash {
+                    return Err(problem("sender_code"));
+                }
+                (account.nonce, account.balance)
+            }
+        };
+        if transaction.nonce != nonce {
+            return Err(problem("nonce"));
+        }
+        let most = transaction.fee.multiply(transaction.gas).and_then(|fee| fee.add(transaction.value));
+        let left = most.and_then(|most| left.subtract(most)).ok_or(problem("balance"))?;
+        // `Transaction::check` refuses the largest nonce.
+        senders.insert(transaction.sender, (nonce.saturating_add(1), left));
+    }
+    Ok(())
+}

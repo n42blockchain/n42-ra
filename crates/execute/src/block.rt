@@ -74,7 +74,7 @@ pub enum Invalid {
 const BEACON_ROOTS: Address = address(0x000f3df6, 0xd732807ef1319fb7b8bb8522d0beac02);
 const HISTORY: Address = address(0x0000f908, 0x27f1c53a10cb7a02335b175320002935);
 pub const WITHDRAWALS: Address = address(0x00000961, 0xef480eb55e80d19ad83579a64c007002);
-const CONSOLIDATIONS: Address = address(0x0000bbdd, 0xc7ce488642fb579f8b00f3a590007251);
+pub const CONSOLIDATIONS: Address = address(0x0000bbdd, 0xc7ce488642fb579f8b00f3a590007251);
 /// Where Ethereum's deposits are logged. It has no code in this profile.
 const DEPOSITS: Address = address(0x00000000, 0x219ab540356cbb839cbe05303d7705fa);
 
@@ -135,10 +135,9 @@ struct Ran {
     gas_used: u64,
 }
 
-fn run(world: &mut World, block: &Block<'_>) -> Result<Ran, Refusal> {
-    let before = block.number.checked_sub(1).ok_or(Refusal::NotSupported("genesis"))?;
-    world.follow(before, block.parent);
-    let head = evm::Block {
+/// What the EVM knows of a block.
+pub fn head_of(block: &Block<'_>) -> evm::Block {
+    evm::Block {
         chain: block.chain,
         number: block.number,
         time: block.time,
@@ -148,7 +147,13 @@ fn run(world: &mut World, block: &Block<'_>) -> Result<Ran, Refusal> {
         random: block.random,
         // Rule B10.
         slot: block.number,
-    };
+    }
+}
+
+fn run(world: &mut World, block: &Block<'_>) -> Result<Ran, Refusal> {
+    let before = block.number.checked_sub(1).ok_or(Refusal::NotSupported("genesis"))?;
+    world.follow(before, block.parent);
+    let head = head_of(block);
     // EIP-4788 and EIP-2935. On Ethereum too, it doesn't matter whether these two succeed.
     for (address, value) in [(BEACON_ROOTS, block.evidence_root), (HISTORY, block.parent)] {
         let (_, _, changes) = run_system(world, &head, address, value.to_vec())?;
@@ -180,9 +185,10 @@ fn run(world: &mut World, block: &Block<'_>) -> Result<Ran, Refusal> {
             requests.push([&[kind][..], &output].concat());
         }
     }
+    // No balance goes above the largest number: the rest is gone, and the block is good. The same goes for all ether that moves.
     for (address, amount) in block.rewards {
         let mut account = world.account(address);
-        account.balance = account.balance.add(*amount).ok_or(Refusal::NotSupported("a balance above 2^256"))?;
+        account.balance = account.balance.add(*amount).unwrap_or(U256::MOST);
         world.set_account(*address, account);
     }
     Ok(Ran { receipts, requests, gas_used: gas.regular.max(gas.state) })
@@ -200,25 +206,29 @@ const FEW: usize = 32;
 /// Reads transactions, and recovers their senders, which takes most of the time of a simple one. No result depends on
 /// another transaction, so several threads can do it.
 pub fn read_all(transactions: &[Vec<u8>], chain: u64) -> Vec<Read> {
-    let read_part = |part: &[Vec<u8>]| -> Vec<Read> {
-        part.iter().map(|bytes| Transaction::read(bytes, chain)).collect()
-    };
-    if transactions.len() < FEW {
-        return read_part(transactions);
+    in_parts(transactions, |bytes| Transaction::read(bytes, chain))
+}
+
+/// Does the same with each of many things, in several threads if there are more than a few.
+pub fn in_parts<T: Sync, R: Send>(things: &[T], each: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let do_part = |part: &[T]| -> Vec<R> { part.iter().map(|thing| each(thing)).collect() };
+    if things.len() < FEW {
+        return do_part(things);
     }
+    let do_part = &do_part;
     std::thread::scope(|scope| {
         let mut parts = Vec::new();
-        for part in transactions.chunks(transactions.len().div_ceil(THREADS)) {
-            parts.push((part, std::thread::Builder::new().spawn_scoped(scope, move || read_part(part))));
+        for part in things.chunks(things.len().div_ceil(THREADS)) {
+            parts.push((part, std::thread::Builder::new().spawn_scoped(scope, move || do_part(part))));
         }
-        let mut all = Vec::with_capacity(transactions.len());
+        let mut all = Vec::with_capacity(things.len());
         for (part, thread) in parts {
             all.extend(match thread {
                 Ok(thread) => match thread.join() {
-                    Ok(read) => read,
+                    Ok(done) => done,
                 },
                 // The system gives no more threads.
-                Err(_) => read_part(part),
+                Err(_) => do_part(part),
             });
         }
         all

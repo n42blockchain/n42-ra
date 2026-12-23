@@ -23,6 +23,7 @@ and `tools/make-bls-testdata.sh` the others, except those that name another sour
 | `execute-revm.txt` | Transactions that the independent review of the EVM chose, with what revm 43 made of them. The review's program isn't here | Our own |
 | `execute-random.txt` | Random blocks that only move ether, with what N42-gov5 at 1259da274 made of them. A test program that isn't here made it | Our own |
 | `execute-*.txt`, `genesis/{logs,edges,jumps,plain,requests}.json` | The vectors V2, V3, V4, V5, V10, V10b, FUSED_OPS and P1_NO_0302 of N42's shared standard, by `tools/make-execute-testdata.sh` | As the next line |
+| `includability.json` | `p1_includability_vectors.json` of n42-rs, schema 5: what a member votes for and what it imports, by `tools/make-include-testdata.sh` | MIT or Apache-2.0 |
 | `recorded/` | Blocks of throwaway chains of n42-rs from its RPC interface, by `tools/make-recorded-blocks.sh`, and their genesis files. `transactions.txt` has made-up transactions, from a few lines of Python | MIT or Apache-2.0 |
 | `x25519.txt` | `x25519_test.json.gz` of curve25519-voi 2ab5a27a1729, which is from Project Wycheproof, by `tools/make-stream-testdata.sh` | Wycheproof's Apache-2.0 license |
 | `chacha20poly1305.txt` | The vectors of golang.org/x/crypto 0.59.0 with nonces of 12 bytes, by the same tool | Go's BSD-3-Clause license, as above |
