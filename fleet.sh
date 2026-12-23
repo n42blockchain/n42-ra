@@ -15,7 +15,7 @@ echo "seed $SEED"
 folder=$(mktemp -d "${TMPDIR:-/tmp}/n42-ra-fleet.XXXXXX")
 many=${MEMBERS:-4}; all=($(seq 0 $((many - 1))))
 members=() before=("${all[@]/*/0}") load= # process ids
-end() { kill -KILL "${members[@]}" $load 2> /dev/null || true; wait 2> /dev/null || true; [ -n "${KEEP:-}" ] || rm -rf "$folder"; }
+end() { kill -KILL "${members[@]}" $load 2> /dev/null || true; wait 2> /dev/null || true; [ -n "${KEEP:-}" ] && echo "kept $folder" || rm -rf "$folder"; }
 trap end EXIT
 fail() { echo "FLEET FAILED: $1" >&2; tail -n 5 "$folder"/log-* >&2; exit 1; }
 

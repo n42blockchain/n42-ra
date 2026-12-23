@@ -10,7 +10,7 @@ it in places. `table.sh` checks that each function below is at the line given, a
 | (1) Enter a view, once that is on the disk | member/member.rt:835 `enter`, member/member.rt:872 `begin_view` |
 | (2) Propose on the highest certified block, with the certificate of the last commit | member/member.rt:1903 `build`, member/member.rt:1918 `built` |
 | (3) Take the valid proposal of the leader | member/member.rt:1399 `take_proposal` |
-| (3) Vote if its certificate ranks no lower than the lock | member/member.rt:1830 `may_vote_for`, member/member.rt:1863 `vote_first` |
+| (3) Vote if its certificate ranks no lower than the lock, or its block extends the lock's | member/member.rt:1830 `may_vote_for`, member/member.rt:1863 `vote_first` |
 | (3) Raise the lock to the proposal's certificate | member/member.rt:1076 `adopt`, member/member.rt:1058 `raise` |
 | (3) Commit the block with a certificate of the second round, and its ancestors | member/member.rt:1944 `settle`, member/member.rt:1956 `finalize` |
 | (4) Form `C_v(B_k)` from 2t+1 votes and send it to all | member/member.rt:1488 `count_vote` |

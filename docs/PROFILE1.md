@@ -27,14 +27,14 @@ reference. ra is written from the standard and the vectors, and takes no code fr
 | Network | TCP with ra's own frames | libp2p: Noise, yamux, GossipSub, and requests in SSZ and Snappy |
 | Phones | None | Each member serves the phones that check blocks |
 
-ra's own chain was removed on 2026-12-23, once seven members ran on Profile 1. Only its storage and cryptography are still in use.
+ra's own chain was removed on 2026-12-23, once seven members ran on Profile 1. Its cryptography and its log on the disk are still in use. The journal of votes in `store` isn't: `n42` has the record in `keep`.
 
 ## Steps
 
 Each ends with the vectors named, the mutants or attacks that belong to it, and an independent review.
 
 1. **Formats.** Keccak-256, BLAKE3, RLP, 256-bit integers, the genesis file, headers, the state tree. Vectors V1, V3
-   (roots), V8, AM39. *Written in `crates/profile` and reviewed; not yet used by the node.*
+   (roots), V8, AM39. *Written in `crates/profile` and reviewed.*
 2. **BLS12-381.** Fields, both groups, pairing, hashing to the curve, aggregation, subgroup checks. Then seals,
    certificates and all signed messages. V1 (the 8 refusals that need signatures), V6.
    *Written in `crates/bls` and in `certificate.rt` and `message.rt` of `crates/profile`, and reviewed with step 1. Everything
@@ -52,7 +52,7 @@ Each ends with the vectors named, the mutants or attacks that belong to it, and 
    `crates/stream` has all below GossipSub: multistream-select, Noise, yamux and identify. It has talked to rust-libp2p
    0.57.1 and go-libp2p 0.50.0, both ways. `crates/gossip` has GossipSub 1.2, which has passed messages between
    go-libp2p-pubsub 0.19.0 and libp2p-gossipsub 0.50.1. `crates/peers` keeps the connections, and has the requests for
-   the status and for blocks. No session with another N42 client yet, and the node uses none of this.*
+   the status and for blocks. `n42` uses all of this. No session with another N42 client yet.*
 5. **Consensus rules of the profile.** Tenure, timers, view synchronisation, restarts. V7, AM33 to AM50, and the
    simulator with the new rules. *The numbers are in `views.rt` of `crates/profile`: leaders, the view after a timeout,
    timers, which votes are still allowed, and the view to restart in, with the vectors V7, AM33, AM36, AM46a and AM48.

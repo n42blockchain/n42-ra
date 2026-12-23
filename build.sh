@@ -122,9 +122,9 @@ test_crate() {
   echo "== $name"
   # The tests of these two crates use the same ports, so one crate waits for the other.
   case $name in stream|peers) exec 9> "$out/ports.lock"; flock 9 ;; esac
-  # Tests of these crates share ports or folders, so they run one by one. Others are dealt out to a few runners.
+  # The tests of this crate share folders, so they run one by one. Others are dealt out to a few runners.
   local parts=$PARTS part failed=0 runners=()
-  case $name in net|node|store) parts=1 ;; esac
+  case $name in store) parts=1 ;; esac
   rm -f "$out/$name.harness/part."*
   split -n "r/$parts" -a 2 -d "$out/$name.tests" "$out/$name.harness/part."
   for part in "$out/$name.harness/part."??; do
