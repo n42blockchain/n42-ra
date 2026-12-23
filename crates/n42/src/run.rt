@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ask::{Reports, Ways};
+use ask::{Deliveries, Reports, Ways};
 use gossip::router::{Peer, Verdict};
 use gossip::rpc::Id;
 use execute::transaction::TransactionError;
@@ -87,6 +87,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
         schedule: Schedule::new(&settings.genesis.settings),
         timers: Timers::new(&settings.genesis.settings, settings.genesis.header.time),
     };
+    let base = config.timers.base;
     let open = |part: &str| {
         let path = format!("{}/{part}", settings.folder);
         std::fs::create_dir_all(&path).map_err(|error| format!("{path}: {error}"))?;
@@ -112,7 +113,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
     net.forwards = false;
     net.listen = Some(settings.listen);
     net.targets = settings.peers.iter().map(|(address, id)| Target { address: *address, id: *id }).collect();
-    (net.serves_blocks, net.serves_reports, net.serves_certificates) = (true, true, true);
+    (net.serves_blocks, net.serves_reports, net.serves_certificates, net.takes_messages) = (true, true, true, true);
     let node = Arc::new(Node::start(net).map_err(|error| format!("the network: {error}"))?);
     node.set_height(worker.last_final().number);
     println!("listens on {}, as {}", settings.listen, node.id().to_text());
@@ -141,7 +142,8 @@ pub fn run(settings: Settings) -> Result<(), String> {
     let mut engine = Engine {
         core,
         reports: Reports::new(signer, names.clone()),
-        ways: Ways::new(committee.len(), names),
+        ways: Ways::new(committee.len(), names.clone()),
+        deliveries: Deliveries::new(base, names),
         fetcher: Fetcher::new(),
         committee,
         node,
@@ -230,7 +232,7 @@ fn serve(worker: &Worker<Folder>, request: Request) -> Vec<Part> {
                 parts.push(Part::Block(block));
             }
         }
-        Request::Status(_) | Request::Report(_) | Request::Certificate(_) => {}
+        Request::Status(_) | Request::Report(_) | Request::Certificate(_) | Request::Message(_) => {}
     }
     if parts.is_empty() {
         parts.push(Part::Refused { code: UNAVAILABLE, reason: String::new() });
@@ -260,6 +262,7 @@ struct Engine {
     core: Core<Bls>,
     reports: Reports<ask::Bls>,
     ways: Ways,
+    deliveries: Deliveries,
     fetcher: Fetcher,
     committee: Committee,
     node: Arc<Node>,
@@ -343,6 +346,7 @@ impl Engine {
                 Order::Send { message, .. } | Order::Broadcast { message } => {
                     if let Message::Timeout { view, .. } = &message {
                         self.ways.gave_up(self.steady(), *view);
+                        self.deliveries.send(*view, &message, &self.committee, &*self.node);
                     }
                     // The others only pass on what a quorum signed.
                     if !self.has_signed && !matches!(message, Message::Prepared { .. } | Message::Decide { .. }) {
@@ -423,6 +427,9 @@ impl Engine {
         if let Some(event) = self.ways.take(steady, &event, |view| member.way_out(view), read, &*self.node) {
             self.step(event)?;
         }
+        if let Some(event) = self.deliveries.take(steady, &event, &self.committee, &*self.node) {
+            self.step(event)?;
+        }
         match event {
             peers::Event::Came { peer, .. } => self.fetcher.came(peer),
             peers::Event::Went { peer, .. } => self.fetcher.went(peer),
@@ -461,7 +468,7 @@ impl Engine {
                     self.give(job, Source::Peer(peer))?;
                 }
             }
-            peers::Event::Asked { request: Request::Report(_) | Request::Certificate(_), .. } => {}
+            peers::Event::Asked { request: Request::Report(_) | Request::Certificate(_) | Request::Message(_), .. } => {}
             peers::Event::Asked { ticket, peer, request } => {
                 self.to_worker.send(Task::Serve { peer, ticket, request }).map_err(|_| "the thread of the blocks has ended")?;
             }
