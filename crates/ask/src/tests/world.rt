@@ -1,0 +1,388 @@
+//! Whole committees on a bad network. The first member lost its record, and asks until it has a floor. That must never be
+//! below a view in which it may have signed, whatever the liars do.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
+use gossip::router::Peer;
+use member::member::Event;
+use member::record::Record;
+use peers::request::{Part, Request};
+use profile::report::{Proof, Refusal, Report};
+use profile::views::Schedule;
+use profile::Hash;
+use stream::identity::PeerId;
+
+use super::{name, proof, record, schedule};
+use crate::{Network, Reports, Signer, Time};
+
+struct Dice(u64);
+
+impl Dice {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mixed = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        mixed ^ (mixed >> 31)
+    }
+
+    fn below(&mut self, end: u64) -> u64 {
+        self.next() % end
+    }
+}
+
+/// What is on its way. The number of a node is also its peer number.
+struct Mail {
+    now: Time,
+    dice: Dice,
+    /// In percent.
+    loss: u64,
+    slowest: u64,
+    names: Vec<PeerId>,
+    away: Vec<usize>,
+    tickets: u64,
+    /// Who asked by this ticket.
+    askers: BTreeMap<u64, usize>,
+    queue: Vec<(Time, usize, peers::Event)>,
+    nonces: Vec<Hash>,
+    /// By whom, and whom.
+    blamed: Vec<(usize, usize)>,
+    /// When each node gave a report.
+    signed: Vec<(usize, Time)>,
+}
+
+impl Mail {
+    fn send(&mut self, to: usize, event: peers::Event) {
+        if self.away.contains(&to) || self.dice.below(100) < self.loss {
+            return;
+        }
+        // Some answers come twice, and later ones may be faster.
+        let is_answer = matches!(event, peers::Event::Part { .. });
+        for _ in 0..if is_answer && self.dice.below(10) == 0 { 2 } else { 1 } {
+            let at = self.now + 1 + self.dice.below(self.slowest);
+            self.queue.push((at, to, event.clone()));
+        }
+    }
+
+    fn ask(&mut self, from: usize, to: usize, nonce: Hash) -> u64 {
+        self.tickets += 1;
+        self.askers.insert(self.tickets, from);
+        let event = peers::Event::Asked { ticket: self.tickets, peer: from as Peer, request: Request::Report(nonce) };
+        self.send(to, event);
+        self.tickets
+    }
+
+    fn tell(&mut self, from: usize, ticket: u64, body: Option<Vec<u8>>) {
+        let Some(to) = self.askers.get(&ticket).copied() else { return };
+        match body {
+            Some(body) => self.send(to, peers::Event::Part { ticket, peer: from as Peer, part: Part::Report(body) }),
+            None => self.send(to, peers::Event::Done { ticket, peer: from as Peer, result: Ok(()) }),
+        }
+    }
+}
+
+struct Port<'a> {
+    me: usize,
+    mail: &'a RefCell<Mail>,
+}
+
+impl Network for Port<'_> {
+    fn connected(&self) -> Vec<(Peer, PeerId)> {
+        let mail = self.mail.borrow();
+        let all = mail.names.iter().enumerate().filter(|(node, _)| *node != self.me);
+        all.map(|(node, name)| (node as Peer, *name)).collect()
+    }
+
+    fn nonce(&self) -> Option<Hash> {
+        let mut mail = self.mail.borrow_mut();
+        let mut nonce = [0u8; 32];
+        nonce[..8].copy_from_slice(&mail.dice.next().to_le_bytes());
+        mail.nonces.push(nonce);
+        Some(nonce)
+    }
+
+    fn ask_report(&self, peer: Peer, nonce: Hash) -> Option<u64> {
+        Some(self.mail.borrow_mut().ask(self.me, peer as usize, nonce))
+    }
+
+    fn give_up(&self, _peer: Peer, _ticket: u64) {}
+
+    fn tell(&self, _peer: Peer, ticket: u64, report: Option<Vec<u8>>) {
+        let mut mail = self.mail.borrow_mut();
+        if report.is_some() {
+            let now = mail.now;
+            mail.signed.push((self.me, now));
+        }
+        mail.tell(self.me, ticket, report);
+    }
+
+    fn blame(&self, peer: Peer) {
+        self.mail.borrow_mut().blamed.push((self.me, peer as usize));
+    }
+}
+
+struct Plan {
+    members: usize,
+    /// The last members. They have a quorum's certificates, but no key of anyone else.
+    liars: usize,
+    /// The members before those.
+    away: usize,
+    /// Nodes that belong to nobody. They lie too.
+    strangers: usize,
+    loss: u64,
+    slowest: u64,
+    /// Whether the lost member may start again at any time.
+    restarts: bool,
+}
+
+/// The lost member voted last in this view.
+const VOTED: u64 = 6;
+/// The longest that a world goes on without a floor.
+const LONGEST: Time = 60_000;
+
+/// What takes long to compute, for all worlds of a plan.
+struct Cast {
+    names: Vec<PeerId>,
+    proofs: Vec<Proof>,
+}
+
+/// Reports that anyone could sign, so that a world takes no time for them: the member, the one who signed, the view of the
+/// certificate, and the nonce. Only `lie` signs for others, and says so.
+struct Plain<'a> {
+    me: usize,
+    members: usize,
+    schedule: Schedule,
+    proofs: &'a [Proof],
+}
+
+fn write(claims: usize, signs: usize, view: u64, nonce: &Hash) -> Vec<u8> {
+    [&[claims as u8, signs as u8, view as u8], &nonce[..]].concat()
+}
+
+impl Signer for Plain<'_> {
+    fn members(&self) -> usize {
+        self.members
+    }
+
+    fn schedule(&self) -> &Schedule {
+        &self.schedule
+    }
+
+    fn write(&self, view: u64, _proof: &Proof, nonce: &Hash) -> Vec<u8> {
+        write(self.me, self.me, view - 1, nonce)
+    }
+
+    fn read(&self, body: &[u8], nonce: &Hash) -> Result<Report, Refusal> {
+        let (member, signed_by, view) = (body[0] as usize, body[1] as usize, body[2] as u64);
+        if member == self.me || member >= self.members {
+            return Err(Refusal::Member);
+        }
+        if member != signed_by || body[3..] != nonce[..] {
+            return Err(Refusal::Signature);
+        }
+        Ok(Report { member, view: view + 1, proof: self.proofs[view as usize].clone(), leads_to: view + 1 })
+    }
+}
+
+fn reports<'a>(members: usize, me: usize, cast: &'a Cast) -> Reports<Plain<'a>> {
+    let others = (0..members).filter(|other| *other != me).map(|other| cast.names[other]).collect();
+    Reports::new(Plain { me, members, schedule: schedule(members), proofs: &cast.proofs }, others)
+}
+
+/// Gives the time at which the floor came.
+fn run(seed: u64, plan: &Plan, cast: &Cast, longest: Time) -> Option<Time> {
+    let Plan { members, liars, away, strangers, loss, slowest, restarts } = *plan;
+    let nodes = members + strangers;
+    let first_liar = members - liars;
+    let mail = RefCell::new(Mail {
+        now: 0, dice: Dice(seed), loss, slowest, names: cast.names.clone(), away: (first_liar - away..first_liar).collect(), tickets: 0,
+        askers: BTreeMap::new(), queue: Vec::new(), nonces: Vec::new(), blamed: Vec::new(), signed: Vec::new(),
+    });
+    // The certificate of view 5 led to view 6. All but f members signed it: the lost one, f that may lie, and the next ones.
+    // Those had signed in view 5, so they show at least that of view 4. The others may know of nothing at all.
+    let honest_signers = members - 2 * ((members - 1) / 3) - 1;
+    let proofs = &cast.proofs;
+    let mut dice = Dice(!seed);
+    let mut views = vec![0u64; first_liar];
+    for member in 1..first_liar {
+        // The one who is away may be one of those, and then another one, or a liar, makes up for it below.
+        views[member] = if member <= honest_signers { VOTED - dice.below(2) } else { 1 + dice.below(VOTED) };
+    }
+    let mut all: Vec<Reports<Plain>> = (0..first_liar).map(|me| reports(members, me, cast)).collect();
+    // What the liars asked others only to send the answer on: for which question.
+    let mut passing: BTreeMap<u64, (usize, u64)> = BTreeMap::new();
+    let (mut result, mut rounds) = (None, 0usize);
+    loop {
+        let now = mail.borrow().now;
+        if now > longest {
+            break;
+        }
+        if restarts && result.is_none() && dice.below(400) == 0 {
+            // It starts again in the middle of a round, and knows of nothing. The answers are still on their way.
+            all[0] = reports(members, 0, cast);
+        }
+        all[0].tick(now, &Record::lost(), &Port { me: 0, mail: &mail });
+        if result.is_some_and(|at| now > at + 10_000) {
+            break;
+        }
+        if result.is_some() {
+            assert_eq!(mail.borrow().nonces.len(), rounds, "it asks again although it has its floor");
+        }
+        // The next event, or the next round.
+        let deadline = all[0].next_deadline().min(now + 1000);
+        let due = {
+            let mut mail = mail.borrow_mut();
+            let next = (0..mail.queue.len()).min_by_key(|at| mail.queue[*at].0);
+            match next.filter(|at| mail.queue[*at].0 <= deadline) {
+                Some(at) => {
+                    let due = mail.queue.remove(at);
+                    mail.now = due.0;
+                    Some(due)
+                }
+                None => {
+                    mail.now = deadline.max(now + 1);
+                    None
+                }
+            }
+        };
+        let Some((now, to, event)) = due else { continue };
+        if to >= first_liar {
+            lie(&mut mail.borrow_mut(), &mut passing, to, &event, members, first_liar);
+            continue;
+        }
+        let durable = if to == 0 { Record::lost() } else { record(views[to]) };
+        let report = || Some((views[to], proofs[views[to] as usize - 1].clone()));
+        for event in all[to].take(now, &event, &durable, report, &Port { me: to, mail: &mail }) {
+            if let Event::Collected { view } = event {
+                assert!(result.is_none(), "a second floor");
+                assert!((VOTED..=VOTED + 1).contains(&view), "the floor is {view}");
+                result = Some(now);
+                rounds = mail.borrow().nonces.len();
+            }
+        }
+    }
+    let mail = mail.borrow();
+    for (by, whom) in &mail.blamed {
+        assert!(*by == 0 && *whom >= first_liar, "{by} blames {whom}, who did nothing wrong");
+    }
+    // Each node that asks gets one answer in 0.9 seconds, and there are few of them.
+    for member in 1..first_liar {
+        for (_, start) in mail.signed.iter().filter(|(by, _)| *by == member) {
+            let count = mail.signed.iter().filter(|(by, at)| *by == member && *at >= *start && *at < start + 900).count();
+            assert!(count < nodes, "{member} signs {count} times");
+        }
+    }
+    let mut nonces = mail.nonces.clone();
+    nonces.sort();
+    nonces.dedup();
+    assert_eq!(nonces.len(), mail.nonces.len());
+    result
+}
+
+/// What a liar does when something comes.
+fn lie(
+    mail: &mut Mail,
+    passing: &mut BTreeMap<u64, (usize, u64)>,
+    me: usize,
+    event: &peers::Event,
+    members: usize,
+    first_liar: usize,
+) {
+    match event {
+        peers::Event::Asked { ticket, request: Request::Report(nonce), .. } => {
+            let (ticket, nonce, other) = (*ticket, *nonce, mail.dice.below(members as u64) as usize);
+            match mail.dice.below(8) {
+                0 => {}
+                // Somebody else's name.
+                1 => mail.tell(me, ticket, Some(write(other, me, 0, &nonce))),
+                // An answer to an old question, its own or that of a member.
+                2 => {
+                    let old = mail.nonces[mail.dice.below(mail.nonces.len() as u64) as usize];
+                    if old != nonce {
+                        mail.tell(me, ticket, Some(write(me, me, 0, &old)));
+                    }
+                }
+                // Another member's true answer.
+                3 | 4 => {
+                    let own = mail.ask(me, other % first_liar, nonce);
+                    passing.insert(own, (me, ticket));
+                }
+                // The same again and again, and with tickets that nobody gave it.
+                5 => {
+                    let body = write(me, me, 0, &nonce);
+                    for at in 0..20u64 {
+                        mail.tell(me, (ticket + at / 5).saturating_sub(2), Some(body.clone()));
+                    }
+                }
+                // Its own word: that it knows of nothing. No signature shows that it does.
+                _ => mail.tell(me, ticket, Some(write(me, me, 0, &nonce))),
+            }
+            // And it makes all others sign as often as it can.
+            for to in 0..first_liar {
+                mail.ask(me, to, nonce);
+            }
+        }
+        peers::Event::Part { ticket, part, .. } => {
+            let Some((_, theirs)) = passing.remove(ticket) else { return };
+            if let Part::Report(body) = part {
+                mail.tell(me, theirs, Some(body.clone()));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn often(seeds: u64, plan: &Plan, most: Time) -> (u64, Time) {
+    let (members, nodes) = (plan.members, plan.members + plan.strangers);
+    let cast = Cast {
+        names: (0..nodes).map(|node| name(node)).collect(),
+        proofs: (0..VOTED).map(|view| proof(members, view)).collect(),
+    };
+    let (mut floors, mut longest) = (0, 0);
+    for seed in 0..seeds {
+        if let Some(time) = run(seed * 1000 + plan.loss, plan, &cast, most) {
+            floors += 1;
+            longest = longest.max(time);
+        }
+    }
+    println!("{floors} of {seeds} have a floor, the last one after {longest} ms");
+    (floors, longest)
+}
+
+/// A good network, where each answer comes in time.
+const GOOD: Plan = Plan { members: 4, liars: 0, away: 0, strangers: 0, loss: 0, slowest: 200, restarts: false };
+
+#[test]
+fn the_first_round_is_enough_on_a_good_network() {
+    let (floors, longest) = often(300, &GOOD, LONGEST);
+    assert!(floors == 300 && longest <= 400);
+    // The lost member and another one are as many as may be faulty.
+    let (floors, longest) = often(200, &Plan { members: 7, away: 1, ..GOOD }, LONGEST);
+    assert!(floors == 200 && longest <= 400);
+}
+
+#[test]
+fn loss_and_delay_only_take_time() {
+    assert_eq!(often(300, &Plan { restarts: true, loss: 10, slowest: 1000, ..GOOD }, LONGEST).0, 300);
+    assert_eq!(often(300, &Plan { members: 7, away: 1, restarts: true, loss: 5, slowest: 800, ..GOOD }, LONGEST).0, 300);
+}
+
+#[test]
+fn too_few_answers_give_no_floor() {
+    assert_eq!(often(50, &Plan { away: 1, ..GOOD }, LONGEST).0, 0);
+    // Strangers help no more than those who are away.
+    assert_eq!(often(50, &Plan { members: 7, away: 2, strangers: 3, ..GOOD }, LONGEST).0, 0);
+}
+
+#[test]
+fn a_liar_among_four_gives_no_low_floor() {
+    // Whether there is a floor is up to the liar, as all three others have to answer.
+    assert!(often(500, &Plan { liars: 1, strangers: 2, restarts: true, loss: 5, slowest: 700, ..GOOD }, LONGEST).0 > 400);
+}
+
+#[test]
+fn liars_among_seven_give_no_low_floor() {
+    // One liar can't keep the floor away.
+    assert_eq!(often(300, &Plan { members: 7, liars: 1, strangers: 1, slowest: 700, ..GOOD }, LONGEST).0, 300);
+    assert!(often(500, &Plan { members: 7, liars: 2, restarts: true, loss: 3, slowest: 500, ..GOOD }, LONGEST).0 > 400);
+}

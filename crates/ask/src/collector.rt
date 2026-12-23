@@ -1,0 +1,122 @@
+//! The side that asks.
+
+use std::collections::BTreeMap;
+
+use gossip::router::Peer;
+use member::member::Event;
+use profile::report::Collection;
+
+use crate::network::Network;
+use crate::signer::Signer;
+use crate::Time;
+
+/// How long the others have to answer one nonce. Then all are asked again with a new one.
+pub const ROUND: Time = 2000;
+
+struct Round {
+    collection: Collection,
+    /// The members whose reports have counted.
+    heard: Vec<usize>,
+    /// Who hasn't answered yet, by ticket. An answer that isn't in here isn't even looked at.
+    asked: BTreeMap<u64, Peer>,
+    end: Time,
+}
+
+pub struct Collector {
+    /// Only one at a time. Of an answer nothing stays but its member and the view that it leads to.
+    round: Option<Round>,
+    /// The engine has its floor. Nobody is asked again then: the floor of each new round would be above the last commit of a
+    /// chain that goes on, and the engine waits for a commit above the highest floor that it got (ruling 52 h).
+    has_floor: bool,
+}
+
+impl Collector {
+    pub fn new() -> Collector {
+        Collector { round: None, has_floor: false }
+    }
+
+    pub fn next_deadline(&self) -> Time {
+        self.round.as_ref().map_or(Time::MAX, |round| round.end)
+    }
+
+    pub fn tick(&mut self, now: Time, abstains: bool, network: &impl Network) {
+        if !abstains {
+            self.end_round(network);
+            self.has_floor = false;
+            return;
+        }
+        if self.has_floor || self.round.as_ref().is_some_and(|round| now < round.end) {
+            return;
+        }
+        self.end_round(network);
+        let mut round = Round {
+            // Without a nonce nobody is asked, and the next round tries again.
+            collection: Collection::new([0; 32]),
+            heard: Vec::new(),
+            asked: BTreeMap::new(),
+            end: now + ROUND,
+        };
+        if let Some(nonce) = network.nonce() {
+            round.collection = Collection::new(nonce);
+            for (peer, _) in network.connected() {
+                if let Some(ticket) = network.ask_report(peer, nonce) {
+                    round.asked.insert(ticket, peer);
+                }
+            }
+        }
+        self.round = Some(round);
+    }
+
+    /// The certificates count for the engine at once, and the floor once 2f + 1 other members have answered this nonce.
+    pub fn take(
+        &mut self,
+        ticket: u64,
+        peer: Peer,
+        body: &[u8],
+        signer: &impl Signer,
+        network: &impl Network,
+    ) -> Vec<Event> {
+        let Some(round) = &mut self.round else { return Vec::new() };
+        if round.asked.get(&ticket) != Some(&peer) {
+            return Vec::new();
+        }
+        round.asked.remove(&ticket);
+        let report = match signer.read(body, &round.collection.nonce) {
+            Ok(report) => report,
+            Err(refusal) => {
+                if refusal.is_fault() {
+                    network.blame(peer);
+                }
+                return Vec::new();
+            }
+        };
+        // Another peer may have brought it already. That is no fault, as it is what this member says now.
+        if round.heard.contains(&report.member) {
+            return Vec::new();
+        }
+        round.heard.push(report.member);
+        let floor = round.collection.count(&report, signer.members(), signer.schedule());
+        let mut events = vec![Event::Reported { proof: report.proof }];
+        if let Some(view) = floor {
+            events.push(Event::Collected { view });
+            self.has_floor = true;
+            self.end_round(network);
+        }
+        events
+    }
+
+    /// No answer comes for this ticket any more.
+    pub fn forget(&mut self, ticket: u64) {
+        if let Some(round) = &mut self.round {
+            round.asked.remove(&ticket);
+        }
+    }
+
+    fn end_round(&mut self, network: &impl Network) {
+        if let Some(round) = self.round.take() {
+            for (ticket, peer) in &round.asked {
+                network.give_up(*peer, *ticket);
+            }
+        }
+    }
+}
