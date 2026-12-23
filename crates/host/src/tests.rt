@@ -42,7 +42,7 @@ fn open(disks: &[FaultyDisk; 2], genesis: &str) -> Result<Opened<FaultyDisk>, St
 /// Takes all signatures and evidence as good, which would take too long as often as here. Other tests check them.
 fn trusting(genesis: &str) -> Chain {
     let signatures = |header: &Header, _: &Committee| Ok(Certificate::decode(header.extra()?.certificate).ok());
-    Chain::new(genesis).unwrap().with_checks_for_tests(signatures, |_, _, _| true)
+    Chain::new(genesis).unwrap().with_checks_for_tests(signatures, |_, _, root| Some(*root))
 }
 
 /// The certificate that the header after a block shows for it, if it does.
@@ -187,8 +187,9 @@ fn fresh(seed: u64) -> (Worker<FaultyDisk>, [FaultyDisk; 2], Hash, u64) {
     (worker, disks, hash, time)
 }
 
-fn sealer(view: u64) -> SecretKey {
-    key((view % own().settings.members.len() as u64) as usize)
+fn sealer(view: u64) -> impl Fn(&Hash) -> [u8; SEAL_BYTES] {
+    let key = key((view % own().settings.members.len() as u64) as usize);
+    move |hash| key.sign(hash)
 }
 
 /// Two blocks on each parent, of which one becomes final.
@@ -291,7 +292,7 @@ fn what_an_import_takes_may_get_no_vote() {
     let mut header = body::header(&worker.bytes(&empty.hash).unwrap()).unwrap();
     header.transactions_root = list_root(&transactions);
     let length = header.extra.len();
-    let seal = sealer(1).sign(&header.seal_hash().unwrap());
+    let seal = sealer(1)(&header.seal_hash().unwrap());
     header.extra[length - SEAL_BYTES..].copy_from_slice(&seal);
     let block = body::write(&Recorded { hash: header.hash(), header, transactions, rewards });
 
@@ -329,4 +330,59 @@ fn wrong_blocks_are_refused() {
             assert_eq!(worker.run(&block.hash), verdict, "{certified} {is_final}");
         }
     }
+}
+
+/// What a crash between the archive and the log leaves, and a file whose content is another block than its name says.
+#[test]
+fn a_start_cleans_the_log() {
+    let (mut worker, disks, genesis, start) = fresh(21);
+    let now = start + own().settings.interval_ms;
+    let first = worker.build(1, &genesis, &Certificate::Start, now, &sealer(1)).unwrap();
+    let other = worker.build(2, &genesis, &Certificate::Start, now, &sealer(2)).unwrap();
+    assert_eq!(worker.run(&first.hash), Verdict::Good);
+    let (bytes, wrong) = (worker.bytes(&first.hash).unwrap(), worker.bytes(&other.hash).unwrap());
+    worker.commit(&[first.hash], &proof(1, first.hash)).unwrap();
+    assert!(disks[1].list().unwrap().is_empty());
+    assert_eq!((worker.bytes(&first.hash), worker.final_bytes(1)), (Some(bytes.clone()), Some(bytes.clone())));
+    assert_eq!((worker.final_bytes(0), worker.final_bytes(2)), (None, None));
+    drop(worker);
+
+    let again = || Worker::open(disks[0].clone(), disks[1].clone(), Chain::start(own()).unwrap(), SIZES);
+    let (mut log, _) = keep::blocks::Blocks::open(disks[1].clone()).unwrap();
+    log.put(first.hash, 1, Origin::Check, &bytes).unwrap();
+    let opened = again().unwrap();
+    assert_eq!((opened.blocks.len(), opened.worker.counts(), opened.worker.last_final()), (1, (0, 0), first));
+    assert_eq!(opened.worker.final_bytes(1), Some(bytes));
+    assert!(disks[1].list().unwrap().is_empty());
+    drop(opened);
+    log.put([5; 32], 1, Origin::Check, &wrong).unwrap();
+    assert!(again().err().unwrap().contains("is another one"));
+}
+
+/// The engine and the state have to agree on what is final.
+#[test]
+fn only_the_whole_way_becomes_final() {
+    let (mut worker, _, genesis, start) = fresh(23);
+    let interval = own().settings.interval_ms;
+    let mut hashes = Vec::new();
+    let mut parent = genesis;
+    for number in 1u64..=3 {
+        // The certificate of a block that isn't here doesn't get into the header.
+        let unknown = proof(number, [7; 32]);
+        let link = worker.build(number + 1, &parent, &unknown, start + number * interval, &sealer(number + 1)).unwrap();
+        assert_eq!((worker.shown(&link.hash), worker.run(&link.hash)), (None, Verdict::Good));
+        hashes.push(link.hash);
+        parent = link.hash;
+    }
+    worker.commit(&hashes[..2], &proof(3, hashes[1])).unwrap();
+    // Nothing of the two is in memory any more, but for what came of the last one.
+    assert_eq!((worker.tip(&hashes[0]).is_some(), worker.tip(&hashes[1]).is_some()), (false, true));
+    worker.forget(&[hashes[2]]).unwrap();
+    let four = worker.build(5, &hashes[1], &Certificate::Start, start + 4 * interval, &sealer(5)).unwrap();
+    let five = worker.build(6, &hashes[1], &Certificate::Start, start + 5 * interval, &sealer(6)).unwrap();
+    assert_eq!((worker.run(&four.hash), worker.run(&five.hash)), (Verdict::Good, Verdict::Good));
+    assert!(worker.commit(&[four.hash, five.hash], &proof(6, five.hash)).is_err());
+    assert!(worker.problem().is_some());
+    // It answers nothing any more.
+    assert_eq!((worker.run(&four.hash), worker.check(&four.hash, LATE)), (Verdict::NotYet, Verdict::NotYet));
 }

@@ -13,11 +13,11 @@ It runs only on throwaway chains with throwaway keys. Whether it ever joins a re
 | `peers` | Connections, gossip, requests | Yes. Forwarding is a setting |
 | `execute`, `evm` | Run a block on a state | Yes |
 | `verify` | Reads and checks blocks, runs them in a row | Yes, for `follow` and the node |
-| Branches | Hold the results of blocks that aren't final | Yes, not used yet |
+| Branches | Hold the results of blocks that aren't final | Yes, in `execute`, used by the host |
 | Archive | Final blocks, their results and the state on the disk | Yes, in `verify` |
-| `keep` | The record, the blocks that aren't final, and the rules of a start | Yes, not used yet |
+| `keep` | The record, the blocks that aren't final, and the rules of a start | Yes |
 | Pool | Transactions that wait | Yes, as `pool`. Nothing uses it yet |
-| Host | Turns actions into work, and answers into events | No |
+| `host` | Turns actions into work, and answers into events | Yes, but no program uses it yet |
 
 ## Threads
 
@@ -53,7 +53,8 @@ Two orders follow from the parts as they are:
   snapshot can't go back. So a block that became final moves from the log of blocks to the archive only once a record that
   names it, or a later one, is durable. It leaves the log only once it is durable in the archive. Between those two it is
   in both, and a start takes the way from the archive's last block to the record's last commit out of the log.
-- **The archive keeps the certificate of its last commit.** A member that lost its record starts from there. Without the
+- **The archive keeps the certificate of each commit**, after its blocks. A start goes back to the last block that has one, and
+  the rest comes again out of the log of blocks. A member that lost its record starts from the last one. Without a
   certificate it would have to begin at genesis, and its own state would be of no use.
 
 What refers to something is written after it: the block before the record that locks it, the block and its results before
@@ -123,6 +124,9 @@ Each step ends with tests, broken rules that the tests must notice, and a review
 4. **The host**, in parts that each go to main alone:
    - a. The host's own rules, with the engine, `keep` and `Branches`, but with a simulated clock, network and disk. So
      thousands of kills at any moment can be tried in a minute, and each can be repeated.
+     *Written, as `crates/host`: `Core` is the engine with what is final and not in the archive yet, `Worker` does all
+     work with blocks, and `start` reads the three folders. Not reviewed. It neither asks for reports nor makes blocks with
+     transactions, and it does its work in the order in which it came.*
    - b. **Reports of views** over the network. The format, the request and the engine's side exist. This was step 6, but
      without it a member that lost its record gets no floor, and the test of that in part c could never pass.
    - c. The program, as a fleet of ra alone on this machine: tenure 1 and 8, kills, a member that is away for thousands of
