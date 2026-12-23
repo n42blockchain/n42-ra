@@ -4,18 +4,24 @@
 //! Nobody relies on what a follower has, and it can get every block again. So a crash may take the last ones away. But
 //! what is left has to be right: a start runs all blocks after the last snapshot again, with every check.
 
+use prim::{Reader, Writer};
+use profile::certificate::Certificate;
 use store::disk::Disk;
 use store::log::{Log, LogError};
 
 use crate::body;
-use crate::chain::{Chain, Problem};
+use crate::chain::Chain;
+use crate::checks::Problem;
 use crate::read::Recorded;
 
 /// The largest blocks are longer than a record may be.
 const PIECE: usize = 4 << 20;
 const SEGMENT: u64 = 64 << 20;
+const LONGEST_PROOF: usize = 4096;
 const FIRST: u8 = 1;
 const LAST: u8 = 2;
+/// A record that is no block, but the certificate of the commit of the block before it.
+const PROOF: u8 = 4;
 
 #[derive(Clone, Copy)]
 pub struct Sizes {
@@ -36,6 +42,8 @@ pub struct Archive<D> {
     /// What came since the last one.
     new_blocks: u64,
     new_bytes: u64,
+    /// The certificate of the last commit that `commit_with` kept.
+    proof: Certificate,
 }
 
 /// What a start found.
@@ -48,6 +56,8 @@ pub struct Found {
     pub cut: u64,
     /// Damaged snapshots, which are gone now. An older one or the blocks made up for them.
     pub damaged: u32,
+    /// Blocks at the end whose commit has no certificate here. Only `open_proved` leaves them out.
+    pub unproved: u64,
 }
 
 fn text(error: LogError) -> String {
@@ -57,20 +67,49 @@ fn text(error: LogError) -> String {
 impl<D: Disk> Archive<D> {
     /// Opens the archive of this chain, or begins one. `chain` is at genesis, and comes back at the last block kept.
     pub fn open(disk: D, chain: Chain, sizes: Sizes) -> Result<(Archive<D>, Chain, Found), String> {
+        Archive::open_as(disk, chain, sizes, false)
+    }
+
+    /// The same for an archive that has the certificate of each commit. The chain comes back at the last block that has one,
+    /// which `proof` gives. A crash between the blocks and their certificate leaves some that come again.
+    pub fn open_proved(disk: D, chain: Chain, sizes: Sizes) -> Result<(Archive<D>, Chain, Found), String> {
+        Archive::open_as(disk, chain, sizes, true)
+    }
+
+    pub fn proof(&self) -> &Certificate {
+        &self.proof
+    }
+
+    fn open_as(disk: D, chain: Chain, sizes: Sizes, is_proved: bool) -> Result<(Archive<D>, Chain, Found), String> {
         let (log, recovered) = Log::open(disk, SEGMENT).map_err(text)?;
-        let mut archive = Archive { log, sizes, new_blocks: 0, new_bytes: 0 };
-        let mut found = Found { snapshot: 0, again: 0, cut: recovered.cut, damaged: recovered.damaged_snapshots };
+        let mut archive = Archive { log, sizes, new_blocks: 0, new_bytes: 0, proof: Certificate::Start };
+        let mut found = Found { snapshot: 0, again: 0, cut: recovered.cut, damaged: recovered.damaged_snapshots, unproved: 0 };
         let (mut chain, mut next) = (chain, archive.log.first());
         if let Some(snapshot) = recovered.snapshot {
-            chain = chain.restore(&snapshot.state).ok_or("the archive is of another chain or another version of this program, or its snapshot is wrong")?;
+            let parts = read_snapshot(&snapshot.state).and_then(|(state, proof)| Some((chain.restore(state)?, proof)));
+            (chain, archive.proof) =
+                parts.ok_or("the archive is of another chain or another version of this program, or its snapshot is wrong")?;
             (found.snapshot, next) = (chain.head().number, snapshot.number + 1);
         }
         let mut block: Option<Vec<u8>> = None;
+        // Those that wait for the certificate of their commit.
+        let mut waiting: Vec<Vec<u8>> = Vec::new();
         while next <= archive.log.last() {
             let record = archive.log.read(next).map_err(text)?;
             next += 1;
             archive.new_bytes += record.len() as u64;
             let Some((kind, piece)) = record.split_first() else { return Err("the archive has an empty record".to_string()) };
+            if *kind == PROOF {
+                let proof = Certificate::decode(piece).map_err(|error| format!("a certificate of the archive: {error:?}"))?;
+                for bytes in std::mem::take(&mut waiting) {
+                    archive.run_again(&mut chain, &bytes, &mut found)?;
+                }
+                if !matches!(proof, Certificate::Of { block, .. } if block == chain.head().hash()) {
+                    return Err(format!("the archive has a certificate of another block after block {}", chain.head().number));
+                }
+                archive.proof = proof;
+                continue;
+            }
             // A block whose end is missing was cut off by a crash. It came again after that.
             let mut bytes = if kind & FIRST != 0 { Vec::new() } else { block.take().ok_or("a block has no start")? };
             bytes.extend_from_slice(piece);
@@ -78,14 +117,29 @@ impl<D: Disk> Archive<D> {
                 block = Some(bytes);
                 continue;
             }
-            let number = chain.head().number + 1;
-            let read = body::header(&bytes).and_then(|header| chain.read(&bytes, header));
-            let read = read.map_err(|error| format!("block {number} of the archive: {error}"))?;
-            chain.add(&read).map_err(|problem| format!("block {number} of the archive: {}", problem.what))?;
-            found.again += 1;
-            archive.new_blocks += 1;
+            if !is_proved {
+                archive.run_again(&mut chain, &bytes, &mut found)?;
+                continue;
+            }
+            // After a crash before their certificate, the same blocks came once more.
+            let number = body::header(&bytes)?.number;
+            let first = chain.head().number + 1;
+            let place = number.checked_sub(first).filter(|place| *place <= waiting.len() as u64);
+            waiting.truncate(place.ok_or_else(|| format!("block {number} of the archive isn't after the one before it"))? as usize);
+            waiting.push(bytes);
         }
+        found.unproved = waiting.len() as u64;
         Ok((archive, chain, found))
+    }
+
+    fn run_again(&mut self, chain: &mut Chain, bytes: &[u8], found: &mut Found) -> Result<(), String> {
+        let number = chain.head().number + 1;
+        let read = body::header(bytes).and_then(|header| chain.checks().read(bytes, header));
+        let read = read.map_err(|error| format!("block {number} of the archive: {error}"))?;
+        chain.add(&read).map_err(|problem| format!("block {number} of the archive: {}", problem.what))?;
+        found.again += 1;
+        self.new_blocks += 1;
+        Ok(())
     }
 
     /// The same for a block of a file. If the file has the block after it, final or not, that has to repeat the results that
@@ -97,6 +151,14 @@ impl<D: Disk> Archive<D> {
 
     /// Keeps the last block of `chain`, which has just run.
     pub fn add(&mut self, block: &Recorded, chain: &Chain) -> Result<(), String> {
+        self.append(block)?;
+        if self.is_snapshot_due() {
+            self.snapshot(&chain.encode())?;
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, block: &Recorded) -> Result<(), String> {
         let bytes = body::write(block);
         let count = bytes.len().div_ceil(self.sizes.piece);
         for (at, piece) in bytes.chunks(self.sizes.piece).enumerate() {
@@ -107,10 +169,11 @@ impl<D: Disk> Archive<D> {
         }
         self.new_blocks += 1;
         self.new_bytes += bytes.len() as u64;
-        if self.new_blocks >= self.sizes.blocks || self.new_bytes >= self.sizes.bytes {
-            self.snapshot(chain)?;
-        }
         Ok(())
+    }
+
+    fn is_snapshot_due(&self) -> bool {
+        self.new_blocks >= self.sizes.blocks || self.new_bytes >= self.sizes.bytes
     }
 
     /// Makes all blocks so far durable.
@@ -118,9 +181,32 @@ impl<D: Disk> Archive<D> {
         self.log.commit().map(|_| ()).map_err(text)
     }
 
-    fn snapshot(&mut self, chain: &Chain) -> Result<(), String> {
+    /// Makes these final blocks durable, with the certificate of the commit of the last one, which
+    /// `state` gives as `chain::encode` writes it. All blocks of the archive have to come this way, or none.
+    pub fn commit_with(
+        &mut self,
+        blocks: &[&Recorded],
+        proof: &Certificate,
+        state: &mut dyn FnMut() -> Result<Vec<u8>, String>,
+    ) -> Result<(), String> {
+        for block in blocks {
+            self.append(block)?;
+        }
+        self.log.append(&[&[PROOF][..], &proof.encode()].concat()).map_err(text)?;
+        self.proof = proof.clone();
+        // Not before the certificate, as a start couldn't go back to the last block that has one.
+        if self.is_snapshot_due() {
+            self.snapshot(&state()?)?;
+        }
+        self.commit()
+    }
+
+    fn snapshot(&mut self, state: &[u8]) -> Result<(), String> {
         (self.new_blocks, self.new_bytes) = (0, 0);
-        match self.log.snapshot(&chain.encode()) {
+        let mut out = Writer::new();
+        out.bytes(&self.proof.encode());
+        out.fixed(state);
+        match self.log.snapshot(&out.finish()) {
             Ok(_) => Ok(()),
             // Then a start takes longer, with an older one.
             Err(LogError::TooLarge) => {
@@ -130,4 +216,11 @@ impl<D: Disk> Archive<D> {
             Err(error) => Err(text(error)),
         }
     }
+}
+
+/// The state of the chain, and the certificate before it.
+fn read_snapshot(bytes: &[u8]) -> Option<(&[u8], Certificate)> {
+    let mut input = Reader::new(bytes);
+    let proof = Certificate::decode(input.bytes(LONGEST_PROOF).ok()?).ok()?;
+    Some((bytes.get(4 + proof.encode().len()..)?, proof))
 }

@@ -1,0 +1,262 @@
+//! What every program checks of a block, whether it runs blocks in a row or has several for one height.
+
+use evidence::evidence_root;
+use execute::block::{Block, Outcome};
+use execute::receipt::rewards_root;
+use profile::certificate::{Certificate, Committee, Phase};
+use profile::genesis::{Genesis, Settings};
+use profile::header::{Header, HeaderError, Rules};
+use profile::message::{Message, OpenError};
+use profile::trie::list_root;
+use profile::{Address, Hash};
+
+use crate::body;
+use crate::read::{text, Recorded};
+
+/// How the signatures of a header are checked.
+pub type Signatures = fn(&Header, &Committee) -> Result<Option<Certificate>, HeaderError>;
+/// Whether the committee's evidence for the parent has this root.
+pub type Evidence = fn(&Settings, &Header, &Hash) -> bool;
+
+fn has_evidence(settings: &Settings, parent: &Header, root: &Hash) -> bool {
+    evidence_root(settings, parent.number, &parent.hash(), &parent.receipts_root) == Some(*root)
+}
+
+/// What a header says of the block before it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Results {
+    pub state_root: Hash,
+    pub receipts_root: Hash,
+    pub requests_hash: Hash,
+    pub bloom: [u8; 256],
+    pub gas_used: u64,
+}
+
+#[derive(Debug)]
+pub struct Problem {
+    pub what: String,
+    pub details: String,
+}
+
+impl Results {
+    pub fn in_header(header: &Header) -> Results {
+        Results {
+            state_root: header.state_root,
+            receipts_root: header.receipts_root,
+            requests_hash: header.requests_hash,
+            bloom: header.bloom,
+            gas_used: header.gas_used,
+        }
+    }
+
+    pub fn of(outcome: &Outcome) -> Results {
+        Results {
+            state_root: outcome.state_root,
+            receipts_root: outcome.receipts_root,
+            requests_hash: outcome.requests_hash,
+            bloom: outcome.bloom,
+            gas_used: outcome.gas_used,
+        }
+    }
+
+    /// The names of all that differ, and a line with both values for each.
+    fn differences(&self, recorded: &Results) -> (Vec<&'static str>, String) {
+        let (mut names, mut lines) = (Vec::new(), String::new());
+        let mut compare = |name: &'static str, own: String, other: String| {
+            if own != other {
+                names.push(name);
+                lines.push_str(&format!("{name}: own {own}, recorded {other}\n"));
+            }
+        };
+        compare("state", text(&self.state_root), text(&recorded.state_root));
+        compare("receipts", text(&self.receipts_root), text(&recorded.receipts_root));
+        compare("requests", text(&self.requests_hash), text(&recorded.requests_hash));
+        compare("bloom", text(&self.bloom), text(&recorded.bloom));
+        compare("gas", self.gas_used.to_string(), recorded.gas_used.to_string());
+        (names, lines)
+    }
+}
+
+/// What came of a block.
+#[derive(Clone)]
+pub struct Tip {
+    pub head: Header,
+    /// Its own header doesn't say that, but the next one's (rule A10).
+    pub results: Results,
+    pub requests: Vec<Vec<u8>>,
+    /// Its transactions and changes, for a report.
+    pub details: String,
+    /// The view of the newest certificate so far, and the number of the block that it makes final.
+    pub newest: (u64, u64),
+}
+
+impl Tip {
+    /// Block 1 repeats what genesis says of itself.
+    pub fn of_genesis(genesis: &Genesis) -> Tip {
+        let head = genesis.header.clone();
+        Tip { results: Results::in_header(&head), requests: Vec::new(), details: String::new(), newest: (0, 0), head }
+    }
+
+    /// `shown` is from `Checks::check_on`.
+    pub fn after(&self, block: &Recorded, shown: (u64, u64), outcome: Outcome) -> Tip {
+        Tip {
+            head: block.header.clone(),
+            results: Results::of(&outcome),
+            details: describe(block, &outcome),
+            newest: self.newest.max(shown),
+            requests: outcome.requests,
+        }
+    }
+
+    /// Compares the results with those that the header after it repeats.
+    pub fn compare(&self, next: &Header) -> Result<(), Problem> {
+        let (names, lines) = self.results.differences(&Results::in_header(next));
+        if names.is_empty() {
+            return Ok(());
+        }
+        let what = format!("the results of block {} differ: {}", self.head.number, names.join(", "));
+        Err(Problem { what, details: format!("{lines}{}", self.details) })
+    }
+}
+
+pub struct Checks {
+    /// Always `Header::check_signatures`, but for a test with more blocks than it could sign.
+    pub(crate) signatures: Signatures,
+    pub(crate) evidence: Evidence,
+    pub genesis: Genesis,
+    pub(crate) rules: Rules,
+    pub committee: Committee,
+}
+
+impl Checks {
+    pub fn new(genesis: Genesis) -> Result<Checks, String> {
+        let committee = Committee::new(&genesis).ok_or("a member's key isn't a point of the group")?;
+        Ok(Checks { signatures: Header::check_signatures, evidence: has_evidence, rules: genesis.rules(), committee, genesis })
+    }
+
+    /// The address of the member that leads a view.
+    pub fn leader(&self, view: u64) -> Address {
+        self.rules.leader(view)
+    }
+
+    /// Checks what a header says without the block before it: its gas limit, who made it, and the signatures. Returns
+    /// the certificate that it shows. Nothing else of a block should be read before that, as anybody can send one.
+    pub fn check_header(&self, header: &Header) -> Result<Option<Certificate>, String> {
+        if header.gas_limit != self.rules.gas_limit {
+            return Err("it has another gas limit".to_string());
+        }
+        let view = header.extra().map_err(|error| format!("its header is wrong: {error:?}"))?.view;
+        if view == 0 || view == u64::MAX || header.maker != self.rules.leader(view) {
+            return Err("another member leads its view".to_string());
+        }
+        self.check_signatures(header)
+    }
+
+    fn check_signatures(&self, header: &Header) -> Result<Option<Certificate>, String> {
+        (self.signatures)(header, &self.committee).map_err(|error| format!("its signatures are wrong: {error:?}"))
+    }
+
+    /// Reads a block whose header was checked, and checks that its transactions and rewards belong to it.
+    pub fn read(&self, bytes: &[u8], header: Header) -> Result<Recorded, String> {
+        let count = self.genesis.settings.rewards(header.maker).len();
+        let block = body::read(bytes, header, count)?;
+        self.check_lists(&block)?;
+        Ok(block)
+    }
+
+    /// The view and the block of a message on the topic for final blocks, or what is wrong with the message. Nothing if
+    /// its view isn't after `known`: it says nothing new then, and anybody can make many such messages out of the
+    /// certificates in old headers, so its signatures aren't checked.
+    pub fn check_decide(&self, bytes: &[u8], known: u64) -> Result<Option<(u64, Hash)>, OpenError> {
+        match Message::open(bytes, &self.committee)? {
+            Message::Decide { view, .. } if view <= known => Ok(None),
+            Message::Decide { view, block, certificate } if certificate.is_valid(Phase::Commit, &self.committee) => {
+                Ok(Some((view, block)))
+            }
+            _ => Err(OpenError::Malformed),
+        }
+    }
+
+    pub(crate) fn check_lists(&self, block: &Recorded) -> Result<(), String> {
+        let header = &block.header;
+        if list_root(&block.transactions) != header.transactions_root {
+            return Err("its transactions have another root".to_string());
+        }
+        if block.rewards != self.genesis.settings.rewards(header.maker) {
+            return Err(format!("its rewards are {:?}", block.rewards));
+        }
+        if rewards_root(&block.rewards) != header.rewards_root {
+            return Err("its rewards have another root".to_string());
+        }
+        Ok(())
+    }
+
+    /// Checks all of a block that can be told without running it, on the block that `parent` came of. `known` gives the number
+    /// and the view of a block before this one. Returns the view of the certificate in its header, and the number of the
+    /// block that it makes final, or zeros.
+    pub fn check_on(&self, parent: &Tip, block: &Recorded, known: &dyn Fn(&Hash) -> Option<(u64, u64)>) -> Result<(u64, u64), Problem> {
+        let header = &block.header;
+        let simple = |what: String| Problem { what, details: String::new() };
+        let hash = header.hash();
+        if hash != block.hash {
+            return Err(simple(format!("its hash is {}, and not {}", text(&hash), text(&block.hash))));
+        }
+        header.check(&parent.head, &self.rules).map_err(|error| simple(format!("its header is wrong: {error:?}")))?;
+
+        // The parent's results come before the signatures, so that a difference is found at the block that made it.
+        parent.compare(header)?;
+
+        let mut shown = (0, 0);
+        if let Some(Certificate::Of { view, block, .. }) = self.check_signatures(header).map_err(simple)? {
+            match known(&block) {
+                None => return Err(simple("its certificate is for no block before it".to_string())),
+                // A block that is proposed again keeps its header, so its certificate can have a later view.
+                Some((_, proposed)) if view < proposed => {
+                    return Err(simple("its certificate is older than the block it is for".to_string()));
+                }
+                Some((number, _)) => shown = (view, number),
+            }
+        }
+        if !(self.evidence)(&self.genesis.settings, &parent.head, &header.evidence_root) {
+            return Err(simple("it has another root of the committee's evidence".to_string()));
+        }
+        self.check_lists(block).map_err(simple)?;
+        Ok(shown)
+    }
+
+    /// The block as `execute` takes it.
+    pub fn to_run<'a>(&self, block: &'a Recorded) -> Block<'a> {
+        let header = &block.header;
+        Block {
+            chain: self.genesis.settings.chain,
+            parent: header.parent,
+            number: header.number,
+            time: header.time,
+            maker: header.maker,
+            gas_limit: header.gas_limit,
+            base_fee: header.base_fee,
+            evidence_root: header.evidence_root,
+            random: [0; 32],
+            transactions: &block.transactions,
+            rewards: &block.rewards,
+        }
+    }
+}
+
+/// The block's transactions, their receipts, and all that it wrote to the tree.
+fn describe(block: &Recorded, outcome: &Outcome) -> String {
+    let mut lines = format!("before: header {}\n", text(&block.header.encode()));
+    for (transaction, receipt) in block.transactions.iter().zip(&outcome.receipts) {
+        lines.push_str(&format!("before: transaction {}\n", text(transaction)));
+        lines.push_str(&format!("before: good {}, gas so far {}\n", receipt.is_good, receipt.gas_used));
+        for log in &receipt.logs {
+            let topics = text(&log.topics.concat());
+            lines.push_str(&format!("before: log {} {topics} {}\n", text(&log.address), text(&log.data)));
+        }
+    }
+    for change in &outcome.changes {
+        let value = change.value.as_ref().map_or("-".to_string(), |value| text(value));
+        lines.push_str(&format!("before: wrote {} {value}\n", text(&change.key)));
+    }
+    lines
+}
