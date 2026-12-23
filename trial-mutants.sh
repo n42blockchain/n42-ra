@@ -19,6 +19,8 @@ mutant() {
   sed -i "$2" "$there/crates/member/src/$file"
   [ "$1" = nothing ] || ! cmp -s "crates/member/src/$file" "$there/crates/member/src/$file" || { echo "$1: the rule is no longer where it was"; return 1; }
   "$there/build.sh" release trial > "$scratch/$1.build" 2>&1 || { echo "$1 doesn't compile"; cat "$scratch/$1.build"; return 1; }
+  # Some sign for ever without their rule, and would take all memory. Then they fail, and that counts as caught.
+  ulimit -v $((4 << 20))
   timeout 120 "$there/build.sh" test member > "$scratch/$1.test" 2>&1 || by+=" tests($(grep -c '^FAILED' "$scratch/$1.test" || true))"
   for members in 4 7; do
     # One that hangs, or takes too long, isn't noticed by that.
@@ -48,7 +50,7 @@ start() {
   while [ "$(jobs -rp | wc -l)" -ge "$at_once" ]; do sleep 0.2; done
   mutant "$@" & jobs+=($!)
 }
-[ "$only" = lines ] || mutant nothing '' || exit 1
+[ "$only" = lines ] || (mutant nothing '') || exit 1
 start no-vote-rule 's/^        is_safe$/        true/'
 start any-parent 's/^            if self\.block_of(justify) == block\.link\.parent \&\& /            if /'
 start any-header-view 's/^            && self\.config\.schedule\.is_in_order(justify\.view(), block\.link\.view, \*view)$//'
