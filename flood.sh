@@ -12,12 +12,13 @@ folder=$(mktemp -d "${TMPDIR:-/tmp}/flood.XXXX")
 started=()
 trap 'kill -KILL "${started[@]}" 2>/dev/null || true; wait 2>/dev/null; rm -r "$folder"' EXIT
 "$N42" init testdata/genesis/plain.json "$folder/c" 4 7742 3 > /dev/null
-# An older `n42` writes no names.
-names=(); [ ! -e "$folder/c/names" ] || mapfile -t names < "$folder/c/names"
+# An older `n42` writes no names, and has another word for the first start.
+first=--new
+names=(); [ ! -e "$folder/c/names" ] || mapfile -t names < "$folder/c/names"; grep -q -a -e '--new is for' "$N42" || first='--floor 0'
 for me in 0 1 2 3; do
   others=()
   for at in 0 1 2 3; do [ $at = $me ] || others+=("127.0.0.1:$((BASE + at))${names[at]:+/${names[at]}}"); done
-  "$N42" "$folder/c/genesis.json" "$folder/m$me" "$folder/c/keys-$me" "127.0.0.1:$((BASE + me))" --floor 0 "${others[@]}" > "$folder/log-$me" 2>&1 &
+  "$N42" "$folder/c/genesis.json" "$folder/m$me" "$folder/c/keys-$me" "127.0.0.1:$((BASE + me))" $first "${others[@]}" > "$folder/log-$me" 2>&1 &
   started+=($!)
 done
 # The last final block of the member that is furthest behind.

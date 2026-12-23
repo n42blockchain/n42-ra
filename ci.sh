@@ -26,6 +26,10 @@ upward_dependency() {
   copy upward; sed -i 's/^prim lib$/prim lib node/' "$scratch/upward/crates.list"
   ! "$scratch/upward/build.sh" > "$scratch/upward.log" 2>&1 && grep -q "isn't above it" "$scratch/upward.log"
 }
+left_out_check() {
+  copy left; sed -i '2i use verify::chain::with_checks_for_tests;' "$scratch/left/crates/host/src/worker.rt"
+  ! "$scratch/left/build.sh" > "$scratch/left.log" 2>&1 && grep -q 'a check is left out' "$scratch/left.log"
+}
 held_slot() {
   local status=0
   mkdir "$scratch/held.lock"; printf 'owner=rs\ncase=PERF/MEASURING\n  /data/n42-build/perf/WAITING.gov5\n' > "$scratch/held.lock/info"
@@ -45,7 +49,7 @@ taken_slot() {
 }
 
 check_guards() {
-  local guards=(no_dialect leaves_dialect failing_test upward_dependency held_slot taken_slot) guard bad=0
+  local guards=(no_dialect leaves_dialect failing_test upward_dependency left_out_check held_slot taken_slot) guard bad=0
   local -A jobs
   for guard in "${guards[@]}"; do $guard & jobs[$guard]=$!; done
   for guard in "${guards[@]}"; do

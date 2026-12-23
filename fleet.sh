@@ -29,7 +29,7 @@ start() {
 }
 last() { awk '$1 == "final" { n = $2 } END { print n + 0 }' "$folder/log-$1"; }
 
-for me in 0 1 2 3; do start $me --floor 0; done
+for me in 0 1 2 3; do start $me --new; done
 "$program" load "$folder" "$rate" $((seconds / 2)) $((seconds * 7 / 20)) 127.0.0.1:$base "127.0.0.1:$((base + 1))" "127.0.0.1:$((base + 3))" \
   > "$folder/log-load" 2>&1 & load=$!
 sleep 10
