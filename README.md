@@ -73,6 +73,8 @@ Each member answers on its own port, to this machine only: `GET /height`, `/bloc
 | `store` | The log with its snapshots, and the journal of votes |
 | `consensus` | HotStuff-2 as a state machine without input or output, and catching up |
 | `member` | The consensus engine for Profile 1, also as a state machine |
+| `keep` | What a member of Profile 1 has on its disk: its record, the blocks that aren't final, and the rules of a start |
+| `inspect` | A program for the operator: whether this member's word counts that a block is lost |
 | `state` | Accounts, transfers, their pool, and the state tree of ra's own chain |
 | `net` | Links between members |
 | `wire` | Snappy, and the topics and names of messages on the network of Profile 1 |
