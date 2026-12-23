@@ -1,21 +1,27 @@
 //! With the faulty disk, and the blocks that the other clients made. What `follow` makes of these is right, so that is
 //! what is compared.
 
+use std::collections::BTreeMap;
 use std::fs::read_to_string;
 
 use bls::SecretKey;
 use keep::blocks::Origin;
 use member::member::Verdict;
 use profile::certificate::{Certificate, Committee, Joined, Phase};
-use profile::genesis::Genesis;
-use profile::header::Header;
+use execute::transaction::Transaction;
+use profile::account::Account;
+use profile::genesis::{Funded, Genesis};
+use profile::header::{Header, SEAL_BYTES};
+use profile::json::{parse, Json};
+use profile::number::U256;
+use profile::trie::list_root;
 use profile::Hash;
 use store::disk::Disk;
 use store::faulty::FaultyDisk;
 use verify::archive::Sizes;
 use verify::body;
 use verify::chain::Chain;
-use verify::read::{blocks, Recorded};
+use verify::read::{blocks, hex, Recorded};
 
 use crate::worker::{Opened, Worker};
 
@@ -250,4 +256,48 @@ fn a_vote_is_in_the_log() {
     assert_eq!(origin(&disks[1]), [Origin::Run]);
     assert_eq!(worker.check(&first.hash, now), Verdict::Good);
     assert_eq!(origin(&disks[1]), [Origin::Check]);
+}
+
+fn field<'a>(json: &'a Json, name: &str) -> &'a Json {
+    let Json::Object(fields) = json else { panic!("no object with {name}") };
+    &fields.iter().find(|(at, _)| at == name).unwrap().1
+}
+
+fn list(json: &Json) -> &[Json] {
+    let Json::List(all) = json else { panic!("no list") };
+    all
+}
+
+/// The rules that are only for votes. This transaction is good, but could be repeated on another chain.
+#[test]
+fn what_an_import_takes_may_get_no_vote() {
+    let file = parse(&read_to_string("testdata/includability.json").unwrap()).unwrap();
+    let is_wanted = |vector: &&Json| *field(vector, "name") == Json::Text("refuse_legacy_without_chain_id".to_string());
+    let vector = list(field(&file, "vectors")).iter().find(is_wanted).unwrap();
+    let Json::Text(transaction) = &list(field(field(vector, "body"), "transactions"))[0] else { panic!("no transaction") };
+    let transactions = vec![hex(transaction.trim_start_matches("0x")).unwrap()];
+
+    let mut genesis = own();
+    let sender = Transaction::read(&transactions[0], genesis.settings.chain).unwrap().sender;
+    let account = Account { nonce: 0, balance: U256::from_u64(u64::MAX), code_hash: crypto::keccak256(&[]) };
+    genesis.accounts.insert(sender, Funded { account, code: Vec::new(), storage: BTreeMap::new() });
+    let (hash, now) = (genesis.header.hash(), genesis.header.time * 1000 + 8000);
+    let rewards = genesis.settings.rewards(genesis.settings.members[1].address);
+    let opened = Worker::open(FaultyDisk::new(1), FaultyDisk::new(2), Chain::start(genesis).unwrap(), SIZES);
+    let mut worker = opened.unwrap().worker;
+    let empty = worker.build(1, &hash, &Certificate::Start, now, &sealer(1)).unwrap();
+    let mut header = body::header(&worker.bytes(&empty.hash).unwrap()).unwrap();
+    header.transactions_root = list_root(&transactions);
+    let length = header.extra.len();
+    let seal = sealer(1).sign(&header.seal_hash().unwrap());
+    header.extra[length - SEAL_BYTES..].copy_from_slice(&seal);
+    let block = body::write(&Recorded { hash: header.hash(), header, transactions, rewards });
+
+    let link = worker.arrived(&block).unwrap();
+    assert_eq!(worker.check(&link.hash, now), Verdict::Bad);
+    assert!(worker.refusals[0].contains("no vote by the rule chain_id of transaction 0"), "{:?}", worker.refusals);
+    assert_eq!(worker.counts(), (2, 0));
+    assert_eq!(worker.run(&link.hash), Verdict::Good);
+    // Having run doesn't make it one to vote for.
+    assert_eq!(worker.check(&link.hash, now), Verdict::Bad);
 }
