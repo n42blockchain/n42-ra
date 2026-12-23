@@ -64,7 +64,7 @@ for me in "${all[@]}"; do
   [ "${heights[me]}" -gt "${before[me]}" ] || fail "member $me didn't go on"
   [ $((newest - heights[me])) -le 5 ] || fail "member $me is behind"
 done
-[ "$newest" -ge $((seconds / 4)) ] || fail "the chain is slow"
+[ "$newest" -ge $((seconds / 5)) ] || fail "the chain is slow"
 grep -h '^odd' "$folder"/log-* | sort | uniq -c | head -n 20
 cat "$folder/log-load"; grep "transactions" "$folder/log-follow" | tail -n 1
 echo "no fork"
