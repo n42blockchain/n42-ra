@@ -75,7 +75,8 @@ Each member answers on its own port, to this machine only: `GET /height`, `/bloc
 | `member` | The consensus engine for Profile 1, also as a state machine |
 | `keep` | What a member of Profile 1 has on its disk: its record, the blocks that aren't final, and the rules of a start |
 | `inspect` | A program for the operator: whether this member's word counts that a block is lost |
-| `host` | Turns the actions of `member` into work, and answers into events. No program uses it yet |
+| `host` | Turns the actions of `member` into work, and answers into events |
+| `n42` | A member of a throwaway chain of Profile 1 |
 | `state` | Accounts, transfers, their pool, and the state tree of ra's own chain |
 | `net` | Links between members |
 | `wire` | Snappy, and the topics and names of messages on the network of Profile 1 |
