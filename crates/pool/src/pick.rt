@@ -1,33 +1,57 @@
 //! Chooses transactions for one block.
+//!
+//! Before a member votes for a block, it judges the transactions by the state before the block (rule AM19). Running the
+//! block isn't enough to pass that:
+//! - No sender may need ether that it only gets in the same block.
+//! - The gas limits of all transactions have to fit into the block, however little they use.
+//! - No sender may have code before the block.
+//! - Nobody who signed an authorization in the block may also send in it, whichever comes first.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use execute::block::BlockGas;
-use execute::gas;
 use profile::number::U256;
-use profile::Hash;
+use profile::{Address, Hash};
 
-use crate::{small, Place, Pool, State, Waiting};
+use crate::{small, Pool, State, Waiting};
 
 /// The most bytes that a block needs to say how long a transaction is.
 const HEAD: usize = 9;
+/// How often an older one can take the place of another in a row. It only bounds the time.
+pub(crate) const MOST_SWAPS: usize = 8;
+
+/// The first number is lower for a higher tip.
+type Order = (u128, Hash, Address);
+
+/// The next one of a sender.
+struct Next<'a> {
+    waiting: &'a Waiting,
+    order: Order,
+    /// What the sender has left of its balance before the block, once this one is paid.
+    left: U256,
+}
 
 /// Gives one transaction after the other, always the one with the highest tip of those that can come next. Two with the
 /// same tip come in the order of their hashes, so when they came doesn't matter.
+///
+/// There is one exception. Of an authorization and a transaction by the one who signed it, a block can have only one.
+/// If the tip decided, either could wait for ever while others like the other one keep coming. So the one that is in
+/// the pool for longer comes first, in the place of the other, which has to wait for another block.
 ///
 /// To make this looks at each sender once. After that each one takes logarithmic time.
 pub struct Pick<'a> {
     pool: &'a Pool,
     base_fee: U256,
-    gas_limit: u64,
-    /// Without the last one.
-    gas: BlockGas,
+    /// These four are without the last one.
+    gas_left: u64,
     bytes_left: usize,
-    /// The next one of each sender. The first number is lower for a higher tip.
-    next: BTreeSet<(u128, Hash, Place)>,
-    last: Option<&'a Waiting>,
-    /// How much of the last one's gas isn't in `gas`: all, or nothing.
-    is_gas_open: bool,
+    senders: BTreeSet<Address>,
+    authorities: BTreeSet<Address>,
+    next: BTreeMap<Address, Next<'a>>,
+    /// The next ones again, the best first.
+    order: BTreeSet<Order>,
+    /// And those that have authorizations, by who signed them, the oldest last.
+    signed: BTreeSet<(Address, u64, Address)>,
+    last: Option<Next<'a>>,
 }
 
 impl<'a> Pick<'a> {
@@ -35,66 +59,106 @@ impl<'a> Pick<'a> {
         let mut pick = Pick {
             pool,
             base_fee,
-            gas_limit,
-            gas: BlockGas::default(),
+            gas_left: gas_limit,
             bytes_left: bytes,
-            next: BTreeSet::new(),
+            senders: BTreeSet::new(),
+            authorities: BTreeSet::new(),
+            next: BTreeMap::new(),
+            order: BTreeSet::new(),
+            signed: BTreeSet::new(),
             last: None,
-            is_gas_open: false,
         };
         for sender in pool.senders.keys() {
-            pick.offer((*sender, state.sender(sender).nonce));
+            let account = state.sender(sender);
+            if !account.has_code {
+                pick.offer(*sender, account.nonce, account.balance);
+            }
         }
         pick
     }
 
-    /// Lets this one come, if it is here and pays the base fee.
-    fn offer(&mut self, place: Place) {
-        let Some(waiting) = self.pool.at(&place) else { return };
+    /// Lets this one come, if it is here, pays the base fee, and its sender has enough left.
+    fn offer(&mut self, sender: Address, nonce: u64, left: U256) {
+        let Some(waiting) = self.pool.at(&(sender, nonce)) else { return };
         let Some((_, tip)) = waiting.transaction.price(self.base_fee) else { return };
-        self.next.insert((u128::MAX - small(tip), waiting.transaction.hash, place));
+        let Some(left) = left.subtract(waiting.cost) else { return };
+        let order = (u128::MAX - small(tip), waiting.transaction.hash, sender);
+        self.order.insert(order);
+        for authority in &waiting.authorities {
+            self.signed.insert((*authority, waiting.age, sender));
+        }
+        self.next.insert(sender, Next { waiting, order, left });
     }
 
-    /// The next one, which is in the block unless `failed` follows. A sender whose next one doesn't fit gets no more.
+    fn withdraw(&mut self, sender: &Address) -> Option<Next<'a>> {
+        let next = self.next.remove(sender)?;
+        self.order.remove(&next.order);
+        for authority in &next.waiting.authorities {
+            self.signed.remove(&(*authority, next.waiting.age, *sender));
+        }
+        Some(next)
+    }
+
+    /// The next one, which is in the block unless `failed` follows. A sender whose next one can't be in the block gets
+    /// no more.
     pub fn next(&mut self) -> Option<&'a Waiting> {
-        if let Some(last) = self.last.take() {
-            if self.is_gas_open {
-                let gas = last.transaction.gas;
-                self.gas.regular = self.gas.regular.saturating_add(gas.min(gas::MOST_REGULAR));
-                self.gas.state = self.gas.state.saturating_add(gas);
-            }
-            self.bytes_left -= last.bytes.len() + HEAD;
-            let (sender, nonce) = last.place();
+        if let Some(Next { waiting, left, .. }) = self.last.take() {
+            self.gas_left -= waiting.transaction.gas;
+            self.bytes_left -= waiting.bytes.len() + HEAD;
+            let (sender, nonce) = waiting.place();
+            self.senders.insert(sender);
+            self.authorities.extend(waiting.authorities.iter().copied());
             if let Some(nonce) = nonce.checked_add(1) {
-                self.offer((sender, nonce));
+                self.offer(sender, nonce, left);
             }
         }
-        while let Some((_, _, place)) = self.next.pop_first() {
-            let Some(waiting) = self.pool.at(&place) else { continue };
-            // The same rule as for running a block.
-            let gas = waiting.transaction.gas;
-            let has_room = gas.min(gas::MOST_REGULAR) <= self.gas_limit.saturating_sub(self.gas.regular)
-                && gas <= self.gas_limit.saturating_sub(self.gas.state)
-                && waiting.bytes.len() + HEAD <= self.bytes_left;
-            if has_room {
-                self.last = Some(waiting);
-                self.is_gas_open = true;
+        while let Some((_, _, first)) = self.order.first().copied() {
+            let mut sender = first;
+            for _ in 0..MOST_SWAPS {
+                let Some(older) = self.older(&sender) else { break };
+                sender = older;
+            }
+            // So each round has one less.
+            let Some(next) = self.withdraw(&sender) else { return None };
+            if self.has_room(next.waiting) {
+                let waiting = next.waiting;
+                self.last = Some(next);
                 return Some(waiting);
             }
         }
         None
     }
 
-    /// The last one can't be in the block. It leaves its room to others, and its sender gets no more in this block.
-    pub fn failed(&mut self) {
-        self.last = None;
+    /// The sender of the oldest one that can't be in a block with the next one of this sender, if it is older.
+    fn older(&self, sender: &Address) -> Option<Address> {
+        let this = self.next.get(sender)?.waiting;
+        let mut oldest = (this.age, None);
+        for authority in &this.authorities {
+            if let Some(other) = self.next.get(authority) {
+                if other.waiting.age > oldest.0 {
+                    oldest = (other.waiting.age, Some(*authority));
+                }
+            }
+        }
+        let mut signed = self.signed.range((*sender, 0u64, [0u8; 20])..=(*sender, u64::MAX, [0xffu8; 20]));
+        if let Some((_, age, other)) = signed.next_back() {
+            if *age > oldest.0 {
+                oldest = (*age, Some(*other));
+            }
+        }
+        oldest.1
     }
 
-    /// What the block has used in all, now that the last one ran. Without this, each one counts with all the gas that
-    /// it may use.
-    pub fn used(&mut self, gas: &BlockGas) {
-        self.gas.regular = gas.regular;
-        self.gas.state = gas.state;
-        self.is_gas_open = false;
+    fn has_room(&self, waiting: &Waiting) -> bool {
+        waiting.transaction.gas <= self.gas_left
+            && waiting.bytes.len() + HEAD <= self.bytes_left
+            && !self.authorities.contains(&waiting.transaction.sender)
+            && !waiting.authorities.iter().any(|authority| self.senders.contains(authority))
+    }
+
+    /// The last one can't be in the block. It leaves its room to others, and its sender gets no more in this block.
+    /// It stays in the pool, so if it can't run in any other block either, `Pool::take_out` is next.
+    pub fn failed(&mut self) {
+        self.last = None;
     }
 }

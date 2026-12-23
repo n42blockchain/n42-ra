@@ -1,0 +1,128 @@
+//! Whether members vote for what was picked, and whether it runs. Rule AM19 judges it by the state before the block.
+
+use execute::block::{head_of, transact, Block, BlockGas};
+use execute::include;
+use execute::transaction::{Authorization, Transaction};
+use execute::world::{no_account, World};
+use profile::account::Account;
+use profile::Address;
+
+use super::{authorize, carrier, key, number, unsigned, Dice, CHAIN, GAS_LIMIT, PLENTY};
+use crate::{Limits, Pool};
+
+const BASE_FEE: u64 = 3;
+
+/// Accounts with keys, and an authorization by each that has an effect if its nonce is 0.
+fn accounts(count: u8) -> Vec<(Authorization, Address)> {
+    (0..count).map(|at| authorize(&key(at + 1), 0)).collect()
+}
+
+fn world_of(accounts: &[(Authorization, Address)], balances: &[u64]) -> World {
+    let mut world = World::empty();
+    for ((_, address), balance) in accounts.iter().zip(balances) {
+        world.set_account(*address, Account { balance: number(*balance), ..no_account() });
+    }
+    world
+}
+
+/// Picks for a block on this state, asks whether members vote for it, and runs it. Returns how many it has.
+fn check_block(pool: &Pool, mut world: World, gas_limit: u64) -> usize {
+    let mut pick = pool.pick(&world, number(BASE_FEE), gas_limit, 1 << 20);
+    let mut picked = Vec::new();
+    while let Some(waiting) = pick.next() {
+        picked.push(Ok(waiting.transaction.clone()));
+    }
+    assert_eq!(include::check(&world, &picked, number(BASE_FEE), gas_limit), Ok(()));
+
+    let count = picked.len();
+    let block = Block {
+        chain: CHAIN,
+        parent: [0; 32],
+        number: 1,
+        time: 1,
+        maker: [0xaa; 20],
+        gas_limit,
+        base_fee: number(BASE_FEE),
+        evidence_root: [0; 32],
+        random: [0; 32],
+        transactions: &[],
+        rewards: &[],
+    };
+    let (head, mut gas) = (head_of(&block), BlockGas::default());
+    for (at, one) in picked.into_iter().enumerate() {
+        let result = transact(&mut world, &block, &head, &mut gas, at, one);
+        assert!(result.is_ok(), "{:?}", result.err());
+    }
+    count
+}
+
+fn pool() -> Pool {
+    Pool::new(CHAIN, Limits { least_tip: 0, ..Limits::usual(GAS_LIMIT) })
+}
+
+fn put(pool: &mut Pool, one: Transaction) {
+    let mut world = World::empty();
+    world.set_account(one.sender, Account { balance: number(PLENTY), ..no_account() });
+    pool.add_read(one, Vec::new(), &world, number(BASE_FEE)).unwrap();
+}
+
+#[test]
+fn no_sender_spends_what_it_gets_in_the_same_block() {
+    let mut pool = pool();
+    let accounts = accounts(2);
+    let (one, two) = (accounts[0].1, accounts[1].1);
+    let poor = 100_000;
+    put(&mut pool, Transaction { value: number(poor), ..unsigned(one, 0, 5, 10) });
+    put(&mut pool, Transaction { value: number(PLENTY / 2), to: Some(one), ..unsigned(two, 0, 9, 20) });
+    let count = |pool: &Pool, balance: u64| check_block(pool, world_of(&accounts, &[balance, PLENTY]), GAS_LIMIT);
+    assert_eq!(count(&pool, poor), 1);
+    // With just enough, both are in it.
+    let cost = poor + 10 * 21_000;
+    assert_eq!((count(&pool, cost - 1), count(&pool, cost)), (1, 2));
+    // Two of one sender have to fit together.
+    put(&mut pool, unsigned(one, 1, 5, 10));
+    assert_eq!((count(&pool, cost + 209_999), count(&pool, cost + 210_000)), (2, 3));
+}
+
+#[test]
+fn unused_gas_makes_no_room() {
+    let mut pool = pool();
+    let accounts = accounts(4);
+    for (_, from) in &accounts {
+        put(&mut pool, Transaction { gas: 16_000_000, ..unsigned(*from, 0, 5, 10) });
+    }
+    let count = |gas_limit: u64| check_block(&pool, world_of(&accounts, &[PLENTY; 4]), gas_limit);
+    assert_eq!((count(47_999_999), count(48_000_000)), (2, 3));
+}
+
+#[test]
+fn members_vote_for_all_that_is_picked() {
+    let mut dice = Dice(11);
+    let accounts = accounts(8);
+    let (mut total, mut waiting, mut carriers) = (0usize, 0usize, 0usize);
+    for _ in 0..300 {
+        let mut pool = pool();
+        for (at, (_, from)) in accounts.iter().enumerate() {
+            for nonce in 0..dice.below(5) {
+                let price = 4 + dice.below(20);
+                let mut one = unsigned(*from, nonce, dice.below(5), price);
+                let signer = dice.below(8) as usize;
+                if dice.below(8) == 0 && signer != at {
+                    one = carrier(*from, nonce, price, &accounts[signer].0);
+                    // For an account that is new.
+                    one.gas = 400_000;
+                    carriers += 1;
+                }
+                one.to = Some(accounts[dice.below(8) as usize].1);
+                one.value = number(dice.below(3) * dice.below(1_000_000));
+                one.gas += dice.below(3) * 300_000;
+                put(&mut pool, one);
+            }
+        }
+        let balances: Vec<u64> = (0..8).map(|_| dice.below(4) * dice.below(20_000_000)).collect();
+        total += check_block(&pool, world_of(&accounts, &balances), dice.below(6_000_000));
+        waiting += pool.len();
+    }
+    // Many are in blocks, and many have to be left out.
+    assert!(total > 500 && waiting > 2 * total && carriers > 200, "{total} of {waiting}, {carriers}");
+}
