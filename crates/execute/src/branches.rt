@@ -1,0 +1,178 @@
+//! The state after blocks that aren't final, of which there may be several for one height.
+//!
+//! There is one state only, which is that after one of the blocks. To get to another one, it takes blocks back until both
+//! have the same past, and puts the others on that, without running them again. So reads are as fast as without branches,
+//! and a chain where nobody builds beside the others never takes anything back.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use profile::Hash;
+
+use crate::block::{execute_for_now, Block, Outcome, Refusal};
+use crate::world::{Step, World};
+
+struct Held {
+    parent: Hash,
+    number: u64,
+    step: Step,
+}
+
+pub struct Branches {
+    world: World,
+    /// The last final block, and its number. It and all before it can't be taken back.
+    last_final: (Hash, u64),
+    /// The block after which the state is now.
+    at: Hash,
+    /// All that ran after the last final one, by their hash.
+    held: BTreeMap<Hash, Held>,
+    /// The block that ran last, until the caller has compared its results and gives it a name.
+    unnamed: Option<Held>,
+}
+
+#[derive(PartialEq, Eq, Debug)]
+pub enum BranchError {
+    /// This block isn't here. It never ran, or it is beside a final one, or before the last final one.
+    Unknown,
+    /// The number isn't the one after the parent's.
+    Number,
+    Refused(Refusal),
+    /// The tree has another root than when the block ran, so there is a fault in this program or this computer. The state
+    /// is of no use any more.
+    Broken,
+}
+
+impl Branches {
+    /// `world` is the state after this final block.
+    pub fn new(world: World, hash: Hash, number: u64) -> Branches {
+        Branches { world, last_final: (hash, number), at: hash, held: BTreeMap::new(), unnamed: None }
+    }
+
+    pub fn last_final(&self) -> (Hash, u64) {
+        self.last_final
+    }
+
+    /// Whether a block can be put on this one.
+    pub fn has(&self, block: &Hash) -> bool {
+        *block == self.last_final.0 || self.held.contains_key(block)
+    }
+
+    /// How many blocks aren't final.
+    pub fn count(&self) -> usize {
+        self.held.len()
+    }
+
+    /// Runs a block on its parent. Nothing remains of it unless `keep` comes next.
+    pub fn run(&mut self, block: &Block<'_>) -> Result<Outcome, BranchError> {
+        let number = self.number(&block.parent).ok_or(BranchError::Unknown)?;
+        if number.checked_add(1) != Some(block.number) {
+            return Err(BranchError::Number);
+        }
+        self.go_to(&block.parent)?;
+        let (outcome, step) = execute_for_now(&mut self.world, block).map_err(BranchError::Refused)?;
+        self.unnamed = Some(Held { parent: block.parent, number: block.number, step });
+        Ok(outcome)
+    }
+
+    /// Keeps the block that ran last. `false` if none did, or if this one is here already.
+    pub fn keep(&mut self, hash: Hash) -> bool {
+        if self.has(&hash) {
+            return false;
+        }
+        let Some(held) = self.unnamed.take() else { return false };
+        self.at = hash;
+        self.held.insert(hash, held);
+        true
+    }
+
+    /// The state after this block.
+    pub fn world(&mut self, block: &Hash) -> Result<&World, BranchError> {
+        self.go_to(block)?;
+        Ok(&self.world)
+    }
+
+    /// Makes this block and all before it final, and drops all that aren't after it. Returns the blocks that became final,
+    /// in their order, and the dropped ones.
+    pub fn finalize(&mut self, block: &Hash) -> Result<(Vec<Hash>, Vec<Hash>), BranchError> {
+        let number = self.number(block).ok_or(BranchError::Unknown)?;
+        // The state may be on a branch that goes now.
+        if !self.is_on(&self.at, block) {
+            self.go_to(block)?;
+        }
+        self.forget_unnamed()?;
+        let path = self.path(block);
+        let mut by_number: Vec<(u64, Hash)> = self.held.iter().map(|(hash, held)| (held.number, *hash)).collect();
+        by_number.sort();
+        // A parent comes before its children.
+        let (mut stays, mut dropped) = (BTreeSet::from([*block]), Vec::new());
+        for (_, hash) in by_number.into_iter().filter(|(at, _)| *at > number) {
+            if stays.contains(&self.held[&hash].parent) {
+                stays.insert(hash);
+            }
+        }
+        let gone: BTreeSet<Hash> = path.iter().copied().collect();
+        for hash in self.held.keys() {
+            if !stays.contains(hash) && !gone.contains(hash) {
+                dropped.push(*hash);
+            }
+        }
+        for hash in path.iter().chain(&dropped) {
+            self.held.remove(hash);
+        }
+        self.last_final = (*block, number);
+        Ok((path, dropped))
+    }
+
+    fn number(&self, block: &Hash) -> Option<u64> {
+        if *block == self.last_final.0 {
+            return Some(self.last_final.1);
+        }
+        self.held.get(block).map(|held| held.number)
+    }
+
+    /// The blocks from the last final one, without it, to this one.
+    fn path(&self, block: &Hash) -> Vec<Hash> {
+        let (mut path, mut at) = (Vec::new(), *block);
+        while let Some(held) = self.held.get(&at) {
+            path.push(at);
+            at = held.parent;
+        }
+        path.reverse();
+        path
+    }
+
+    /// Whether the first block is the second one or comes after it.
+    fn is_on(&self, block: &Hash, before: &Hash) -> bool {
+        *before == self.last_final.0 || self.path(block).contains(before)
+    }
+
+    fn forget_unnamed(&mut self) -> Result<(), BranchError> {
+        match self.unnamed.take() {
+            Some(mut held) if !self.world.take_back(&mut held.step) => Err(BranchError::Broken),
+            _ => Ok(()),
+        }
+    }
+
+    fn go_to(&mut self, block: &Hash) -> Result<(), BranchError> {
+        if !self.has(block) {
+            return Err(BranchError::Unknown);
+        }
+        self.forget_unnamed()?;
+        let path = self.path(block);
+        while self.at != self.last_final.0 && !path.contains(&self.at) {
+            let held = self.held.get_mut(&self.at).ok_or(BranchError::Broken)?;
+            if !self.world.take_back(&mut held.step) {
+                return Err(BranchError::Broken);
+            }
+            self.at = held.parent;
+        }
+        let known = path.iter().position(|hash| *hash == self.at).map_or(0, |at| at + 1);
+        for hash in &path[known..] {
+            let held = self.held.get_mut(hash).ok_or(BranchError::Broken)?;
+            if !self.world.put_again(&mut held.step) {
+                return Err(BranchError::Broken);
+            }
+            self.at = *hash;
+        }
+        Ok(())
+    }
+}

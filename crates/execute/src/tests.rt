@@ -8,8 +8,9 @@ use profile::account::Account;
 use profile::genesis::Genesis;
 use profile::number::{hex_digit, U256};
 use profile::rlp::{RlpError, Writer};
-use profile::Address;
+use profile::{Address, Hash};
 
+use crate::branches::{BranchError, Branches};
 use crate::block::{execute, Block, Invalid, Outcome, Refusal, WITHDRAWALS};
 use crate::gas;
 use crate::receipt::{bloom, receipts_root, rewards_root, Receipt};
@@ -742,5 +743,171 @@ fn long_blocks_run_batch_by_batch() {
         let mut transactions = transactions.clone();
         transactions[at] = vec![3];
         assert_eq!(result(CHAIN, &transactions), refused(at, TransactionError::Type));
+    }
+}
+
+// Branches.
+
+fn state_of(world: &World) -> Vec<u8> {
+    let mut out = prim::Writer::new();
+    world.encode(&mut out);
+    out.finish()
+}
+
+struct Dice(u64);
+
+impl Dice {
+    fn below(&mut self, end: u64) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 33) % end
+    }
+}
+
+/// The contract for requests adds the time to slot 0, and stores the hash of the third block before in the slot after the
+/// number of the block modulo 4. In every fifth second it clears that slot instead.
+const BUSY: &str = "425f54015f556003430340600542061515026004430660010155" ;
+
+fn block_on<'a>(number: u64, time: u64, parent: Hash, rewards: &'a [(Address, U256)]) -> Block<'a> {
+    Block {
+        chain: CHAIN,
+        number,
+        time,
+        parent,
+        maker: [0xaa; 20],
+        gas_limit: 480_000_000,
+        base_fee: U256::from_u64(7),
+        evidence_root: [time as u8; 32],
+        random: [0; 32],
+        transactions: &[],
+        rewards,
+    }
+}
+
+fn name_of(number: u64, time: u64, parent: Hash) -> Hash {
+    let mut bytes = parent.to_vec();
+    bytes.extend_from_slice(&number.to_le_bytes());
+    bytes.extend_from_slice(&time.to_le_bytes());
+    crypto::keccak256(&bytes)
+}
+
+/// Random trees of blocks give the same as the chain to each block alone, whatever ran or was dropped in between.
+#[test]
+fn branches_give_what_a_single_chain_gives() {
+    let (mut most, mut dropped) = (0, 0);
+    for seed in 0..6u64 {
+        let mut dice = Dice(seed + 1);
+        let genesis = [seed as u8; 32];
+        let mut world = world_with_requests(BUSY);
+        let root = world.finish().0;
+        let mut alone = BTreeMap::from([(genesis, (state_of(&world), root))]);
+        let mut branches = Branches::new(world, genesis, 0);
+        // The blocks before each, with their times and rewards.
+        let mut pasts: BTreeMap<Hash, Vec<(u64, Vec<(Address, U256)>)>> = BTreeMap::from([(genesis, Vec::new())]);
+        for time in 1..=90u64 {
+            let here: Vec<Hash> = pasts.keys().copied().collect();
+            let newest = *here.iter().max_by_key(|hash| (pasts[*hash].len(), **hash)).unwrap();
+            let parent = if dice.below(3) == 0 { here[dice.below(here.len() as u64) as usize] } else { newest };
+            let mut past = pasts[&parent].clone();
+            let number = past.len() as u64 + 1;
+            // Some accounts get their first ether on one branch only.
+            let rewards = vec![([dice.below(9) as u8 + 1; 20], U256::from_u64(time))];
+            past.push((time, rewards.clone()));
+            let outcome = branches.run(&block_on(number, time, parent, &rewards)).unwrap();
+            if dice.below(4) == 0 {
+                // It isn't kept, as if its header had other results.
+                continue;
+            }
+            let hash = name_of(number, time, parent);
+            assert!(branches.keep(hash) && !branches.keep(hash));
+
+            // The chain of its own goes on from the state after the parent there.
+            let (bytes, root) = &alone[&parent];
+            let mut world = World::decode(&mut prim::Reader::new(bytes), root).unwrap();
+            let expected = execute(&mut world, &block_on(number, time, parent, &rewards)).unwrap();
+            assert_eq!(outcome, expected);
+            let state = state_of(&world);
+            assert!(state_of(branches.world(&hash).unwrap()) == state);
+            alone.insert(hash, (state, expected.state_root));
+            pasts.insert(hash, past);
+            most = most.max(branches.count());
+
+            if dice.below(6) == 0 {
+                let here: Vec<Hash> = pasts.keys().copied().collect();
+                let chosen = here[dice.below(here.len() as u64) as usize];
+                let (last, _) = branches.last_final();
+                let (path, gone) = branches.finalize(&chosen).unwrap();
+                assert_eq!(path.is_empty(), chosen == last);
+                assert_eq!(path.last().copied().unwrap_or(last), chosen);
+                dropped += gone.len();
+                let final_past = pasts[&chosen].clone();
+                for hash in path.iter().chain(&gone).chain([&last]).filter(|hash| **hash != chosen) {
+                    assert_eq!(branches.world(hash).err(), Some(BranchError::Unknown));
+                    pasts.remove(hash);
+                }
+                assert!(pasts.values().all(|past| past.starts_with(&final_past)));
+                assert_eq!(branches.count() + 1, pasts.len());
+            }
+        }
+    }
+    assert!(most > 10 && dropped > 50, "{most} {dropped}");
+}
+
+#[test]
+fn a_branch_refuses_what_it_cannot_run() {
+    let genesis = [1u8; 32];
+    let mut branches = Branches::new(world_with_requests(BUSY), genesis, 0);
+    let before = state_of(branches.world(&genesis).unwrap());
+    assert!(!branches.keep([2; 32]));
+    assert_eq!(branches.run(&block_on(1, 1, [9; 32], &[])).err(), Some(BranchError::Unknown));
+    assert_eq!(branches.run(&block_on(2, 1, genesis, &[])).err(), Some(BranchError::Number));
+    let bad = vec![vec![1u8, 2, 3]];
+    let refused = branches.run(&Block { transactions: &bad, ..block_on(1, 1, genesis, &[]) });
+    assert!(matches!(refused, Err(BranchError::Refused(Refusal::Transaction(0, _)))));
+    assert!(state_of(branches.world(&genesis).unwrap()) == before);
+    // One that isn't kept leaves nothing, also not if a final block is named next.
+    branches.run(&block_on(1, 1, genesis, &[])).unwrap();
+    assert_eq!(branches.finalize(&genesis), Ok((Vec::new(), Vec::new())));
+    assert!(!branches.keep([2; 32]));
+    assert!(state_of(branches.world(&genesis).unwrap()) == before);
+}
+
+/// With new codes, and enough writes to fill some twigs of the tree.
+#[test]
+fn steps_go_back_and_come_again() {
+    let mut dice = Dice(5);
+    let mut world = World::new(&genesis("state"));
+    let mut steps = Vec::new();
+    let mut states = vec![(state_of(&world), world.finish().0)];
+    for number in 0..14u64 {
+        world.follow(number, [number as u8; 32]);
+        for _ in 0..dice.below(900) {
+            world.set_slot([dice.below(3) as u8; 20], [dice.below(250) as u8; 32], U256::from_u64(dice.below(4)));
+        }
+        for _ in 0..dice.below(5) {
+            let code = vec![0x5f, dice.below(6) as u8];
+            let hash = crypto::keccak256(&code);
+            let account = evm::Account { nonce: dice.below(3), balance: to_word(U256::from_u64(0)), code_hash: hash };
+            let mut changes = evm::Changes { accounts: Vec::new(), slots: Vec::new(), codes: Vec::new(), logs: Vec::new() };
+            changes.codes.push((hash, code));
+            changes.accounts.push(([dice.below(40) as u8 + 100; 20], account));
+            world.apply(changes);
+        }
+        steps.push(world.finish_for_now());
+        states.push((state_of(&world), steps.last().unwrap().root()));
+    }
+    let mut at = steps.len();
+    for _ in 0..60 {
+        let to = dice.below(steps.len() as u64 + 1) as usize;
+        while at > to {
+            at -= 1;
+            assert!(world.take_back(&mut steps[at]) && !world.take_back(&mut steps[at]));
+        }
+        while at < to {
+            assert!(world.put_again(&mut steps[at]) && !world.put_again(&mut steps[at]));
+            at += 1;
+        }
+        assert!(state_of(&world) == states[at].0);
+        // The end of a block that wrote nothing gives the root.
+        assert_eq!(world.finish(), (states[at].1, Vec::new()));
     }
 }

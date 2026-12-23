@@ -8,8 +8,33 @@ use prim::{Reader, Writer};
 use profile::account::{account_key, slot_key, Account};
 use profile::genesis::Genesis;
 use profile::number::U256;
-use profile::twigs::{Change, Twigs};
+use profile::twigs::{Back, Change, Twigs};
 use profile::{Address, Hash};
+
+/// What a block changed: enough to take it back, and to put it there again without running it.
+pub struct Step {
+    /// Each with the value before and after.
+    accounts: Vec<(Address, Option<Account>, Option<Account>)>,
+    slots: Vec<(Address, Hash, U256, U256)>,
+    hashes: Vec<(u64, Option<Hash>, Option<Hash>)>,
+    /// Those that weren't there before.
+    codes: Vec<(Hash, Vec<u8>)>,
+    tree: Vec<Change>,
+    root: Hash,
+    /// Only while the block is in the state.
+    back: Option<Back>,
+}
+
+impl Step {
+    pub fn root(&self) -> Hash {
+        self.root
+    }
+
+    /// Those of the tree.
+    pub fn changes(&self) -> &[Change] {
+        &self.tree
+    }
+}
 
 pub struct World {
     accounts: BTreeMap<Address, Account>,
@@ -210,6 +235,83 @@ impl World {
     pub fn finish(&mut self) -> (Hash, Vec<Change>) {
         self.old_hashes.clear();
         self.new_codes.clear();
+        let changes = self.changes();
+        (self.tree.apply(changes.clone()), changes)
+    }
+
+    /// The same for a block that may have to go again.
+    pub fn finish_for_now(&mut self) -> Step {
+        let mut hashes: Vec<(u64, Option<Hash>, Option<Hash>)> = Vec::new();
+        for (number, old) in std::mem::take(&mut self.old_hashes) {
+            // The first one is from before the block.
+            if hashes.iter().all(|(known, _, _)| *known != number) {
+                hashes.push((number, old, self.hashes.get(&number).copied()));
+            }
+        }
+        let codes = std::mem::take(&mut self.new_codes).into_iter().map(|hash| (hash, self.codes[&hash].clone())).collect();
+        let mut accounts = Vec::new();
+        for (address, old) in &self.old_accounts {
+            let new = self.accounts.get(address);
+            if new != old.as_ref() {
+                accounts.push((*address, old.clone(), new.cloned()));
+            }
+        }
+        let mut slots = Vec::new();
+        for ((address, slot), old) in &self.old_slots {
+            let new = World::slot(self, address, slot);
+            if new != *old {
+                slots.push((*address, *slot, *old, new));
+            }
+        }
+        let tree = self.changes();
+        let (root, back) = self.tree.apply_for_now(tree.clone());
+        Step { accounts, slots, hashes, codes, tree, root, back: Some(back) }
+    }
+
+    /// Takes back the last block that is in the state. No other may be running. `false`, and nothing done, if it isn't there.
+    pub fn take_back(&mut self, step: &mut Step) -> bool {
+        let Some(back) = step.back.take() else { return false };
+        self.tree.take_back(back);
+        for (address, old, _) in &step.accounts {
+            put(&mut self.accounts, *address, old.clone());
+        }
+        for (address, slot, old, _) in &step.slots {
+            put(&mut self.slots, (*address, *slot), Some(*old).filter(|value| !value.is_zero()));
+        }
+        for (number, old, _) in &step.hashes {
+            put(&mut self.hashes, *number, *old);
+        }
+        for (hash, _) in &step.codes {
+            self.codes.remove(hash);
+        }
+        true
+    }
+
+    /// Puts a block there again that was taken back. The state must be the one that it ran on. `false` if the root shows
+    /// that it isn't, and then the state is of no use any more.
+    pub fn put_again(&mut self, step: &mut Step) -> bool {
+        if step.back.is_some() {
+            return false;
+        }
+        for (hash, code) in &step.codes {
+            self.codes.insert(*hash, code.clone());
+        }
+        for (number, _, new) in &step.hashes {
+            put(&mut self.hashes, *number, *new);
+        }
+        for (address, _, new) in &step.accounts {
+            put(&mut self.accounts, *address, new.clone());
+        }
+        for (address, slot, _, new) in &step.slots {
+            put(&mut self.slots, (*address, *slot), Some(*new).filter(|value| !value.is_zero()));
+        }
+        let (root, back) = self.tree.apply_for_now(step.tree.clone());
+        step.back = Some(back);
+        root == step.root
+    }
+
+    /// What the block that ends now writes into the tree.
+    fn changes(&mut self) -> Vec<Change> {
         let mut changes = Vec::new();
         let mut written: BTreeMap<Address, ()> = BTreeMap::new();
         for ((address, slot), old) in std::mem::take(&mut self.old_slots) {
@@ -229,8 +331,7 @@ impl World {
             let value = self.accounts.get(address).map(|account| account.encode());
             changes.push(Change { key: account_key(address), value });
         }
-        let root = self.tree.apply(changes.clone());
-        (root, changes)
+        changes
     }
 
     /// Takes the block back, as if it had not begun.
@@ -259,6 +360,13 @@ impl World {
             self.codes.remove(&hash);
         }
     }
+}
+
+fn put<K: Ord, V>(map: &mut BTreeMap<K, V>, key: K, value: Option<V>) {
+    match value {
+        Some(value) => map.insert(key, value),
+        None => map.remove(&key),
+    };
 }
 
 pub fn from_word(word: Word) -> U256 {
