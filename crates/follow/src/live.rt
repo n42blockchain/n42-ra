@@ -2,14 +2,14 @@
 //! nothing and publishes nothing of its own. All blocks are checked as recorded ones are, and run once they are final.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::time::{Duration, Instant};
 
 use crypto::keccak256;
 use gossip::router::{Peer, Verdict};
 use peers::request::{Part, Request};
-use peers::{Event, Node};
+use peers::{Event, Node, BROKE, WRONG_ANSWER};
 use profile::header::Header;
 use profile::message::OpenError;
 use profile::Hash;
@@ -103,7 +103,7 @@ pub struct Live<'a> {
     /// How much memory the program may have, in MiB, and when it looks at that again.
     most_memory: Option<u64>,
     /// Where the bytes go of the first wrong thing that a peer gives, which then ends it all.
-    strict: Option<String>,
+    strict: Option<(String, File)>,
     /// What was wrong, and its bytes as they came.
     fault: Option<(String, Vec<u8>)>,
     next_look: Instant,
@@ -152,8 +152,11 @@ impl<'a> Live<'a> {
 
     /// Anything wrong that a peer gives ends it, and the bytes go to this new file. That is for a session with one node that is
     /// trusted to mean well, where a difference is what one looks for. Otherwise the peer is sent away, and others are asked.
-    pub fn be_strict(&mut self, path: String) {
-        self.strict = Some(path);
+    pub fn be_strict(&mut self, path: String) -> Result<(), String> {
+        // Now, as it would be too late once there is something to keep.
+        let file = OpenOptions::new().write(true).create_new(true).open(&path).map_err(|error| format!("{path}: {error}"))?;
+        self.strict = Some((path, file));
+        Ok(())
     }
 
     /// Only the first one counts.
@@ -164,9 +167,12 @@ impl<'a> Live<'a> {
     }
 
     fn check_fault(&mut self) -> Result<(), Stop> {
-        let (Some((what, bytes)), Some(path)) = (self.fault.take(), &self.strict) else { return Ok(()) };
-        let file = OpenOptions::new().write(true).create_new(true).open(path);
-        Err(stop(match file.and_then(|mut file| file.write_all(&bytes)) {
+        let (Some((what, bytes)), Some((path, file))) = (self.fault.take(), &mut self.strict) else { return Ok(()) };
+        if bytes.is_empty() {
+            // `peers` found it, and keeps nothing.
+            return Err(stop(format!("{what}. Its bytes are only in the log of messages, if there is one")));
+        }
+        Err(stop(match file.write_all(&bytes).and_then(|()| file.sync_all()) {
             Ok(()) => format!("a peer gave {what}: its {} bytes are in {path}", bytes.len()),
             Err(error) => format!("a peer gave {what}, and its {} bytes couldn't be kept in {path}: {error}", bytes.len()),
         }))
@@ -235,7 +241,10 @@ impl<'a> Live<'a> {
             Event::Height { peer, height } => {
                 self.heights.insert(peer, height);
             }
-            Event::Went { peer, .. } => {
+            Event::Went { peer, why } => {
+                if why.starts_with(BROKE) {
+                    self.note_wrong(format!("a peer had to go: {why}"), &[]);
+                }
                 self.ended += 1;
                 if let Some(at) = self.asked.iter().position(|asked| asked.peer == peer) {
                     let asked = self.asked.remove(at);
@@ -257,7 +266,12 @@ impl<'a> Live<'a> {
                 self.node.judge(&id, Verdict::Ignore);
             }
             Event::Part { ticket, peer, part } => self.take_part(ticket, peer, part)?,
-            Event::Done { ticket, peer, result } => self.take_end(ticket, peer, result.is_ok()),
+            Event::Done { ticket, peer, result } => {
+                if let Some(why) = result.as_ref().err().filter(|why| why.starts_with(WRONG_ANSWER)) {
+                    self.note_wrong(format!("a peer was asked, and {why}"), &[]);
+                }
+                self.take_end(ticket, peer, result.is_ok());
+            }
             Event::Came { peer, id, .. } => {
                 self.names.insert(peer, id);
                 self.choice.came(id, &self.names.values().copied().collect());
@@ -361,7 +375,12 @@ impl<'a> Live<'a> {
         let verdict = match self.chain.checks().check_decide(&bytes, self.waiting.final_view()) {
             Ok(None) => return Verdict::Ignore,
             Ok(Some((view, block))) if self.waiting.learn(view, block) => Verdict::Accept,
-            Ok(_) | Err(OpenError::OtherChain) => Verdict::Ignore,
+            Ok(_) => Verdict::Ignore,
+            Err(OpenError::OtherChain) => {
+                // No fault of the peer, but with a single node that is meant to be on this chain it is a difference.
+                self.note_wrong("a message that a block is final, for another chain or other members".to_string(), &bytes);
+                Verdict::Ignore
+            }
             Err(OpenError::Malformed) => Verdict::Reject,
         };
         if verdict == Verdict::Reject {
