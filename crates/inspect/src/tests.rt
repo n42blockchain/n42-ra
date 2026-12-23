@@ -1,0 +1,163 @@
+use keep::blocks::{Blocks, Origin};
+use keep::lost::{judge, Answer, Disks};
+use keep::record::{Owner, RecordError, RecordFile};
+use member::record::Record;
+use profile::certificate::{Certificate, Joined};
+use store::disk::{Disk, DiskError, Folder};
+use store::shadow::Shadow;
+use verify::chain::Chain;
+
+use crate::lost_block;
+
+const VIEW: u64 = 26;
+const BLOCK: [u8; 32] = [7; 32];
+
+fn past() -> Record {
+    let mut record = Record { view: 27, ..Record::new() };
+    record.marks.voted = 25;
+    record.marks.committed = 24;
+    record
+}
+
+fn disks(record: Record) -> Disks {
+    Disks { record: Ok((record, true)), is_in_log: Ok(false), is_final: Ok(false), has_last_final: true }
+}
+
+/// For each of the three conditions: yes, no, or not shown.
+fn short(disks: &Disks) -> String {
+    let found = judge(disks, VIEW, &BLOCK);
+    let letter = |answer: &Answer| match answer {
+        Answer::Yes(_) => 'y',
+        Answer::No(_) => 'n',
+        Answer::NotShown(_) => '?',
+    };
+    let text: String = [&found.is_first, &found.is_past, &found.has_nothing].into_iter().map(letter).collect();
+    assert_eq!(found.counts(), text == "yyy");
+    text
+}
+
+#[test]
+fn each_condition_is_judged() {
+    let signature = bls::SecretKey::from_bytes(&[1; 32]).unwrap().sign(b"any");
+    let joined = Joined::new(4, &[(0, signature)]).unwrap();
+    let named = Certificate::Of { view: VIEW, block: BLOCK, joined };
+    let with = |change: &dyn Fn(&mut Record)| {
+        let mut record = past();
+        change(&mut record);
+        short(&disks(record))
+    };
+    assert_eq!(with(&|_| {}), "yyy");
+    assert_eq!(with(&|record| record.abstains = true), "nyy");
+    assert_eq!(with(&|record| record.marks.floor = 3), "nyy");
+    assert_eq!(with(&|record| record.view = VIEW), "yny");
+    assert_eq!(with(&|record| (record.view, record.marks.timed_out) = (VIEW, VIEW)), "yyy");
+    assert_eq!(with(&|record| (record.view, record.marks.timed_out) = (VIEW, VIEW - 1)), "yny");
+    assert_eq!(with(&|record| record.marks.committed = VIEW), "yyn");
+    // It may have sent one for this view too, and only the latest is kept.
+    assert_eq!(with(&|record| record.marks.committed = VIEW + 1), "yy?");
+    assert_eq!(with(&|record| record.lock = named.clone()), "yyn");
+    assert_eq!(with(&|record| record.committed = named.clone()), "yyn");
+    assert_eq!(with(&|record| record.sealed = Some((VIEW, BLOCK))), "yyn");
+    // To have heard of the certificate is not to have the block.
+    assert_eq!(with(&|record| record.highest = named.clone()), "yyy");
+}
+
+#[test]
+fn what_cant_be_read_doesnt_count() {
+    let error = || Err("broken".to_string());
+    assert_eq!(short(&Disks { is_in_log: Ok(true), ..disks(past()) }), "yyn");
+    assert_eq!(short(&Disks { is_final: Ok(true), ..disks(past()) }), "yyn");
+    assert_eq!(short(&Disks { is_in_log: error(), ..disks(past()) }), "yy?");
+    assert_eq!(short(&Disks { is_final: error(), ..disks(past()) }), "yy?");
+    assert_eq!(short(&Disks { is_in_log: error(), is_final: Ok(true), ..disks(past()) }), "yyn");
+    assert_eq!(short(&Disks { has_last_final: false, ..disks(past()) }), "yy?");
+    assert_eq!(short(&Disks { record: Ok((past(), false)), ..disks(past()) }), "n??");
+    assert_eq!(short(&Disks { record: Err(RecordError::Missing), ..disks(past()) }), "???");
+    assert_eq!(short(&Disks { record: Err(RecordError::Damaged), is_in_log: Ok(true), ..disks(past()) }), "??n");
+}
+
+/// All names below a folder, with their contents.
+fn everything(path: &str) -> Vec<(String, Vec<u8>)> {
+    let mut all = Vec::new();
+    for part in ["record", "blocks", "archive"] {
+        for entry in std::fs::read_dir(&format!("{path}/{part}")).unwrap() {
+            let file = entry.unwrap().path();
+            all.push((file.to_str().unwrap().to_string(), std::fs::read(&file).unwrap()));
+        }
+    }
+    all.sort();
+    all
+}
+
+#[test]
+fn a_running_member_is_looked_at_and_not_touched() {
+    let genesis = "testdata/recorded/contracts-genesis.json";
+    let hash = Chain::new(&std::fs::read_to_string(genesis).unwrap()).unwrap().genesis();
+    let path = format!("/tmp/n42-inspect-{}", std::process::id());
+    Folder::create(&path).unwrap();
+    for part in ["record", "blocks", "archive"] {
+        Folder::create(&format!("{path}/{part}")).unwrap();
+    }
+    let open = |part: &str| Folder::open(&format!("{path}/{part}")).unwrap();
+    // These stay open, as in a member that runs.
+    let mut file = RecordFile::create(open("record"), Owner { genesis: hash, key: [5; 48] }, Record::new()).unwrap();
+    file.write(&past()).unwrap();
+    let (mut blocks, _) = Blocks::open(open("blocks")).unwrap();
+    blocks.put([8; 32], VIEW, Origin::Check, b"another block").unwrap();
+    // What opening for real would remove.
+    std::fs::write(&format!("{path}/blocks/block.tmp"), b"half").unwrap();
+    std::fs::write(&format!("{path}/record/record.tmp"), b"half").unwrap();
+    let before = everything(&path);
+
+    let ask = |view: &str, block: &str| lost_block(genesis, &path, view, block);
+    let (line, counts) = ask("26", &"07".repeat(32)).unwrap();
+    assert!(counts && line.starts_with(&format!("COUNTS: member {}", "05".repeat(48))) && !line.contains('\n'), "{line}");
+    let (line, counts) = ask("26", &format!("0x{}", "08".repeat(32))).unwrap();
+    assert!(!counts && line.contains("log of blocks has the block"), "{line}");
+    let (line, counts) = ask("27", &"07".repeat(32)).unwrap();
+    assert!(!counts && line.contains("past that view: NO"), "{line}");
+    assert!(ask("x", &"07".repeat(32)).is_err() && ask("26", "07").is_err());
+    // A record of another chain says nothing about this one.
+    let (line, counts) = lost_block("testdata/recorded/requests-genesis.json", &path, "26", &"07".repeat(32)).unwrap();
+    assert!(!counts && line.contains("WrongOwner"), "{line}");
+    assert!(everything(&path) == before);
+
+    std::fs::remove_file(&format!("{path}/record/record.tmp")).unwrap();
+    std::fs::remove_file(&format!("{path}/blocks/block.tmp")).unwrap();
+    // The record names a final block that is in neither place, as if somebody had emptied the archive.
+    let signature = bls::SecretKey::from_bytes(&[1; 32]).unwrap().sign(b"any");
+    let committed = Certificate::Of { view: 20, block: [9; 32], joined: Joined::new(4, &[(0, signature)]).unwrap() };
+    file.write(&Record { committed: committed.clone(), lock: committed, ..past() }).unwrap();
+    let (line, counts) = ask("26", &"07".repeat(32)).unwrap();
+    assert!(!counts && line.contains("last final block isn't there"), "{line}");
+    blocks.put([9; 32], 20, Origin::Run, b"the final one").unwrap();
+    assert!(ask("26", &"07".repeat(32)).unwrap().1);
+
+    // A missing part is not an empty one.
+    drop(blocks);
+    std::fs::remove_dir_all(&format!("{path}/blocks")).unwrap();
+    let (line, counts) = ask("26", &"07".repeat(32)).unwrap();
+    assert!(!counts && line.contains("NOT SHOWN (its log of blocks can't be read"), "{line}");
+    std::fs::remove_dir_all(&path).unwrap();
+}
+
+#[test]
+fn a_shadow_changes_only_what_it_shows() {
+    let path = format!("/tmp/n42-shadow-{}", std::process::id());
+    Folder::create(&path).unwrap();
+    std::fs::write(&format!("{path}/a"), b"first").unwrap();
+    let mut disk = Shadow::open(&path).unwrap();
+    disk.write_at("a", 3, b"xyz").unwrap();
+    assert_eq!(disk.read_at("a", 0, 6).unwrap(), b"firxyz".to_vec());
+    disk.create("b").unwrap();
+    assert_eq!(disk.create("a"), Err(DiskError::Exists));
+    disk.rename("a", "c").unwrap();
+    assert_eq!(disk.list().unwrap(), ["b", "c"]);
+    assert_eq!(disk.length("a"), Err(DiskError::Missing));
+    disk.remove("c").unwrap();
+    assert_eq!(disk.list().unwrap(), ["b"]);
+    assert_eq!(std::fs::read(&format!("{path}/a")).unwrap(), b"first".to_vec());
+    assert_eq!(std::fs::read_dir(&path).unwrap().count(), 1);
+    std::fs::remove_dir_all(&path).unwrap();
+    assert!(Shadow::open(&path).is_err());
+}
