@@ -53,7 +53,10 @@
 - **Strangers can still cost a member of `n42` some time.** Its answers to questions for certificates and reports cost signatures, and
   only their number is limited. How much that is hasn't been measured. Members have to be named in the command line, or false
   messages from their address, also of others there, shut them out for up to a minute.
-- **A record that an earlier version of `n42` made isn't taken.** The member doesn't start then. Only the version that made it can go on with it.
+- **A record that an earlier version of `n42` made isn't taken.** The member doesn't start then. The version that made it can go on with
+  it. To change to the new one, stop the member, move the folder `record` out of the member's folder, leave `blocks` and `archive`, and start without
+  `--new` and without `--floor`. It has then lost its record: it signs nothing until it has a commit above the floor that the others give it. So do it
+  with one member at a time, and with the next one only when that one votes again, as a quorum without records stops the chain. Never put the old record back.
 - **`n42` ends if the computer's clock goes back by more than a second.** Its deadlines would be too far away. A start with the right time
   goes on. If it jumps forward, the member gives up its view once.
 - **The same message can't go out twice by gossip within 30 s,** as the standard has it. A member that connects
