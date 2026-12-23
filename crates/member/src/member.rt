@@ -7,7 +7,7 @@
 //! - `release`: the only place that signs. It runs only once the record is durable.
 //! - `settle`: only a certificate of the second round commits, and only what extends the last commit.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 use profile::certificate::{Certificate, Phase, TimeoutCertificate};
 use profile::message::{Message, Vote};
@@ -103,6 +103,8 @@ pub enum Event {
     Range { blocks: Vec<Link>, certificate: Certificate },
     /// Another member's report was checked by `read_report`. Its proof counts like any other certificate.
     Reported { proof: Proof },
+    /// The answer to `Action::Compare` if the block isn't final here.
+    Foreign { proof: Certificate },
     /// In no later view may this member have signed before it lost its record. This one ends the abstaining without a commit, so only tests send it.
     /// The word of an operator comes as `Collected`.
     Floor { view: u64 },
@@ -137,6 +139,8 @@ pub enum Action {
     FetchRange { from: u64 },
     /// A quorum committed a block of which it isn't known here whether it extends the last commit. For the operator.
     Undecided { proof: Certificate },
+    /// Whether the block of this commit, which may be a false one, is among all final blocks here. The member remembers only the last of them.
+    Compare { proof: Certificate },
     /// These blocks aren't needed any more, and aren't final. One that is on the disk is only among them if it can't
     /// become final any more, because it doesn't build on the last final block.
     Forget { blocks: Vec<Hash> },
@@ -286,9 +290,7 @@ pub struct Member<K> {
     /// The certificate of a commit whose block isn't known to extend the last one yet.
     undecided: Option<Certificate>,
     /// The commits that were verified and not yet compared with the final blocks, by their views.
-    told: BTreeSet<(u64, Hash)>,
-    /// How many of them were older than all final blocks that it remembers.
-    passed_over: u64,
+    told: BTreeMap<(u64, Hash), Certificate>,
     /// The last final blocks, each with the view of the commit that made it final.
     finals: VecDeque<(u64, Hash)>,
     /// The highest certificate that the record had at the start. If all members lost their power, its block may be gone
@@ -394,7 +396,7 @@ impl<K: Keys> Member<K> {
                 withheld = Some((record.highest.clone(), Phase::Vote));
             }
         }
-        let mut told: BTreeSet<(u64, Hash)> = undecided.iter().filter_map(named).collect();
+        let mut told: BTreeMap<(u64, Hash), Certificate> = undecided.iter().filter_map(named).collect();
         // The certificate in it may be for a lost block too. It can't be left out, as nobody signed that it belongs there:
         // the next leader would miss a lock, and nobody could notice. One that isn't above the lock does no harm, as this
         // member has the block of its lock, and tells of that too.
@@ -459,7 +461,6 @@ impl<K: Keys> Member<K> {
             committed: head,
             first: head.hash,
             told,
-            passed_over: 0,
             undecided,
             finals: VecDeque::from([(record_commit, head.hash)]),
             blocks,
@@ -600,6 +601,11 @@ impl<K: Keys> Member<K> {
             }
             Event::Range { blocks, certificate } => self.take_range(&blocks, &certificate, &mut out),
             Event::Reported { proof } => self.take_report(proof, &mut out),
+            Event::Foreign { proof } => {
+                if proof.view() <= self.proof.view() && self.proves_itself(&proof, Phase::Commit) {
+                    self.halt(Halt::Conflict, &mut out);
+                }
+            }
             Event::Floor { view } => self.floor = Some(self.floor.unwrap_or(0).max(view)),
             Event::Collected { view } => self.collected = Some(self.collected.unwrap_or(0).max(view)),
             Event::Built { view, block } => self.built(view, block, &mut out),
@@ -1117,10 +1123,14 @@ impl<K: Keys> Member<K> {
     }
 
     /// Whether a commit that isn't above the last one is of another chain. Nobody can commit an ancestor after its descendant, so
-    /// it has to be of a block since the oldest that is remembered. What is older can't be told.
+    /// it has to be of a block since the oldest that is remembered. What is older the archive has to tell.
     fn is_foreign(&self, view: u64, block: &Hash) -> bool {
         let is_known_time = view <= self.proof.view() && self.finals.front().is_some_and(|(oldest, _)| view >= *oldest);
         is_known_time && !self.finals.iter().any(|(_, known)| known == block)
+    }
+
+    fn is_too_old(&self, view: u64) -> bool {
+        self.finals.front().is_some_and(|(oldest, _)| view < *oldest)
     }
 
     /// Keeps a certificate that was verified in case it makes a block final.
@@ -1253,11 +1263,6 @@ impl<K: Keys> Member<K> {
         let is_right = self.keys.is_valid(certificate, phase);
         self.forged += !is_right as u64;
         is_right
-    }
-
-    /// How many commits it couldn't compare with its own chain, as they were too old.
-    pub fn passed_over(&self) -> u64 {
-        self.passed_over
     }
 
     /// How many false signatures and certificates came until now, by the fault of whoever brought them.
@@ -1404,9 +1409,11 @@ impl<K: Keys> Member<K> {
             }
             Message::Decide { view, certificate, .. } => {
                 let block = self.block_of(&certificate);
-                let is_news = view > self.proof.view() && !self.told.contains(&(view, block)) || self.is_foreign(view, &block);
+                let is_news = view > self.proof.view() && !self.told.contains_key(&(view, block)) || self.is_foreign(view, &block);
                 if is_news && self.proves_itself(&certificate, Phase::Commit) {
                     self.adopt(&certificate, Phase::Commit, view, out);
+                } else if self.is_too_old(view) {
+                    out.push(Action::Compare { proof: certificate });
                 }
             }
             Message::Timeout { view, highest, sender, signature, timeout } => {
@@ -2030,11 +2037,12 @@ impl<K: Keys> Member<K> {
                 out.push(Action::Undecided { proof });
             }
         }
-        while let Some((view, block)) = self.told.first().copied().filter(|(view, _)| *view <= self.proof.view()) {
-            self.told.pop_first();
-            self.passed_over += self.finals.front().is_some_and(|(oldest, _)| view < *oldest) as u64;
+        while self.told.first_key_value().is_some_and(|((view, _), _)| *view <= self.proof.view()) {
+            let Some(((view, block), proof)) = self.told.pop_first() else { return };
             if self.is_foreign(view, &block) {
                 self.halt(Halt::Conflict, out);
+            } else if self.is_too_old(view) {
+                out.push(Action::Compare { proof });
             }
         }
     }
@@ -2127,10 +2135,10 @@ impl<K: Keys> Member<K> {
     }
 }
 
-/// The view and the block of a certificate.
-fn named(certificate: &Certificate) -> Option<(u64, Hash)> {
+/// A certificate by its view and its block.
+fn named(certificate: &Certificate) -> Option<((u64, Hash), Certificate)> {
     match certificate {
         Certificate::Start => None,
-        Certificate::Of { view, block, .. } => Some((*view, *block)),
+        Certificate::Of { view, block, .. } => Some(((*view, *block), certificate.clone())),
     }
 }
