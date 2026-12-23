@@ -76,7 +76,7 @@ That is after step 6, with throwaway keys, and needs a word of its own.
 | 2 | The evidence and vote checks run in the road that a real member takes, and not only in tests. | The shared vectors go through `Worker`: 168 as expected, 3 left out. Not reviewed. |
 | 3 | Kills at random moments lead to no fork and to no member that stays behind. | Fleets of ra alone, of one to ten minutes. None with other clients. |
 | 4 | It is known what made fleets stand still on 2026-12-23. | Open. Without the direct delivery of repeated Timeouts 4 of 5 fleets failed, with it none of 5. But those were two branches, which differ in more than that. |
-| 5 | A Timeout that is sent again reaches a client that doesn't take it directly. | Open. gossip refuses the same bytes for `SEEN_TIME`, 385 s here, and the others are said to have 30 s. |
+| 5 | A Timeout that is sent again reaches a client that doesn't take it directly. | Open. By V9 gossip refuses the same bytes for 30 s. `main` and `host` have 385 s by mistake. `host-5` has 30 s. Written, not run yet. |
 | 6 | Each other client takes ra's blocks and votes, and ra takes theirs. | Open. Only recorded blocks and vectors were compared. |
 | 7 | Tenure 1 and 8, a long absence, a lost record, and a loss of power at all members. | A lost record and tenure 8 are tried with real processes. The rest is open there. |
 | 8 | What ra can't run stops the member. It never counts as failed. | By reading: `Worker` stops then, and gives no verdict. ra has the precompiles 1 to 17 and 0x100, and the address of deposits has no code in this profile, so no transaction is known that gets there. Hence no test does either. |
