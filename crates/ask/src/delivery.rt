@@ -1,0 +1,95 @@
+//! Timeouts that go to one peer alone (AM42). Gossip drops a message that it has seen. So a Timeout that a member sends
+//! again, or one for a view that it has given up before, would reach nobody that needs it.
+//!
+//! What comes this way counts like the same message from gossip, and is not sent on.
+
+use gossip::router::Peer;
+use member::member::Event;
+use peers::request::{Part, Request, BUSY, TAKEN, WRONG};
+use profile::certificate::Committee;
+use profile::message::{glance, Message};
+use stream::identity::PeerId;
+
+use crate::network::Network;
+use crate::Time;
+
+/// How many messages one peer may give in a window. An honest one has a few: for its own view, and for lower ones.
+pub const MOST_OF_ONE: usize = 16;
+/// How many all together may give that aren't known as members. Each costs the check of a signature.
+pub const MOST_OF_STRANGERS: usize = 64;
+
+pub struct Deliveries {
+    members: Vec<PeerId>,
+    /// In which a peer may give one message of a kind for a view.
+    window: Time,
+    /// Who gave what: the kind, the view, and when. It has nothing older than the window.
+    recent: Vec<(PeerId, u8, u64, Time)>,
+    /// The highest view for which this member has sent its Timeout.
+    highest: Option<u64>,
+}
+
+impl Deliveries {
+    /// `base` is the least time that a view may take, and `members` are the names of the other members' nodes, as far as
+    /// they are known.
+    pub fn new(base: Time, members: Vec<PeerId>) -> Deliveries {
+        Deliveries { members, window: base / 2, recent: Vec::new(), highest: None }
+    }
+
+    /// Gives a Timeout of this member to all that are connected, unless gossip is enough. That is so for the first one of a
+    /// new view. But the first since a start may be the same as one from before.
+    pub fn send(&mut self, view: u64, message: &Message, committee: &Committee, network: &impl Network) {
+        let is_new = self.highest.is_some_and(|highest| view > highest);
+        self.highest = self.highest.max(Some(view));
+        if is_new {
+            return;
+        }
+        let bytes = message.seal_for(committee);
+        let connected = network.connected();
+        let is_member = |who: &PeerId| self.members.contains(who);
+        // Those whose names aren't known may be members too, if some are missing.
+        let others = if self.members.len() + 1 < committee.len() { committee.len() } else { 0 };
+        let strangers = connected.iter().filter(|(_, who)| !is_member(who)).take(others);
+        for (peer, _) in connected.iter().filter(|(_, who)| is_member(who)).chain(strangers) {
+            // Nobody waits for the answer. Whoever is busy gets the next one.
+            network.ask(*peer, Request::Message(bytes.clone()));
+        }
+    }
+
+    /// Takes an event of the network, and gives what the engine has to hear. All events may come here, as those that belong
+    /// to others change nothing. Only this answers `Request::Message`.
+    pub fn take(&mut self, now: Time, event: &peers::Event, committee: &Committee, network: &impl Network) -> Option<Event> {
+        let peers::Event::Asked { ticket, peer, request: Request::Message(bytes) } = event else { return None };
+        let (code, message) = self.judge(now, *peer, bytes, committee, network);
+        network.tell(*peer, *ticket, Some(Part::Received { code }));
+        message.map(|message| Event::Received { message })
+    }
+
+    /// In the order of the standard: the limit, the form, whether the member exists, and its signature.
+    fn judge(&mut self, now: Time, peer: Peer, bytes: &[u8], committee: &Committee, network: &impl Network) -> (u8, Option<Message>) {
+        // It is too short to say what it is.
+        let Some((kind, view)) = glance(bytes) else { return (WRONG, None) };
+        let who = network.connected().iter().find(|(other, _)| *other == peer).map(|(_, who)| *who);
+        let Some(who) = who.filter(|who| self.has_room(now, who, kind, view)) else { return (BUSY, None) };
+        self.recent.push((who, kind, view, now));
+        let Ok(message) = Message::open_alone(bytes, committee) else { return (WRONG, None) };
+        if !matches!(message, Message::Timeout { .. }) {
+            return (TAKEN, None);
+        }
+        if !message.is_in_range(committee) || message.is_signed(committee) != Some(true) {
+            return (WRONG, None);
+        }
+        // The engine knows whether it has it already, and whether the other one needs help.
+        (TAKEN, Some(message))
+    }
+
+    /// A wrong message uses the room up like a right one.
+    fn has_room(&mut self, now: Time, who: &PeerId, kind: u8, view: u64) -> bool {
+        self.recent.retain(|(_, _, _, at)| now < *at + self.window);
+        let mut own = self.recent.iter().filter(|(other, _, _, _)| other == who);
+        if own.clone().count() >= MOST_OF_ONE || own.any(|(_, of, about, _)| (*of, *about) == (kind, view)) {
+            return false;
+        }
+        let strangers = self.recent.iter().filter(|(other, _, _, _)| !self.members.contains(other)).count();
+        self.members.contains(who) || strangers < MOST_OF_STRANGERS
+    }
+}
