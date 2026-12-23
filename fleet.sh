@@ -1,9 +1,9 @@
 #!/bin/bash
-# fleet.sh [SECONDS]: a throwaway chain of four members of Profile 1 on this machine, which gets RATE (50) transfers per
+# fleet.sh [SECONDS]: a throwaway chain of MEMBERS (4) members of Profile 1 on this machine, which gets RATE (50) transfers per
 # second. For most of the time one member after the other is killed without a warning, at random moments that follow from
 # SEED, and started again. All have to agree on every final block and to come together in the end, and `follow` has to find
 # the same results.
-# It needs `./build.sh release`, and the ports from BASE on (27120).
+# It needs `./build.sh release`, and as many ports from BASE on (27120).
 set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
 source ./watched.sh "$@"
@@ -13,30 +13,31 @@ program=$PWD/build/release/n42 follow=$PWD/build/release/follow
 SECONDS=0 RANDOM=${SEED:=$(date +%s)}
 echo "seed $SEED"
 folder=$(mktemp -d "${TMPDIR:-/tmp}/n42-ra-fleet.XXXXXX")
-members=() before=(0 0 0 0) load= # process ids
+many=${MEMBERS:-4}; all=($(seq 0 $((many - 1))))
+members=() before=("${all[@]/*/0}") load= # process ids
 end() { kill -KILL "${members[@]}" $load 2> /dev/null || true; wait 2> /dev/null || true; [ -n "${KEEP:-}" ] || rm -rf "$folder"; }
 trap end EXIT
 fail() { echo "FLEET FAILED: $1" >&2; tail -n 5 "$folder"/log-* >&2; exit 1; }
 
-"$program" init testdata/genesis/plain.json "$folder" 4 7742 5
+"$program" init testdata/genesis/plain.json "$folder" "$many" 7742 5
 mapfile -t names < "$folder/names"
 # start MEMBER [OPTION...]
 start() {
   local me=$1 others=() at; shift
-  for at in 0 1 2 3; do [ "$at" = "$me" ] || others+=("127.0.0.1:$((base + at))${names[at]:+/${names[at]}}"); done
+  for at in "${all[@]}"; do [ "$at" = "$me" ] || others+=("127.0.0.1:$((base + at))${names[at]:+/${names[at]}}"); done
   "$program" "$folder/genesis.json" "$folder/member-$me" "$folder/keys-$me" "127.0.0.1:$((base + me))" "$@" "${others[@]}" \
     >> "$folder/log-$me" 2>&1 & members[me]=$!
 }
 last() { awk '$1 == "final" { n = $2 } END { print n + 0 }' "$folder/log-$1"; }
 
-for me in 0 1 2 3; do start $me --new; done
+for me in "${all[@]}"; do start $me --new; done
 "$program" load "$folder" "$rate" $((seconds / 2)) $((seconds * 7 / 20)) 127.0.0.1:$base "127.0.0.1:$((base + 1))" "127.0.0.1:$((base + 3))" \
   > "$folder/log-load" 2>&1 & load=$!
 sleep 10
-for me in 0 1 2 3; do [ "$(last $me)" -gt 0 ] || fail "no block is final"; done
+for me in "${all[@]}"; do [ "$(last $me)" -gt 0 ] || fail "no block is final"; done
 kills=0
 while [ $SECONDS -lt $((seconds * 3 / 4)) ]; do
-  me=$((RANDOM % 4))
+  me=$((RANDOM % many))
   kill -KILL "${members[me]}" 2> /dev/null || fail "member $me has ended by itself"
   wait "${members[me]}" 2> /dev/null || true
   before[me]=$(last $me) kills=$((kills + 1))
@@ -52,14 +53,14 @@ timeout 60 "$follow" --live "$folder/genesis.json" "127.0.0.1:$((base + 1))/${na
   || fail "follow finds something else"
 sent=$(awk '$1 == "sent" { print $2 }' "$folder/log-load")
 grep -q "with $sent transactions" "$folder/log-follow" || { cat "$folder/log-load"; tail -n 3 "$folder/log-follow"; fail "not all transfers are final"; }
-for me in 0 1 2 3; do kill -0 "${members[me]}" 2> /dev/null || fail "member $me has ended"; done
+for me in "${all[@]}"; do kill -0 "${members[me]}" 2> /dev/null || fail "member $me has ended"; done
 
 # The same number with two hashes is a fork.
 [ -z "$(awk '$1 == "final" { print $2, $3 }' "$folder"/log-* | sort -u | awk '{ print $1 }' | uniq -d)" ] || fail "FORK"
-heights=($(last 0) $(last 1) $(last 2) $(last 3))
+heights=($(for me in "${all[@]}"; do last "$me"; done))
 echo "final blocks: ${heights[*]}; $kills kills"
 newest=$(printf '%s\n' "${heights[@]}" | sort -n | tail -n 1)
-for me in 0 1 2 3; do
+for me in "${all[@]}"; do
   [ "${heights[me]}" -gt "${before[me]}" ] || fail "member $me didn't go on"
   [ $((newest - heights[me])) -le 5 ] || fail "member $me is behind"
 done
