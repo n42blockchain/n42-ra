@@ -28,7 +28,7 @@
   removed, all their places are in memory, and a start reads them all. On disk they take about 160 bytes a transaction, by 3232 small ones
   in 237 blocks. A fault of their disk stops the member, as any other does.
   Questions run on the thread that runs the blocks: one of them can hold it for a call of a block's gas, and all together for a
-  fifth of the time. There are at most 32 callers, 1 MiB in a question, 100,000 blocks, 10,000 logs and about 16 MiB in an answer.
+  fifth of the time. Under a flood of such calls an answer took up to 15 s, and the member still led in time. There are at most 32 callers, and others are refused, 1 MiB in a question, 100,000 blocks, 10,000 logs and about 16 MiB in an answer.
   Pages in a browser get none. `pending` is the same as `latest`, except for a nonce, which counts the pool.
   `eth_syncing` relies on the heights that peers tell, which may be old. Not there yet: `eth_getProof`, `debug_*` and `trace_*`.
   Calls with overrides of the state, authorizations or blobs get an error. Nothing here signs, and nothing will.
