@@ -41,7 +41,9 @@ survives() {
 survives lost-bodies 4 300 helps
 survives lost-bodies 7 150 lost-bodies
 survives lost-in-turn 4 200 reports-after-a-loss
-survives lost-in-turn 7 100 reports-after-a-loss
+survives lost-in-turn 7 100 reports-by-joining
+survives lost-once 4 200 silent
+survives lost-once 7 200 silent-with-absent
 notices early-records 7 'on the disk\|recorded'
 notices old-start 7 FORK
 notices lost-locks 7 FORK

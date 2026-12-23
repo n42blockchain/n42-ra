@@ -51,6 +51,8 @@ pub enum Fault {
     LostBodies,
     /// The members lose their records, but never more than one at a time (ruling 52 h).
     LostInTurn,
+    /// One member loses its record, and from then on all goes well. It has to come back.
+    LostOnce,
 }
 
 #[derive(Default)]
@@ -85,6 +87,10 @@ pub struct Totals {
     pub reports_without_a_lock: u64,
     /// Members that had no floor yet after 200 seconds.
     pub still_silent: u64,
+    /// The longest silence in seconds after one loss, and how many took more than 200.
+    pub longest_wait: u64,
+    pub waited_long: u64,
+    pub reports_by_joining: u64,
     /// In milliseconds, from a good network to a new block at each honest member.
     pub slowest: u64,
 }
@@ -173,7 +179,7 @@ pub fn run(seed: u64, members: usize, fault: Fault, total: &mut Totals) -> Resul
     let config = Config { me: 0, genesis: GENESIS.hash, schedule, timers };
     let mut liars = Vec::new();
     let most = (members as u64 - 1) / 3;
-    if !matches!(fault, Fault::OldStart | Fault::LostLocks | Fault::LostBodies | Fault::LostInTurn) {
+    if !matches!(fault, Fault::OldStart | Fault::LostLocks | Fault::LostBodies | Fault::LostInTurn | Fault::LostOnce) {
         for _ in 0..random.below(most + 1) {
             let seat = random.below(members as u64) as usize;
             if !liars.contains(&seat) {
@@ -279,6 +285,9 @@ impl World {
         if self.fault == Fault::LostInTurn {
             self.lose_in_turn(total)?;
         }
+        if self.fault == Fault::LostOnce {
+            return self.lose_once(total);
+        }
         let trouble = 100_000 + self.random.below(900_000);
         self.pass(self.now + trouble, false, total)?;
 
@@ -295,7 +304,8 @@ impl World {
         for _ in 0..60 {
             self.pass(self.now + 60_000, true, total)?;
             let lowest = (0..self.members).filter(|seat| self.is_honest(*seat) && !self.absent.contains(seat) && !self.seats[*seat].has_stopped).map(|seat| self.seats[seat].height).min();
-            if lowest.unwrap_or(0) >= goal {
+            let is_silent = self.fault == Fault::LostInTurn && self.seats.iter().any(|seat| seat.member.is_some() && seat.record.abstains);
+            if lowest.unwrap_or(0) >= goal && !is_silent {
                 let is_final = self.chain.values().any(|block| self.refused.contains(block));
                 if self.seats.iter().any(|seat| seat.has_stopped) && !is_final {
                     // The others may be about to hear of it.
@@ -331,6 +341,72 @@ impl World {
         }
         self.pass(self.now + 10_000_000, true, total)?;
         Err("five members with an old commit made no other block".to_string())
+    }
+
+    /// After some trouble one member loses its record. It may start again up to three times at first, and then all messages
+    /// arrive soon and nobody stops. With seven or more one may be away for good, so that the others are just enough.
+    fn lose_once(&mut self, total: &mut Totals) -> Result<(), String> {
+        if self.members > 6 && self.random.one_in(2) {
+            let seat = self.random.below(self.members as u64) as usize;
+            self.absent.insert(seat);
+            self.stop(seat);
+        }
+        let until = self.now + self.random.below(400_000);
+        self.pass(until, false, total)?;
+        self.is_good = true;
+        self.sides = vec![true; self.members];
+        for seat in 0..self.members {
+            if !self.absent.contains(&seat) && self.seats[seat].member.is_none() {
+                self.start(seat, total);
+            }
+        }
+        // Mostly in the middle of what the trouble left, and sometimes long after.
+        let until = self.now + if self.random.one_in(3) { self.random.below(100_000) } else { self.random.below(3000) };
+        self.pass(until, true, total)?;
+        let mut seat = self.random.below(self.members as u64) as usize;
+        while self.absent.contains(&seat) {
+            seat = (seat + 1) % self.members;
+        }
+        self.stop(seat);
+        self.seats[seat].record = Record::lost();
+        self.seats[seat].has_lost = true;
+        total.lost_locks += 1;
+        self.start(seat, total);
+        for _ in 0..self.random.below(4) {
+            let until = self.now + self.random.below(20_000);
+            self.pass(until, true, total)?;
+            if self.seats[seat].record.abstains {
+                self.stop(seat);
+                self.start(seat, total);
+            }
+        }
+        let (from, before) = (self.now, self.highest_view());
+        while self.seats[seat].record.abstains {
+            if self.now - from > 3_600_000 {
+                return Err(format!("member {seat} has no floor an hour after its loss, though all others are well"));
+            }
+            self.pass(self.now + 500, true, total)?;
+        }
+        let (seconds, views) = ((self.now - from) / 1000, self.highest_view() - before);
+        if self.absent.is_empty() {
+            (total.silent, total.silent_views) = (total.silent + 1, total.silent_views + views);
+        } else {
+            (total.silent_with_absent, total.silent_views_with_absent) =
+                (total.silent_with_absent + 1, total.silent_views_with_absent + views);
+        }
+        total.longest_silence = total.longest_silence.max(views);
+        total.longest_wait = total.longest_wait.max(seconds);
+        total.waited_long += (seconds > 200) as u64;
+        // The chain goes on with it.
+        let goal = self.chain.len() + 2;
+        let from = self.now;
+        while self.chain.len() < goal {
+            if self.now - from > 3_600_000 {
+                return Err("no new block for an hour after the member came back".to_string());
+            }
+            self.pass(self.now + 1000, true, total)?;
+        }
+        Ok(())
     }
 
     /// One member after the other loses its record, each as soon as the one before is sound again. So never more than f are
@@ -576,6 +652,20 @@ impl World {
         }
     }
 
+    /// The highest view that f + 1 members gave up or went beyond, if this member may tell of it: it signed in no later
+    /// one, and it neither abstains nor withholds anything.
+    fn joined_view(&self, seat: usize) -> Option<u64> {
+        let of = &self.seats[seat];
+        if of.record.abstains || of.member.as_ref().is_none_or(|member| member.withholds()) {
+            return None;
+        }
+        let mut views: Vec<u64> = self.seats.iter().map(|seat| seat.signed[2]).collect();
+        views.sort();
+        let view = views[self.members - (self.members - 1) / 3 - 1];
+        let signed = of.signed.iter().max().copied().unwrap_or(0).max(of.record.marks.floor);
+        if view > 0 && view >= signed { Some(view) } else { None }
+    }
+
     fn ask(&mut self, seat: usize, total: &mut Totals) -> Result<(), String> {
         let abstains = self.seats[seat].record.abstains;
         let life = self.seats[seat].life;
@@ -585,6 +675,20 @@ impl World {
         let mut collection = Collection::new([0; 32]);
         for other in 0..self.members {
             if other == seat || !self.can_reach(seat, other) || self.random.below(100) < if self.is_good { 0 } else { self.loss } {
+                continue;
+            }
+            let is_loss = matches!(self.fault, Fault::LostInTurn | Fault::LostOnce);
+            // Other clients may show the Timeouts of f + 1 members, which lead to the lowest view of those. No lock is in it.
+            let joined = if is_loss && self.random.one_in(3) { self.joined_view(other) } else { None };
+            if let Some(view) = joined {
+                total.reports_by_joining += 1;
+                let proof = Proof::Join { views: vec![(other, view)], signature: [0; 96] };
+                let report = Report { member: other, view, proof, leads_to: view };
+                if let Some(view) = collection.count(&report, self.members, &self.config.schedule) {
+                    total.floors += 1;
+                    self.later(seat, 100, Item::Event { life, event: Event::Collected { view } });
+                    return Ok(());
+                }
                 continue;
             }
             let answer = if self.is_honest(other) {
@@ -607,7 +711,7 @@ impl World {
             let leads_to = proof.leads_to(&self.config.schedule).unwrap_or(0);
             // What the proof itself shows counts, and all that the simulator saw this member sign, also before a loss.
             let signed = self.seats[other].signed.iter().max().copied().unwrap_or(0);
-            if self.fault == Fault::LostInTurn && self.is_honest(other) {
+            if is_loss && self.is_honest(other) {
                 total.reports_after_a_loss += self.seats[other].has_lost as u64;
                 if leads_to < signed {
                     return Err(format!("{other} shows a proof that leads to view {leads_to}, but it signed in view {signed}"));
@@ -615,7 +719,7 @@ impl World {
             }
             // Other clients may show how far they are without their lock, by a certificate of joined views or a timeout
             // certificate with a lower one in it. Then this member learns no lock from them.
-            if self.fault == Fault::LostInTurn && self.random.one_in(2) {
+            if is_loss && self.random.one_in(2) {
                 total.reports_without_a_lock += 1;
             } else {
                 self.later(seat, 100, Item::Event { life, event: Event::Reported { proof: proof.clone() } });
@@ -913,7 +1017,7 @@ impl World {
                 let is_allowed = *view > committed && *view > disk.record.lock.view();
                 total.helps += (is_lower && is_allowed) as u64;
                 // The simulator knows what a member signed before it lost its record.
-                if self.fault == Fault::LostInTurn && highest.view() < committed {
+                if matches!(self.fault, Fault::LostInTurn | Fault::LostOnce) && highest.view() < committed {
                     problem = Some(format!("tells of view {} after its second vote in view {committed}", highest.view()));
                 }
                 if marks.timed_out < *view || (is_lower && !is_allowed) {
