@@ -18,16 +18,15 @@ A plan. Nothing of it runs before the coordinator says so.
 
 ## Steps
 
-Each starts only when the one before passed. ra writes a log of all that it sends and receives.
+Each starts only when the one before passed, but for step 2, which comes after 3, as gov5 may shut the address out too. ra writes a log of all that it sends and receives.
 
 | | What | Passes if |
 | --- | --- | --- |
-| 1 | Noise, yamux, identify, and `/rpc/status/1/ssz_snappy` both ways, for five minutes. gov5 says goodbye to a dialler that hasn't asked for its status within 10 s, and asks for ra's status if it has had none for two minutes, so `visit` asks every four minutes only. Its own `/rpc/ping/1` belongs to the discovery of peers, and ra doesn't have it. | Both know the right peer id, the status has 72 bytes, the same genesis hash, and the committed height of the other's own RPC. All questions are answered, and nobody disconnects. |
+| 1 | Noise, yamux, identify, and `/rpc/status/1/ssz_snappy` both ways, for five minutes. gov5 says goodbye to a dialler that hasn't asked for its status within 10 s, and asks for ra's status if it has had none for two minutes, so `visit` asks every five minutes only. After its question it sends `/rpc/ping/1`, which ra doesn't have, and goes on without an answer. | Both know the right peer id, the status has 72 bytes, the same genesis hash, and the committed height of the other's own RPC. All questions are answered, and nobody disconnects. |
 | 2 | The same with a wrong genesis hash on ra's side. ra has a new name for this step alone, as gov5 may shut the name out until it starts again. ra tells the wrong genesis and waits. The first byte has to be the wrong one, as gov5 compares only the first four. | The other side ends the connection, and its log gives the genesis as the reason (`Inbound peer status mismatch`) and shows that it doesn't call at once. |
 | 3 | One block by hash, a hash that nobody has, then a range of ten blocks from height 1. | The bytes hash to the block's hash, the miss has its code, and ra executes the ten blocks to the recorded roots. |
 | 4 | Subscribe to blocks and decisions, as every node without a key does, and here to `consensus` too, from a member and only to decode it. Only receive, for ten minutes. | Every message decodes, every certificate verifies, and the peer doesn't penalise ra for its silence. |
 | 5 | Follow: ra gets the whole chain by ranges, then new blocks by gossip, for an hour. Then it is stopped, and started again ten minutes later. | From here on ra subscribes to blocks and decisions only. Each block becomes final only with its certificate, all roots are the same as the peer's at each height, and ra reaches the head again after the break. |
-| 6 | The same in a mixed throwaway fleet of the three clients with tenure 8. In a gossip mesh a member has to forward, so ra now forwards blocks and decisions that it has verified (`follow` can't yet), and still makes nothing itself. It isn't in the mesh of `consensus`, so no vote depends on it. | As in 5, and the fleet's views, rounds and timeouts are as they are without ra. |
 
 ## It stops at once if
 
@@ -64,11 +63,11 @@ State of 2026-12-23. "Open" means that nobody has shown it yet.
 | 7 | ra says goodbye and stops by itself at each point of the list above. | `follow --memory 2048 --strict FILE` ends by itself, also at the first wrong block, seal, certificate or decision, whose bytes go to FILE, at an answer that can't be read, and at gossip against its rules. It says nothing of a wrong decision for a view that is final already. Tests: a wrong body, and the memory. The rest has no test, and none of it was used in a session yet. The operator watches the other node's log. Nothing checks by itself that ra sends only what the step allows: its log shows it. |
 | 8 | ra writes a log of all that it sends and receives. | `follow --log FILE` does, but for what the head of `diary.rt` names, most of identify among it, and it ends if it can't write. A test compares the logs of both sides. None writes to a full disk. |
 | 9 | The names of both nodes are exchanged, and ra's is on the list of the gov5 node. | `follow --name FILE` keeps ra's name in a file, and prints it if nothing else is asked. It has a test. The names have to be exchanged. |
-| 10 | ra has a program for steps 1 to 4 that does only what the step says. | `visit greet`, `stranger`, `fetch` and `listen` do one step each. What it says of recorded blocks is tested. It has talked to members of ra only. It fails if a message found no room here. It opens a stream for GossipSub in each step, and subscribes only in `listen`. By eye remain: the height against the other's RPC, the ids of messages against G3, and whether a message is from the leader of its view. |
+| 10 | ra has a program for steps 1 to 4 that does only what the step says. | `visit greet`, `stranger`, `fetch` and `listen` do one step each. What it says of recorded blocks is tested. Steps 1 and 3 have run against gov5, the others against members of ra only. `listen` fails if a message found no room here. It opens a stream for GossipSub in each step, and subscribes only in `listen`. By eye remain: the height against the other's RPC, the ids of messages against G3, and whether a message is from the leader of its view. |
 
 ## Before a member of ra joins a mixed fleet
 
-That is after step 6, with throwaway keys, and needs a word of its own.
+That is after step 5, with throwaway keys, and needs a word of its own.
 
 | | What has to be true | State |
 | --- | --- | --- |
