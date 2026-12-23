@@ -2,6 +2,8 @@
 //! nothing and publishes nothing of its own. All blocks are checked as recorded ones are, and run once they are final.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 use crypto::keccak256;
@@ -70,7 +72,8 @@ enum Kept {
     New(u64),
     /// It is here or has run already, or there is no place for it.
     Not(u64),
-    Wrong,
+    /// And why.
+    Wrong(String),
 }
 
 pub struct Live<'a> {
@@ -99,6 +102,10 @@ pub struct Live<'a> {
     checked_order: VecDeque<Hash>,
     /// How much memory the program may have, in MiB, and when it looks at that again.
     most_memory: Option<u64>,
+    /// Where the bytes go of the first wrong thing that a peer gives, which then ends it all.
+    strict: Option<String>,
+    /// What was wrong, and its bytes as they came.
+    fault: Option<(String, Vec<u8>)>,
     next_look: Instant,
     /// How many connections have ended. Some nodes send others away every few minutes, and `Node` calls them again.
     ended: u64,
@@ -132,6 +139,8 @@ impl<'a> Live<'a> {
             checked_order: VecDeque::new(),
             ended: 0,
             most_memory: None,
+            strict: None,
+            fault: None,
             next_look: Instant::now(),
         }
     }
@@ -139,6 +148,28 @@ impl<'a> Live<'a> {
     /// It stops if it has more memory than this, in MiB.
     pub fn limit_memory(&mut self, most: u64) {
         self.most_memory = Some(most);
+    }
+
+    /// Anything wrong that a peer gives ends it, and the bytes go to this new file. That is for a session with one node that is
+    /// trusted to mean well, where a difference is what one looks for. Otherwise the peer is sent away, and others are asked.
+    pub fn be_strict(&mut self, path: String) {
+        self.strict = Some(path);
+    }
+
+    /// Only the first one counts.
+    fn note_wrong(&mut self, what: String, bytes: &[u8]) {
+        if self.strict.is_some() && self.fault.is_none() {
+            self.fault = Some((what, bytes.to_vec()));
+        }
+    }
+
+    fn check_fault(&mut self) -> Result<(), Stop> {
+        let (Some((what, bytes)), Some(path)) = (self.fault.take(), &self.strict) else { return Ok(()) };
+        let file = OpenOptions::new().write(true).create_new(true).open(path);
+        Err(stop(match file.and_then(|mut file| file.write_all(&bytes)) {
+            Ok(()) => format!("a peer gave {what}: its {} bytes are in {path}", bytes.len()),
+            Err(error) => format!("a peer gave {what}, and its {} bytes couldn't be kept in {path}: {error}", bytes.len()),
+        }))
     }
 
     /// What the operator wants to end it all: too much memory, or a diary that isn't complete. It looks once per second, so a
@@ -233,7 +264,7 @@ impl<'a> Live<'a> {
             }
             Event::Asked { .. } => {}
         }
-        Ok(())
+        self.check_fault()
     }
 
     fn take_end(&mut self, ticket: u64, peer: Peer, is_good: bool) {
@@ -301,11 +332,17 @@ impl<'a> Live<'a> {
     /// A block that a peer has published. It is for others if its leader has signed it (AM36, items 1 to 3).
     pub fn judge(&mut self, data: &[u8]) -> Result<Verdict, Stop> {
         let header = unpack_start(Topic::Block, data, body::START).ok().and_then(|start| body::header(&start).ok());
-        let Some(header) = header else { return Ok(Verdict::Reject) };
+        let Some(header) = header else {
+            self.note_wrong("a message that is no block (compressed)".to_string(), data);
+            return Ok(Verdict::Reject);
+        };
         let is_new = header.number > self.chain.head().number && !self.is_known(&header.hash());
         let kept = self.keep(header, || Topic::Block.unpack(data).ok())?;
         Ok(match kept {
-            Kept::Wrong => Verdict::Reject,
+            Kept::Wrong(what) => {
+                self.note_wrong(format!("a wrong block by gossip (compressed): {what}"), data);
+                Verdict::Reject
+            }
             _ if is_new => Verdict::Accept,
             _ => Verdict::Ignore,
         })
@@ -313,7 +350,10 @@ impl<'a> Live<'a> {
 
     /// A message that a block is final.
     pub fn judge_decide(&mut self, data: &[u8]) -> Verdict {
-        let Ok(bytes) = Topic::Decisions.unpack(data) else { return Verdict::Reject };
+        let Ok(bytes) = Topic::Decisions.unpack(data) else {
+            self.note_wrong("a message for decisions that can't be unpacked".to_string(), data);
+            return Verdict::Reject;
+        };
         let hash = keccak256(&bytes);
         if let Some(is_wrong) = self.checked.get(&hash) {
             return if *is_wrong { Verdict::Reject } else { Verdict::Ignore };
@@ -324,6 +364,9 @@ impl<'a> Live<'a> {
             Ok(_) | Err(OpenError::OtherChain) => Verdict::Ignore,
             Err(OpenError::Malformed) => Verdict::Reject,
         };
+        if verdict == Verdict::Reject {
+            self.note_wrong("a wrong message that a block is final".to_string(), &bytes);
+        }
         self.checked.insert(hash, verdict == Verdict::Reject);
         self.checked_order.push_back(hash);
         if self.checked_order.len() > MOST_CHECKED {
@@ -344,12 +387,17 @@ impl<'a> Live<'a> {
         let is_known = self.is_known(&header.hash());
         let mut certificate = None;
         if !is_known {
-            let Ok(shown) = self.chain.checks().check_header(&header) else { return Ok(Kept::Wrong) };
-            certificate = shown;
+            match self.chain.checks().check_header(&header) {
+                Ok(shown) => certificate = shown,
+                Err(what) => return Ok(Kept::Wrong(what)),
+            }
         }
         // The hash of a header says nothing of a body that came with it.
-        let block = bytes().and_then(|bytes| self.chain.checks().read(&bytes, header).ok());
-        let Some(block) = block else { return Ok(Kept::Wrong) };
+        let block = match bytes().map(|bytes| self.chain.checks().read(&bytes, header)) {
+            Some(Ok(block)) => block,
+            Some(Err(what)) => return Ok(Kept::Wrong(what)),
+            None => return Ok(Kept::Wrong("it can't be unpacked".to_string())),
+        };
         let size = size(&block);
         if is_known {
             return Ok(Kept::Not(size as u64));
@@ -365,18 +413,27 @@ impl<'a> Live<'a> {
         let at = asked.count;
         asked.count += 1;
         asked.moved = Instant::now();
-        let Ok(header) = body::header(&bytes) else { return self.expel(peer, "it gave something else than a block") };
+        // A copy costs too much for the usual run.
+        let copy = if self.strict.is_some() { bytes.clone() } else { Vec::new() };
+        let Ok(header) = body::header(&bytes) else {
+            self.note_wrong("an answer that is no block".to_string(), &copy);
+            return self.expel(peer, "it gave something else than a block");
+        };
         let is_wanted = match request {
             Request::Range { start, .. } => header.number == start.saturating_add(at),
             Request::Block(hash) => header.hash() == hash,
             Request::Status(_) | Request::Report(_) | Request::Certificate(_) | Request::Message(_) => false,
         };
         if !is_wanted {
+            self.note_wrong("another block than it was asked for".to_string(), &copy);
             return self.expel(peer, "it gave another block than it was asked for");
         }
         let (parent, number) = (header.parent, header.number);
         let (size, is_new) = match self.keep(header, || Some(bytes))? {
-            Kept::Wrong => return self.expel(peer, "it gave a wrong block"),
+            Kept::Wrong(what) => {
+                self.note_wrong(format!("a wrong block {number}: {what}"), &copy);
+                return self.expel(peer, "it gave a wrong block");
+            }
             Kept::New(size) => (size, true),
             Kept::Not(size) => (size, false),
         };

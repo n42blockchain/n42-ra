@@ -61,8 +61,8 @@ State of 2026-12-23. "Open" means that nobody has shown it yet.
 | 4 | The findings of the reviews of the network layers are mended, each with a test. | Done on `main`, but for what is in [KNOWN_LIMITS.md](KNOWN_LIMITS.md). |
 | 5 | ra's gossip has worked with go-libp2p-pubsub and rust-libp2p, as throwaway peers. | Done |
 | 6 | `follow` has taken a recorded chain from a peer over the same code. | Done, with a peer that is ra too. |
-| 7 | ra says goodbye and stops by itself at each point of the list above. | `follow --memory 2048` ends by itself, and so does any difference in a block. Written, not run yet. The operator watches the other node's log. |
-| 8 | ra writes a log of all that it sends and receives. | `follow --log FILE` does, but for the handshake and the frames of yamux, and it ends if it can't write. Written, not run yet. |
+| 7 | ra says goodbye and stops by itself at each point of the list above. | `follow --memory 2048 --strict FILE` ends by itself, at the first wrong block, seal, certificate or message too, whose bytes go to FILE. Written, not run yet. The operator watches the other node's log. Nothing checks by itself that ra sends only what the step allows: its log shows it. |
+| 8 | ra writes a log of all that it sends and receives. | `follow --log FILE` does, but for what the head of `diary.rt` names, most of identify among it, and it ends if it can't write. Written, not run yet. |
 | 9 | The names of both nodes are exchanged, and ra's is on the list of the gov5 node. | `follow --name FILE` keeps ra's name in a file, and prints it if nothing else is asked. Written, not run yet. The names have to be exchanged. |
 | 10 | ra has a program for steps 1 to 4 that does only what the step says. | Open. `follow` asks for blocks as soon as it is connected, and hears no votes, so it can begin with step 5 only. What is needed: connect and answer for some minutes, with a right or a wrong genesis hash; ask for one block by hash and for one range, and run it; and hear all three topics, decode each message and check its id and certificate, but judge none as bad to the router. |
 
