@@ -17,7 +17,7 @@ It runs only on throwaway chains with throwaway keys. Whether it ever joins a re
 | Archive | Final blocks, their results and the state on the disk | Yes, in `verify` |
 | `keep` | The record, the blocks that aren't final, and the rules of a start | Yes |
 | Pool | Transactions that wait | Yes, as `pool`, used by the host. Not for strangers yet, see KNOWN_LIMITS.md |
-| `ask` | Asks others for reports of their views, and answers them | Yes, used by `n42` |
+| `ask` | Asks others for reports of their views and for ways out of a view, and answers them | Yes, used by `n42` |
 | `host` | Turns actions into work, and answers into events | Yes, used by `n42` |
 | `n42` | The threads, and what goes between them | Yes, for throwaway chains |
 
@@ -131,6 +131,7 @@ Each step ends with tests, broken rules that the tests must notice, and a review
      which it came.*
    - b. **Reports of views** over the network. *Written, as the crate `ask`, and not reviewed yet.* This was
      step 6, but without it a member that lost its record gets no floor, and the test of that in part c could never pass.
+     `lost.sh` shows with real processes that such a member comes back.
    - c. The program, as a fleet of ra alone on this machine: tenure 1 and 8, kills, a member that is away for thousands of
      blocks, one that loses its record, and a loss of power at all members.
    The crate `keep` has the log of blocks, the record and the rules of a start. The log says of each block whether it is

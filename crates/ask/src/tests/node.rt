@@ -8,11 +8,13 @@ use member::member::{Action, Config, Event, Link, Member};
 use member::record::Record;
 use peers::request::{Part, Request};
 use peers::{Node, Settings, Target};
+use profile::certificate::{Certificate, Committee, Joined, Phase, TimeoutCertificate};
 use profile::genesis::Genesis;
+use profile::report::{read_view_certificate, Proof};
 use profile::views::Timers;
 
 use super::{committee, proof, reports, schedule, secret};
-use crate::{Reports, Time};
+use crate::{Reports, Time, Ways};
 
 const GENESIS: [u8; 32] = [0x42; 32];
 /// The nodes of a test have the ports from its first one on.
@@ -27,7 +29,7 @@ fn node(port: u16, targets: &[u16]) -> Node {
     let mut settings = Settings::new(secp::SecretKey::from_bytes(&[(port - 27000) as u8; 32]).unwrap(), GENESIS);
     settings.listen = Some(at(port));
     settings.targets = targets.iter().map(|port| Target { address: at(*port), id: None }).collect();
-    settings.serves_reports = true;
+    (settings.serves_reports, settings.serves_certificates) = (true, true);
     Node::start(settings).unwrap()
 }
 
@@ -36,6 +38,8 @@ struct Seat {
     node: Node,
     engine: Member<Bls>,
     reports: Reports<crate::Bls>,
+    ways: Ways,
+    committee: Committee,
     durable: Record,
     floor: Option<u64>,
 }
@@ -50,7 +54,7 @@ impl Seat {
         let config = Config { me, genesis: hash, schedule: schedule(4), timers };
         let head = Link { hash, parent: [0; 32], number: 0, view: 0, time: genesis.header.time };
         let engine = Member::new(config, Bls { committee, key: secret(me) }, record.clone(), head, true).unwrap();
-        let mut seat = Seat { node, engine, reports: reports(4, me), durable: record, floor: None };
+        let mut seat = Seat { node, engine, reports: reports(4, me), ways: Ways::new(4, Vec::new()), committee: super::committee(4), durable: record, floor: None };
         seat.step(Event::Start);
         seat
     }
@@ -80,9 +84,15 @@ impl Seat {
     /// Does what there is to do.
     fn turn(&mut self, now: Time) {
         self.reports.tick(now, &self.durable, &self.node);
+        self.ways.tick(now, Some(self.engine.view()), &self.node);
         while let Some(event) = self.node.next(Instant::now()) {
             let engine = &self.engine;
             for event in self.reports.take(now, &event, &self.durable, || engine.report(), &self.node) {
+                self.step(event);
+            }
+            let engine = &self.engine;
+            let read = |body: &[u8]| read_view_certificate(body, &self.committee);
+            if let Some(event) = self.ways.take(now, &event, |view| engine.way_out(view), read, &self.node) {
                 self.step(event);
             }
         }
@@ -114,6 +124,40 @@ fn a_member_gets_its_floor_from_real_nodes() {
     // It knows where the others are, but signs nothing before it has a commit above its floor (ruling 52 h).
     assert!(seats[0].engine.view() == 6 && seats[0].engine.report().is_none() && seats[0].durable.abstains);
     assert!(seats[1..].iter().all(|seat| seat.floor.is_none() && seat.node.peers().len() == 1));
+}
+
+/// All but member 0 gave up this view.
+fn given_up(view: u64) -> Event {
+    let bytes = committee(4).signed_bytes(Phase::Timeout, view, &[0; 32]);
+    let votes: Vec<(usize, [u8; 96])> = (1..4).map(|member| (member, secret(member).sign(&bytes))).collect();
+    let joined = Joined::new(4, &votes).unwrap();
+    Event::Reported { proof: Proof::Timeout(TimeoutCertificate { view, joined, highest: Certificate::Start }) }
+}
+
+#[test]
+fn a_member_that_is_stuck_finds_its_way_out() {
+    let ahead = Seat::new(1, Record::new(), node(FIRST_PORT + 7, &[]));
+    let stuck = Seat::new(0, Record::new(), node(FIRST_PORT + 8, &[FIRST_PORT + 7]));
+    let mut seats = [ahead, stuck];
+    seats[0].step(given_up(3));
+    let started = Instant::now();
+    let mut run = |seats: &mut [Seat; 2], view: u64| loop {
+        let now = started.elapsed();
+        assert!(now < Duration::from_secs(40), "it is still in view {}", seats[1].engine.view());
+        for seat in &mut *seats {
+            seat.turn(now.as_millis() as Time);
+        }
+        if seats[1].engine.view() == view {
+            return now.as_millis() as Time;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    // It asks as soon as it is connected, and later only after it gave up a view.
+    let now = run(&mut seats, 4);
+    seats[1].ways.gave_up(now, 4);
+    seats[0].step(given_up(4));
+    assert!(run(&mut seats, 5) >= now + 1000);
+    assert!(seats.iter().all(|seat| seat.node.peers().len() == 1));
 }
 
 #[test]

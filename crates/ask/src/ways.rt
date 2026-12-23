@@ -1,0 +1,248 @@
+//! Ways out of a view (VIEW_CERT_V1). The members that got a certificate and went on send nothing more about the old
+//! view, and gossip drops a Timeout that it has seen. So a member that is stuck asks the others for what led them on.
+//!
+//! Every peer is asked and answered, whoever it is. A certificate proves itself, and nothing here is signed.
+
+use std::collections::BTreeMap;
+
+use gossip::router::Peer;
+use member::member::Event;
+use peers::request::{Part, Request, UNAVAILABLE};
+use profile::report::{write_view_certificate, Proof, Refusal};
+use stream::identity::PeerId;
+
+use crate::limit::Limit;
+use crate::network::Network;
+use crate::Time;
+
+/// Nobody gets another answer sooner, by the standard.
+pub const LEAST_PAUSE: Time = 1000;
+/// Nobody is asked again sooner, so that no question comes too early for the other side's limit.
+pub const GAP: Time = 1050;
+/// When to ask after the member gave up its view, and then again after each `LATER`.
+pub const STEPS: [Time; 3] = [1000, 3000, 7000];
+pub const LATER: Time = 8000;
+
+pub struct Ways {
+    /// How many members the committee has.
+    size: usize,
+    members: Vec<PeerId>,
+    limit: Limit,
+
+    /// The view that the member is stuck in, perhaps.
+    view: Option<u64>,
+    /// Whether that is still the view in which it started.
+    is_first: bool,
+    /// Who was asked in the first view because its connection came up, and is still there.
+    greeted: Vec<PeerId>,
+    /// Which view the member gave up, when it last said so, and how often it has asked since.
+    given_up: Option<(u64, Time, usize)>,
+    /// Whom to ask as soon as the last question is long enough ago.
+    wanted: Vec<PeerId>,
+    /// When everyone was last asked who is still connected.
+    last: Vec<(PeerId, Time)>,
+    /// The questions without an answer, by their tickets.
+    asked: BTreeMap<u64, Peer>,
+    /// When to look again.
+    next: Time,
+    refused: u64,
+}
+
+impl Ways {
+    /// For a committee of so many members, this one included. `members` are the names of the others' nodes, as far as they
+    /// are known.
+    pub fn new(size: usize, members: Vec<PeerId>) -> Ways {
+        Ways {
+            size,
+            limit: Limit::new(members.clone(), LEAST_PAUSE, 2 * (size - 1) + 8),
+            members,
+            view: None,
+            is_first: true,
+            greeted: Vec::new(),
+            given_up: None,
+            wanted: Vec::new(),
+            last: Vec::new(),
+            asked: BTreeMap::new(),
+            next: 0,
+            refused: 0,
+        }
+    }
+
+    /// The member sent its Timeout for this view, for the first time or again. One for a lower view helps others, and
+    /// changes nothing here.
+    pub fn gave_up(&mut self, now: Time, view: u64) {
+        if self.given_up.is_none_or(|(of, _, _)| view >= of) {
+            self.given_up = Some((view, now, 0));
+        }
+    }
+
+    /// Asks whom it is time to ask. `view` is the one that the member is in, or `None` if it has stopped for good. To be
+    /// called after each event of the engine or of the network, and at `next_deadline`.
+    pub fn tick(&mut self, now: Time, view: Option<u64>, network: &impl Network) {
+        if view != self.view {
+            // What was still to be asked is of no use now.
+            self.is_first &= self.view.is_none();
+            self.wanted.clear();
+            self.view = view;
+        }
+        self.given_up = self.given_up.filter(|(of, _, _)| Some(*of) == view);
+        self.next = Time::MAX;
+        let Some(view) = view else { return };
+        let is_due = self.given_up.is_some_and(|(_, since, asked)| now >= since + step(asked));
+        if self.is_first || is_due || !self.wanted.is_empty() {
+            let connected = network.connected();
+            self.last.retain(|(who, at)| now < *at + GAP || connected.iter().any(|(_, other)| other == who));
+            if self.is_first {
+                self.greet(now, &connected);
+            }
+            if is_due {
+                self.want_all(&connected);
+            }
+            self.ask(now, view, &connected, network);
+        }
+        if let Some((_, since, asked)) = &mut self.given_up {
+            // After a long sleep it asks once and not for each time that it missed.
+            while now >= *since + step(*asked) {
+                *asked += 1;
+            }
+            self.next = self.next.min(*since + step(*asked));
+        }
+    }
+
+    /// When it wants `tick`, if nothing happens before.
+    pub fn next_deadline(&self) -> Time {
+        self.next
+    }
+
+    /// How many questions weren't answered since the last call because there were too many.
+    pub fn refused(&mut self) -> u64 {
+        std::mem::take(&mut self.refused)
+    }
+
+    /// Takes an event of the network, and gives what the engine has to hear. All events may come here, as those that belong
+    /// to others change nothing. Only this answers `Request::Certificate`.
+    ///
+    /// `way_out` is `Member::way_out` of this moment, and `read` is `read_view_certificate`.
+    pub fn take(
+        &mut self,
+        now: Time,
+        event: &peers::Event,
+        way_out: impl FnOnce(u64) -> Option<Proof>,
+        read: impl FnOnce(&[u8]) -> Result<Proof, Refusal>,
+        network: &impl Network,
+    ) -> Option<Event> {
+        match event {
+            peers::Event::Asked { ticket, peer, request: Request::Certificate(view) } => {
+                let who = network.connected().iter().find(|(other, _)| other == peer).map(|(_, who)| *who);
+                let Some(who) = who else {
+                    // It has gone meanwhile.
+                    network.tell(*peer, *ticket, None);
+                    return None;
+                };
+                if !self.limit.has_room(now, &who) {
+                    self.refused += 1;
+                    network.tell(*peer, *ticket, None);
+                    return None;
+                }
+                self.limit.count(now, who);
+                let answer = match way_out(*view) {
+                    Some(proof) => Part::Certificate(write_view_certificate(&proof)),
+                    None => Part::Refused { code: UNAVAILABLE, reason: String::new() },
+                };
+                network.tell(*peer, *ticket, Some(answer));
+                None
+            }
+            peers::Event::Part { ticket, peer, part: Part::Certificate(body) } => {
+                if self.asked.get(ticket) != Some(peer) {
+                    return None;
+                }
+                self.asked.remove(ticket);
+                match read(body) {
+                    // It may lead no further than this member is. That is no fault, and it may still be a higher lock.
+                    Ok(proof) => Some(Event::Reported { proof }),
+                    Err(_) => {
+                        network.blame(*peer);
+                        None
+                    }
+                }
+            }
+            peers::Event::Done { ticket, .. } => {
+                self.asked.remove(ticket);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// In the view where the member starts, everyone is asked once as soon as it is there.
+    fn greet(&mut self, now: Time, connected: &[(Peer, PeerId)]) {
+        self.greeted.retain(|who| connected.iter().any(|(_, other)| other == who));
+        let is_recent = |(who, at): &&(PeerId, Time)| now < *at + GAP && !self.members.contains(who);
+        let mut strangers = self.last.iter().filter(is_recent).count();
+        for (_, who) in connected {
+            if self.greeted.contains(who) {
+                continue;
+            }
+            if !self.members.contains(who) {
+                if strangers >= self.size {
+                    // The rest gets its turn later.
+                    self.next = self.next.min(now + GAP);
+                    continue;
+                }
+                strangers += 1;
+            }
+            self.greeted.push(*who);
+            self.want(*who);
+        }
+    }
+
+    /// All members, and as many others as there may be members: first those who weren't asked for longest.
+    fn want_all(&mut self, connected: &[(Peer, PeerId)]) {
+        let mut strangers = Vec::new();
+        for (_, who) in connected {
+            if self.members.contains(who) {
+                self.want(*who);
+            } else {
+                let last = self.last.iter().find(|(other, _)| other == who).map(|(_, at)| *at);
+                strangers.push((last, *who));
+            }
+        }
+        strangers.sort_by_key(|(last, _)| *last);
+        for (_, who) in strangers.iter().take(self.size) {
+            self.want(*who);
+        }
+    }
+
+    fn want(&mut self, who: PeerId) {
+        if !self.wanted.contains(&who) {
+            self.wanted.push(who);
+        }
+    }
+
+    fn ask(&mut self, now: Time, view: u64, connected: &[(Peer, PeerId)], network: &impl Network) {
+        for who in std::mem::take(&mut self.wanted) {
+            // Whoever has gone is asked when it comes back, or at the next time for all.
+            let Some((peer, _)) = connected.iter().find(|(_, other)| *other == who) else { continue };
+            if let Some((_, at)) = self.last.iter().find(|(other, _)| *other == who) {
+                if now < *at + GAP {
+                    self.next = self.next.min(*at + GAP);
+                    self.wanted.push(who);
+                    continue;
+                }
+            }
+            if let Some(ticket) = network.ask(*peer, Request::Certificate(view)) {
+                self.asked.insert(ticket, *peer);
+                self.last.retain(|(other, _)| *other != who);
+                self.last.push((who, now));
+            }
+        }
+    }
+}
+
+/// How long after its Timeout the member asks, if it has asked so often since then.
+fn step(asked: usize) -> Time {
+    match STEPS.get(asked) {
+        Some(time) => *time,
+        None => STEPS[STEPS.len() - 1] + LATER * (asked - STEPS.len() + 1) as Time,
+    }
+}

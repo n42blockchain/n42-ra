@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ask::Reports;
+use ask::{Deliveries, Reports, Ways};
 use gossip::router::{Peer, Verdict};
 use gossip::rpc::Id;
 use execute::transaction::TransactionError;
@@ -22,10 +22,11 @@ use member::keys::{Bls, Keys};
 use member::member::{Config, Event, Time};
 use member::record::Record;
 use pool::PoolError;
-use peers::request::{Part, Request, UNAVAILABLE};
+use peers::request::{Part, Request, BUSY, UNAVAILABLE};
 use peers::{Node, Target};
 use profile::certificate::{Certificate, Committee};
 use profile::message::{Message, OpenError};
+use profile::report::read_view_certificate;
 use profile::views::{Schedule, Timers};
 use store::disk::Folder;
 use stream::identity::PeerId;
@@ -94,12 +95,13 @@ pub fn run(settings: Settings) -> Result<(), String> {
         schedule: Schedule::new(&settings.genesis.settings),
         timers: Timers::new(&settings.genesis.settings, settings.genesis.header.time),
     };
+    let base = config.timers.base;
     // A folder that a crash could take away would seem to be that of a key that never signed.
     let make = |path: &str| Folder::create(path).map_err(|error| format!("{path}: {error:?}"));
     match (std::path::Path::new(&settings.folder).exists(), settings.is_new) {
         (true, true) => return Err(format!("{} is there, so this member isn't new: start it without --new", settings.folder)),
         (false, false) if settings.floor.is_none() => {
-            return Err(format!("there is no {}. If this key never signed anything on this chain, start with --new", settings.folder));
+            return Err(format!("there is no {}. If this key never signed anything on this chain, start with --new. If the folder is lost, make an empty one", settings.folder));
         }
         (false, _) => make(&settings.folder)?,
         (true, false) => {}
@@ -136,7 +138,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
     net.forwards = false;
     net.listen = Some(settings.listen);
     net.targets = settings.peers.iter().map(|(address, id)| Target { address: *address, id: *id }).collect();
-    (net.serves_blocks, net.serves_reports) = (true, true);
+    (net.serves_blocks, net.serves_reports, net.serves_certificates, net.takes_messages) = (true, true, true, true);
     let node = Arc::new(Node::start(net).map_err(|error| format!("the network: {error}"))?);
     node.set_height(worker.last_final().number);
     println!("listens on {}, as {}", settings.listen, node.id().to_text());
@@ -154,7 +156,8 @@ pub fn run(settings: Settings) -> Result<(), String> {
             let Some(event) = its_node.next(Instant::now() + Duration::from_secs(3600)) else { continue };
             // Each of these may cost the engine several signatures. The others cost little, and each peer has only a few open.
             let (peer, id) = match &event {
-                peers::Event::Check { peer, id, .. } => (*peer, *id),
+                peers::Event::Check { peer, id, .. } => (*peer, Ok(*id)),
+                peers::Event::Asked { peer, ticket, request: Request::Message(_) } => (*peer, Err(*ticket)),
                 _ => {
                     match &event {
                         peers::Event::Came { peer, id, .. } if its_names.contains(id) => named.push(*peer),
@@ -167,7 +170,10 @@ pub fn run(settings: Settings) -> Result<(), String> {
             };
             if its_engine.message(peer, Input::Network(event)).is_err() {
                 // It sends faster than anybody could check.
-                its_node.leave_out(&id, peer);
+                match id {
+                    Ok(id) => its_node.leave_out(&id, peer),
+                    Err(ticket) => its_node.answer(peer, ticket, &[Part::Received { code: BUSY }]),
+                }
                 if !named.contains(&peer) {
                     its_node.expel(peer, "it sent too many messages");
                 }
@@ -182,7 +188,9 @@ pub fn run(settings: Settings) -> Result<(), String> {
 
     let mut engine = Engine {
         core,
-        reports: Reports::new(signer, settings.peers.iter().filter_map(|(_, id)| *id).collect()),
+        reports: Reports::new(signer, names.clone()),
+        ways: Ways::new(committee.len(), names.clone()),
+        deliveries: Deliveries::new(base, names.clone()),
         fetcher: Fetcher::new(),
         committee,
         node,
@@ -198,6 +206,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
         began: Instant::now(),
         said: Instant::now(),
         told: 0,
+        has_signed: false,
     };
     for event in first {
         engine.step(event)?;
@@ -276,7 +285,7 @@ fn serve(worker: &Worker<Folder>, request: Request) -> Vec<Part> {
                 parts.push(Part::Block(block));
             }
         }
-        Request::Status(_) | Request::Report(_) => {}
+        Request::Status(_) | Request::Report(_) | Request::Certificate(_) | Request::Message(_) => {}
     }
     if parts.is_empty() {
         parts.push(Part::Refused { code: UNAVAILABLE, reason: String::new() });
@@ -306,6 +315,8 @@ fn write_down(mut file: RecordFile<Folder>, records: &Receiver<(u64, Record)>, e
 struct Engine {
     core: Core<Bls>,
     reports: Reports<ask::Bls>,
+    ways: Ways,
+    deliveries: Deliveries,
     fetcher: Fetcher,
     committee: Committee,
     node: Arc<Node>,
@@ -323,25 +334,37 @@ struct Engine {
     forged: HashMap<Peer, u64>,
     forged_there: HashMap<IpAddr, u64>,
     forged_since: Instant,
-    /// The clock of the reports never goes back.
+    /// The clock of what is asked never goes back.
     began: Instant,
     said: Instant,
     /// The last final block that a line told of.
     told: u64,
+    has_signed: bool,
 }
 
 impl Engine {
     fn go_on(&mut self, input: &Queue<Input>) -> Result<(), String> {
         loop {
+            let member = self.core.member();
+            let is_over = self.core.durable().halted.is_some();
             self.reports.tick(self.steady(), self.core.durable(), &*self.node);
+            self.ways.tick(self.steady(), if is_over { None } else { Some(member.view()) }, &*self.node);
             let wait = self.core.member().next_deadline().saturating_sub(now());
-            let wait = wait.min(self.reports.next_deadline().saturating_sub(self.steady())).min(1000);
+            let asks = self.reports.next_deadline().min(self.ways.next_deadline());
+            let wait = wait.min(asks.saturating_sub(self.steady())).min(1000);
             if let Some((peer, next)) = input.next(Duration::from_millis(wait)) {
                 let (began, before) = (Instant::now(), self.core.member().forged());
                 match next {
                     Input::Network(event) => self.hear(event)?,
                     Input::Done(done) => self.finish(done)?,
-                    Input::Written { ticket } => self.step(Event::Recorded { ticket })?,
+                    Input::Written { ticket } => {
+                        let was_silent = self.core.durable().abstains;
+                        self.step(Event::Recorded { ticket })?;
+                        let durable = self.core.durable();
+                        if was_silent && !durable.abstains {
+                            println!("may sign above view {}, as it holds the commit of view {}", durable.marks.floor, durable.committed.view());
+                        }
+                    }
                     Input::Broken(what) => return Err(what),
                 }
                 if let Some(peer) = peer {
@@ -370,6 +393,10 @@ impl Engine {
                 let member = self.core.member();
                 let (last, peers) = (member.committed(), self.node.peers().len());
                 println!("view {}, final block {} of view {}, {peers} peers", member.view(), last.number, last.view);
+                match self.ways.refused() {
+                    0 => {}
+                    count => println!("odd: {count} questions for a way out of a view came too soon"),
+                }
             }
         }
     }
@@ -423,7 +450,18 @@ impl Engine {
                     self.to_record.send((ticket, record)).map_err(|_| "the thread of the record has ended")?;
                 }
                 // All of them read the same topic, so nothing goes to one alone.
-                Order::Send { message, .. } | Order::Broadcast { message } => self.publish(&message),
+                Order::Send { message, .. } | Order::Broadcast { message } => {
+                    if let Message::Timeout { view, .. } = &message {
+                        self.ways.gave_up(self.steady(), *view);
+                        self.deliveries.send(*view, &message, &self.committee, &*self.node);
+                    }
+                    // The others only pass on what a quorum signed.
+                    if !self.has_signed && !matches!(message, Message::Prepared { .. } | Message::Decide { .. }) {
+                        self.has_signed = true;
+                        println!("signs for the first time since its start, in view {}", self.core.member().view());
+                    }
+                    self.publish(&message);
+                }
                 Order::Fetch { block } => self.fetch(Want::Block(block))?,
                 Order::FetchRange { from } => self.fetch(Want::From(from))?,
                 Order::Undecided { proof } => println!("odd: view {} made a block final that isn't known here", proof.view()),
@@ -489,6 +527,17 @@ impl Engine {
         let (steady, member, durable) = (self.steady(), self.core.member(), self.core.durable());
         let learned = self.reports.take(steady, &event, durable, || member.report(), &*self.node);
         for event in learned {
+            if let Event::Collected { view } = &event {
+                println!("the reports of the others give the floor {view}");
+            }
+            self.step(event)?;
+        }
+        let member = self.core.member();
+        let read = |body: &[u8]| read_view_certificate(body, &self.committee);
+        if let Some(event) = self.ways.take(steady, &event, |view| member.way_out(view), read, &*self.node) {
+            self.step(event)?;
+        }
+        if let Some(event) = self.deliveries.take(steady, &event, &self.committee, &*self.node) {
             self.step(event)?;
         }
         match event {
@@ -538,7 +587,7 @@ impl Engine {
                     self.give(job, Source::Peer(peer))?;
                 }
             }
-            peers::Event::Asked { request: Request::Report(_), .. } => {}
+            peers::Event::Asked { request: Request::Report(_) | Request::Certificate(_) | Request::Message(_), .. } => {}
             peers::Event::Asked { ticket, peer, request } => {
                 self.to_worker.send(Task::Serve { peer, ticket, request }).map_err(|_| "the thread of the blocks has ended")?;
             }

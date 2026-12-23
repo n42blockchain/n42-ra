@@ -40,6 +40,8 @@ and `tools/make-bls-testdata.sh` the others, except those that name another sour
 | `lost-records.json` | Ten cases in which members lose their records, for N42's shared standard. ra's own, by hand | Our own |
 | `withheld-certificate.json` | Members that keep a certificate back whose block they lost, and when they help others on. By hand | Our own |
 | `profile-reports.txt` | The vectors V14-1 of N42's shared standard, from n42-rs at 3f1716d97, by `tools/make-reports-testdata.sh` | MIT or Apache-2.0 |
+| `delivery.txt` | The vector V13 of N42's shared standard (AM42), from `crates/n42/h2-consensus/testdata/profile1/AM42/consensus_msg.json` (sha256 `c1cdf7757fa86be02b6127f4ac03049d1f2352b6832b6e65e0cc5708d8565d6b`) of n42-rs at 107491b82, by `tools/make-delivery-testdata.sh` | MIT or Apache-2.0 |
+| `view-certificates.txt` | The vectors of VIEW_CERT_V1, from `crates/n42/h2-wire/testdata/view_cert_vectors.json` (sha256 `b66f3ee95130f6770765b68a7117d1549b298a40970e43158dffd444fed8a24e`) of n42-rs at 7a37871c6, by `tools/make-view-certificates-testdata.sh` | MIT or Apache-2.0 |
 | `profile-*.txt`, `genesis/` | The vectors V1, V3, V6, V8 and AM39 of N42's shared standard, and `lib/qmdb/testdata/cross_client_v1.json`, from N42-gov5 at 1259da274 | Of the same project, whose repository is under GPL-3.0. These are data, and no code of it is here |
 
 The expected verdict of an edge case is refusal if it has the flag `LowOrderA`, `LowOrderResidue`, `NonCanonicalA`

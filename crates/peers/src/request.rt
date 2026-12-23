@@ -1,12 +1,12 @@
-//! What one node asks another on a stream of its own: its status, a block by its hash, blocks by their numbers, and a
-//! report of its view.
+//! What one node asks another on a stream of its own: its status, a block by its hash, blocks by their numbers, a
+//! report of its view, and a certificate that leads out of a view. It also gives a message to one peer alone.
 //!
 //! The formats are those of the other clients (chapter 3 of the standard and AM30, and `h2-net` of n42-rs):
 //!
 //! - Whoever asks sends the request and ends its half of the stream. A hash goes as it is, all others as a chunk.
 //! - A chunk is the length of the SSZ or RLP, and then that in Snappy's frames.
-//! - An answer begins with a code. 0 is good, and with any other a reason follows as a chunk. A status or a
-//!   report is one chunk, and a block is the first 4 bytes of the genesis hash and a chunk. Several blocks follow each other, each with its
+//! - An answer begins with a code. 0 is good, and with any other a reason follows as a chunk. A status, a
+//!   report or a certificate is one chunk, and a block is the first 4 bytes of the genesis hash and a chunk. Several blocks follow each other, each with its
 //!   code, until the stream ends.
 //! - In the SSZ, 32 bytes are four numbers, so each group of 8 bytes is turned around.
 
@@ -20,12 +20,20 @@ pub const RANGE: &str = "/rpc/bodies_by_range/1/ssz_snappy";
 
 /// V14-1. Whoever has no report just ends the stream.
 pub const REPORT: &str = "/rpc/view_report/1/ssz_snappy";
+/// VIEW_CERT_V1. Whoever has none refuses with `UNAVAILABLE`, and ends the stream if it was asked too often.
+pub const CERTIFICATE: &str = "/rpc/view_cert/1/ssz_snappy";
+/// AM42. The request is a message as on gossip, and the answer is one byte.
+pub const MESSAGE: &str = "/rpc/consensus_msg/1/ssz_snappy";
 
 /// The most blocks that one request may name.
 pub const MOST_BLOCKS: u64 = 1024;
 /// The code for a block that the other side doesn't have.
 pub const UNAVAILABLE: u8 = 3;
 pub const INVALID: u8 = 1;
+/// What becomes of a message: it was taken, or is of no use here; it is wrong; or it can't be looked at now.
+pub const TAKEN: u8 = 0;
+pub const WRONG: u8 = 1;
+pub const BUSY: u8 = 2;
 
 /// The longest chunk that isn't a block.
 const LONGEST_SMALL: usize = 1 << 20;
@@ -39,6 +47,11 @@ const RANGE_LENGTH: usize = 52;
 const NONCE_LENGTH: usize = 32;
 /// That of 4096 members.
 const LONGEST_REPORT: usize = 16_636;
+const VIEW_LENGTH: usize = 8;
+/// More than the longest message of a member with all around it.
+const LONGEST_MESSAGE: usize = 9 * 1024;
+/// A timeout certificate of 4096 members, with its kind, 32 bytes for a change of members, and its length.
+const LONGEST_CERTIFICATE: usize = 1 + 32 + 4 + 1292;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Status {
@@ -47,7 +60,7 @@ pub struct Status {
     pub height: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Request {
     /// The one who asks tells its own status.
     Status(Status),
@@ -56,6 +69,10 @@ pub enum Request {
     Range { start: u64, count: u64 },
     /// Which view a member is in, signed together with this nonce.
     Report([u8; 32]),
+    /// A certificate that leads further than this view.
+    Certificate(u64),
+    /// A message of a member, as gossip has it before compression.
+    Message(Vec<u8>),
 }
 
 /// A piece of an answer.
@@ -66,6 +83,10 @@ pub enum Part {
     Block(Vec<u8>),
     /// Nothing in it was checked but its length.
     Report(Vec<u8>),
+    /// The same.
+    Certificate(Vec<u8>),
+    /// What became of a message.
+    Received { code: u8 },
     Refused { code: u8, reason: String },
 }
 
@@ -122,6 +143,8 @@ impl Request {
             Request::Block(_) => BLOCK,
             Request::Range { .. } => RANGE,
             Request::Report(_) => REPORT,
+            Request::Certificate(_) => CERTIFICATE,
+            Request::Message(_) => MESSAGE,
         }
     }
 
@@ -130,6 +153,8 @@ impl Request {
             Request::Status(status) => chunk(&status.encode()),
             Request::Block(hash) => hash.to_vec(),
             Request::Report(nonce) => chunk(nonce),
+            Request::Certificate(view) => chunk(&view.to_le_bytes()),
+            Request::Message(message) => chunk(message),
             Request::Range { start, count } => {
                 let mut ssz = vec![20, 0, 0, 0];
                 ssz.extend_from_slice(&count.to_le_bytes());
@@ -149,15 +174,19 @@ impl Request {
             hash.copy_from_slice(start);
             return Ok(Some(Request::Block(hash)));
         }
-        if bytes.len() > LONGEST_REQUEST {
+        let longest = if protocol == MESSAGE { LONGEST_MESSAGE + LONGEST_REQUEST } else { LONGEST_REQUEST };
+        if bytes.len() > longest {
             return Err(Error::TooLong);
         }
+        let Some((length, start)) = varint::read(bytes)? else { return Ok(None) };
         let wanted = match protocol {
             STATUS => STATUS_LENGTH,
             REPORT => NONCE_LENGTH,
+            CERTIFICATE => VIEW_LENGTH,
+            MESSAGE if length > LONGEST_MESSAGE as u64 => return Err(Error::TooLong),
+            MESSAGE => length as usize,
             _ => RANGE_LENGTH,
         };
-        let Some((length, start)) = varint::read(bytes)? else { return Ok(None) };
         if length != wanted as u64 {
             return Err(Error::Form);
         }
@@ -174,6 +203,12 @@ impl Request {
             let mut nonce = [0u8; 32];
             nonce.copy_from_slice(&ssz);
             return Ok(Some(Request::Report(nonce)));
+        }
+        if protocol == MESSAGE {
+            return Ok(Some(Request::Message(ssz)));
+        }
+        if protocol == CERTIFICATE {
+            return Ok(Some(Request::Certificate(number(&ssz))));
         }
         let (count, step, start) = (number(&ssz[4..12]), number(&ssz[12..20]), narrow(&ssz[20..])?);
         if ssz[..4] != [20, 0, 0, 0] || count == 0 || count > MOST_BLOCKS || step != 1 {
@@ -194,8 +229,9 @@ impl Part {
     pub fn encode(&self, genesis: &[u8; 32]) -> Vec<u8> {
         match self {
             Part::Status(status) => [&[0], &chunk(&status.encode())[..]].concat(),
-            Part::Report(report) => [&[0], &chunk(report)[..]].concat(),
+            Part::Report(body) | Part::Certificate(body) => [&[0], &chunk(body)[..]].concat(),
             Part::Block(block) => [&[0], &genesis[..4], &chunk(block)[..]].concat(),
+            Part::Received { code } => vec![*code],
             Part::Refused { code, reason } => [&[*code], &chunk(reason.as_bytes())[..]].concat(),
         }
     }
@@ -216,6 +252,8 @@ enum Kind {
     Block,
     Range,
     Report,
+    Certificate,
+    Message,
 }
 
 /// Reads an answer as it comes in.
@@ -236,6 +274,8 @@ impl Answer {
             Request::Block(_) => (Kind::Block, 1),
             Request::Range { count, .. } => (Kind::Range, *count),
             Request::Report(_) => (Kind::Report, 1),
+            Request::Certificate(_) => (Kind::Certificate, 1),
+            Request::Message(_) => (Kind::Message, 1),
         };
         Answer { genesis, kind, left, stage: Stage::Code, waiting: Vec::new() }
     }
@@ -260,6 +300,17 @@ impl Answer {
         match &mut self.stage {
             Stage::Code => {
                 let Some(code) = bytes.first() else { return Ok(false) };
+                // The code alone counts for these, whatever follows.
+                let only = match self.kind {
+                    Kind::Message => Some(Part::Received { code: *code }),
+                    Kind::Certificate if *code != 0 => Some(Part::Refused { code: *code, reason: String::new() }),
+                    _ => None,
+                };
+                if let Some(part) = only {
+                    parts.push(part);
+                    self.stage = Stage::Done;
+                    return Ok(true);
+                }
                 let has_chain = *code == 0 && matches!(self.kind, Kind::Block | Kind::Range);
                 self.stage = if has_chain { Stage::Chain } else { Stage::Length { code: *code } };
                 *rest = &bytes[1..];
@@ -277,6 +328,7 @@ impl Answer {
                 let longest = match self.kind {
                     Kind::Block | Kind::Range if *code == 0 => LONGEST,
                     Kind::Report if *code == 0 => LONGEST_REPORT,
+                    Kind::Certificate if *code == 0 => LONGEST_CERTIFICATE,
                     _ => LONGEST_SMALL,
                 };
                 if length > longest as u64 {
@@ -303,6 +355,7 @@ impl Answer {
                 parts.push(match code {
                     0 if self.kind == Kind::Status => Part::Status(Status::decode(&data)?),
                     0 if self.kind == Kind::Report => Part::Report(data),
+                    0 if self.kind == Kind::Certificate => Part::Certificate(data),
                     0 => Part::Block(data),
                     _ => Part::Refused { code, reason: readable(&data) },
                 });
@@ -320,8 +373,10 @@ impl Answer {
     pub fn end(&mut self) -> Result<Option<Part>, Error> {
         match std::mem::replace(&mut self.stage, Stage::Done) {
             Stage::Done => Ok(None),
-            // Fewer blocks than wanted, or none, or no report.
-            Stage::Code if matches!(self.kind, Kind::Range | Kind::Report) && self.waiting.is_empty() => Ok(None),
+            // Fewer blocks than wanted, or none, or no report, or it was asked too often.
+            Stage::Code if matches!(self.kind, Kind::Range | Kind::Report | Kind::Certificate) && self.waiting.is_empty() => {
+                Ok(None)
+            }
             Stage::Length { code } | Stage::Chunk { code, .. } if code != 0 => {
                 Ok(Some(Part::Refused { code, reason: String::new() }))
             }

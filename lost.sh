@@ -1,0 +1,57 @@
+#!/bin/bash
+# lost.sh: a throwaway chain of four members like that of fleet.sh, of whom one loses its record. It has to get a floor
+# from the reports of the others, sign nothing before it holds a commit above that, and then make blocks with them again.
+# It needs `./build.sh release`, and the ports from BASE on (27134).
+set -euo pipefail
+cd "$(dirname "$(realpath "$0")")"
+source ./watched.sh "$@"
+
+base=${BASE:-27134} program=${N42:-$PWD/build/release/n42}
+folder=$(mktemp -d "${TMPDIR:-/tmp}/n42-ra-lost.XXXXXX")
+members=()
+end() { kill -KILL "${members[@]}" 2> /dev/null || true; wait 2> /dev/null || true; [ -n "${KEEP:-}" ] || rm -rf "$folder"; }
+trap end EXIT
+fail() { echo "LOST FAILED: $1" >&2; tail -n 8 "$folder"/log-* >&2; exit 1; }
+
+"$program" init testdata/genesis/plain.json "$folder" 4 7743 5
+mapfile -t names < "$folder/names"
+# start MEMBER LOG [OPTION...]
+start() {
+  local me=$1 log=$2 others=() at; shift 2
+  for at in 0 1 2 3; do [ "$at" = "$me" ] || others+=("127.0.0.1:$((base + at))/${names[at]}"); done
+  "$program" "$folder/genesis.json" "$folder/member-$me" "$folder/keys-$me" "127.0.0.1:$((base + me))" "$@" "${others[@]}" \
+    > "$folder/$log" 2>&1 & members[me]=$!
+}
+last() { awk '$1 == "final" { n = $2 } END { print n + 0 }' "$folder/$1"; }
+# within SECONDS WHAT COMMAND...: waits until the command succeeds.
+within() {
+  local until=$((SECONDS + $1)) what=$2; shift 2
+  until "$@"; do [ $SECONDS -lt $until ] || fail "$what"; sleep 0.2; done
+}
+has() { [ "$(last "$1")" -ge "$2" ]; }
+
+for me in 0 1 2 3; do start $me log-$me --new; done
+within 40 "no blocks are final" has log-2 3
+kill -KILL "${members[2]}"; wait "${members[2]}" 2> /dev/null || true
+mv "$folder/member-2/record" "$folder/record-2"
+before=$(last log-2)
+sleep 2
+start 2 log-again
+within 60 "it never signs again" grep -q '^signs for the first time' "$folder/log-again"
+within 20 "it makes no blocks with the others" has log-again $((before + 6))
+
+# What it said, in this order: that its record is lost, the floor, the commit above that, and its first signature.
+awk '/^odd: this member goes on without its record/ { lost = NR }
+     /^the reports of the others give the floor/ { given = NR; floor = $NF }
+     /^may sign above view/ { free = NR; above = $5 + 0; commit = $NF }
+     /^signs for the first time/ { signed = NR; view = $NF }
+     END {
+       print "floor " floor ", commit of view " commit ", first signature in view " view " and not up to " above
+       exit !(lost && lost < given && given < free && free < signed && commit > floor && above >= commit && view > above)
+     }' "$folder/log-again" || fail "it signed too early"
+for me in 0 1 2 3; do kill -0 "${members[me]}" 2> /dev/null || fail "member $me has ended"; done
+# The same number with two hashes is a fork.
+[ -z "$(awk '$1 == "final" { print $2, $3 }' "$folder"/log-* | sort -u | awk '{ print $1 }' | uniq -d)" ] || fail "FORK"
+echo "final blocks: $(last log-0) $(last log-1) $(last log-again) $(last log-3); member 2 lost its record after $before"
+grep -h '^odd' "$folder"/log-* | sort | uniq -c | head -n 20
+echo "no fork"

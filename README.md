@@ -83,7 +83,7 @@ Each member answers on its own port, to this machine only: `GET /height`, `/bloc
 | `stream` | Connections as libp2p has them: Noise, yamux and identify over TCP |
 | `gossip` | GossipSub as the network of Profile 1 has it, as a state machine without input or output |
 | `peers` | A node among many peers: connections, gossip, and requests for blocks |
-| `ask` | Asks other members for reports of their views, and answers them, as a state machine |
+| `ask` | Asks other members for reports of their views and for ways out of a view, and answers them, as state machines |
 | `node` | The program: genesis, member, HTTP interface, replay and load |
 | `sim`, `trial`, `storm`, `bench` | The simulators of both engines, the crash test of the store, and the benchmark |
 
@@ -95,6 +95,7 @@ Each member answers on its own port, to this machine only: `GET /height`, `/bloc
 | `mutants.sh` | Takes one safety rule at a time out of the code, and checks that the simulator notices |
 | `storm.sh` | Crashes the store again and again, and checks that it keeps its promises |
 | `cluster.sh` | Runs 7 real members under load, kills them at random, and compares their blocks and accounts |
+| `lost.sh` | Runs 4 members of Profile 1, takes the record of one away, and checks when it signs again |
 
 They need `./build.sh release` first. `storm.sh` and `cluster.sh` write to `/data2/n42-build/ra` unless `STORM_FOLDER`
 and `CLUSTER_FOLDER` name other folders. All scripts stop while the folder that `SLOT_LOCK` names exists, since we share
