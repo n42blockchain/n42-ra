@@ -1579,7 +1579,18 @@ fn lost_records_give_no_second_vote() {
     let vectors = parse(&std::fs::read_to_string("testdata/lost-records.json").unwrap()).unwrap();
     let schedule = config(0, 4, 8).schedule;
     let Some(Json::List(vectors)) = field(&vectors, "vectors") else { panic!() };
-    let (mut asked, mut silent) = (0, 0);
+    let (mut asked, mut silent, mut ends) = (0, 0, 0);
+    assert_eq!(vectors.len(), 7);
+    let named = |name: &Json| {
+        let p = block(GENESIS, 8, 1);
+        let c = block(p, 32, 0);
+        match name {
+            Json::Text(name) if name == "P" => p,
+            Json::Text(name) if name == "C" => c,
+            Json::Text(name) if name == "D" => block(c, 33, 0),
+            _ => panic!("{name:?}"),
+        }
+    };
     for vector in vectors {
         let parent = block(GENESIS, 8, 1);
         let lock = certify(Phase::Vote, 8, parent.hash);
@@ -1674,29 +1685,46 @@ fn lost_records_give_no_second_vote() {
                 one.step(Event::Start);
             } else if let Some(view) = number(step, "operator_floor") {
                 one.step(Event::Floor { view });
+            } else if let Some(view) = number(step, "collected_floor") {
+                one.step(Event::Collected { view });
+            } else if let Some(name) = field(step, "has_block") {
+                let link = named(name);
+                one.step(Event::Arrived { block: link });
+                one.steps(good(link));
             } else if field(step, "signs").is_some() {
                 // One that comes back says at once that it gives up its view.
                 let event = if is_waiting { Event::Start } else { Event::Tick };
                 (one.now, is_waiting) = (one.now + 100_000, false);
                 let given_up = timeouts(&one.step(event)).last().map(|(view, _)| *view);
-                // The vectors are older than ruling 52 (h), by which a member that still abstains signs no Timeout.
-                let abstains = one.records.last().is_some_and(|record| record.abstains);
-                assert_eq!(given_up, number(step, "view").filter(|_| !abstains), "{what}");
-                silent += abstains as u64;
+                let is_silent = field(step, "signs") == Some(&Json::Null);
+                assert_eq!(given_up, number(step, "view").filter(|_| !is_silent), "{what}");
+                if let Some(highest) = number(step, "high_qc_view") {
+                    assert_eq!(one.member.lock_view(), highest, "{what}");
+                }
+                silent += is_silent as u64;
             } else if let Some(Json::Text(made)) = field(step, "offered") {
                 assert_eq!(field(step, "votes"), Some(&Json::Bool(votes_for(one, made))), "{what}");
             } else {
                 let view = number(step, "view").unwrap();
                 if field(step, "receives") == Some(&Json::Text("TC".to_string())) {
                     one.step(relay(3, view, Certificate::Start, &timeout(view, lock.clone())));
+                } else if let Some(name) = field(step, "block") {
+                    one.step(decide(view, named(name).hash));
                 } else {
                     one.step(prepared(view, parent.hash));
                 }
                 assert_eq!(Some(one.member.view()), number(step, "enters"), "{what}");
             }
+            if let Some(Json::Bool(abstains)) = field(step, "abstains") {
+                let record = one.records.last().unwrap();
+                assert_eq!(record.abstains, *abstains, "{what}");
+                assert!(record.lock.view() >= number(step, "lock_at_least").unwrap_or(0), "{what}");
+                assert!(record.marks.floor >= number(step, "floor_at_least").unwrap_or(0), "{what}");
+                ends += !abstains as u64;
+            }
         }
     }
-    assert_eq!((asked, silent), (4, 3));
+    assert_eq!((asked, silent), (4, 6));
 }
 
 /// The same in the first view of a chain, which no certificate leads to.
@@ -2164,6 +2192,11 @@ fn a_member_that_withholds_helps_those_behind() {
         let lock = ahead.member.lock_view();
         actions.extend(ahead.step(give_up(2, 26, Certificate::Start)));
         assert_eq!((lock, timeouts(&actions)), (25, vec![(26, 25)]));
+        let Some(Json::List(asking)) = field(vector, "member_0_gets") else { panic!() };
+        assert!(asking.iter().all(|one| (number(one, "view"), number(one, "high_qc_view")) == (Some(26), Some(25))));
+        let answer = field(vector, "member_0_sends_timeout").unwrap();
+        assert_eq!((number(answer, "view"), number(answer, "times")), (Some(26), Some(1)));
+        assert_eq!(field(answer, "high_qc_view_one_of"), Some(&Json::List(vec![Json::Number(0), Json::Number(25)])));
         assert!(is_silent(&ahead, &actions));
 
         // With no certificate in the messages, its lock stays where it was.
@@ -2226,6 +2259,37 @@ fn a_member_that_withholds_helps_those_behind() {
             assert_eq!(behind.member.view(), 26);
             behind.step(give_up(1, 26, Certificate::Start));
             assert_eq!(behind.member.view(), 32, "{order}");
+        }
+    }
+
+    // One condition of the rule is missing in each of these.
+    let Some(Json::List(refused)) = field(&value, "without_an_answer") else { panic!() };
+    assert_eq!(refused.len(), 4);
+    for vector in refused {
+        let saved = field(vector, "member_0_record").unwrap();
+        let mut record = Record { view: number(saved, "view").unwrap(), ..Record::new() };
+        record.marks.timed_out = number(saved, "gave_up").unwrap();
+        record.marks.floor = number(saved, "floor").unwrap_or(0);
+        record.marks.committed = number(saved, "last_commit_vote").unwrap_or(0);
+        record.abstains = field(saved, "abstains").is_some();
+        let highest = field(saved, "highest").unwrap();
+        record.highest = certify(Phase::Vote, number(highest, "view").unwrap(), [120; 32]);
+        for has_condition in [true, false] {
+            // Without the one thing that stands in the way it answers.
+            let mut record = record.clone();
+            if !has_condition {
+                (record.abstains, record.marks.floor, record.marks.committed) = (false, 0, 0);
+                if record.view == 77 {
+                    (record.view, record.marks.timed_out) = (76, 76);
+                    record.highest = certify(Phase::Vote, 75, [120; 32]);
+                }
+            }
+            let mut one = One::new(0);
+            one.member = start(0, 8, record, GENESIS).expect("the record is right");
+            one.step(Event::Start);
+            let actions = one.steps([give_up(1, 26, Certificate::Start), give_up(2, 26, Certificate::Start)]);
+            let answers = timeouts(&actions).iter().filter(|(view, _)| *view == 26).count();
+            assert_eq!(answers, !has_condition as usize, "{vector:?}");
         }
     }
 }
