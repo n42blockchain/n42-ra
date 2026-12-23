@@ -25,7 +25,7 @@ mapfile -t names < "$folder/names"
 start() {
   local me=$1 others=() at; shift
   for at in "${all[@]}"; do [ "$at" = "$me" ] || others+=("127.0.0.1:$((base + at))${names[at]:+/${names[at]}}"); done
-  "$program" "$folder/genesis.json" "$folder/member-$me" "$folder/keys-$me" "127.0.0.1:$((base + me))" "$@" "${others[@]}" \
+  "$program" "$folder/genesis.json" "$folder/member-$me" "$folder/keys-$me" "127.0.0.1:$((base + me))" --open "$@" "${others[@]}" \
     >> "$folder/log-$me" 2>&1 & members[me]=$!
 }
 last() { awk '$1 == "final" { n = $2 } END { print n + 0 }' "$folder/log-$1"; }

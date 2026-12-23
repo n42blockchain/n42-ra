@@ -155,6 +155,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
     let mut net = peers::Settings::new(settings.network, genesis);
     net.topics = vec![Topic::Block, Topic::Consensus, Topic::Decisions, Topic::Transactions];
     net.forwards = false;
+    net.is_closed = !settings.is_open;
     net.listen = Some(settings.listen);
     net.targets = settings.peers.iter().map(|(address, id)| Target { address: *address, id: *id }).collect();
     (net.serves_blocks, net.serves_reports, net.serves_certificates, net.takes_messages) = (true, true, true, true);
@@ -164,12 +165,21 @@ pub fn run(settings: Settings) -> Result<(), String> {
 
     let input = Arc::new(Queue::<Input>::new(MOST_OF_ONE));
     let to_worker = Arc::new(Queue::<Task>::new(MOST_MESSAGES));
+    if settings.is_open {
+        println!("warning: anybody may be a peer, which is only for test chains");
+    }
+    let known: BTreeSet<PeerId> = settings.peers.iter().filter_map(|(_, id)| *id).filter(|id| *id != node.id()).collect();
+    if known.len() + 1 < committee.len() {
+        println!("warning: {} peers have a name here, and the committee has {} other members. This one passes no messages on, so it has to know all of them", known.len(), committee.len() - 1);
+    }
     let (to_record, records) = channel::<(u64, Record)>();
     let held = Arc::new(AtomicUsize::new(0));
     let names: Vec<PeerId> = settings.peers.iter().filter_map(|(_, id)| *id).collect();
     let (its_node, its_engine, its_names, its_held) = (node.clone(), input.clone(), names.clone(), held.clone());
+    let its_tasks = to_worker.clone();
     spawn("network", move || {
         let mut named: Vec<Peer> = Vec::new();
+        let mut complained: Option<Instant> = None;
         // Their tickets grow, so the oldest one is the first.
         let mut broken_off: BTreeSet<u64> = BTreeSet::new();
         loop {
@@ -197,7 +207,11 @@ pub fn run(settings: Settings) -> Result<(), String> {
                                 its_held.fetch_add(block.len(), Ordering::SeqCst);
                             }
                         }
-                        peers::Event::Came { peer, id, .. } if its_names.contains(id) => named.push(*peer),
+                        peers::Event::Came { peer, id, .. } if its_names.contains(id) => {
+                            named.push(*peer);
+                            its_engine.know(*peer);
+                            its_tasks.know(*peer);
+                        }
                         peers::Event::Went { peer, .. } => named.retain(|other| other != peer),
                         _ => {}
                     }
@@ -207,7 +221,13 @@ pub fn run(settings: Settings) -> Result<(), String> {
             };
             if let Err(message) = its_engine.message(peer, Input::Network(event)) {
                 pass_by(&its_node, message);
-                if !named.contains(&peer) {
+                if named.contains(&peer) {
+                    // It stays, and what is left out here counts if another one brings it.
+                    if complained.is_none_or(|last| last.elapsed() >= Duration::from_secs(60)) {
+                        complained = Some(Instant::now());
+                        println!("ERROR: peer {peer} has a name, and more of its messages wait than may. New ones are left out");
+                    }
+                } else {
                     // It sends faster than anybody could check, or it was sent away already.
                     its_node.expel(peer, "it sent too many messages");
                     its_engine.bar(peer).into_iter().for_each(|message| pass_by(&its_node, message));
@@ -681,6 +701,7 @@ impl Engine {
                 self.fetcher.went(peer);
                 self.here.remove(&peer);
                 self.input.gone(peer);
+                self.to_worker.gone(peer);
                 if let Some(address) = self.strangers.remove(&peer) {
                     self.left.insert(peer, address);
                 }

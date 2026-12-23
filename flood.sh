@@ -17,6 +17,8 @@ trap 'kill -KILL "${started[@]}" 2>/dev/null || true; wait 2>/dev/null; rm -r "$
 # An older `n42` writes no names, and has another word for the first start.
 first=--new
 names=(); [ ! -e "$folder/c/names" ] || mapfile -t names < "$folder/c/names"; grep -q -a -e '--new is for' "$N42" || first='--floor 0'
+# One that knows no --open lets anybody in.
+! grep -q -a -e '--open is only for' "$N42" || first+=' --open'
 for me in 0 1 2 3; do
   others=()
   for at in 0 1 2 3; do [ $at = $me ] || others+=("127.0.0.1:$((BASE + at))${names[at]:+/${names[at]}}"); done
