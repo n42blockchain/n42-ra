@@ -19,10 +19,11 @@ trap end EXIT
 fail() { echo "FLEET FAILED: $1" >&2; tail -n 5 "$folder"/log-* >&2; exit 1; }
 
 "$program" init testdata/genesis/plain.json "$folder" 4 7742 5
+mapfile -t names < "$folder/names"
 # start MEMBER [OPTION...]
 start() {
   local me=$1 others=() at; shift
-  for at in 0 1 2 3; do [ "$at" = "$me" ] || others+=("127.0.0.1:$((base + at))"); done
+  for at in 0 1 2 3; do [ "$at" = "$me" ] || others+=("127.0.0.1:$((base + at))${names[at]:+/${names[at]}}"); done
   "$program" "$folder/genesis.json" "$folder/member-$me" "$folder/keys-$me" "127.0.0.1:$((base + me))" "$@" "${others[@]}" \
     >> "$folder/log-$me" 2>&1 & members[me]=$!
 }
@@ -47,8 +48,7 @@ done
 sleep $((seconds - SECONDS))
 wait "$load" || fail "the transfers"
 # Another program runs all blocks again from genesis, and checks every seal, result and root.
-name=$(awk '$1 == "listens" { print $NF; exit }' "$folder/log-1")
-timeout 60 "$follow" --live "$folder/genesis.json" "127.0.0.1:$((base + 1))/$name" "$(last 1)" > "$folder/log-follow" 2>&1 \
+timeout 60 "$follow" --live "$folder/genesis.json" "127.0.0.1:$((base + 1))/${names[1]}" "$(last 1)" > "$folder/log-follow" 2>&1 \
   || fail "follow finds something else"
 sent=$(awk '$1 == "sent" { print $2 }' "$folder/log-load")
 grep -q "with $sent transactions" "$folder/log-follow" || { cat "$folder/log-load"; tail -n 3 "$folder/log-follow"; fail "not all transfers are final"; }

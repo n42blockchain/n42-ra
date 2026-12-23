@@ -21,12 +21,14 @@ use store::faulty::FaultyDisk;
 use verify::archive::Sizes;
 use verify::body;
 use verify::chain::Chain;
+use verify::checks::Evidence;
 use verify::read::{blocks, hex, Recorded};
 
 use crate::worker::{Opened, Worker};
 
 mod batch;
 mod fetch;
+mod shared;
 mod world;
 
 const LATE: u64 = u64::MAX;
@@ -43,8 +45,12 @@ fn open(disks: &[FaultyDisk; 2], genesis: &str) -> Result<Opened<FaultyDisk>, St
 
 /// Takes all signatures and evidence as good, which would take too long as often as here. Other tests check them.
 fn trusting(genesis: &str) -> Chain {
+    trusting_chain(Genesis::read(genesis).unwrap(), |_, _, root| Some(*root))
+}
+
+fn trusting_chain(genesis: Genesis, evidence: Evidence) -> Chain {
     let signatures = |header: &Header, _: &Committee| Ok(Certificate::decode(header.extra()?.certificate).ok());
-    Chain::new(genesis).unwrap().with_checks_for_tests(signatures, |_, _, root| Some(*root))
+    Chain::start(genesis).unwrap().with_checks_for_tests(signatures, evidence)
 }
 
 /// The certificate that the header after a block shows for it, if it does.
@@ -265,6 +271,34 @@ fn transactions_get_into_blocks_and_leave_the_pool() {
     // It is a chain like any other's after a start.
     drop(worker);
     assert_eq!(open(&disks, &genesis).unwrap().worker.last_final().hash, last);
+}
+
+/// With the real seals and the real committee: a leader that seals another root of the evidence gets no vote, and nobody
+/// imports its block.
+#[test]
+fn the_evidence_is_checked_before_a_vote() {
+    let (mut worker, _, genesis, start) = fresh(33);
+    let interval = own().settings.interval_ms;
+    let mut parent = genesis;
+    for view in 1u64..=2 {
+        let now = start + view * interval;
+        let link = worker.build(view, &parent, &Certificate::Start, now, &sealer(view)).unwrap();
+        let bytes = worker.bytes(&link.hash).unwrap();
+        let mut block = worker.checks().read(&bytes, body::header(&bytes).unwrap()).unwrap();
+        assert_eq!(block.header.evidence_root == [0; 32], view == 1);
+        block.header.evidence_root[7] ^= 1;
+        // Without a new seal it doesn't even get in.
+        assert!(worker.arrived(&body::write(&block)).unwrap_err().contains("signatures"));
+        let seal = sealer(view)(&block.header.seal_hash().unwrap());
+        let length = block.header.extra.len();
+        block.header.extra[length - SEAL_BYTES..].copy_from_slice(&seal);
+        let wrong = worker.arrived(&body::write(&block)).unwrap().hash;
+        assert_eq!((worker.check(&wrong, now), worker.run(&wrong)), (Verdict::Bad, Verdict::Bad));
+        assert!(worker.refusals.len() == 2 && worker.refusals.iter().all(|why| why.contains("evidence")), "{:?}", worker.refusals);
+        worker.refusals.clear();
+        assert_eq!(worker.check(&link.hash, now), Verdict::Good);
+        parent = link.hash;
+    }
 }
 
 #[test]

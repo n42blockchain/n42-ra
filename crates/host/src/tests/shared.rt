@@ -1,0 +1,229 @@
+//! The blocks that all clients share to compare what they vote for, through all that a member does before it votes.
+
+use std::collections::BTreeMap;
+
+use execute::block::{CONSOLIDATIONS, WITHDRAWALS};
+use member::member::Verdict;
+use profile::account::Account;
+use profile::genesis::{Funded, Genesis};
+use profile::header::Header;
+use profile::json::{parse, Json};
+use profile::number::U256;
+use profile::rlp::Writer;
+use profile::{Address, Hash};
+use store::faulty::FaultyDisk;
+use verify::chain::Chain;
+
+use super::{own, trusting_chain, SIZES};
+use crate::worker::Worker;
+
+/// The root of the evidence that all of them have for the parent. No committee has made it.
+const EVIDENCE: Hash = [
+    0xaf, 0x84, 0x48, 0x71, 0x29, 0xeb, 0x42, 0x72, 0x89, 0x62, 0x9a, 0x98, 0x78, 0xcb, 0xae, 0xeb,
+    0x6b, 0x2c, 0x99, 0x26, 0xe7, 0x86, 0xf8, 0x62, 0xb8, 0xfe, 0xc2, 0xe7, 0x4e, 0x57, 0x5c, 0x79,
+];
+
+fn field<'a>(value: &'a Json, name: &str) -> &'a Json {
+    let Json::Object(fields) = value else { panic!("no object with {name}") };
+    &fields.iter().find(|(known, _)| known == name).unwrap_or_else(|| panic!("no {name}")).1
+}
+
+fn text<'a>(value: &'a Json) -> &'a str {
+    let Json::Text(text) = value else { panic!("no text: {value:?}") };
+    text
+}
+
+fn list(value: &Json) -> &Vec<Json> {
+    let Json::List(items) = value else { panic!("no list") };
+    items
+}
+
+fn number(value: &Json) -> u64 {
+    quantity(value).to_u64().unwrap()
+}
+
+fn quantity(value: &Json) -> U256 {
+    match value {
+        Json::Number(number) => U256::from_u64(*number),
+        _ => U256::from_bytes(&bytes(value)).unwrap(),
+    }
+}
+
+fn bytes(value: &Json) -> Vec<u8> {
+    let digits = text(value).strip_prefix("0x").unwrap();
+    let even = if digits.len() % 2 == 1 { format!("0{digits}") } else { digits.to_string() };
+    if even.is_empty() { Vec::new() } else { verify::read::hex(&even).unwrap() }
+}
+
+fn hash(value: &Json) -> Hash {
+    bytes(value).try_into().unwrap()
+}
+
+fn funded(nonce: u64, balance: U256, code: Vec<u8>) -> Funded {
+    Funded { account: Account { nonce, balance, code_hash: crypto::keccak256(&code) }, code, storage: BTreeMap::new() }
+}
+
+/// The block before that of the vector, which takes the place of genesis.
+fn parent(vector: &Json, maker: Address) -> Genesis {
+    let given = field(vector, "parent");
+    let executed = field(given, "executed");
+    let mut genesis = own();
+    genesis.settings.chain = 1144;
+    genesis.settings.gas_limit = number(field(given, "gasLimit"));
+    genesis.settings.reward = U256::from_u64(1_000_000_000_000_000_000);
+    genesis.settings.faucet = bytes(&Json::Text("0x42e9819036f61bf665d5f727e8c03121f12f586e".to_string())).try_into().unwrap();
+    // The vectors name one maker, and don't say which member it is.
+    for member in &mut genesis.settings.members {
+        member.address = maker;
+    }
+    let head = &mut genesis.header;
+    head.number = number(field(given, "number"));
+    head.time = number(field(given, "timestamp"));
+    head.gas_limit = genesis.settings.gas_limit;
+    head.extra = [&b"N42H"[..], &1u64.to_le_bytes(), &[0; 96]].concat();
+    // What it repeats of genesis is here also what came of it.
+    head.state_root = hash(field(executed, "stateRoot"));
+    head.receipts_root = hash(field(executed, "receiptsRoot"));
+    head.requests_hash = hash(field(executed, "requestsHash"));
+    head.bloom = bytes(field(executed, "logsBloom")).try_into().unwrap();
+    head.gas_used = number(field(executed, "gasUsed"));
+    // The vectors have another number there, from which this base fee followed.
+    let next = U256::from_u64(number(field(given, "baseFeePerGas")));
+    assert_eq!(number(field(given, "gasUsed")) * 2, head.gas_limit);
+    let fees = 1_142_000_000u64..1_143_000_000;
+    let (mut low, mut high) = (fees.start, fees.end);
+    while low < high {
+        let middle = (low + high) / 2;
+        head.base_fee = U256::from_u64(middle);
+        let found = head.next_base_fee().unwrap().to_u64().unwrap();
+        if found < next.to_u64().unwrap() { low = middle + 1 } else { high = middle }
+    }
+    head.base_fee = U256::from_u64(low);
+    assert_eq!(head.next_base_fee(), Some(next));
+
+    genesis.accounts.clear();
+    // The vectors leave out the contracts that each block calls. These do nothing.
+    for at in [WITHDRAWALS, CONSOLIDATIONS] {
+        genesis.accounts.insert(at, funded(1, U256::ZERO, vec![0]));
+    }
+    let Json::Object(accounts) = field(vector, "parentState") else { panic!("no state") };
+    for (at, account) in accounts {
+        let at: Address = bytes(&Json::Text(at.clone())).try_into().unwrap();
+        let (nonce, balance) = (number(field(account, "nonce")), quantity(field(account, "balance")));
+        genesis.accounts.insert(at, funded(nonce, balance, bytes(field(account, "code"))));
+    }
+    genesis
+}
+
+/// The block as it goes over the network, on the parent that is here.
+fn whole(header: Vec<u8>, body: &Json) -> Vec<u8> {
+    let (mut transactions, mut verifiers, mut rewards) = (Writer::new(), Writer::new(), Writer::new());
+    for transaction in list(field(body, "transactions")) {
+        transactions.string(&bytes(transaction));
+    }
+    for verifier in list(field(body, "verifiers")) {
+        verifiers.encoded(&bytes(verifier));
+    }
+    for reward in list(field(body, "rewards")) {
+        let mut one = Writer::new();
+        one.string(&bytes(field(reward, "address")));
+        one.u256(quantity(field(reward, "amount")));
+        rewards.list(one);
+    }
+    let mut fields = Writer::new();
+    fields.encoded(&header);
+    fields.list(transactions);
+    fields.list(verifiers);
+    fields.list(rewards);
+    if *field(body, "zkproof") != Json::Null {
+        fields.string(&bytes(field(body, "zkproof")));
+    }
+    let mut whole = Writer::new();
+    whole.list(fields);
+    whole.finish()
+}
+
+fn open(genesis: Genesis) -> Worker<FaultyDisk> {
+    let chain: Chain = trusting_chain(genesis, |_, _, _| Some(EVIDENCE));
+    Worker::open(FaultyDisk::new(1), FaultyDisk::new(2), chain, SIZES).unwrap().worker
+}
+
+/// Whether this member would vote for the block, and whether it would run it once a quorum has. And what the worker says.
+fn verdicts(vector: &Json, maker: Address) -> (bool, bool, Vec<String>) {
+    let genesis = parent(vector, maker);
+    let mut header = bytes(field(vector, "header"));
+    let mut voted = hash(field(vector, "votedBlockHash"));
+    let mut time = 0;
+    if let Ok(mut read) = Header::decode(&header) {
+        time = read.time * 1000;
+        if read.parent == hash(field(field(vector, "parent"), "hash")) {
+            // Only the name of the parent changes, and so that of the block.
+            let was_named = read.hash() == voted;
+            read.parent = genesis.header.hash();
+            header = read.encode();
+            if was_named {
+                voted = read.hash();
+            }
+        }
+    }
+    let mut worker = open(genesis);
+    if let Err(what) = worker.arrived(&whole(header, field(vector, "body"))) {
+        return (false, false, vec![what]);
+    }
+    let (vote, import) = (worker.check(&voted, time), worker.run(&voted));
+    assert!(worker.problem().is_none(), "{:?}", worker.problem());
+    let mut words = std::mem::take(&mut worker.refusals);
+    if vote == Verdict::NotYet {
+        words.push("the block or its parent isn't here".to_string());
+    }
+    (vote == Verdict::Good, import == Verdict::Good, words)
+}
+
+/// What the worker decided for each of these, in a line, and how often it was which.
+fn try_all(vectors: &[Json], maker: Address) -> (Vec<String>, BTreeMap<[bool; 2], u32>) {
+    let (mut lines, mut counts) = (Vec::new(), BTreeMap::new());
+    for vector in vectors {
+        let name = text(field(vector, "name"));
+        // `execute` tests the one with a template. Two others are about a limit that is lower than that of the profile.
+        if *field(field(vector, "body"), "transactions") == Json::Null || number(field(vector, "maxBlockBytes")) != 64 << 20 {
+            continue;
+        }
+        let expected = ["vote", "import"].map(|what| text(field(vector, what)) == "accept");
+        let (vote, import, words) = verdicts(vector, maker);
+        assert_eq!([vote, import], expected, "{name}: {words:?}");
+        assert_eq!(words.is_empty(), vote, "{name}: {words:?}");
+        *counts.entry(expected).or_insert(0) += 1;
+        if let Some(word) = words.first() {
+            let why = word.lines().next().and_then(|line| line.split(": ").last()).unwrap_or("");
+            // The rule that the vector names is the one that stops the vote, where the worker says a rule.
+            if let Some((_, rule)) = why.split_once("no vote by the rule ") {
+                let rule = rule.split(' ').next().unwrap_or("");
+                assert!(list(field(vector, "checks")).iter().any(|one| text(one) == rule), "{name}: {why}");
+            }
+            lines.push(format!("{name}: {why}"));
+        }
+    }
+    (lines, counts)
+}
+
+#[test]
+fn a_member_votes_as_the_shared_vectors_say() {
+    let file = parse(&std::fs::read_to_string("testdata/includability.json").unwrap()).unwrap();
+    let vectors = list(field(&file, "vectors"));
+    let maker = Header::decode(&bytes(field(&vectors[0], "header"))).unwrap().maker;
+    // Each needs a committee of its own, whose keys take most of the time to check.
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let threads: Vec<_> = vectors.chunks(vectors.len().div_ceil(8)).map(|part| scope.spawn(move || try_all(part, maker))).collect();
+        threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+    });
+    let mut counts: BTreeMap<[bool; 2], u32> = BTreeMap::new();
+    for (lines, some) in results {
+        lines.iter().for_each(|line| println!("{line}"));
+        for (verdict, count) in some {
+            *counts.entry(verdict).or_insert(0) += count;
+        }
+    }
+    let count = |vote: bool, import: bool| counts.get(&[vote, import]).copied().unwrap_or(0);
+    println!("{} get a vote", count(true, true));
+    assert_eq!([count(true, true), count(false, true), count(false, false), count(true, false)], [36, 11, 121, 0]);
+}
