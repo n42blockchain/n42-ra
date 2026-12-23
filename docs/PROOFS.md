@@ -8,6 +8,7 @@ and writes only its own memory, with no use after free and no data race. That is
 
 **Not proved**:
 
+- **Anything about consensus.** No rule of voting, locking or finality is proved.
 - That anything else is correct. One function has a contract so far: `for_linux` of `node` gives Linux only paths that end at
   their first zero and fit. Before that, a path with a zero in it would have been read wrongly. Nothing says that decoding inverts encoding, that a member votes
   once in a view, or that a forged signature is refused. Only the tests speak for that.
