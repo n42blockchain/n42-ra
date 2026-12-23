@@ -1,11 +1,13 @@
 //! Chooses transactions for one block.
+//!
+//! Before a member votes for a block, it judges the transactions by the state before the block (rule AM19). Running the
+//! block isn't enough to pass that: no sender may need ether that it only gets in the same block, and the gas limits of
+//! all transactions have to fit into the block, however little they use.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use execute::block::BlockGas;
-use execute::gas;
 use profile::number::U256;
-use profile::Hash;
+use profile::{Address, Hash};
 
 use crate::{small, Place, Pool, State, Waiting};
 
@@ -19,15 +21,14 @@ const HEAD: usize = 9;
 pub struct Pick<'a> {
     pool: &'a Pool,
     base_fee: U256,
-    gas_limit: u64,
-    /// Without the last one.
-    gas: BlockGas,
+    /// These two are without the last one.
+    gas_left: u64,
     bytes_left: usize,
     /// The next one of each sender. The first number is lower for a higher tip.
     next: BTreeSet<(u128, Hash, Place)>,
+    /// What each of those senders has left of its balance before the block, once its next one is paid.
+    left: BTreeMap<Address, U256>,
     last: Option<&'a Waiting>,
-    /// How much of the last one's gas isn't in `gas`: all, or nothing.
-    is_gas_open: bool,
 }
 
 impl<'a> Pick<'a> {
@@ -35,50 +36,44 @@ impl<'a> Pick<'a> {
         let mut pick = Pick {
             pool,
             base_fee,
-            gas_limit,
-            gas: BlockGas::default(),
+            gas_left: gas_limit,
             bytes_left: bytes,
             next: BTreeSet::new(),
+            left: BTreeMap::new(),
             last: None,
-            is_gas_open: false,
         };
         for sender in pool.senders.keys() {
-            pick.offer((*sender, state.sender(sender).nonce));
+            let account = state.sender(sender);
+            if account.may_send {
+                pick.offer((*sender, account.nonce), account.balance);
+            }
         }
         pick
     }
 
-    /// Lets this one come, if it is here and pays the base fee.
-    fn offer(&mut self, place: Place) {
+    /// Lets this one come, if it is here, pays the base fee, and its sender has enough left.
+    fn offer(&mut self, place: Place, left: U256) {
         let Some(waiting) = self.pool.at(&place) else { return };
         let Some((_, tip)) = waiting.transaction.price(self.base_fee) else { return };
+        let Some(left) = left.subtract(waiting.cost) else { return };
+        self.left.insert(place.0, left);
         self.next.insert((u128::MAX - small(tip), waiting.transaction.hash, place));
     }
 
     /// The next one, which is in the block unless `failed` follows. A sender whose next one doesn't fit gets no more.
     pub fn next(&mut self) -> Option<&'a Waiting> {
         if let Some(last) = self.last.take() {
-            if self.is_gas_open {
-                let gas = last.transaction.gas;
-                self.gas.regular = self.gas.regular.saturating_add(gas.min(gas::MOST_REGULAR));
-                self.gas.state = self.gas.state.saturating_add(gas);
-            }
+            self.gas_left -= last.transaction.gas;
             self.bytes_left -= last.bytes.len() + HEAD;
             let (sender, nonce) = last.place();
-            if let Some(nonce) = nonce.checked_add(1) {
-                self.offer((sender, nonce));
+            if let (Some(nonce), Some(left)) = (nonce.checked_add(1), self.left.remove(&sender)) {
+                self.offer((sender, nonce), left);
             }
         }
         while let Some((_, _, place)) = self.next.pop_first() {
             let Some(waiting) = self.pool.at(&place) else { continue };
-            // The same rule as for running a block.
-            let gas = waiting.transaction.gas;
-            let has_room = gas.min(gas::MOST_REGULAR) <= self.gas_limit.saturating_sub(self.gas.regular)
-                && gas <= self.gas_limit.saturating_sub(self.gas.state)
-                && waiting.bytes.len() + HEAD <= self.bytes_left;
-            if has_room {
+            if waiting.transaction.gas <= self.gas_left && waiting.bytes.len() + HEAD <= self.bytes_left {
                 self.last = Some(waiting);
-                self.is_gas_open = true;
                 return Some(waiting);
             }
         }
@@ -88,13 +83,5 @@ impl<'a> Pick<'a> {
     /// The last one can't be in the block. It leaves its room to others, and its sender gets no more in this block.
     pub fn failed(&mut self) {
         self.last = None;
-    }
-
-    /// What the block has used in all, now that the last one ran. Without this, each one counts with all the gas that
-    /// it may use.
-    pub fn used(&mut self, gas: &BlockGas) {
-        self.gas.regular = gas.regular;
-        self.gas.state = gas.state;
-        self.is_gas_open = false;
     }
 }

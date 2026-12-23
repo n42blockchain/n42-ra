@@ -1,0 +1,149 @@
+//! Whether members vote for what was picked. Rule AM19 judges it by the state before the block.
+
+use evm::Block as Head;
+use execute::block::{transact, Block, BlockGas, Refusal};
+use execute::transaction::Transaction;
+use execute::world::{no_account, to_word, World};
+use profile::account::Account;
+use profile::number::U256;
+use profile::Address;
+
+use super::{number, sender, unsigned, Dice, CHAIN, GAS_LIMIT, PLENTY};
+use crate::{Limits, Pool, State};
+
+const BASE_FEE: u64 = 3;
+
+fn set(world: &mut World, address: Address, nonce: u64, balance: U256) {
+    world.set_account(address, Account { nonce, balance, ..no_account() });
+}
+
+fn world_of(balances: &[u64]) -> World {
+    let mut world = World::empty();
+    for (from, balance) in balances.iter().enumerate() {
+        set(&mut world, sender(from as u64), 0, number(*balance));
+    }
+    world
+}
+
+/// Runs one transaction with the checks of `execute`.
+fn run(world: &mut World, gas_limit: u64, gas: &mut BlockGas, one: &Transaction) -> Result<(), Refusal> {
+    let block = Block {
+        chain: CHAIN,
+        parent: [0; 32],
+        number: 1,
+        time: 1,
+        maker: [0xaa; 20],
+        gas_limit,
+        base_fee: number(BASE_FEE),
+        evidence_root: [0; 32],
+        random: [0; 32],
+        transactions: &[],
+        rewards: &[],
+    };
+    let head = Head {
+        chain: CHAIN,
+        number: 1,
+        time: 1,
+        maker: block.maker,
+        gas_limit,
+        base_fee: to_word(block.base_fee),
+        random: block.random,
+        slot: 1,
+    };
+    transact(world, &block, &head, gas, 0, Ok(one.clone())).map(|_| ())
+}
+
+/// Picks for a block on these balances, and checks each one. It passes if it can run on the state before the block, in
+/// which only its sender's own transactions before it are paid, each at the most that it can cost, and if there is room
+/// for its gas beside all the gas limits before it. Then runs the block. Returns how many it has.
+fn check_block(pool: &Pool, balances: &[u64], gas_limit: u64) -> usize {
+    let before = world_of(balances);
+    let mut pick = pool.pick(&before, number(BASE_FEE), gas_limit, 1 << 20);
+    let mut picked: Vec<Transaction> = Vec::new();
+    while let Some(waiting) = pick.next() {
+        picked.push(waiting.transaction.clone());
+    }
+    let mut declared = 0u64;
+    for (at, one) in picked.iter().enumerate() {
+        let account = State::sender(&before, &one.sender);
+        let (mut left, mut nonce) = (Some(account.balance), account.nonce);
+        for other in picked[..at].iter().filter(|other| other.sender == one.sender) {
+            let cost = other.fee.multiply(other.gas).unwrap().add(other.value).unwrap();
+            left = left.and_then(|left| left.subtract(cost));
+            nonce += 1;
+        }
+        let mut world = world_of(balances);
+        set(&mut world, one.sender, nonce, left.expect("the sender spends more than it has before the block"));
+        let mut gas = BlockGas { paid: declared, regular: declared, state: declared };
+        assert_eq!(run(&mut world, gas_limit, &mut gas, one), Ok(()), "{at} of {}", picked.len());
+        declared += one.gas;
+    }
+    assert!(declared <= gas_limit);
+
+    let (mut world, mut gas) = (world_of(balances), BlockGas::default());
+    for one in &picked {
+        assert_eq!(run(&mut world, gas_limit, &mut gas, one), Ok(()));
+    }
+    picked.len()
+}
+
+fn pool() -> Pool {
+    Pool::new(CHAIN, Limits::usual(GAS_LIMIT))
+}
+
+fn put(pool: &mut Pool, one: Transaction) {
+    let world = world_of(&[PLENTY; 8]);
+    pool.add_read(one, Vec::new(), &world, number(BASE_FEE)).unwrap();
+}
+
+#[test]
+fn no_sender_spends_what_it_gets_in_the_same_block() {
+    let mut pool = pool();
+    let poor = 100_000;
+    put(&mut pool, Transaction { value: number(poor), ..unsigned(sender(1), 0, 5, 10) });
+    put(&mut pool, Transaction { value: number(PLENTY / 2), to: Some(sender(1)), ..unsigned(sender(2), 0, 9, 20) });
+    assert_eq!(check_block(&pool, &[0, poor, PLENTY], GAS_LIMIT), 1);
+    // With just enough, both are in it.
+    let cost = poor + 10 * 21_000;
+    assert_eq!(check_block(&pool, &[0, cost - 1, PLENTY], GAS_LIMIT), 1);
+    assert_eq!(check_block(&pool, &[0, cost, PLENTY], GAS_LIMIT), 2);
+    // Two of one sender have to fit together.
+    put(&mut pool, unsigned(sender(1), 1, 5, 10));
+    assert_eq!(check_block(&pool, &[0, cost + 209_999, PLENTY], GAS_LIMIT), 2);
+    assert_eq!(check_block(&pool, &[0, cost + 210_000, PLENTY], GAS_LIMIT), 3);
+}
+
+#[test]
+fn unused_gas_makes_no_room() {
+    let mut pool = pool();
+    for from in 0..4 {
+        put(&mut pool, Transaction { gas: 16_000_000, ..unsigned(sender(from), 0, 5, 10) });
+    }
+    assert_eq!(check_block(&pool, &[PLENTY; 4], 47_999_999), 2);
+    assert_eq!(check_block(&pool, &[PLENTY; 4], 48_000_000), 3);
+}
+
+#[test]
+fn all_that_is_picked_can_run_on_the_state_before() {
+    let mut dice = Dice(11);
+    let (mut total, mut waiting) = (0usize, 0usize);
+    for _ in 0..300 {
+        let mut pool = pool();
+        for from in 0..8 {
+            for nonce in 0..dice.below(5) {
+                let tip = dice.below(10);
+                put(&mut pool, Transaction {
+                    to: Some(sender(dice.below(8))),
+                    value: number(dice.below(3) * dice.below(1_000_000)),
+                    gas: 21_000 + dice.below(3) * 300_000,
+                    ..unsigned(sender(from), nonce, tip, tip + 1 + dice.below(9))
+                });
+            }
+        }
+        let balances: Vec<u64> = (0..8).map(|_| dice.below(4) * dice.below(5_000_000)).collect();
+        total += check_block(&pool, &balances, dice.below(6_000_000));
+        waiting += pool.len();
+    }
+    // Many are in blocks, and many have to be left out.
+    assert!(total > 500 && waiting > 2 * total, "{total} of {waiting}");
+}
