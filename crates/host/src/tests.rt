@@ -1,0 +1,253 @@
+//! With the faulty disk, and the blocks that the other clients made. What `follow` makes of these is right, so that is
+//! what is compared.
+
+use std::fs::read_to_string;
+
+use bls::SecretKey;
+use keep::blocks::Origin;
+use member::member::Verdict;
+use profile::certificate::{Certificate, Committee, Joined, Phase};
+use profile::genesis::Genesis;
+use profile::header::Header;
+use profile::Hash;
+use store::disk::Disk;
+use store::faulty::FaultyDisk;
+use verify::archive::Sizes;
+use verify::body;
+use verify::chain::Chain;
+use verify::read::{blocks, Recorded};
+
+use crate::worker::{Opened, Worker};
+
+const LATE: u64 = u64::MAX;
+const SIZES: Sizes = Sizes { piece: 300, blocks: 3, bytes: u64::MAX };
+
+fn recorded(name: &str) -> (String, Vec<Recorded>) {
+    let genesis = read_to_string(format!("testdata/recorded/{name}-genesis.json")).unwrap();
+    (genesis, blocks(&read_to_string(format!("testdata/recorded/{name}.txt")).unwrap()).unwrap())
+}
+
+fn open(disks: &[FaultyDisk; 2], genesis: &str) -> Result<Opened<FaultyDisk>, String> {
+    Worker::open(disks[0].clone(), disks[1].clone(), trusting(genesis), SIZES)
+}
+
+/// Takes all signatures and evidence as good, which would take too long as often as here. Other tests check them.
+fn trusting(genesis: &str) -> Chain {
+    let signatures = |header: &Header, _: &Committee| Ok(Certificate::decode(header.extra()?.certificate).ok());
+    Chain::new(genesis).unwrap().with_checks_for_tests(signatures, |_, _, _| true)
+}
+
+/// The certificate that the header after a block shows for it, if it does.
+fn shown(blocks: &[Recorded], hash: &Hash) -> Option<Certificate> {
+    blocks.iter().find_map(|block| {
+        let certificate = Certificate::decode(block.header.extra().unwrap().certificate).ok()?;
+        matches!(certificate, Certificate::Of { block, .. } if block == *hash).then_some(certificate)
+    })
+}
+
+/// Gives the worker what it lacks of these blocks, as the engine would. Every third one gets a vote first.
+fn go_on(worker: &mut Worker<FaultyDisk>, blocks: &[Recorded], steps: &mut Vec<u64>) -> Result<(), String> {
+    let first = worker.last_final().number as usize;
+    let mut waiting: Vec<Hash> = Vec::new();
+    for (at, block) in blocks.iter().enumerate().skip(first) {
+        worker.arrived(&body::write(block)).unwrap();
+        let verdict = if at % 3 == 0 { worker.check(&block.hash, LATE) } else { worker.run(&block.hash) };
+        if verdict != Verdict::Good {
+            assert_eq!(verdict, Verdict::NotYet);
+            return Err(worker.problem().unwrap().to_string());
+        }
+        waiting.push(block.hash);
+        if waiting.len() >= 2 {
+            if let Some(proof) = shown(blocks, &block.hash) {
+                worker.commit(&waiting, &proof)?;
+                waiting.clear();
+                steps.push(block.header.number);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What `follow` makes of the first blocks.
+fn alone(genesis: &str, blocks: &[Recorded]) -> Chain {
+    let mut chain = trusting(genesis);
+    for block in blocks {
+        chain.add(block).unwrap();
+    }
+    chain
+}
+
+#[test]
+fn recorded_blocks_have_the_same_results() {
+    for name in ["requests", "contracts"] {
+        let (genesis, blocks) = recorded(name);
+        let disks = [FaultyDisk::new(1), FaultyDisk::new(2)];
+        let mut worker = open(&disks, &genesis).unwrap().worker;
+        let mut steps = Vec::new();
+        go_on(&mut worker, &blocks, &mut steps).unwrap();
+        assert!(!steps.is_empty(), "{name}");
+        let mut chain = trusting(&genesis);
+        for block in &blocks {
+            chain.add(block).unwrap();
+            match worker.tip(&block.hash) {
+                Some(tip) => assert_eq!((tip.head.hash(), &tip.results), (block.hash, chain.results())),
+                None => assert!(block.header.number < *steps.last().unwrap()),
+            }
+        }
+        // Only what isn't final is in memory and in the log.
+        let left = blocks.len() - *steps.last().unwrap() as usize;
+        assert_eq!(worker.counts(), (left, left));
+        assert_eq!(disks[1].list().unwrap().len(), left);
+    }
+}
+
+/// The disks stop at any operation, by a kill or by a loss of power. What was answered before is there afterwards, and the
+/// same blocks then lead to the same end.
+#[test]
+fn a_crash_at_any_time_loses_no_answer() {
+    let (genesis, blocks) = recorded("requests");
+    let expected = alone(&genesis, &blocks);
+    let mut ends = 0;
+    for is_power in [false, true] {
+        for which in [0usize, 1] {
+            for stop in 1u64.. {
+                let disks = [FaultyDisk::new(stop), FaultyDisk::new(stop + 7)];
+                let mut worker = open(&disks, &genesis).unwrap().worker;
+                disks[which].crash_after(stop);
+                let mut steps = Vec::new();
+                let result = go_on(&mut worker, &blocks, &mut steps);
+                assert_eq!(result.is_err(), disks[which].has_crashed());
+                let held: Vec<Hash> = worker.links().iter().map(|link| link.hash).filter(|hash| worker.tip(hash).is_some()).collect();
+                let last = blocks.last().unwrap().hash;
+                let is_over = result.is_ok();
+                // The last one that ran may have failed to get on the disk.
+                let answered = if is_over { &held[..] } else { &held[..held.len().saturating_sub(1)] };
+                drop(worker);
+                for disk in &disks {
+                    if is_power { disk.restart_after_power_loss() } else { disk.restart_after_kill() }
+                }
+
+                let Opened { mut worker, blocks: found, .. } = open(&disks, &genesis).unwrap();
+                let number = worker.last_final().number;
+                assert!(number >= steps.last().copied().unwrap_or(0), "{stop}");
+                assert_eq!(worker.proof().view() > 0, number > 0);
+                for hash in answered {
+                    let is_final = blocks[..number as usize].iter().any(|block| block.hash == *hash);
+                    assert!(is_final || found.iter().any(|one| one.hash == *hash && one.bytes.is_some()), "{stop}");
+                }
+                go_on(&mut worker, &blocks, &mut Vec::new()).unwrap();
+                assert_eq!(worker.tip(&last).unwrap().results, *expected.results(), "{stop}");
+                if is_over {
+                    break;
+                }
+                ends += 1;
+            }
+        }
+    }
+    assert!(ends > 100, "{ends}");
+}
+
+/// A member's own keys, on the accounts of the vectors.
+fn own() -> Genesis {
+    let mut genesis = Genesis::read_unbound(&read_to_string("testdata/genesis/state.json").unwrap()).unwrap();
+    for (at, member) in genesis.settings.members.iter_mut().enumerate() {
+        member.key = key(at).public_key().to_bytes();
+    }
+    genesis.settings.leader_tenure = 1;
+    genesis.settings.interval_ms = 8000;
+    genesis.header.extra = genesis.settings.digest().to_vec();
+    genesis
+}
+
+fn key(member: usize) -> SecretKey {
+    let mut bytes = [0u8; 32];
+    bytes[31] = member as u8 + 1;
+    SecretKey::from_bytes(&bytes).unwrap()
+}
+
+fn proof(view: u64, block: Hash) -> Certificate {
+    let bytes = Committee::new(&own()).unwrap().signed_bytes(Phase::Commit, view, &block);
+    let votes = [0usize, 1, 2].map(|member| (member, key(member).sign(&bytes)));
+    Certificate::Of { view, block, joined: Joined::new(own().settings.members.len(), &votes).unwrap() }
+}
+
+fn fresh(seed: u64) -> (Worker<FaultyDisk>, [FaultyDisk; 2], Hash, u64) {
+    let disks = [FaultyDisk::new(seed), FaultyDisk::new(seed + 1)];
+    let genesis = own();
+    let (hash, time) = (genesis.header.hash(), genesis.header.time * 1000);
+    let worker = Worker::open(disks[0].clone(), disks[1].clone(), Chain::start(genesis).unwrap(), SIZES).unwrap().worker;
+    (worker, disks, hash, time)
+}
+
+fn sealer(view: u64) -> SecretKey {
+    key((view % own().settings.members.len() as u64) as usize)
+}
+
+/// Two blocks on each parent, of which one becomes final.
+#[test]
+fn built_blocks_are_good_and_branches_go() {
+    let (mut worker, disks, genesis, start) = fresh(5);
+    let (mut parent, mut last) = (genesis, Certificate::Start);
+    let interval = own().settings.interval_ms;
+    for number in 1u64..=9 {
+        let now = start + number * interval + 137;
+        let mut both = Vec::new();
+        for view in [2 * number, 2 * number + 1] {
+            let link = worker.build(view, &parent, &last, now, &sealer(view)).unwrap();
+            assert_eq!((link.parent, link.number, link.view, link.time * 1000), (parent, number, view, now - 137));
+            // Nothing is on the disk before the engine asks.
+            assert!(!disks[1].list().unwrap().iter().any(|name| name.contains(&verify::read::text(&link.hash))));
+            assert_eq!(worker.check(&link.hash, now), Verdict::Good);
+            both.push(link);
+        }
+        // One more on the block that goes.
+        let lost = worker.build(2 * number + 5, &both[0].hash, &last, now + interval, &sealer(2 * number + 5)).unwrap();
+        assert_eq!(worker.run(&lost.hash), Verdict::Good);
+        let final_proof = proof(2 * number + 1, both[1].hash);
+        worker.commit(&[both[1].hash], &final_proof).unwrap();
+        assert_eq!((worker.last_final(), worker.proof()), (both[1], &final_proof));
+        // The engine forgets those beside it. Till then they can't run again.
+        assert_eq!(worker.counts(), (2, 0));
+        assert_eq!(worker.run(&lost.hash), Verdict::NotYet);
+        worker.forget(&[both[0].hash, lost.hash]).unwrap();
+        assert_eq!((worker.counts(), disks[1].list().unwrap().len()), ((0, 0), 0));
+        (parent, last) = (both[1].hash, final_proof);
+    }
+    assert_eq!((worker.problem(), worker.refusals.len()), (None, 0));
+}
+
+#[test]
+fn a_block_waits_for_its_time_and_its_parent() {
+    let (mut worker, disks, genesis, start) = fresh(9);
+    let interval = own().settings.interval_ms;
+    let now = start + interval;
+    let first = worker.build(1, &genesis, &Certificate::Start, now, &sealer(1)).unwrap();
+    // Two seconds before its time are allowed, and nothing before that.
+    assert_eq!(worker.check(&first.hash, now - 2001), Verdict::NotYet);
+    assert_eq!((worker.counts(), disks[1].list().unwrap().len()), ((1, 0), 0));
+    assert_eq!(worker.check(&first.hash, now - 2000), Verdict::Good);
+    let second = worker.build(2, &first.hash, &Certificate::Start, now + interval, &sealer(2)).unwrap();
+    let bytes = worker.bytes(&second.hash).unwrap();
+    // A quorum's word counts whatever the clock here says.
+    assert_eq!(worker.run(&second.hash), Verdict::Good);
+
+    let (mut other, _, _, _) = fresh(11);
+    assert_eq!(other.run(&second.hash), Verdict::NotYet);
+    assert_eq!(other.arrived(&bytes), Ok(second));
+    assert_eq!((other.run(&second.hash), other.check(&second.hash, now + interval)), (Verdict::NotYet, Verdict::NotYet));
+    other.arrived(&worker.bytes(&first.hash).unwrap()).unwrap();
+    assert_eq!((other.run(&first.hash), other.check(&second.hash, now + interval)), (Verdict::Good, Verdict::Good));
+}
+
+/// A vote after the block ran still says so in the log, for the rules of a start.
+#[test]
+fn a_vote_is_in_the_log() {
+    let (mut worker, disks, genesis, start) = fresh(13);
+    let now = start + own().settings.interval_ms;
+    let first = worker.build(1, &genesis, &Certificate::Start, now, &sealer(1)).unwrap();
+    let origin = |disk: &FaultyDisk| keep::blocks::Blocks::open(disk.clone()).unwrap().1.iter().map(|one| one.origin).collect::<Vec<_>>();
+    assert_eq!(worker.run(&first.hash), Verdict::Good);
+    assert_eq!(origin(&disks[1]), [Origin::Run]);
+    assert_eq!(worker.check(&first.hash, now), Verdict::Good);
+    assert_eq!(origin(&disks[1]), [Origin::Check]);
+}
