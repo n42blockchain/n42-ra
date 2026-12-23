@@ -1,5 +1,9 @@
 //! The record on a disk that crashes, fails and is damaged.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
+use member::member::{Event, Link};
 use member::record::{Halt, Record};
 use profile::certificate::{Certificate, Joined, TimeoutCertificate};
 use profile::views::Marks;
@@ -176,17 +180,18 @@ fn the_newer_copy_counts() {
     }
 }
 
-/// The abstaining is in the record itself, and there is no other file with votes. An older record beside it, in one of the
-/// two places or under the name of a file that a crash left, doesn't end it, whichever had more changes.
+/// An older record in one of the two places, in both, or under the name of a file that a crash left, doesn't end the
+/// abstaining, whichever had more changes.
 #[test]
-fn an_older_record_beside_it_doesnt_end_the_abstaining() {
+fn an_older_record_doesnt_end_the_abstaining() {
     let joined = joined(4);
-    for (place, writes) in [(0u32, 0u64), (0, 9), (1, 0), (1, 9), (2, 0), (2, 9)] {
+    for (place, writes) in [(0u32, 0u64), (0, 9), (1, 0), (1, 9), (2, 0), (2, 9), (3, 0), (3, 9)] {
         let mut disk = FaultyDisk::new(1);
         let mut file = RecordFile::create(disk.clone(), OWNER, Record::new()).unwrap();
         for at in 1..6u64 {
             file.write(&record(&joined, at)).unwrap();
         }
+        let before = file.record().clone();
         let old = disk.read_at("record", 0, (COPY + 8192) as usize).unwrap();
         // It is lost, and the member starts again without it.
         disk.remove("record").unwrap();
@@ -198,17 +203,111 @@ fn an_older_record_beside_it_doesnt_end_the_abstaining() {
         match place {
             0 => disk.write_at("record", 0, &old[..8192]).unwrap(),
             1 => disk.write_at("record", COPY, &old[..8192]).unwrap(),
-            _ => {
+            2 => {
                 disk.create("record.tmp").unwrap();
                 disk.write_at("record.tmp", 0, &old).unwrap();
             }
+            _ => disk.write_at("record", 0, &old).unwrap(),
         }
-        match RecordFile::open(disk.clone(), OWNER) {
-            Ok(opened) => assert!(place == 2 && *opened.file.record() == last && last.abstains),
-            // Then it begins as a lost one again.
-            Err(error) => assert!(place < 2 && error == RecordError::Damaged),
+        if place < 3 {
+            let opened = RecordFile::open(disk, OWNER).unwrap();
+            assert!(*opened.file.record() == last && last.abstains && opened.is_repaired == (place < 2));
+            continue;
+        }
+        assert_eq!(RecordFile::look(&disk, &OWNER), Ok((before.clone(), false)));
+        assert_eq!(RecordFile::open(disk.clone(), OWNER).err(), Some(RecordError::Older));
+        assert_eq!(RecordFile::create(disk.clone(), OWNER, Record::new()).err(), Some(RecordError::Exists));
+        // What the old one says is still true, so it bounds the operator's floor.
+        let result = start(disk.clone(), OWNER, &[], 0, Some(before.view)).err();
+        assert_eq!(result, Some(StartError::FloorTooLow { known: before.view }));
+        let started = start(disk, OWNER, &[], 0, None).unwrap();
+        assert!(started.file.record().abstains && started.lost == Some(Lost::Older));
+    }
+}
+
+/// A crash or a failure at each step while a new record takes the place of an older one. The older one never counts again
+/// once the new one was there, and it is still known until then.
+#[test]
+fn a_crash_while_a_record_is_made_again_brings_no_older_one_back() {
+    let joined = joined(4);
+    let mut made = 0;
+    for mode in 0..3u32 {
+        for steps in 0..24u64 {
+            for seed in 0..20u64 {
+                let disk = FaultyDisk::new(seed * 100 + steps);
+                let mut file = RecordFile::create(disk.clone(), OWNER, Record::new()).unwrap();
+                let old = record(&joined, 5);
+                file.write(&old).unwrap();
+                if mode == 2 { disk.fail_after(steps) } else { disk.crash_after(steps) }
+                let blocks = [seen(old.view + 1, Origin::Check)];
+                let is_made = start(disk.clone(), OWNER, &blocks, 0, None).is_ok();
+                match mode {
+                    0 => disk.restart_after_kill(),
+                    1 => disk.restart_after_power_loss(),
+                    _ => disk.fail_after(u64::MAX),
+                }
+                made += is_made as u32;
+                // Without the block, only the number says so.
+                match RecordFile::look(&disk, &OWNER).unwrap() {
+                    (found, is_current) if found == old => assert!(!is_made || !is_current, "{mode} {steps} {seed}"),
+                    (found, is_current) => assert!(found.abstains && found.view > old.view && is_current, "{mode} {steps} {seed}"),
+                }
+                assert!(start(disk, OWNER, &blocks, 0, None).unwrap().file.record().abstains);
+            }
         }
     }
+    assert!(made > 100, "{made}");
+}
+
+/// Reads that fail say nothing about what is there.
+#[test]
+fn a_record_that_cant_be_read_now_isnt_replaced() {
+    let last = record(&joined(4), 5);
+    let mut refused = 0;
+    for steps in 0..8u64 {
+        let disk = UnreadableDisk { inner: FaultyDisk::new(1), fails: Rc::new(Cell::new(false)), only: steps % 3 };
+        let mut file = RecordFile::create(disk.clone(), OWNER, Record::new()).unwrap();
+        file.write(&last).unwrap();
+        disk.fails.set(true);
+        let result = start(disk.clone(), OWNER, &[], 0, None);
+        if disk.only == 2 {
+            assert!(matches!(result.err(), Some(StartError::Record(RecordError::Disk(_)))));
+            assert!(matches!(RecordFile::create(disk.clone(), OWNER, Record::new()).err(), Some(RecordError::Disk(_))));
+            refused += 1;
+        } else {
+            assert!(*result.unwrap().file.record() == last);
+        }
+        disk.fails.set(false);
+        assert_eq!(RecordFile::look(&disk, &OWNER), Ok((last.clone(), true)));
+    }
+    assert!(refused > 0);
+}
+
+/// Its reads fail for the first copy, for the second one, or for both.
+#[derive(Clone)]
+struct UnreadableDisk {
+    inner: FaultyDisk,
+    fails: Rc<Cell<bool>>,
+    only: u64,
+}
+
+impl Disk for UnreadableDisk {
+    fn list(&self) -> Result<Vec<String>, DiskError> { self.inner.list() }
+    fn length(&self, name: &str) -> Result<u64, DiskError> { self.inner.length(name) }
+    fn read_at(&self, name: &str, offset: u64, count: usize) -> Result<Vec<u8>, DiskError> {
+        if self.fails.get() && (self.only == 2 || self.only == (offset > 0) as u64) {
+            return Err(DiskError::Failed("no answer".to_string()));
+        }
+        self.inner.read_at(name, offset, count)
+    }
+    fn create(&mut self, name: &str) -> Result<(), DiskError> { self.inner.create(name) }
+    fn write_at(&mut self, name: &str, offset: u64, bytes: &[u8]) -> Result<(), DiskError> { self.inner.write_at(name, offset, bytes) }
+    fn sync(&mut self, name: &str) -> Result<(), DiskError> { self.inner.sync(name) }
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), DiskError> { self.inner.rename(from, to) }
+    fn remove(&mut self, name: &str) -> Result<(), DiskError> { self.inner.remove(name) }
+    fn sync_names(&mut self) -> Result<(), DiskError> { self.inner.sync_names() }
+    fn close(&mut self, name: &str) { self.inner.close(name) }
+    fn random(&mut self) -> Result<[u8; 32], DiskError> { self.inner.random() }
 }
 
 #[test]
@@ -449,7 +548,12 @@ fn a_start_goes_on_with_its_record() {
     for blocks in [vec![], vec![seen(14, Origin::Check)], vec![seen(3, Origin::Check), seen(15, Origin::Run)]] {
         for floor in [None, Some(0), Some(99)] {
             let started = start(disk.clone(), OWNER, &blocks, 2, floor).unwrap();
-            assert!(*started.file.record() == last && started.lost.is_none() && started.floor == floor);
+            assert!(*started.file.record() == last && started.lost.is_none());
+            // The stored blocks always come before the floor.
+            let link = Link { hash: [3; 32], parent: [0; 32], number: 1, view: 14, time: 9 };
+            let mut expected = vec![Event::Start, Event::Stored { block: link }];
+            expected.extend(floor.map(|view| Event::Floor { view }));
+            assert_eq!(format!("{:?}", started.first_events(&[link])), format!("{expected:?}"));
         }
     }
     let other = Owner { key: [8; 48], ..OWNER };
@@ -468,12 +572,13 @@ fn a_record_older_than_a_checked_block_is_a_lost_one() {
         disk
     };
     let (found, lost) = begin(&disk(), &blocks, 2, None).unwrap();
-    assert!(found == Record::lost() && lost == Some(Lost::Older));
+    // What was known stays in it, for a floor that comes after the next start.
+    assert!(found == Record { view: 17, ..Record::lost() } && lost == Some(Lost::Older));
     for floor in [0u64, 14, 15, 17] {
         let disk = disk();
         assert_eq!(begin(&disk, &blocks, 2, Some(floor)).err(), Some(StartError::FloorTooLow { known: 17 }));
         // Nothing was written.
-        assert_eq!(RecordFile::look(&disk, &OWNER), Ok(old.clone()));
+        assert_eq!(RecordFile::look(&disk, &OWNER), Ok((old.clone(), true)));
     }
     let disk = disk();
     let (found, _) = begin(&disk, &blocks, 2, Some(18)).unwrap();
@@ -497,11 +602,13 @@ fn without_a_record_only_a_right_floor_ends_the_abstaining() {
             disk
         };
         let lost = Some(if is_damaged { Lost::Damaged } else { Lost::Missing });
-        for blocks in [vec![], vec![seen(1, Origin::Run)], vec![seen(9, Origin::Check)]] {
-            assert_eq!(begin(&disk(), &blocks, 0, None), Ok((Record::lost(), lost)));
+        for (blocks, view) in [(vec![], 0), (vec![seen(1, Origin::Run)], 1), (vec![seen(9, Origin::Check)], 9)] {
+            let view = if is_damaged { view.max(1) } else { view };
+            assert_eq!(begin(&disk(), &blocks, 0, None), Ok((Record { view, ..Record::lost() }, lost)));
         }
-        // A new chain, and then what speaks against that.
-        assert_eq!(begin(&disk(), &[], 0, Some(0)), Ok((Record::new(), lost)));
+        // A new chain, and then what speaks against that. Where a record was, the key may have signed.
+        let result = begin(&disk(), &[], 0, Some(0));
+        assert_eq!(result, if is_damaged { Err(StartError::FloorTooLow { known: 1 }) } else { Ok((Record::new(), lost)) });
         for (blocks, last, known) in [(vec![], 1, 1), (vec![seen(1, Origin::Run)], 0, 1), (vec![seen(3, Origin::Check)], 9, 9)] {
             for floor in [0, known] {
                 assert_eq!(begin(&disk(), &blocks, last, Some(floor)).err(), Some(StartError::FloorTooLow { known }));
@@ -520,5 +627,16 @@ fn an_abstaining_member_stays_one_when_it_starts_again() {
     file.write(&later).unwrap();
     let started = start(disk, OWNER, &[], 0, Some(0)).unwrap();
     // The engine raises it to the view that the record has.
-    assert!(*started.file.record() == later && started.floor == Some(0));
+    assert!(*started.file.record() == later);
+    assert!(matches!(started.first_events(&[])[..], [Event::Start, Event::Floor { view: 0 }]));
+}
+
+/// The file with the record is gone, but not the one with its number.
+#[test]
+fn who_had_a_record_cant_begin_with_floor_zero() {
+    let mut disk = FaultyDisk::new(1);
+    RecordFile::create(disk.clone(), OWNER, Record::new()).unwrap();
+    disk.remove("record").unwrap();
+    assert_eq!(begin(&disk, &[], 0, Some(0)).err(), Some(StartError::FloorTooLow { known: 1 }));
+    assert_eq!(begin(&disk, &[], 0, Some(2)).unwrap().0.marks.floor, 2);
 }

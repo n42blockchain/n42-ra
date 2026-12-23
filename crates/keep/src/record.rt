@@ -9,9 +9,9 @@
 //! read may not be on the disk, so the old file is never written again.
 //!
 //! Each record that is made new has a random number, which stays in it. A copy of an earlier one that somebody puts back
-//! has another number. Its count of changes may be higher, so it would win. Two copies with different numbers are taken
-//! for damaged: nobody can tell which one is right, and a member without a record abstains. If the whole file is put back,
-//! nothing here shows it.
+//! has another number, though its count of changes may be higher. The number that counts is in the name of an empty file
+//! beside the record. So an earlier record can't end the abstaining of a later one, unless somebody puts both files back.
+//! An older state of the same record isn't noticed here. Nobody may ever put back copies.
 //!
 //! Opening never makes a record. Without the old one nobody knows what this key has signed, and only the caller knows
 //! whether to begin with `Record::lost` or with the floor of the operator.
@@ -26,6 +26,8 @@ use store::disk::{Disk, DiskError};
 
 const NAME: &str = "record";
 const TEMPORARY: &str = "record.tmp";
+/// What the name of the empty file begins with. The number follows.
+const NUMBER: &str = "number-";
 const MAGIC: [u8; 8] = *b"n42reco1";
 /// The distance between the copies, which exceeds the page of a flash disk and the stripe of a usual array.
 const COPY_BYTES: u64 = 1 << 20;
@@ -43,6 +45,8 @@ pub enum RecordError {
     Damaged,
     /// It is of another key or another chain.
     WrongOwner,
+    /// Another record was made after it.
+    Older,
     /// There is one already.
     Exists,
     /// It would take back something that is on the disk.
@@ -184,44 +188,79 @@ enum Found {
     Missing,
     Damaged,
     Good { copy: Copy, is_whole: bool },
+    /// Only one from before the last one that was made.
+    Older { copy: Copy },
+}
+
+/// The number that counts. It takes one step to change it, so there is never more than one.
+fn current<D: Disk>(disk: &D) -> Result<Option<String>, DiskError> {
+    Ok(disk.list()?.into_iter().find(|name| name.starts_with(NUMBER)))
+}
+
+fn number_name(number: &[u8; 32]) -> String {
+    let mut name = NUMBER.to_string();
+    for byte in number {
+        name.push_str(&format!("{byte:02x}"));
+    }
+    name
 }
 
 fn find<D: Disk>(disk: &D) -> Result<Found, RecordError> {
     if !disk.list().map_err(RecordError::Disk)?.contains(&NAME.to_string()) {
         return Ok(Found::Missing);
     }
-    let (mut newest, mut good): (Option<Copy>, u32) = (None, 0);
+    let current = current(disk).map_err(RecordError::Disk)?;
+    let length = disk.length(NAME).map_err(RecordError::Disk)?;
+    let (mut best, mut good, mut unread): (Option<(bool, Copy)>, u32, Option<DiskError>) = (None, 0, None);
     for offset in [0, COPY_BYTES] {
-        // A copy that can't be read counts as damaged, for the other may be fine.
-        let copy = match disk.read_at(NAME, offset, SLOT_BYTES) {
-            Ok(bytes) => decode(&bytes),
-            Err(DiskError::Crashed) => return Err(RecordError::Disk(DiskError::Crashed)),
-            Err(_) => None,
-        };
-        let Some(copy) = copy else { continue };
-        good += 1;
-        if newest.as_ref().is_some_and(|best| best.number != copy.number) {
-            return Ok(Found::Damaged);
+        if length < offset + SLOT_BYTES as u64 {
+            continue;
         }
-        if newest.as_ref().map_or(true, |best| copy.change > best.change) {
-            newest = Some(copy);
+        let bytes = match disk.read_at(NAME, offset, SLOT_BYTES) {
+            Ok(bytes) => bytes,
+            Err(DiskError::Crashed) => return Err(RecordError::Disk(DiskError::Crashed)),
+            // The other one may be fine.
+            Err(error) => {
+                unread = Some(error);
+                continue;
+            }
+        };
+        let Some(copy) = decode(&bytes) else { continue };
+        let is_current = current == Some(number_name(&copy.number));
+        good += is_current as u32;
+        let is_better = best.as_ref().is_none_or(|(known, other)| (is_current, copy.change) > (*known, other.change));
+        if is_better {
+            best = Some((is_current, copy));
         }
     }
-    Ok(match newest {
-        None => Found::Damaged,
-        Some(copy) => Found::Good { copy, is_whole: good == 2 },
-    })
+    match (best, unread) {
+        (Some((true, copy)), _) => Ok(Found::Good { copy, is_whole: good == 2 }),
+        // The right one may still be there, and may be read the next time. So nothing may take its place.
+        (_, Some(error)) => Err(RecordError::Disk(error)),
+        (Some((false, copy)), None) => Ok(Found::Older { copy }),
+        (None, None) => Ok(Found::Damaged),
+    }
 }
 
 impl<D: Disk> RecordFile<D> {
-    /// The record as it is on the disk. It changes nothing, and nothing is known to be durable.
-    pub fn look(disk: &D, owner: &Owner) -> Result<Record, RecordError> {
-        match find(disk)? {
-            Found::Missing => Err(RecordError::Missing),
-            Found::Damaged => Err(RecordError::Damaged),
-            Found::Good { copy, .. } if copy.owner != *owner => Err(RecordError::WrongOwner),
-            Found::Good { copy, .. } => Ok(copy.record),
+    /// The record as it is on the disk, and whether it is the last one that was made. It changes nothing, and nothing is
+    /// known to be durable.
+    pub fn look(disk: &D, owner: &Owner) -> Result<(Record, bool), RecordError> {
+        let (copy, is_current) = match find(disk)? {
+            Found::Missing => return Err(RecordError::Missing),
+            Found::Damaged => return Err(RecordError::Damaged),
+            Found::Older { copy } => (copy, false),
+            Found::Good { copy, .. } => (copy, true),
+        };
+        if copy.owner != *owner {
+            return Err(RecordError::WrongOwner);
         }
+        Ok((copy.record, is_current))
+    }
+
+    /// Whether a record was ever made here, or was about to be.
+    pub fn was_made(disk: &D) -> Result<bool, RecordError> {
+        Ok(current(disk).map_err(RecordError::Disk)?.is_some())
     }
 
     /// Both copies are durable when this returns, and a member may send nothing before.
@@ -229,7 +268,8 @@ impl<D: Disk> RecordFile<D> {
         match find(&disk)? {
             Found::Missing => Err(RecordError::Missing),
             Found::Damaged => Err(RecordError::Damaged),
-            Found::Good { copy, .. } if copy.owner != owner => Err(RecordError::WrongOwner),
+            Found::Good { copy, .. } | Found::Older { copy } if copy.owner != owner => Err(RecordError::WrongOwner),
+            Found::Older { .. } => Err(RecordError::Older),
             Found::Good { copy: Copy { number, change, record, .. }, is_whole } => {
                 let mut file = RecordFile { disk, owner, number, change: change + 1, record, stopped: false };
                 file.write_file()?;
@@ -241,15 +281,29 @@ impl<D: Disk> RecordFile<D> {
     /// Makes the first record, or takes the place of one that is damaged in both copies. It refuses if a good one is there,
     /// whoever's it is.
     pub fn create(disk: D, owner: Owner, record: Record) -> Result<RecordFile<D>, RecordError> {
-        if let Found::Good { .. } = find(&disk)? {
-            return Err(RecordError::Exists);
+        match find(&disk)? {
+            Found::Good { .. } | Found::Older { .. } => Err(RecordError::Exists),
+            Found::Missing | Found::Damaged => RecordFile::begin_again(disk, owner, record),
         }
-        RecordFile::begin_again(disk, owner, record)
     }
 
     /// The same, whatever is there. Only `start::start` may do this, once it knows that the record there is too old.
     pub(crate) fn begin_again(mut disk: D, owner: Owner, record: Record) -> Result<RecordFile<D>, RecordError> {
         let number = disk.random().map_err(RecordError::Disk)?;
+        // First the number, so that from now on no earlier record counts, also after a crash.
+        let renew = |disk: &mut D| {
+            let name = number_name(&number);
+            match current(disk)? {
+                Some(before) => disk.rename(&before, &name)?,
+                None => {
+                    disk.create(&name)?;
+                    disk.sync(&name)?;
+                }
+            }
+            disk.close(&name);
+            disk.sync_names()
+        };
+        renew(&mut disk).map_err(RecordError::Disk)?;
         let mut file = RecordFile { disk, owner, number, change: 1, record, stopped: false };
         file.write_file()?;
         Ok(file)
