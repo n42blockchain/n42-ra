@@ -1,0 +1,399 @@
+#![dialect(Rust)]
+
+//! Transactions of Profile 1 that wait for a block.
+//!
+//! Anyone can send them, so all is limited: the pool, what one sender may have in it, and how far ahead a nonce may be.
+//! Nothing here has a clock, a thread or IO. The caller gives the state and the base fee.
+//!
+//! What a transaction pays is its tip at the current base fee, and less than nothing if it can't pay that fee. None can
+//! run before those of its sender with lower nonces. So when the pool is full, the one that pays least shows which
+//! sender loses one, and that is the one with the sender's highest nonce. No gap comes from that.
+
+mod pick;
+
+pub use crate::pick::Pick;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::mem::size_of;
+
+use crypto::keccak256;
+use execute::transaction::{Authorization, Transaction, TransactionError};
+use execute::world::{no_account, World};
+use profile::number::U256;
+use profile::{Address, Hash};
+
+/// EIP-4844. This profile doesn't have them.
+const BLOBS: u8 = 3;
+/// About what a transaction takes here besides its lists: its fields, and its places in the maps.
+const OVERHEAD: usize = 1024;
+
+/// What the pool has to know of an account.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Sender {
+    pub nonce: u64,
+    pub balance: U256,
+    /// Whether it has no code, or only the name of another account's (EIP-3607 and EIP-7702).
+    pub may_send: bool,
+}
+
+/// The state after a block.
+pub trait State {
+    /// An account that doesn't exist is an empty one.
+    fn sender(&self, address: &Address) -> Sender;
+}
+
+impl State for World {
+    fn sender(&self, address: &Address) -> Sender {
+        let account = self.account(address);
+        let may_send = account.code_hash == no_account().code_hash || self.is_delegated(&account.code_hash);
+        Sender { nonce: account.nonce, balance: account.balance, may_send }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// The gas limit of the chain's blocks.
+    pub gas: u64,
+    /// The bytes of one transaction.
+    pub longest: usize,
+    /// How many different nonces a sender can use, from its account's on.
+    pub ahead: u64,
+    pub count: usize,
+    /// About how much memory all of them take, which is more than their own bytes.
+    pub bytes: usize,
+    pub count_each: usize,
+    pub bytes_each: usize,
+}
+
+impl Limits {
+    pub fn usual(gas: u64) -> Limits {
+        Limits {
+            gas,
+            // The gas for data, for lists and for authorizations allows less than this, so nothing longer is valid.
+            longest: 540_000,
+            ahead: 64,
+            count: 65_536,
+            bytes: 256 << 20,
+            count_each: 64,
+            bytes_each: 4 << 20,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PoolError {
+    TooLong,
+    Blobs,
+    /// This one waits already.
+    Known,
+    /// It can't be read, or is wrong in any state.
+    Transaction(TransactionError),
+    /// The sender is a contract.
+    Contract,
+    /// The nonce is used already.
+    Nonce,
+    TooFarAhead,
+    /// The sender couldn't pay for this one and all its others.
+    Balance,
+    /// Another one with this nonce waits, and this one doesn't pay 10% more, both as its tip and in all.
+    NotRaised,
+    /// A nonce before it is missing, and the pool is half full.
+    Gap,
+    /// The sender has too many already, and all of them come before this one.
+    SenderFull,
+    /// The pool is full, and the others pay more.
+    Full,
+}
+
+/// A transaction in the pool.
+pub struct Waiting {
+    pub transaction: Transaction,
+    /// As a block has it.
+    pub bytes: Vec<u8>,
+    tip: u128,
+    fee: u128,
+    /// The most that it can take from its sender.
+    cost: U256,
+    /// About the memory that it takes.
+    size: usize,
+    /// Lower for one that came later.
+    age: u64,
+}
+
+impl Waiting {
+    /// `None` if no balance is enough for it.
+    fn new(transaction: Transaction, bytes: Vec<u8>, age: u64) -> Option<Waiting> {
+        let cost = transaction.fee.multiply(transaction.gas)?.add(transaction.value)?;
+        let (tip, fee) = (small(transaction.tip), small(transaction.fee));
+        let size = size(&transaction, &bytes);
+        Some(Waiting { transaction, bytes, tip, fee, cost, size, age })
+    }
+
+    fn place(&self) -> Place {
+        (self.transaction.sender, self.transaction.nonce)
+    }
+}
+
+/// The sender and the nonce.
+type Place = (Address, u64);
+/// A price and the age, so that of two with the same price the later one comes first.
+type Rank = (u128, u64, Place);
+
+/// Those of one sender. There is always one.
+struct Own {
+    waiting: BTreeMap<u64, Box<Waiting>>,
+    bytes: usize,
+}
+
+pub struct Pool {
+    chain: u64,
+    limits: Limits,
+    senders: BTreeMap<Address, Own>,
+    places: BTreeMap<Hash, Place>,
+    /// What one pays is the lower one of its tip and of its fee without the base fee. So the first of these or the
+    /// first of those pays least, at any base fee.
+    by_tip: BTreeSet<Rank>,
+    by_fee: BTreeSet<Rank>,
+    bytes: usize,
+    next_age: u64,
+}
+
+impl Pool {
+    pub fn new(chain: u64, limits: Limits) -> Pool {
+        Pool {
+            chain,
+            limits,
+            senders: BTreeMap::new(),
+            places: BTreeMap::new(),
+            by_tip: BTreeSet::new(),
+            by_fee: BTreeSet::new(),
+            bytes: 0,
+            next_age: u64::MAX,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.places.len()
+    }
+
+    /// About how much memory it takes.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn get(&self, hash: &Hash) -> Option<&Waiting> {
+        self.at(self.places.get(hash)?)
+    }
+
+    fn at(&self, place: &Place) -> Option<&Waiting> {
+        let waiting: &Waiting = self.senders.get(&place.0)?.waiting.get(&place.1)?;
+        Some(waiting)
+    }
+
+    /// Takes a transaction as a block has it, and returns its hash. `state` is the one after the last block, final or
+    /// not, and `base_fee` that of the next block. One that is refused changes nothing.
+    pub fn add<S: State>(&mut self, bytes: &[u8], state: &S, base_fee: U256) -> Result<Hash, PoolError> {
+        if bytes.len() > self.limits.longest {
+            return Err(PoolError::TooLong);
+        }
+        if bytes.first() == Some(&BLOBS) {
+            return Err(PoolError::Blobs);
+        }
+        // Gossip brings most of them more than once, and the signature takes much longer than this.
+        if self.places.contains_key(&keccak256(bytes)) {
+            return Err(PoolError::Known);
+        }
+        let transaction = Transaction::read(bytes, self.chain).map_err(PoolError::Transaction)?;
+        self.add_read(transaction, bytes.to_vec(), state, base_fee)
+    }
+
+    fn add_read<S: State>(
+        &mut self,
+        transaction: Transaction,
+        bytes: Vec<u8>,
+        state: &S,
+        base_fee: U256,
+    ) -> Result<Hash, PoolError> {
+        // It may wait until the base fee is low enough.
+        transaction.check(U256::ZERO, self.limits.gas).map_err(PoolError::Transaction)?;
+        let hash = transaction.hash;
+        let account = state.sender(&transaction.sender);
+        if !account.may_send {
+            return Err(PoolError::Contract);
+        }
+        let ahead = transaction.nonce.checked_sub(account.nonce).ok_or(PoolError::Nonce)?;
+        if ahead >= self.limits.ahead {
+            return Err(PoolError::TooFarAhead);
+        }
+        let new = Waiting::new(transaction, bytes, self.next_age).ok_or(PoolError::Balance)?;
+        let place = new.place();
+        self.check_with_others(&new, &account, ahead)?;
+
+        let mut gone = Vec::new();
+        if let Some(old) = self.remove(&place) {
+            gone.push(old);
+        }
+        self.insert(Box::new(new));
+        if let Err(error) = self.make_room(&place, small(base_fee), &mut gone) {
+            for old in gone {
+                self.insert(old);
+            }
+            return Err(error);
+        }
+        self.next_age -= 1;
+        Ok(hash)
+    }
+
+    /// Checks one beside the others of its sender, of which there are few. `ahead` is how many nonces are before it.
+    fn check_with_others(&self, new: &Waiting, account: &Sender, ahead: u64) -> Result<(), PoolError> {
+        let nonce = new.transaction.nonce;
+        let mut left = account.balance.subtract(new.cost);
+        let mut before = 0u64;
+        if let Some(own) = self.senders.get(&new.transaction.sender) {
+            if let Some(old) = own.waiting.get(&nonce) {
+                if !is_raised(old.tip, new.tip) || !is_raised(old.fee, new.fee) {
+                    return Err(PoolError::NotRaised);
+                }
+            }
+            // Those with lower nonces are in blocks that aren't final, and the balance is without them already.
+            for (other, waiting) in own.waiting.range(account.nonce..) {
+                if *other != nonce {
+                    left = left.and_then(|left| left.subtract(waiting.cost));
+                }
+                if *other < nonce {
+                    before += 1;
+                }
+            }
+        }
+        if left.is_none() {
+            return Err(PoolError::Balance);
+        }
+        // One behind a gap may never run, whatever it says that it pays. So those get at most half of the pool.
+        let is_crowded = self.len() >= self.limits.count / 2
+            || self.bytes.saturating_add(new.size) > self.limits.bytes / 2;
+        if before < ahead && is_crowded {
+            return Err(PoolError::Gap);
+        }
+        Ok(())
+    }
+
+    /// Removes others until all is within the limits, and puts them into `gone`. If the new one has to go, that is the
+    /// error, and it isn't here any more.
+    fn make_room(&mut self, new: &Place, base_fee: u128, gone: &mut Vec<Box<Waiting>>) -> Result<(), PoolError> {
+        loop {
+            let has_too_many = self.senders.get(&new.0).map_or(false, |own| {
+                own.waiting.len() > self.limits.count_each || own.bytes > self.limits.bytes_each
+            });
+            let is_too_full = self.len() > self.limits.count || self.bytes > self.limits.bytes;
+            if !has_too_many && !is_too_full {
+                return Ok(());
+            }
+            let loser = if has_too_many { Some(new.0) } else { self.pays_least(base_fee) };
+            let Some(last) = loser.and_then(|sender| self.last_of(&sender)) else { return Ok(()) };
+            let Some(removed) = self.remove(&last) else { return Ok(()) };
+            if last == *new {
+                return Err(if has_too_many { PoolError::SenderFull } else { PoolError::Full });
+            }
+            gone.push(removed);
+        }
+    }
+
+    /// The sender of the one that pays least, and of the one that came last if several do.
+    fn pays_least(&self, base_fee: u128) -> Option<Address> {
+        let ((tip, tip_age, by_tip), (fee, fee_age, by_fee)) = (self.by_tip.first()?, self.by_fee.first()?);
+        // The fee at which both pay the same. If there is no such number, every fee is lower.
+        let is_by_fee = match tip.checked_add(base_fee) {
+            Some(same) => *fee < same || (*fee == same && fee_age < tip_age),
+            None => true,
+        };
+        Some(if is_by_fee { by_fee.0 } else { by_tip.0 })
+    }
+
+    fn last_of(&self, sender: &Address) -> Option<Place> {
+        let (nonce, _) = self.senders.get(sender)?.waiting.last_key_value()?;
+        Some((*sender, *nonce))
+    }
+
+    fn insert(&mut self, new: Box<Waiting>) {
+        let place = new.place();
+        self.by_tip.insert((new.tip, new.age, place));
+        self.by_fee.insert((new.fee, new.age, place));
+        self.places.insert(new.transaction.hash, place);
+        self.bytes += new.size;
+        let own = self.senders.entry(place.0).or_insert(Own { waiting: BTreeMap::new(), bytes: 0 });
+        own.bytes += new.size;
+        own.waiting.insert(place.1, new);
+    }
+
+    fn remove(&mut self, place: &Place) -> Option<Box<Waiting>> {
+        let own = self.senders.get_mut(&place.0)?;
+        let old = own.waiting.remove(&place.1)?;
+        own.bytes -= old.size;
+        if own.waiting.is_empty() {
+            self.senders.remove(&place.0);
+        }
+        self.bytes -= old.size;
+        self.places.remove(&old.transaction.hash);
+        self.by_tip.remove(&(old.tip, old.age, *place));
+        self.by_fee.remove(&(old.fee, old.age, *place));
+        Some(old)
+    }
+
+    /// Transactions for a block on this state, the best first. The state may be that of any branch.
+    pub fn pick<S: State>(&self, state: &S, base_fee: U256, gas_limit: u64, bytes: usize) -> Pick<'_> {
+        Pick::new(self, state, base_fee, gas_limit, bytes)
+    }
+
+    /// To be called with each block that becomes final, and with no other. It takes the accounts that the block
+    /// changed, with their nonces and balances after it, and removes what is used, and the last ones that the sender
+    /// can't pay any more.
+    pub fn advance(&mut self, changed: &[(Address, u64, U256)]) {
+        for (sender, nonce, balance) in changed {
+            let Some(own) = self.senders.get(sender) else { continue };
+            let mut gone = Vec::new();
+            let mut left = Some(*balance);
+            for (at, waiting) in &own.waiting {
+                if at >= nonce {
+                    left = left.and_then(|left| left.subtract(waiting.cost));
+                }
+                if at < nonce || left.is_none() {
+                    gone.push((*sender, *at));
+                }
+            }
+            for place in &gone {
+                self.remove(place);
+            }
+        }
+    }
+}
+
+/// Whether a price is at least 10% higher, and higher at all.
+fn is_raised(old: u128, new: u128) -> bool {
+    let tenth = old / 10 + (old % 10 != 0) as u128;
+    match old.checked_add(tenth) {
+        Some(least) => new >= least && new > old,
+        None => false,
+    }
+}
+
+/// Prices of transactions have no more than 128 bits. A base fee that has more is above all of them.
+fn small(price: U256) -> u128 {
+    let bytes = price.to_bytes();
+    let (mut high, mut low) = ([0u8; 16], [0u8; 16]);
+    high.copy_from_slice(&bytes[..16]);
+    low.copy_from_slice(&bytes[16..]);
+    if high == [0u8; 16] { u128::from_be_bytes(low) } else { u128::MAX }
+}
+
+/// Short lists can take several times as much memory as the bytes that they came in.
+fn size(transaction: &Transaction, bytes: &Vec<u8>) -> usize {
+    let mut size = OVERHEAD + bytes.capacity() + transaction.data.capacity();
+    size += transaction.access.capacity() * size_of::<(Address, Vec<Hash>)>();
+    for (_, slots) in &transaction.access {
+        size += slots.capacity() * size_of::<Hash>();
+    }
+    size + transaction.authorizations.capacity() * size_of::<Authorization>()
+}
+
+#[cfg(test)]
+mod tests;
