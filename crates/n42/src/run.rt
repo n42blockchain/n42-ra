@@ -1,7 +1,7 @@
 //! The threads of a member, and what goes between them.
 
 use std::collections::VecDeque;
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -13,6 +13,7 @@ use execute::transaction::TransactionError;
 use host::batch;
 use host::core::{work, Core, Done, Job, Order};
 use host::fetch::{Fetcher, Want};
+use host::queue::Queue;
 use host::start::{start, Disks, Ready};
 use host::worker::Worker;
 use keep::record::{Owner, RecordFile};
@@ -118,24 +119,33 @@ pub fn run(settings: Settings) -> Result<(), String> {
     node.set_height(worker.last_final().number);
     println!("listens on {}, as {}", settings.listen, node.id().to_text());
 
-    let (to_engine, input) = channel::<Input>();
+    let input = Arc::new(Queue::<Input>::new());
     let (to_worker, tasks) = channel::<Task>();
     let crowd = Arc::new(AtomicUsize::new(0));
     let (to_record, records) = channel::<(u64, Record)>();
-    let (its_node, its_engine) = (node.clone(), to_engine.clone());
+    let (its_node, its_engine) = (node.clone(), input.clone());
     spawn("network", move || {
         loop {
             // A quiet hour isn't the end.
             let Some(event) = its_node.next(Instant::now() + Duration::from_secs(3600)) else { continue };
-            if its_engine.send(Input::Network(event)).is_err() {
-                return;
+            // Each of these may cost the engine several signatures. The others cost little, and each peer has only a few open.
+            let (peer, id) = match &event {
+                peers::Event::Check { peer, id, .. } => (*peer, *id),
+                _ => {
+                    its_engine.notice(Input::Network(event));
+                    continue;
+                }
+            };
+            if its_engine.message(peer, Input::Network(event)).is_err() {
+                its_node.judge(&id, Verdict::Ignore);
             }
         }
     })?;
-    let (its_node, its_engine) = (node.clone(), to_engine.clone());
+    let (its_node, its_engine) = (node.clone(), input.clone());
     let its_crowd = crowd.clone();
     spawn("blocks", move || work_on(worker, &tasks, &its_node, &its_engine, &seal_key, &its_crowd))?;
-    spawn("record", move || write_down(file, &records, &to_engine))?;
+    let its_engine = input.clone();
+    spawn("record", move || write_down(file, &records, &its_engine))?;
 
     // The names of the other members' nodes.
     let names: Vec<_> = settings.peers.iter().filter_map(|(_, id)| *id).collect();
@@ -172,7 +182,7 @@ fn work_on(
     mut worker: Worker<Folder>,
     tasks: &Receiver<Task>,
     node: &Node,
-    engine: &Sender<Input>,
+    engine: &Queue<Input>,
     key: &bls::SecretKey,
     crowd: &AtomicUsize,
 ) {
@@ -199,7 +209,8 @@ fn work_on(
             Some(problem) => Input::Broken(problem.to_string()),
             None => Input::Done(done),
         };
-        if engine.send(answer).is_err() || worker.problem().is_some() {
+        engine.own(answer);
+        if worker.problem().is_some() {
             return;
         }
     }
@@ -241,7 +252,7 @@ fn serve(worker: &Worker<Folder>, request: Request) -> Vec<Part> {
 }
 
 /// Writes the newest record, which stands for all before it.
-fn write_down(mut file: RecordFile<Folder>, records: &Receiver<(u64, Record)>, engine: &Sender<Input>) {
+fn write_down(mut file: RecordFile<Folder>, records: &Receiver<(u64, Record)>, engine: &Queue<Input>) {
     while let Ok(mut newest) = records.recv() {
         while let Ok(next) = records.try_recv() {
             newest = next;
@@ -252,7 +263,8 @@ fn write_down(mut file: RecordFile<Folder>, records: &Receiver<(u64, Record)>, e
             Err(error) => Input::Broken(format!("the record: {error:?}")),
         };
         let is_over = matches!(answer, Input::Broken(_));
-        if engine.send(answer).is_err() || is_over {
+        engine.own(answer);
+        if is_over {
             return;
         }
     }
@@ -281,7 +293,7 @@ struct Engine {
 }
 
 impl Engine {
-    fn go_on(&mut self, input: &Receiver<Input>) -> Result<(), String> {
+    fn go_on(&mut self, input: &Queue<Input>) -> Result<(), String> {
         loop {
             let member = self.core.member();
             let is_over = self.core.durable().halted.is_some();
@@ -290,20 +302,24 @@ impl Engine {
             let wait = self.core.member().next_deadline().saturating_sub(now());
             let asks = self.reports.next_deadline().min(self.ways.next_deadline());
             let wait = wait.min(asks.saturating_sub(self.steady())).min(1000);
-            match input.recv_timeout(Duration::from_millis(wait)) {
-                Ok(Input::Network(event)) => self.hear(event)?,
-                Ok(Input::Done(done)) => self.finish(done)?,
-                Ok(Input::Written { ticket }) => {
-                    let was_silent = self.core.durable().abstains;
-                    self.step(Event::Recorded { ticket })?;
-                    let durable = self.core.durable();
-                    if was_silent && !durable.abstains {
-                        println!("may sign above view {}, as it holds the commit of view {}", durable.marks.floor, durable.committed.view());
+            if let Some((peer, next)) = input.next(Duration::from_millis(wait)) {
+                let began = Instant::now();
+                match next {
+                    Input::Network(event) => self.hear(event)?,
+                    Input::Done(done) => self.finish(done)?,
+                    Input::Written { ticket } => {
+                        let was_silent = self.core.durable().abstains;
+                        self.step(Event::Recorded { ticket })?;
+                        let durable = self.core.durable();
+                        if was_silent && !durable.abstains {
+                            println!("may sign above view {}, as it holds the commit of view {}", durable.marks.floor, durable.committed.view());
+                        }
                     }
+                    Input::Broken(what) => return Err(what),
                 }
-                Ok(Input::Broken(what)) => return Err(what),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Err("a thread has ended".to_string()),
+                if let Some(peer) = peer {
+                    input.took(peer, began.elapsed());
+                }
             }
             if now() >= self.core.member().next_deadline() {
                 self.step(Event::Tick)?;
@@ -355,8 +371,8 @@ impl Engine {
                     }
                     self.publish(&message);
                 }
-                Order::Fetch { block } => self.fetch(Want::Block(block)),
-                Order::FetchRange { from } => self.fetch(Want::From(from)),
+                Order::Fetch { block } => self.fetch(Want::Block(block))?,
+                Order::FetchRange { from } => self.fetch(Want::From(from))?,
                 Order::Undecided { proof } => println!("odd: view {} made a block final that isn't known here", proof.view()),
                 Order::Accuse { member, phase, view, first, second } => {
                     let line = format!("member {member} signed {} and {} as {phase:?} of view {view}", text(&first.0), text(&second.0));
@@ -383,13 +399,16 @@ impl Engine {
         }
     }
 
-    fn fetch(&mut self, want: Want) {
+    fn fetch(&mut self, want: Want) -> Result<(), String> {
         let now = self.steady();
-        if let Some((peer, request)) = self.fetcher.want(now, want) {
+        let late = self.fetcher.give_up(now, want);
+        if let Some((peer, request)) = self.fetcher.want(want) {
             if let Some(ticket) = self.node.ask(peer, request) {
                 self.fetcher.asked(now, ticket, peer, want);
             }
         }
+        // Whoever gave these was too slow to be told of a fault.
+        late.map_or(Ok(()), |job| self.give(job, Source::Nobody))
     }
 
     fn finish(&mut self, mut done: Done) -> Result<(), String> {
@@ -434,12 +453,12 @@ impl Engine {
             peers::Event::Came { peer, .. } => self.fetcher.came(peer),
             peers::Event::Went { peer, .. } => self.fetcher.went(peer),
             peers::Event::Height { peer, height } => self.fetcher.height(peer, height),
-            peers::Event::Check { topic: Topic::Block, id, data } => match Topic::Block.unpack(&data) {
+            peers::Event::Check { topic: Topic::Block, id, data, .. } => match Topic::Block.unpack(&data) {
                 Ok(_) if self.sources.len() >= MOST_WAITING => self.node.judge(&id, Verdict::Ignore),
                 Ok(block) => self.give(Job::Arrived { block }, Source::Gossip(id))?,
                 Err(_) => self.node.judge(&id, Verdict::Reject),
             },
-            peers::Event::Check { topic: Topic::Transactions, id, data } => match Topic::Transactions.unpack(&data) {
+            peers::Event::Check { topic: Topic::Transactions, id, data, .. } => match Topic::Transactions.unpack(&data) {
                 Ok(message) if message.len() > LONGEST_MESSAGE => self.node.judge(&id, Verdict::Reject),
                 Ok(_) if self.crowd.load(Ordering::SeqCst) >= MOST_MESSAGES => self.node.judge(&id, Verdict::Ignore),
                 Ok(message) => {
@@ -449,7 +468,7 @@ impl Engine {
                 }
                 Err(_) => self.node.judge(&id, Verdict::Reject),
             },
-            peers::Event::Check { topic, id, data } => {
+            peers::Event::Check { topic, id, data, .. } => {
                 let message = topic.unpack(&data).map_err(|_| OpenError::Malformed).and_then(|bytes| Message::open(&bytes, &self.committee));
                 // The engine checks the signatures. As this passes nothing on, no peer has to wait for that.
                 let verdict = if matches!(message, Err(OpenError::Malformed)) { Verdict::Reject } else { Verdict::Ignore };
@@ -458,7 +477,7 @@ impl Engine {
                     self.step(Event::Received { message })?;
                 }
             }
-            peers::Event::Part { ticket, peer, part } => match self.fetcher.part(ticket, part) {
+            peers::Event::Part { ticket, peer, part } => match self.fetcher.part(steady, ticket, part) {
                 Ok(Some(job)) => self.give(job, Source::Peer(peer))?,
                 Ok(None) => {}
                 Err(fault) => self.node.expel(peer, fault),
