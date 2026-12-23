@@ -1,0 +1,108 @@
+//! As much of HTTP/1.1 as a client of JSON-RPC needs, for programs on this computer only.
+
+use std::io::{Error, ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+const MOST_CALLERS: usize = 64;
+const LONGEST_HEAD: usize = 16 << 10;
+const LONGEST_BODY: usize = 5 << 20;
+/// How long a caller may be silent, or not take its answer.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// Answers each body that comes with what `answer` makes of it. Each caller has a thread. The address is the one in use.
+pub fn listen(port: u16, answer: impl Fn(&str) -> String + Send + Sync + 'static) -> std::io::Result<SocketAddr> {
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))?;
+    let address = listener.local_addr()?;
+    let (answer, callers) = (Arc::new(answer), Arc::new(AtomicUsize::new(0)));
+    std::thread::Builder::new().name("rpc".to_string()).spawn(move || loop {
+        let Ok((socket, _)) = listener.accept() else {
+            // There may be no more descriptors for a while.
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        };
+        if callers.fetch_add(1, Ordering::SeqCst) >= MOST_CALLERS {
+            callers.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        }
+        let (its_answer, its_callers) = (answer.clone(), callers.clone());
+        let thread = std::thread::Builder::new().name("rpc caller".to_string()).spawn(move || {
+            // Whoever leaves early has no use for the reason.
+            let _ = serve(socket, &*its_answer);
+            its_callers.fetch_sub(1, Ordering::SeqCst);
+        });
+        if thread.is_err() {
+            callers.fetch_sub(1, Ordering::SeqCst);
+        }
+    })?;
+    Ok(address)
+}
+
+fn serve(mut socket: TcpStream, answer: &impl Fn(&str) -> String) -> std::io::Result<()> {
+    socket.set_read_timeout(Some(PATIENCE))?;
+    socket.set_write_timeout(Some(PATIENCE))?;
+    socket.set_nodelay(true)?;
+    let mut came: Vec<u8> = Vec::new();
+    loop {
+        let end = loop {
+            if let Some(at) = came.windows(4).position(|four| four == b"\r\n\r\n") {
+                break at;
+            }
+            if came.len() > LONGEST_HEAD {
+                return refuse(&mut socket, "431 Request Header Fields Too Large");
+            }
+            more(&mut socket, &mut came)?;
+        };
+        let head = String::from_utf8_lossy(&came[..end]).to_ascii_lowercase();
+        came.drain(..end + 4);
+        let field = |name: &str| head.lines().skip(1).find_map(|line| line.split_once(':').filter(|(key, _)| *key == name).map(|(_, value)| value.trim()));
+        if !head.starts_with("post ") {
+            return refuse(&mut socket, "405 Method Not Allowed");
+        }
+        // A page in a browser can't send this kind to another place without asking first, which gets no leave here.
+        if !field("content-type").is_some_and(|kind| kind.starts_with("application/json")) {
+            return refuse(&mut socket, "415 Unsupported Media Type");
+        }
+        if field("transfer-encoding").is_some() {
+            return refuse(&mut socket, "411 Length Required");
+        }
+        let Some(length) = field("content-length").and_then(|length| length.parse::<usize>().ok()) else {
+            return refuse(&mut socket, "411 Length Required");
+        };
+        if length > LONGEST_BODY {
+            return refuse(&mut socket, "413 Content Too Large");
+        }
+        if field("expect").is_some() {
+            socket.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+        }
+        while came.len() < length {
+            more(&mut socket, &mut came)?;
+        }
+        let body: Vec<u8> = came.drain(..length).collect();
+        let text = answer(&String::from_utf8_lossy(&body));
+        let is_last = field("connection") == Some("close") || head.lines().next().is_some_and(|line| line.ends_with("http/1.0"));
+        let connection = if is_last { "close" } else { "keep-alive" };
+        let start = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n", text.len());
+        socket.write_all(start.as_bytes())?;
+        socket.write_all(text.as_bytes())?;
+        if is_last {
+            return Ok(());
+        }
+    }
+}
+
+fn more(socket: &mut TcpStream, came: &mut Vec<u8>) -> std::io::Result<()> {
+    let mut piece = [0u8; 4096];
+    let count = socket.read(&mut piece)?;
+    if count == 0 {
+        return Err(Error::new(ErrorKind::UnexpectedEof, "the caller left"));
+    }
+    came.extend_from_slice(&piece[..count]);
+    Ok(())
+}
+
+fn refuse(socket: &mut TcpStream, why: &str) -> std::io::Result<()> {
+    socket.write_all(format!("HTTP/1.1 {why}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes())
+}

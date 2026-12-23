@@ -1,0 +1,220 @@
+//! On a chain that the other clients made.
+
+use std::cell::RefCell;
+use std::fs::read_to_string;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+
+use member::member::Verdict;
+use profile::certificate::{Certificate, Committee};
+use profile::header::Header;
+use store::faulty::FaultyDisk;
+use verify::archive::Sizes;
+use verify::chain::Chain;
+use verify::read::blocks;
+
+use super::*;
+
+struct Nobody(RefCell<Vec<Vec<u8>>>);
+
+impl Outside for Nobody {
+    fn peers(&self) -> usize {
+        3
+    }
+
+    fn publish(&self, message: Vec<u8>) {
+        self.0.borrow_mut().push(message);
+    }
+}
+
+const FINAL: usize = 12;
+
+/// A worker for which the first blocks of the chain are final, and all blocks.
+fn worker() -> (Worker<FaultyDisk>, Vec<Recorded>) {
+    let genesis = read_to_string("testdata/recorded/contracts-genesis.json").unwrap();
+    let blocks = blocks(&read_to_string("testdata/recorded/contracts.txt").unwrap()).unwrap();
+    // Other tests check signatures and evidence.
+    let signatures = |header: &Header, _: &Committee| Ok(Certificate::decode(header.extra()?.certificate).ok());
+    let chain = Chain::new(&genesis).unwrap().with_checks_for_tests(signatures, |_, _, root| Some(*root));
+    let sizes = Sizes { piece: 300, blocks: 3, bytes: u64::MAX };
+    let mut worker = Worker::open(FaultyDisk::new(1), FaultyDisk::new(2), chain, sizes).unwrap().worker;
+    worker.keep_receipts(FaultyDisk::new(3)).unwrap();
+    for block in &blocks[..FINAL] {
+        worker.arrived(&body::write(block)).unwrap();
+        assert_eq!(worker.run(&block.hash), Verdict::Good);
+    }
+    let hashes: Vec<Hash> = blocks[..FINAL].iter().map(|block| block.hash).collect();
+    let proof = blocks.iter().find_map(|block| {
+        let certificate = Certificate::decode(block.header.extra().unwrap().certificate).ok()?;
+        matches!(certificate, Certificate::Of { block, .. } if block == hashes[FINAL - 1]).then_some(certificate)
+    });
+    worker.commit(&hashes, &proof.unwrap()).unwrap();
+    (worker, blocks)
+}
+
+fn ask(worker: &RefCell<Worker<FaultyDisk>>, outside: &Nobody, text: &str) -> String {
+    let send = |errand: Errand<FaultyDisk>| errand(&mut *worker.borrow_mut());
+    answer(text, &Hands { send: &send, outside })
+}
+
+/// The result as text, or the error's number.
+fn result(worker: &RefCell<Worker<FaultyDisk>>, method: &str, params: &str) -> String {
+    let nobody = Nobody(RefCell::new(Vec::new()));
+    let text = ask(worker, &nobody, &format!("{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"{method}\",\"params\":{params}}}"));
+    let rest = text.strip_prefix("{\"jsonrpc\":\"2.0\",\"id\":7,").unwrap();
+    match rest.strip_prefix("\"result\":") {
+        Some(result) => result.strip_suffix('}').unwrap().to_string(),
+        None => rest.strip_prefix("\"error\":{\"code\":").unwrap().split_once(',').unwrap().0.to_string(),
+    }
+}
+
+#[test]
+fn blocks_and_their_transactions_are_found() {
+    let (worker, blocks) = worker();
+    let worker = RefCell::new(worker);
+    let block = blocks[..FINAL].iter().find(|block| block.transactions.len() > 1).unwrap();
+    let (by_number, by_hash) = (format!("[\"0x{:x}\",true]", block.header.number), format!("[{},true]", data(&block.hash)));
+    let whole = result(&worker, "eth_getBlockByNumber", &by_number);
+    assert_eq!(whole, result(&worker, "eth_getBlockByHash", &by_hash));
+    let Ok(answer) = parse(&whole) else { panic!("{whole}") };
+    assert_eq!(member(&answer, "hash"), Some(&Json::Text(format!("0x{}", verify::read::text(&block.hash)))));
+    let Some(Json::List(transactions)) = member(&answer, "transactions") else { panic!("{whole}") };
+    assert_eq!(transactions.len(), block.transactions.len());
+    for (at, bytes) in block.transactions.iter().enumerate() {
+        assert_eq!(member(&transactions[at], "hash"), Some(&Json::Text(format!("0x{}", verify::read::text(&keccak256(bytes))))));
+        let place = format!("[\"0x{:x}\",\"0x{at:x}\"]", block.header.number);
+        assert_eq!(result(&worker, "eth_getRawTransactionByBlockNumberAndIndex", &place), data(bytes));
+        assert_eq!(parse(&result(&worker, "eth_getTransactionByBlockNumberAndIndex", &place)).as_ref(), Ok(&transactions[at]));
+    }
+    // One that isn't final here isn't there, and neither is a place after the last one.
+    assert_eq!(result(&worker, "eth_getBlockByHash", &format!("[{},false]", data(&blocks[FINAL].hash))), "null");
+    assert_eq!(result(&worker, "eth_getBlockByNumber", "[\"0xffffffffffffffff\",false]"), "null");
+    assert_eq!(result(&worker, "eth_getTransactionByBlockNumberAndIndex", &format!("[\"0x{:x}\",\"0xffff\"]", block.header.number)), "null");
+    assert_eq!(result(&worker, "eth_blockNumber", "[]"), small(FINAL as u64));
+    // The hash of genesis is the parent of block 1.
+    let Ok(first) = parse(&result(&worker, "eth_getHeaderByNumber", "[\"earliest\"]")) else { panic!() };
+    assert_eq!(member(&first, "hash"), Some(&Json::Text(format!("0x{}", verify::read::text(&blocks[0].header.parent)))));
+}
+
+#[test]
+fn accounts_are_those_of_the_latest_block_only() {
+    let (mut worker, blocks) = worker();
+    let sender = blocks[..FINAL].iter().flat_map(|block| &block.transactions).next().unwrap();
+    let chain = worker.checks().genesis.settings.chain;
+    let sender = execute::transaction::Transaction::read(sender, chain).unwrap().sender;
+    let last = worker.last_final();
+    let account = worker.world(&last.hash).unwrap().account(&sender);
+    assert!(account.nonce > 0);
+    let worker = RefCell::new(worker);
+    let of = |block: &str| format!("[{},{block}]", data(&sender));
+    for block in ["\"latest\"", "null", "\"0xc\"", &format!("{{\"blockHash\":{}}}", data(&last.hash))] {
+        assert_eq!(result(&worker, "eth_getTransactionCount", &of(block)), small(account.nonce), "{block}");
+    }
+    assert_eq!(result(&worker, "eth_getBalance", &of("\"latest\"")), number(account.balance));
+    // An account without code must not end the thread.
+    assert_eq!(result(&worker, "eth_getCode", &of("\"latest\"")), "\"0x\"");
+    assert_eq!(result(&worker, "eth_getStorageAt", &format!("[{},\"0x0\",\"latest\"]", data(&sender))), data(&[0; 32]));
+    // An old state isn't kept, so no other one may be shown for it.
+    assert_eq!(result(&worker, "eth_getBalance", &of("\"0xb\"")), "-32000");
+}
+
+#[test]
+fn a_transaction_goes_to_the_pool_and_to_the_others() {
+    let (worker, blocks) = worker();
+    let next = blocks[FINAL..].iter().find_map(|block| block.transactions.first()).unwrap();
+    let (worker, outside) = (RefCell::new(worker), Nobody(RefCell::new(Vec::new())));
+    let question = format!("{{\"id\":\"a\",\"method\":\"eth_sendRawTransaction\",\"params\":[{}]}}", data(next));
+    let good = format!("{{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"result\":{}}}", data(&keccak256(next)));
+    assert_eq!(ask(&worker, &outside, &question), good);
+    assert_eq!(batch::unpack(&outside.0.borrow()[0]).ok(), Some(vec![next.clone()]));
+    assert!(ask(&worker, &outside, &question).contains("already known"));
+    assert_eq!(outside.0.borrow().len(), 1);
+}
+
+#[test]
+fn wrong_questions_get_the_number_of_their_error() {
+    let worker = RefCell::new(worker().0);
+    for (method, params, code) in [
+        ("eth_nothing", "[]", "-32601"),
+        ("eth_getBalance", "[]", "-32602"),
+        ("eth_getBalance", "[\"0x12\"]", "-32602"),
+        ("eth_getBlockByHash", "[\"0x1\",false]", "-32602"),
+        ("eth_getBlockByNumber", "[\"0x\",false]", "-32602"),
+        ("eth_sendRawTransaction", "[\"0x01\"]", "-32000"),
+        ("eth_chainId", "{}", "-32600"),
+    ] {
+        assert_eq!(result(&worker, method, params), code, "{method} {params}");
+    }
+    let nobody = Nobody(RefCell::new(Vec::new()));
+    assert!(ask(&worker, &nobody, "{").contains("-32700"));
+    assert!(ask(&worker, &nobody, "[]").contains("-32600"));
+    let both = ask(&worker, &nobody, "[{\"id\":1,\"method\":\"net_listening\"},{\"id\":2,\"method\":\"net_peerCount\"}]");
+    assert_eq!(both, "[{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":true},{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":\"0x3\"}]");
+    // The worker has dropped it.
+    assert!(answer("{\"id\":1,\"method\":\"eth_chainId\"}", &Hands::<FaultyDisk> { send: &|_| (), outside: &nobody }).contains("too many questions wait"));
+}
+
+#[test]
+fn callers_speak_http() {
+    let address = http::listen(0, |text| format!("<{text}>")).unwrap();
+    let head = "POST / HTTP/1.1\r\nContent-Type: application/json\r\n";
+    let talk = |pieces: &[&str]| {
+        let mut socket = TcpStream::connect(address).unwrap();
+        for piece in pieces {
+            socket.write_all(piece.as_bytes()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let mut text = String::new();
+        socket.read_to_string(&mut text).unwrap();
+        text
+    };
+    // Two on one connection, the first one in pieces.
+    let first = format!("{head}Content-Length: 5\r\n\r");
+    let second = format!("lo{head}Content-Length: 2\r\nConnection: close\r\n\r\nyo");
+    let text = talk(&[&first, "\nhel", &second]);
+    assert!(text.contains("\r\n\r\n<hello>HTTP/1.1 200 OK\r\n") && text.ends_with("Connection: close\r\n\r\n<yo>"), "{text}");
+    for (question, code) in [
+        ("GET / HTTP/1.1\r\n\r\n".to_string(), "405"),
+        ("POST / HTTP/1.1\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n".to_string(), "415"),
+        (format!("{head}Transfer-Encoding: chunked\r\n\r\n"), "411"),
+        (format!("{head}Content-Length: 99999999\r\n\r\n"), "413"),
+    ] {
+        assert!(talk(&[&question]).starts_with(&format!("HTTP/1.1 {code}")), "{question}");
+    }
+}
+
+#[test]
+fn receipts_and_logs_are_those_that_the_chain_agreed_on() {
+    let (worker, blocks) = worker();
+    let worker = RefCell::new(worker);
+    let mut logs = 0;
+    for (at, block) in blocks[..FINAL].iter().enumerate() {
+        let number = format!("[\"0x{:x}\"]", block.header.number);
+        let Ok(Json::List(answers)) = parse(&result(&worker, "eth_getBlockReceipts", &number)) else { panic!() };
+        assert_eq!(answers.len(), block.transactions.len());
+        if answers.is_empty() {
+            continue;
+        }
+        // The next header has the root of these, as the other clients made it.
+        let receipts = worker.borrow().receipts().unwrap().of(block.header.number).unwrap();
+        assert_eq!(execute::receipt::receipts_root(&receipts), blocks[at + 1].header.receipts_root);
+        assert_eq!(member(&answers[answers.len() - 1], "cumulativeGasUsed"), Some(&Json::Text(format!("0x{:x}", receipts[receipts.len() - 1].gas_used))));
+        for (place, bytes) in block.transactions.iter().enumerate() {
+            let hash = format!("[{}]", data(&keccak256(bytes)));
+            assert_eq!(parse(&result(&worker, "eth_getTransactionReceipt", &hash)).as_ref(), Ok(&answers[place]));
+            assert_eq!(result(&worker, "eth_getRawTransactionByHash", &hash), data(bytes));
+        }
+        logs += receipts.iter().map(|receipt| receipt.logs.len()).sum::<usize>();
+    }
+    let count = |filter: &str| match parse(&result(&worker, "eth_getLogs", &format!("[{{\"fromBlock\":\"earliest\"{filter}}}]"))) {
+        Ok(Json::List(all)) => all.len(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(count(""), logs);
+    assert_eq!(count(",\"address\":\"0x0000000000000000000000000000000000000001\""), 0);
+    assert_eq!(count(",\"topics\":[null,null,null,null,null]"), 0);
+    assert_eq!(result(&worker, "eth_getTransactionReceipt", &format!("[{}]", data(&[7; 32]))), "null");
+    // Nobody may take missing ones for none.
+    worker.borrow_mut().keep_receipts(FaultyDisk::new(4)).unwrap();
+    assert_eq!(result(&worker, "eth_getLogs", "[{\"fromBlock\":\"earliest\"}]"), "-32000");
+}

@@ -1,0 +1,238 @@
+//! Blocks and transactions as JSON, with the names that Ethereum's clients use.
+
+use crypto::keccak256;
+use evm::Log;
+use execute::receipt::{bloom, Receipt};
+use execute::transaction::Transaction;
+use profile::number::U256;
+use profile::rlp::{Reader, Writer};
+use profile::{Address, Hash};
+use verify::read::{text, Recorded};
+
+/// Of a block without uncles, which all are.
+const NO_UNCLES: [u8; 1] = [0xc0];
+
+pub fn data(bytes: &[u8]) -> String {
+    format!("\"0x{}\"", text(bytes))
+}
+
+pub fn number(value: U256) -> String {
+    let digits = text(&value.to_short_bytes());
+    let digits = digits.trim_start_matches('0');
+    format!("\"0x{}\"", if digits.is_empty() { "0" } else { digits })
+}
+
+pub fn small(value: u64) -> String {
+    format!("\"0x{value:x}\"")
+}
+
+pub fn list(items: impl Iterator<Item = String>) -> String {
+    format!("[{}]", items.collect::<Vec<String>>().join(","))
+}
+
+pub fn object(fields: &[(&str, String)]) -> String {
+    let fields: Vec<String> = fields.iter().map(|(name, value)| format!("\"{name}\":{value}")).collect();
+    format!("{{{}}}", fields.join(","))
+}
+
+/// What it has as a block, or only its header.
+pub fn block(block: &Recorded, chain: u64, is_whole: bool, has_body: bool) -> String {
+    let head = &block.header;
+    let zero = small(0);
+    let mut fields = vec![
+        ("number", small(head.number)),
+        ("hash", data(&block.hash)),
+        ("parentHash", data(&head.parent)),
+        ("nonce", data(&[0; 8])),
+        ("mixHash", data(&[0; 32])),
+        ("sha3Uncles", data(&keccak256(&NO_UNCLES))),
+        ("logsBloom", data(&head.bloom)),
+        ("transactionsRoot", data(&head.transactions_root)),
+        ("stateRoot", data(&head.state_root)),
+        ("receiptsRoot", data(&head.receipts_root)),
+        ("miner", data(&head.maker)),
+        ("difficulty", zero.clone()),
+        ("extraData", data(&head.extra)),
+        ("gasLimit", small(head.gas_limit)),
+        ("gasUsed", small(head.gas_used)),
+        ("timestamp", small(head.time)),
+        ("baseFeePerGas", number(head.base_fee)),
+        ("withdrawalsRoot", data(&head.rewards_root)),
+        ("blobGasUsed", zero.clone()),
+        ("excessBlobGas", zero.clone()),
+        ("parentBeaconBlockRoot", data(&head.evidence_root)),
+        ("requestsHash", data(&head.requests_hash)),
+        ("mobileRegistryRoot", data(&head.registry_root)),
+    ];
+    if has_body {
+        let one = |(at, bytes): (usize, &Vec<u8>)| {
+            if is_whole { transaction(block, at, chain).unwrap_or("null".to_string()) } else { data(&keccak256(bytes)) }
+        };
+        let reward = |(at, (address, amount)): (usize, &(Address, U256))| {
+            object(&[("index", small(at as u64)), ("validatorIndex", small(0)), ("address", data(address)), ("amount", number(*amount))])
+        };
+        fields.push(("totalDifficulty", zero));
+        fields.push(("size", small(size(block))));
+        fields.push(("uncles", "[]".to_string()));
+        fields.push(("transactions", list(block.transactions.iter().enumerate().map(one))));
+        fields.push(("withdrawals", list(block.rewards.iter().enumerate().map(reward))));
+    }
+    object(&fields)
+}
+
+/// How long the block would be as Ethereum's RLP.
+fn size(block: &Recorded) -> u64 {
+    let (mut transactions, mut rewards, mut parts) = (Writer::new(), Writer::new(), Writer::new());
+    for bytes in &block.transactions {
+        // One of type 0 is a list by itself.
+        if bytes.first().is_some_and(|first| *first >= 0xc0) { transactions.encoded(bytes) } else { transactions.string(bytes) }
+    }
+    for (at, (address, amount)) in block.rewards.iter().enumerate() {
+        let mut reward = Writer::new();
+        reward.u64(at as u64);
+        reward.u64(0);
+        reward.string(address);
+        reward.u256(*amount);
+        rewards.list(reward);
+    }
+    parts.encoded(&block.header.encode());
+    parts.list(transactions);
+    parts.list(Writer::new());
+    parts.list(rewards);
+    let mut whole = Writer::new();
+    whole.list(parts);
+    whole.finish().len() as u64
+}
+
+/// The transaction of a block at this place.
+pub fn transaction(block: &Recorded, at: usize, chain: u64) -> Option<String> {
+    let bytes = block.transactions.get(at)?;
+    let transaction = Transaction::read(bytes, chain).ok()?;
+    let price = transaction.price(block.header.base_fee)?.0;
+    let place = Some((block.hash, block.header.number, at as u64));
+    waiting(bytes, &transaction, price, place)
+}
+
+/// `place` is the block with its number, and the place there. A transaction that waits has none.
+pub fn waiting(bytes: &[u8], transaction: &Transaction, price: U256, place: Option<(Hash, u64, u64)>) -> Option<String> {
+    let nothing = "null".to_string();
+    let (v, r, s) = signature(bytes, transaction.kind)?;
+    let mut fields = vec![
+        ("hash", data(&transaction.hash)),
+        ("type", small(transaction.kind as u64)),
+        ("nonce", small(transaction.nonce)),
+        ("blockHash", place.map_or(nothing.clone(), |(hash, ..)| data(&hash))),
+        ("blockNumber", place.map_or(nothing.clone(), |(_, number, _)| small(number))),
+        ("transactionIndex", place.map_or(nothing.clone(), |(.., at)| small(at))),
+        ("from", data(&transaction.sender)),
+        ("to", transaction.to.map_or(nothing, |to| data(&to))),
+        ("value", number(transaction.value)),
+        ("gas", small(transaction.gas)),
+        ("gasPrice", number(price)),
+        ("input", data(&transaction.data)),
+        ("v", number(v)),
+        ("r", number(r)),
+        ("s", number(s)),
+    ];
+    if transaction.kind > 0 || transaction.names_chain {
+        let chain = if transaction.kind > 0 { chain_of(bytes)? } else { v.subtract(U256::from_u64(35))?.divide(2)?.0 };
+        fields.push(("chainId", number(chain)));
+    }
+    if transaction.kind > 0 {
+        let slots = |keys: &Vec<Hash>| list(keys.iter().map(|key| data(key)));
+        let access = transaction.access.iter().map(|(address, keys)| object(&[("address", data(address)), ("storageKeys", slots(keys))]));
+        fields.push(("accessList", list(access)));
+        fields.push(("yParity", number(v)));
+    }
+    if transaction.kind > 1 {
+        fields.push(("maxFeePerGas", number(transaction.fee)));
+        fields.push(("maxPriorityFeePerGas", number(transaction.tip)));
+    }
+    if transaction.kind == 4 {
+        let all = transaction.authorizations.iter().map(|one| {
+            object(&[
+                ("chainId", number(one.chain)),
+                ("address", data(&one.address)),
+                ("nonce", small(one.nonce)),
+                ("yParity", small(one.parity as u64)),
+                ("r", number(one.r)),
+                ("s", number(one.s)),
+            ])
+        });
+        fields.push(("authorizationList", list(all)));
+    }
+    Some(object(&fields))
+}
+
+pub fn receipt(block: &Recorded, receipts: &[Receipt], at: usize, chain: u64) -> Option<String> {
+    let (bytes, receipt) = (block.transactions.get(at)?, receipts.get(at)?);
+    let transaction = Transaction::read(bytes, chain).ok()?;
+    let before = if at == 0 { 0 } else { receipts[at - 1].gas_used };
+    let first: usize = receipts[..at].iter().map(|receipt| receipt.logs.len()).sum();
+    let logs = receipt.logs.iter().enumerate().map(|(place, one)| log(block, &transaction.hash, at, first + place, one));
+    Some(object(&[
+        ("transactionHash", data(&transaction.hash)),
+        ("transactionIndex", small(at as u64)),
+        ("blockHash", data(&block.hash)),
+        ("blockNumber", small(block.header.number)),
+        ("from", data(&transaction.sender)),
+        ("to", transaction.to.map_or("null".to_string(), |to| data(&to))),
+        ("cumulativeGasUsed", small(receipt.gas_used)),
+        ("gasUsed", small(receipt.gas_used - before)),
+        ("contractAddress", if transaction.to.is_none() { data(&made(&transaction)) } else { "null".to_string() }),
+        ("logs", list(logs)),
+        ("logsBloom", data(&bloom(&receipts[at..=at]))),
+        ("status", small(receipt.is_good as u64)),
+        ("effectiveGasPrice", number(transaction.price(block.header.base_fee)?.0)),
+        ("type", small(transaction.kind as u64)),
+    ]))
+}
+
+/// The contract that this transaction makes.
+fn made(transaction: &Transaction) -> Address {
+    let (mut parts, mut whole) = (Writer::new(), Writer::new());
+    parts.string(&transaction.sender);
+    parts.u64(transaction.nonce);
+    whole.list(parts);
+    let mut address = [0u8; 20];
+    address.copy_from_slice(&keccak256(&whole.finish())[12..]);
+    address
+}
+
+/// `at` is the transaction's place in the block, and `place` that of the log.
+pub fn log(block: &Recorded, transaction: &Hash, at: usize, place: usize, log: &Log) -> String {
+    object(&[
+        ("address", data(&log.address)),
+        ("topics", list(log.topics.iter().map(|topic| data(topic)))),
+        ("data", data(&log.data)),
+        ("blockNumber", small(block.header.number)),
+        ("blockHash", data(&block.hash)),
+        ("blockTimestamp", small(block.header.time)),
+        ("transactionHash", data(transaction)),
+        ("transactionIndex", small(at as u64)),
+        ("logIndex", small(place as u64)),
+        ("removed", "false".to_string()),
+    ])
+}
+
+fn items<'a>(bytes: &'a [u8]) -> Option<Reader<'a>> {
+    let is_typed = bytes.first().is_some_and(|first| *first < 0xc0);
+    Reader::new(&bytes[is_typed as usize..]).list().ok()
+}
+
+fn chain_of(bytes: &[u8]) -> Option<U256> {
+    items(bytes)?.u256().ok()
+}
+
+/// v, r and s, which are the last ones.
+fn signature(bytes: &[u8], kind: u8) -> Option<(U256, U256, U256)> {
+    let mut items = items(bytes)?;
+    let (strings, lists) = match kind { 0 => (6, 0), 1 => (7, 1), 2 => (8, 1), _ => (8, 2) };
+    for _ in 0..strings {
+        items.string().ok()?;
+    }
+    for _ in 0..lists {
+        items.list().ok()?;
+    }
+    Some((items.u256().ok()?, items.u256().ok()?, items.u256().ok()?))
+}

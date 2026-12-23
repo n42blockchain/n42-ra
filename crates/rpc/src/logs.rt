@@ -1,0 +1,82 @@
+//! Finds logs. It looks at one block after the other, so that the worker is free in between.
+
+use profile::json::Json;
+use profile::{Address, Hash};
+use store::disk::Disk;
+
+use crate::shape::{self, list};
+use crate::{bytes, failed, input, member, number_of, with_receipts, Hands, Wrong};
+
+const MOST_BLOCKS: u64 = 100_000;
+const MOST_LOGS: usize = 10_000;
+
+/// What a filter lets through. None of a kind stands for any.
+struct Filter {
+    addresses: Vec<Address>,
+    topics: Vec<Vec<Hash>>,
+}
+
+impl Filter {
+    fn read(filter: &Json) -> Result<Filter, Wrong> {
+        let mut topics = Vec::new();
+        match member(filter, "topics") {
+            None | Some(Json::Null) => {}
+            Some(Json::List(places)) => {
+                for place in places {
+                    topics.push(some(Some(place))?);
+                }
+            }
+            _ => return Err(input("topics that are no list")),
+        }
+        Ok(Filter { addresses: some(member(filter, "address"))?, topics })
+    }
+
+    fn takes(&self, log: &evm::Log) -> bool {
+        (self.addresses.is_empty() || self.addresses.contains(&log.address))
+            && self.topics.len() <= log.topics.len()
+            && self.topics.iter().zip(&log.topics).all(|(some, topic)| some.is_empty() || some.contains(topic))
+    }
+}
+
+/// One of them, or a list, or nothing.
+fn some<const N: usize>(value: Option<&Json>) -> Result<Vec<[u8; N]>, Wrong> {
+    let all = match value {
+        None | Some(Json::Null) => return Ok(Vec::new()),
+        Some(Json::List(all)) => all.clone(),
+        Some(one) => vec![one.clone()],
+    };
+    (0..all.len()).map(|at| bytes(&all, at)?.try_into().map_err(|_| input("an address or a topic of a wrong length"))).collect()
+}
+
+pub fn find<D: Disk + 'static>(hands: &Hands<'_, D>, filter: &Json) -> Result<String, Wrong> {
+    let wanted = Filter::read(filter)?;
+    let (hash, from, to) = (member(filter, "blockHash").cloned(), member(filter, "fromBlock").cloned(), member(filter, "toBlock").cloned());
+    if hash.is_some() && (from.is_some() || to.is_some()) {
+        return Err(input("a block's hash and also a range"));
+    }
+    let (first, last) = hands.on(move |worker| {
+        let (from, to) = if hash.is_some() { (hash.clone(), hash) } else { (from, to) };
+        let one = |block: Option<Json>| number_of(worker, block.as_ref())?.ok_or(failed("this block isn't here"));
+        Ok((one(from)?, one(to)?.min(worker.last_final().number)))
+    })?;
+    if last.saturating_sub(first) >= MOST_BLOCKS {
+        return Err(input("too many blocks at once"));
+    }
+    let mut found = Vec::new();
+    for number in first..=last {
+        let (block, receipts) = hands.on(move |worker| with_receipts(worker, number))?;
+        let mut place = 0;
+        for (at, receipt) in receipts.iter().enumerate() {
+            for log in &receipt.logs {
+                if wanted.takes(log) {
+                    found.push(shape::log(&block, &crypto::keccak256(&block.transactions[at]), at, place, log));
+                }
+                place += 1;
+            }
+        }
+        if found.len() > MOST_LOGS {
+            return Err(failed("too many logs, so ask for fewer blocks"));
+        }
+    }
+    Ok(list(found.into_iter()))
+}

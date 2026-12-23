@@ -1,0 +1,121 @@
+//! What came of the transactions of final blocks, for programs that ask by RPC. No other part of a member needs it.
+//!
+//! A block's receipts are durable before the archive has the block. Those of blocks that became final while nobody kept
+//! any are missing, and stay so.
+
+use std::collections::HashMap;
+
+use crypto::keccak256;
+use evm::Log as Event;
+use execute::receipt::Receipt;
+use prim::{DecodeError, Reader, Writer};
+use profile::Hash;
+use store::disk::Disk;
+use store::log::{Log, LogError, MAX_RECORD_BYTES};
+
+const SEGMENT: u64 = 64 << 20;
+
+pub struct Receipts<D> {
+    log: Log<D>,
+    /// The record of each block.
+    records: HashMap<u64, u64>,
+    /// The block of each transaction, and its place there.
+    places: HashMap<Hash, (u64, u64)>,
+}
+
+impl<D: Disk> Receipts<D> {
+    pub fn open(disk: D) -> Result<Receipts<D>, String> {
+        let wrong = |error: LogError| format!("the receipts: {error:?}");
+        let (log, _) = Log::open(disk, SEGMENT).map_err(wrong)?;
+        let mut all = Receipts { log, records: HashMap::new(), places: HashMap::new() };
+        for record in 1..=all.log.last() {
+            let bytes = all.log.read(record).map_err(wrong)?;
+            let (number, hashes, _) = decode(&bytes).map_err(|error| format!("the receipts: record {record}: {error:?}"))?;
+            all.note(record, number, &hashes);
+        }
+        Ok(all)
+    }
+
+    fn note(&mut self, record: u64, number: u64, hashes: &[Hash]) {
+        self.records.insert(number, record);
+        for (at, hash) in hashes.iter().enumerate() {
+            self.places.insert(*hash, (number, at as u64));
+        }
+    }
+
+    /// Adds those of a final block, unless they are here already. They are durable after `commit`.
+    pub fn add(&mut self, number: u64, transactions: &[Vec<u8>], receipts: &[Receipt]) -> Result<(), LogError> {
+        if self.records.contains_key(&number) {
+            return Ok(());
+        }
+        let hashes: Vec<Hash> = transactions.iter().map(|bytes| keccak256(bytes)).collect();
+        let bytes = encode(number, &hashes, receipts);
+        // A member mustn't stop for this. Nobody finds them then.
+        if bytes.len() <= MAX_RECORD_BYTES {
+            let record = self.log.append(&bytes)?;
+            self.note(record, number, &hashes);
+        }
+        Ok(())
+    }
+
+    pub fn commit(&mut self) -> Result<(), LogError> {
+        self.log.commit().map(|_| ())
+    }
+
+    pub fn place(&self, transaction: &Hash) -> Option<(u64, u64)> {
+        self.places.get(transaction).copied()
+    }
+
+    /// Nothing if they aren't kept, or if the disk doesn't give them.
+    pub fn of(&self, number: u64) -> Option<Vec<Receipt>> {
+        let bytes = self.log.read(*self.records.get(&number)?).ok()?;
+        decode(&bytes).ok().map(|(.., receipts)| receipts)
+    }
+}
+
+fn encode(number: u64, hashes: &[Hash], receipts: &[Receipt]) -> Vec<u8> {
+    let mut out = Writer::new();
+    out.u64(number);
+    out.count(hashes.len());
+    hashes.iter().for_each(|hash| out.fixed(hash));
+    out.count(receipts.len());
+    for receipt in receipts {
+        out.bool(receipt.is_good);
+        out.u64(receipt.gas_used);
+        out.count(receipt.logs.len());
+        for log in &receipt.logs {
+            out.fixed(&log.address);
+            out.count(log.topics.len());
+            log.topics.iter().for_each(|topic| out.fixed(topic));
+            out.bytes(&log.data);
+        }
+    }
+    out.finish()
+}
+
+fn decode(bytes: &[u8]) -> Result<(u64, Vec<Hash>, Vec<Receipt>), DecodeError> {
+    let mut input = Reader::new(bytes);
+    let number = input.u64()?;
+    let hashes = many(&mut input, 32, |input| input.array())?;
+    let receipts = many(&mut input, 9, |input| {
+        let (is_good, gas_used) = (input.bool()?, input.u64()?);
+        let logs = many(input, 20, |input| {
+            let address = input.array()?;
+            let topics = many(input, 32, |input| input.array())?;
+            Ok(Event { address, topics, data: input.bytes(MAX_RECORD_BYTES)?.to_vec() })
+        })?;
+        Ok(Receipt { is_good, gas_used, logs })
+    })?;
+    input.finish()?;
+    Ok((number, hashes, receipts))
+}
+
+/// As many as it says first, of at least `least` bytes each.
+fn many<T>(input: &mut Reader<'_>, least: usize, one: impl Fn(&mut Reader<'_>) -> Result<T, DecodeError>) -> Result<Vec<T>, DecodeError> {
+    let count = input.count(MAX_RECORD_BYTES, least)?;
+    let mut all = Vec::new();
+    for _ in 0..count {
+        all.push(one(input)?);
+    }
+    Ok(all)
+}
