@@ -1,0 +1,140 @@
+//! Sends transfers to a throwaway chain, as many per second as asked for.
+
+use std::fs::read_to_string;
+use std::time::{Duration, Instant};
+
+use crypto::keccak256;
+use host::batch;
+use peers::{Node, Target};
+use profile::genesis::Genesis;
+use profile::number::U256;
+use profile::rlp::Writer;
+use profile::{Address, Hash};
+use secp::SecretKey;
+use stream::link::random;
+use wire::gossip::Topic;
+
+const USAGE: &str = "usage: n42 load FOLDER RATE SECONDS PEER...
+FOLDER is that of `n42 init`, whose accounts send RATE transfers per second. They start with their first nonces, so this
+works once for a chain. Each PEER is an address with a port, and all of them get everything.";
+
+/// The time for the peers to say which topics they want.
+const GREETING: Duration = Duration::from_secs(3);
+const GAS: u64 = 50_000;
+const GWEI: u64 = 1_000_000_000;
+
+pub struct Account {
+    key: SecretKey,
+    pub address: Address,
+    nonce: u64,
+}
+
+impl Account {
+    pub fn new(key: SecretKey) -> Option<Account> {
+        let address = sign(&key, &[1; 32])?.3;
+        Some(Account { key, address, nonce: 0 })
+    }
+
+    /// A transfer of 1 wei.
+    fn transfer(&mut self, chain: u64, to: &Address) -> Option<Vec<u8>> {
+        let fields = |nonce: u64| {
+            let mut list = Writer::new();
+            list.u64(chain);
+            list.u64(nonce);
+            list.u64(GWEI);
+            list.u64(100 * GWEI);
+            list.u64(GAS);
+            list.string(to);
+            list.u64(1);
+            list.string(&[]);
+            list.list(Writer::new());
+            list
+        };
+        let (r, s, is_odd, _) = sign(&self.key, &keccak256(&whole(fields(self.nonce))))?;
+        let mut all = fields(self.nonce);
+        all.u64(is_odd as u64);
+        all.u256(r);
+        all.u256(s);
+        self.nonce += 1;
+        Some(whole(all))
+    }
+}
+
+/// Type 2 (EIP-1559).
+fn whole(items: Writer) -> Vec<u8> {
+    let mut list = Writer::new();
+    list.list(items);
+    [&[2u8][..], &list.finish()].concat()
+}
+
+/// r and s, whether the point's y is odd, and the address of the key.
+fn sign(key: &SecretKey, hash: &Hash) -> Option<(U256, U256, bool, Address)> {
+    let signature = key.sign(hash);
+    let (mut r, mut s) = ([0u8; 32], [0u8; 32]);
+    r.copy_from_slice(&signature[..32]);
+    s.copy_from_slice(&signature[32..]);
+    let public = key.public().to_bytes();
+    for is_odd in [false, true] {
+        let Some(found) = secp::recover(hash, &r, &s, is_odd) else { continue };
+        if found[..32] == public[1..] && found[63] & 1 == public[0] & 1 {
+            let mut address = [0u8; 20];
+            address.copy_from_slice(&keccak256(&found)[12..]);
+            return Some((U256::from_bytes(&r)?, U256::from_bytes(&s)?, is_odd, address));
+        }
+    }
+    None
+}
+
+pub fn load(arguments: &[String]) -> Result<(), String> {
+    let [folder, rate, seconds, peers @ ..] = arguments else { return Err(USAGE.to_string()) };
+    let number = |text: &String| text.parse::<u64>().map_err(|_| format!("{text} is no number"));
+    let (rate, seconds) = (number(rate)?, number(seconds)?);
+    let read = |name: &str| read_to_string(format!("{folder}/{name}")).map_err(|error| format!("{folder}/{name}: {error}"));
+    let genesis = Genesis::read(&read("genesis.json")?)?;
+    crate::settings::refuse_real(genesis.settings.chain)?;
+    let mut accounts = Vec::new();
+    for line in read("accounts")?.lines() {
+        let bytes = verify::read::hex(line).ok().and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
+        let account = bytes.and_then(|bytes| Account::new(SecretKey::from_bytes(&bytes)?));
+        accounts.push(account.ok_or("the file with accounts has a line that isn't a key")?);
+    }
+    if accounts.is_empty() {
+        return Err("there are no accounts".to_string());
+    }
+    let (_, own) = crate::init::fresh(|bytes| SecretKey::from_bytes(bytes))?;
+    let mut net = peers::Settings::new(own, genesis.header.hash());
+    net.topics = vec![Topic::Transactions];
+    net.forwards = false;
+    for peer in peers {
+        let address = peer.parse().map_err(|_| format!("{peer} is no address with a port"))?;
+        net.targets.push(Target { address, id: None });
+    }
+    let node = Node::start(net).map_err(|error| format!("the network: {error}"))?;
+    drain(&node, Instant::now() + GREETING);
+
+    let to: Address = random().map_err(|error| error.to_string())?[..20].try_into().map_err(|_| "no address")?;
+    let (began, mut sent) = (Instant::now(), 0u64);
+    while began.elapsed() < Duration::from_secs(seconds) {
+        let due = (began.elapsed().as_millis() as u64).saturating_mul(rate) / 1000;
+        let mut batch = Vec::new();
+        while sent < due {
+            let at = (sent % accounts.len() as u64) as usize;
+            batch.push(accounts[at].transfer(genesis.settings.chain, &to).ok_or("a signature failed")?);
+            sent += 1;
+        }
+        for message in batch::pack(&batch) {
+            let data = Topic::Transactions.pack(&message).ok_or("a message is too long")?;
+            node.publish(Topic::Transactions, data);
+        }
+        drain(&node, Instant::now() + Duration::from_millis(100));
+    }
+    // What is still on its way gets out.
+    drain(&node, Instant::now() + Duration::from_secs(1));
+    println!("sent {sent} transfers to {} peers", node.peers().len());
+    Ok(())
+}
+
+/// Nothing that peers say matters here.
+fn drain(node: &Node, until: Instant) {
+    while node.next(until).is_some() {}
+}

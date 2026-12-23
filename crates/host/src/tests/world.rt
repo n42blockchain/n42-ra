@@ -1,0 +1,401 @@
+//! A few members with the real engine, worker, record and archive, on simulated disks, clocks and connections. They are
+//! killed at any moment, also all at once, and have to agree and go on. Each world comes back with its seed.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use keep::record::{Owner, RecordFile};
+use member::member::{Config, Event, Time};
+use member::record::Record;
+use profile::certificate::{Certificate, Committee, Phase};
+use profile::header::{Header, SEAL_BYTES};
+use profile::message::Message;
+use profile::views::{Schedule, Timers};
+use profile::Hash;
+use store::faulty::{FaultyDisk, Random};
+use verify::archive::Sizes;
+use verify::chain::Chain;
+
+
+use crate::core::{work, Core, Job, Order};
+use crate::start::{start, Disks};
+use super::own;
+use crate::worker::Worker;
+
+mod keys;
+use keys::Plain;
+
+const MEMBERS: usize = 4;
+/// How many blocks one answer to a request for a range has.
+const RANGE: u64 = 8;
+
+enum What {
+    /// The engine's deadline.
+    Tick,
+    Message(Message),
+    Work(Job),
+    /// The worker does its next job.
+    Next,
+    /// The record that waits gets onto the disk.
+    Write,
+    Kill,
+    Start,
+}
+
+struct Living {
+    core: Core<Plain>,
+    worker: Worker<FaultyDisk>,
+    file: RecordFile<FaultyDisk>,
+    jobs: VecDeque<Job>,
+    is_working: bool,
+    newest: Option<(u64, Record)>,
+    is_writing: bool,
+    ticks_at: Time,
+}
+
+struct Node {
+    disks: [FaultyDisk; 3],
+    alive: Option<Living>,
+    /// Goes up with each start, so that nothing of an earlier life arrives.
+    life: u32,
+    signed: BTreeMap<(u8, u64), Hash>,
+}
+
+struct World {
+    seed: u64,
+    random: Random,
+    now: Time,
+    count: u64,
+    events: BTreeMap<(Time, u64), (usize, u32, What)>,
+    nodes: Vec<Node>,
+    /// The final block of each height, whoever has it.
+    finals: BTreeMap<u64, Hash>,
+    crashes: u32,
+    ranges: u32,
+    lossy: bool,
+}
+
+/// Real seals and evidence would take most of the time.
+fn chain() -> Chain {
+    let signatures = |header: &Header, _: &Committee| Ok(Certificate::decode(header.extra()?.certificate).ok());
+    Chain::start(own()).unwrap().with_checks_for_tests(signatures, |_, _, root| Some(*root))
+}
+
+impl World {
+    fn new(seed: u64) -> World {
+        let nodes = (0..MEMBERS).map(|at| {
+            let disks = [0u64, 1, 2].map(|part| FaultyDisk::new(seed * 100 + 10 * at as u64 + part));
+            let owner = owner(at);
+            RecordFile::create(disks[0].clone(), owner, Record::new()).unwrap();
+            Node { disks, alive: None, life: 0, signed: BTreeMap::new() }
+        });
+        let nodes = nodes.collect();
+        let mut world = World {
+            seed,
+            random: Random::new(seed),
+            now: own().header.time * 1000 + 3000,
+            count: 0,
+            events: BTreeMap::new(),
+            nodes,
+            finals: BTreeMap::new(),
+            crashes: 0,
+            ranges: 0,
+            lossy: true,
+        };
+        for at in 0..MEMBERS {
+            world.start(at);
+        }
+        world
+    }
+
+    fn later(&mut self, me: usize, wait: u64, what: What) {
+        self.count += 1;
+        self.events.insert((self.now + wait, self.count), (me, self.nodes[me].life, what));
+    }
+
+    fn start(&mut self, me: usize) {
+        let node = &mut self.nodes[me];
+        let [record, blocks, archive] = &node.disks;
+        let disks = Disks { record: record.clone(), blocks: blocks.clone(), archive: archive.clone() };
+        let settings = own().settings;
+        let config = Config {
+            me,
+            genesis: owner(me).genesis,
+            schedule: Schedule::new(&settings),
+            timers: Timers::new(&settings, own().header.time),
+        };
+        let sizes = Sizes { piece: 300, blocks: 5, bytes: u64::MAX };
+        let ready = start(disks, chain(), sizes, config, Plain { me, members: MEMBERS }, owner(me), None);
+        let ready = ready.map_err(|why| format!("seed {}: {me} doesn't start: {why}", self.seed)).unwrap();
+        assert!(ready.lost.is_none(), "seed {}: {me} lost its record", self.seed);
+        node.life += 1;
+        node.alive = Some(Living {
+            core: ready.core,
+            worker: ready.worker,
+            file: ready.file,
+            jobs: VecDeque::new(),
+            is_working: false,
+            newest: None,
+            is_writing: false,
+            ticks_at: 0,
+        });
+        self.look(me);
+        for event in ready.first {
+            self.step(me, event);
+        }
+    }
+
+    fn step(&mut self, me: usize, event: Event) {
+        let now = self.now;
+        let Some(living) = &mut self.nodes[me].alive else { return };
+        let orders = living.core.step(now, event);
+        self.obey(me, orders);
+    }
+
+    fn obey(&mut self, me: usize, orders: Vec<Order>) {
+        for order in orders {
+            match order {
+                Order::Work(job) => self.queue(me, job),
+                Order::Write { ticket, record } => {
+                    let Some(living) = &mut self.nodes[me].alive else { return };
+                    living.newest = Some((ticket, record));
+                    if !std::mem::replace(&mut living.is_writing, true) {
+                        let wait = 1 + self.random.below(20);
+                        self.later(me, wait, What::Write);
+                    }
+                }
+                Order::Send { to, message } => self.send(me, to, message),
+                Order::Broadcast { message } => {
+                    for to in (0..MEMBERS).filter(|to| *to != me) {
+                        self.send(me, to, message.clone());
+                    }
+                }
+                Order::Fetch { block } => {
+                    let from = self.random.below(MEMBERS as u64) as usize;
+                    let found = self.nodes[from].alive.as_ref().and_then(|other| other.worker.bytes(&block));
+                    if let Some(block) = found.filter(|_| from != me) {
+                        self.pass(me, What::Work(Job::Arrived { block }));
+                    }
+                }
+                Order::FetchRange { from } => {
+                    let other = self.random.below(MEMBERS as u64) as usize;
+                    let Some(living) = self.nodes[other].alive.as_ref().filter(|_| other != me) else { continue };
+                    let blocks: Vec<Vec<u8>> = (from..from + RANGE).map_while(|number| living.worker.final_bytes(number)).collect();
+                    self.ranges += 1;
+                    self.pass(me, What::Work(Job::Range { blocks }));
+                }
+                // A quorum committed a block that hasn't come yet.
+                Order::Undecided { .. } => {}
+                other => panic!("seed {}: {me} says {other:?}", self.seed),
+            }
+        }
+        let Some(living) = &mut self.nodes[me].alive else { return };
+        let deadline = living.core.member().next_deadline();
+        if deadline != living.ticks_at && deadline != Time::MAX {
+            living.ticks_at = deadline;
+            self.later(me, deadline.saturating_sub(self.now), What::Tick);
+        }
+    }
+
+    fn send(&mut self, me: usize, to: usize, message: Message) {
+        let signed = match &message {
+            Message::Vote(vote) => Some((Phase::Vote, vote.view, vote.block)),
+            Message::Commit(vote) => Some((Phase::Commit, vote.view, vote.block)),
+            _ => None,
+        };
+        if let Some((phase, view, block)) = signed {
+            let before = *self.nodes[me].signed.entry((phase as u8, view)).or_insert(block);
+            assert_eq!(before, block, "seed {}: {me} votes twice in view {view}", self.seed);
+        }
+        self.pass(to, What::Message(message));
+    }
+
+    /// Something on its way to a member, which can get lost.
+    fn pass(&mut self, to: usize, what: What) {
+        if self.lossy && self.random.below(40) == 0 {
+            return;
+        }
+        let slow = if self.lossy && self.random.below(30) == 0 { 4000 } else { 60 };
+        let wait = 1 + self.random.below(slow);
+        self.later(to, wait, what);
+    }
+
+    fn queue(&mut self, me: usize, job: Job) {
+        let Some(living) = &mut self.nodes[me].alive else { return };
+        living.jobs.push_back(job);
+        if !std::mem::replace(&mut living.is_working, true) {
+            let wait = 1 + self.random.below(30);
+            self.later(me, wait, What::Next);
+        }
+    }
+
+    fn run(&mut self, until: Time) {
+        while let Some((&(time, count), _)) = self.events.iter().next() {
+            if time > until {
+                break;
+            }
+            let Some((me, life, what)) = self.events.remove(&(time, count)) else { break };
+            self.now = time;
+            match what {
+                What::Start => {
+                    if self.nodes[me].alive.is_none() {
+                        self.start(me);
+                    }
+                    continue;
+                }
+                What::Message(message) => {
+                    self.step(me, Event::Received { message });
+                    continue;
+                }
+                What::Work(job) => {
+                    self.queue(me, job);
+                    continue;
+                }
+                _ if life != self.nodes[me].life => continue,
+                What::Tick => self.step(me, Event::Tick),
+                What::Kill => {
+                    let disk = self.random.below(3) as usize;
+                    let operations = self.random.below(25);
+                    self.nodes[me].disks[disk].crash_after(operations);
+                }
+                What::Write => {
+                    let Some(living) = &mut self.nodes[me].alive else { continue };
+                    let Some((ticket, record)) = living.newest.take() else { continue };
+                    living.is_writing = false;
+                    if living.file.write(&record).is_err() {
+                        self.stop(me);
+                        continue;
+                    }
+                    self.step(me, Event::Recorded { ticket });
+                }
+                What::Next => {
+                    let node = &mut self.nodes[me];
+                    let Some(living) = &mut node.alive else { continue };
+                    let Some(job) = living.jobs.pop_front() else { continue };
+                    let done = work(&mut living.worker, job, time, &|_| [0; SEAL_BYTES]);
+                    if living.worker.problem().is_some() {
+                        assert!(node.disks.iter().any(|disk| disk.has_crashed()), "seed {}: {:?}", self.seed, living.worker.problem());
+                        self.stop(me);
+                        continue;
+                    }
+                    assert!(living.worker.refusals.is_empty(), "seed {}: {me}: {:?}", self.seed, living.worker.refusals);
+                    assert_eq!(done.wrong, None, "seed {}", self.seed);
+                    living.is_working = !living.jobs.is_empty();
+                    let (is_working, publish) = (living.is_working, done.publish.clone());
+                    let orders = living.core.done(time, done);
+                    if is_working {
+                        let wait = 1 + self.random.below(30);
+                        self.later(me, wait, What::Next);
+                    }
+                    if let Some(block) = publish {
+                        for to in (0..MEMBERS).filter(|to| *to != me) {
+                            self.pass(to, What::Work(Job::Arrived { block: block.clone() }));
+                        }
+                    }
+                    self.obey(me, orders);
+                    self.look(me);
+                }
+            }
+        }
+        self.now = until;
+    }
+
+    /// The process or the machine died.
+    fn stop(&mut self, me: usize) {
+        self.crashes += 1;
+        self.nodes[me].alive = None;
+        self.nodes[me].life += 1;
+        let is_power = self.random.below(2) == 0;
+        for disk in &self.nodes[me].disks {
+            if is_power { disk.restart_after_power_loss() } else { disk.restart_after_kill() }
+        }
+        let wait = if self.random.below(4) == 0 { 400_000 } else { 100 + self.random.below(30_000) };
+        self.later(me, wait, What::Start);
+    }
+
+    /// Nobody has another final block of a height.
+    fn look(&mut self, me: usize) {
+        let Some(living) = &self.nodes[me].alive else { return };
+        let last = living.worker.last_final();
+        let known = *self.finals.entry(last.number).or_insert(last.hash);
+        assert_eq!(known, last.hash, "seed {}: two final blocks {}", self.seed, last.number);
+    }
+
+    fn heights(&self) -> Vec<u64> {
+        self.nodes.iter().map(|node| node.alive.as_ref().map_or(0, |living| living.worker.last_final().number)).collect()
+    }
+}
+
+fn owner(me: usize) -> Owner {
+    let genesis = own();
+    Owner { genesis: genesis.header.hash(), key: genesis.settings.members[me].key }
+}
+
+fn try_seed(seed: u64) -> (u32, u32) {
+    let mut world = World::new(seed);
+    for _ in 0..12 {
+        for me in 0..MEMBERS {
+            if world.random.below(3) == 0 {
+                let wait = world.random.below(40_000);
+                world.later(me, wait, What::Kill);
+            }
+        }
+        world.run(world.now + 40_000);
+    }
+    // From here on nothing goes wrong, and all have to come together.
+    world.lossy = false;
+    for node in &world.nodes {
+        for disk in &node.disks {
+            disk.crash_after(u64::MAX);
+        }
+    }
+    world.run(world.now + 900_000);
+    let before = world.heights();
+    world.run(world.now + 100_000);
+    let after = world.heights();
+    let least = *after.iter().min().unwrap();
+    assert!(least > *before.iter().max().unwrap(), "seed {seed}: {before:?}, then {after:?}");
+    // What isn't needed any more is gone.
+    for node in &world.nodes {
+        let (here, ran) = node.alive.as_ref().unwrap().worker.counts();
+        assert!(here <= 8 && ran <= 8, "seed {seed}: {here} blocks, {ran} ran");
+    }
+    (world.crashes, world.ranges)
+}
+
+fn try_seeds(first: u64) {
+    let first = std::env::var("SEED").ok().and_then(|seed| seed.parse().ok()).unwrap_or(first);
+    let worlds = std::env::var("WORLDS").ok().and_then(|worlds| worlds.parse().ok()).unwrap_or(1u64);
+    let mut total = (0, 0);
+    for seed in first..first + worlds {
+        let (crashes, ranges) = try_seed(seed);
+        total = (total.0 + crashes, total.1 + ranges);
+    }
+    println!("{worlds} worlds from seed {first}: {} crashes, {} ranges", total.0, total.1);
+}
+
+#[test]
+fn members_that_are_killed_at_any_moment_agree_and_go_on() {
+    try_seeds(1);
+}
+
+#[test]
+fn members_that_are_killed_at_other_moments_agree_and_go_on() {
+    try_seeds(2);
+}
+
+/// The others are far ahead when it comes back, so it gets what is final in ranges.
+#[test]
+fn a_member_that_was_away_for_long_comes_back() {
+    let mut world = World::new(77);
+    world.lossy = false;
+    world.run(world.now + 30_000);
+    world.nodes[1].alive = None;
+    world.nodes[1].life += 1;
+    world.later(1, 400_000, What::Start);
+    world.run(world.now + 390_000);
+    let others = *world.heights().iter().max().unwrap();
+    assert!(others > 20 && world.ranges == 0, "{others}");
+    world.run(world.now + 100_000);
+    let heights = world.heights();
+    assert!(world.ranges > 0 && heights[1] + 2 >= *heights.iter().max().unwrap(), "{heights:?}, {} ranges", world.ranges);
+}

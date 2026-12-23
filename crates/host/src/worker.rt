@@ -1,0 +1,479 @@
+//! All that a member does with blocks: it checks them before its first vote, runs them, keeps them on the disk, and makes
+//! its own from the transactions that wait.
+//!
+//! What is answered is durable. Once a disk fails, or something is found that can't be, this answers nothing but `NotYet`
+//! any more, and `problem` says why. The program has to end then.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crypto::keccak256;
+use execute::block::{read_all, Refusal};
+use execute::branches::{BranchError, Branches};
+use execute::include;
+use execute::receipt::rewards_root;
+use keep::blocks::{Blocks, Found, Origin};
+use member::member::{Link, Time, Verdict};
+use pool::{Limits, Pool, PoolError, State};
+use profile::certificate::Certificate;
+use profile::header::{Header, SEAL_BYTES};
+use profile::trie::list_root;
+use profile::Hash;
+use store::disk::Disk;
+use verify::archive::{self, Archive, Sizes};
+use verify::body;
+use verify::chain::{encode, Chain, Known};
+use verify::checks::{Checks, Tip};
+use verify::read::{text, Recorded};
+
+/// A member votes for no block whose time is further ahead of its own clock, in seconds (decision O7).
+const MOST_AHEAD: u64 = 2;
+/// The most bytes of transactions in a block of its own. A block may have more, but has to be with the others in time.
+const MOST_BYTES: usize = 16 << 20;
+
+/// Signs the hash of a header with the member's key.
+pub type Seal<'a> = dyn Fn(&Hash) -> [u8; SEAL_BYTES] + 'a;
+
+pub struct Worker<D> {
+    checks: Checks,
+    branches: Branches,
+    /// What came of the last block of the archive, and of each after it that ran. They are the same blocks as in `branches`.
+    tips: BTreeMap<Hash, Tip>,
+    /// All blocks of the archive.
+    known: Known,
+    /// Blocks that aren't in the archive, whether they ran or not. Their headers were checked, and what they have in them
+    /// belongs to the header.
+    here: BTreeMap<Hash, Recorded>,
+    /// Those of them that passed the check before a vote.
+    may_get_vote: BTreeSet<Hash>,
+    pool: Pool,
+    log: Blocks<D>,
+    archive: Archive<D>,
+    problem: Option<String>,
+    /// Why blocks were refused, for the operator.
+    pub refusals: Vec<String>,
+}
+
+pub struct Opened<D> {
+    pub worker: Worker<D>,
+    /// For the rules of a start.
+    pub blocks: Vec<Found>,
+    pub archive: archive::Found,
+}
+
+impl<D: Disk> Worker<D> {
+    /// `chain` is at genesis. The two disks are folders for these alone.
+    pub fn open(archive: D, blocks: D, chain: Chain, sizes: Sizes) -> Result<Opened<D>, String> {
+        let (log, found) = Blocks::open(blocks).map_err(|error| format!("the log of blocks: {error:?}"))?;
+        let (archive, chain, looked) = Archive::open_proved(archive, chain, sizes)?;
+        let (checks, tip, known, world) = chain.into_parts();
+        let hash = tip.head.hash();
+        let settings = &checks.genesis.settings;
+        let pool = Pool::new(settings.chain, Limits::usual(settings.gas_limit));
+        let mut worker = Worker {
+            checks,
+            branches: Branches::new(world, hash, tip.head.number),
+            tips: BTreeMap::from([(hash, tip)]),
+            known,
+            here: BTreeMap::new(),
+            may_get_vote: BTreeSet::new(),
+            pool,
+            log,
+            archive,
+            problem: None,
+            refusals: Vec::new(),
+        };
+        for block in &found {
+            if worker.known.contains_key(&block.hash) {
+                // A crash came before it left the log.
+                worker.log.remove(&block.hash).map_err(|error| format!("the log of blocks: {error:?}"))?;
+            } else if let Some(bytes) = &block.bytes {
+                let link = worker.arrived(bytes).map_err(|what| format!("block {} of the log: {what}", text(&block.hash)))?;
+                if link.hash != block.hash {
+                    return Err(format!("block {} of the log is another one", text(&block.hash)));
+                }
+            }
+        }
+        Ok(Opened { worker, blocks: found, archive: looked })
+    }
+
+    /// Why this has stopped.
+    pub fn problem(&self) -> Option<&str> {
+        self.problem.as_deref()
+    }
+
+    pub fn checks(&self) -> &Checks {
+        &self.checks
+    }
+
+    /// The last block of the archive.
+    pub fn last_final(&self) -> Link {
+        let (hash, _) = self.branches.last_final();
+        link(&hash, &self.tips[&hash].head)
+    }
+
+    /// The certificate of its commit.
+    pub fn proof(&self) -> &Certificate {
+        self.archive.proof()
+    }
+
+    /// All blocks that aren't in the archive, the lower ones first.
+    pub fn links(&self) -> Vec<Link> {
+        let mut links: Vec<Link> = self.here.iter().map(|(hash, block)| link(hash, &block.header)).collect();
+        links.sort_by_key(|link| (link.number, link.hash));
+        links
+    }
+
+    /// How many blocks are here that aren't in the archive, and how many of them have run.
+    pub fn counts(&self) -> (usize, usize) {
+        (self.here.len(), self.branches.count())
+    }
+
+    /// What came of a block that has run here.
+    pub fn tip(&self, block: &Hash) -> Option<&Tip> {
+        self.tips.get(block)
+    }
+
+    /// Whether this block is here, and not in the archive.
+    pub fn has(&self, block: &Hash) -> bool {
+        self.here.contains_key(block)
+    }
+
+    /// The certificate in the header of a block that isn't in the archive.
+    pub fn shown(&self, block: &Hash) -> Option<Certificate> {
+        Certificate::decode(self.here.get(block)?.header.extra().ok()?.certificate).ok()
+    }
+
+    /// A block as others ask for it, final or not.
+    pub fn bytes(&self, block: &Hash) -> Option<Vec<u8>> {
+        match self.here.get(block) {
+            Some(block) => Some(body::write(block)),
+            None => self.final_bytes(self.known.get(block)?.0),
+        }
+    }
+
+    /// The block of the archive with this number. Nothing if there is none, or if the disk doesn't give it.
+    pub fn final_bytes(&self, number: u64) -> Option<Vec<u8>> {
+        self.archive.block(number)
+    }
+
+    /// Takes a block that somebody sent, if its header is right by itself and its parts belong to it. It is in memory only
+    /// until the engine asks for more, and until `forget` if it never does.
+    pub fn arrived(&mut self, bytes: &[u8]) -> Result<Link, String> {
+        let header = body::header(bytes)?;
+        let hash = header.hash();
+        if let Some(block) = self.here.get(&hash) {
+            return Ok(link(&hash, &block.header));
+        }
+        self.checks.check_header(&header)?;
+        let block = self.checks.read(bytes, header)?;
+        let link = link(&hash, &block.header);
+        if !self.known.contains_key(&hash) {
+            self.here.insert(hash, block);
+        }
+        Ok(link)
+    }
+
+    /// Whether this member may vote for the block: all that an import needs, which includes that it ran here, and the rules
+    /// that are only for votes.
+    pub fn check(&mut self, hash: &Hash, now: Time) -> Verdict {
+        let Some(block) = self.here.get(hash) else { return Verdict::NotYet };
+        if block.header.time > (now / 1000).saturating_add(MOST_AHEAD) {
+            return Verdict::NotYet;
+        }
+        if !self.may_get_vote.contains(hash) {
+            let world = match self.branches.world(&block.header.parent) {
+                Ok(world) => world,
+                Err(error) => return self.failed(error),
+            };
+            let reads = read_all(&block.transactions, self.checks.genesis.settings.chain);
+            if let Err(include::Problem { rule, at }) = include::check(world, &reads, block.header.base_fee, block.header.gas_limit) {
+                let at = at.map_or(String::new(), |at| format!(" of transaction {at}"));
+                return self.refuse(hash, &format!("no vote by the rule {rule}{at}"));
+            }
+        }
+        let verdict = self.import(hash, Origin::Check);
+        if verdict == Verdict::Good {
+            self.may_get_vote.insert(*hash);
+        }
+        verdict
+    }
+
+    /// Runs a block that a quorum has signed, or one before it.
+    pub fn run(&mut self, hash: &Hash) -> Verdict {
+        self.import(hash, Origin::Run)
+    }
+
+    fn import(&mut self, hash: &Hash, origin: Origin) -> Verdict {
+        if self.problem.is_some() {
+            return Verdict::NotYet;
+        }
+        let verdict = self.execute(hash, false);
+        if verdict != Verdict::Good {
+            return verdict;
+        }
+        let Some(block) = self.here.get(hash) else { return Verdict::NotYet };
+        let view = view_of(&block.header);
+        if let Err(error) = self.log.put(*hash, view, origin, &body::write(block)) {
+            self.problem = Some(format!("the log of blocks: {error:?}"));
+            return Verdict::NotYet;
+        }
+        Verdict::Good
+    }
+
+    /// Runs a block if it hasn't run, and keeps nothing of it on the disk. One that this member is making can still be
+    /// given up if it needs what this program can't do.
+    fn execute(&mut self, hash: &Hash, is_draft: bool) -> Verdict {
+        let Some(block) = self.here.get(hash) else { return Verdict::NotYet };
+        if !self.tips.contains_key(hash) {
+            let Some(parent) = self.tips.get(&block.header.parent) else { return Verdict::NotYet };
+            let shown = match self.checks.check_on(parent, block, &|hash| self.before(&block.header.parent, hash)) {
+                Ok(shown) => shown,
+                Err(problem) => return self.refuse(hash, &format!("{}\n{}", problem.what, problem.details)),
+            };
+            let outcome = match self.branches.run(&self.checks.to_run(block)) {
+                Ok(outcome) => outcome,
+                // Nobody knows here what comes of it, so nothing that comes after it can be judged either.
+                Err(BranchError::Refused(Refusal::NotSupported(what))) if !is_draft => {
+                    self.problem = Some(format!("block {} needs {what}, which this program can't do", text(hash)));
+                    return Verdict::NotYet;
+                }
+                Err(BranchError::Refused(refusal)) => return self.refuse(hash, &format!("it can't run: {refusal:?}")),
+                Err(error) => return self.failed(error),
+            };
+            let tip = parent.after(block, shown, outcome);
+            if !self.branches.keep(*hash) {
+                self.problem = Some(format!("block {} ran twice", text(hash)));
+                return Verdict::NotYet;
+            }
+            self.tips.insert(*hash, tip);
+        }
+        Verdict::Good
+    }
+
+    /// The number and the view of a block, if it is `last` or before it.
+    fn before(&self, last: &Hash, block: &Hash) -> Option<(u64, u64)> {
+        let mut at = *last;
+        while let Some(held) = self.here.get(&at) {
+            if at == *block {
+                return Some((held.header.number, view_of(&held.header)));
+            }
+            at = held.header.parent;
+        }
+        self.known.get(block).copied()
+    }
+
+    fn refuse(&mut self, hash: &Hash, why: &str) -> Verdict {
+        self.refusals.push(format!("block {}: {why}", text(hash)));
+        Verdict::Bad
+    }
+
+    fn failed(&mut self, error: BranchError) -> Verdict {
+        if error == BranchError::Broken {
+            self.problem = Some("the state isn't what it was, so this program or this computer has a fault".to_string());
+        }
+        Verdict::NotYet
+    }
+
+    /// Moves final blocks to the archive, each the parent of the next, once a record that names the last of them is
+    /// durable. They have run.
+    pub fn commit(&mut self, blocks: &[Hash], proof: &Certificate) -> Result<(), String> {
+        if self.problem.is_none() {
+            self.problem = self.try_commit(blocks, proof).err();
+        }
+        self.problem.clone().map_or(Ok(()), Err)
+    }
+
+    fn try_commit(&mut self, blocks: &[Hash], proof: &Certificate) -> Result<(), String> {
+        let Some(last) = blocks.last() else { return Ok(()) };
+        let (path, dropped) = self.branches.finalize(last).map_err(|error| format!("a final block: {error:?}"))?;
+        if path != blocks {
+            return Err(format!("the blocks up to {} aren't those that are final", text(last)));
+        }
+        let mut moved = Vec::new();
+        for hash in blocks {
+            let block = self.here.get(hash).ok_or("a final block is missing")?;
+            self.known.insert(*hash, (block.header.number, view_of(&block.header)));
+            moved.push(block);
+        }
+        let (checks, tip, known, branches) = (&self.checks, &self.tips[last], &self.known, &mut self.branches);
+        let mut state = || match branches.world(last) {
+            Ok(world) => Ok(encode(checks, tip, known, world)),
+            Err(error) => Err(format!("the state after a final block: {error:?}")),
+        };
+        self.archive.commit_with(&moved, proof, &mut state)?;
+        // Those that are beside a final block can never run again.
+        for hash in &dropped {
+            self.tips.remove(hash);
+        }
+        let last = *last;
+        self.settle_pool(&last)?;
+        self.tips.retain(|hash, _| *hash == last || !self.known.contains_key(hash));
+        for hash in blocks {
+            self.drop_block(hash)?;
+        }
+        Ok(())
+    }
+
+    /// Tells the pool what its senders have now. Only a sender's own transactions and permissions can take something from
+    /// it, but to find those in a block takes longer than to look at all that wait.
+    fn settle_pool(&mut self, last: &Hash) -> Result<(), String> {
+        if self.pool.len() == 0 {
+            return Ok(());
+        }
+        let world = self.branches.world(last).map_err(|error| format!("the state after a final block: {error:?}"))?;
+        let senders: Vec<_> = self.pool.senders().into_iter().map(|sender| (sender, world.sender(&sender))).collect();
+        self.pool.advance(&senders);
+        Ok(())
+    }
+
+    /// Takes a transaction for blocks of its own, if it can come on the newest block that has run here.
+    pub fn add_transaction(&mut self, bytes: &[u8]) -> Result<Hash, PoolError> {
+        // Two at one height are rare, and what is wrong for one of them shows when a block gets made.
+        let newest = self.tips.iter().max_by_key(|(hash, tip)| (tip.head.number, **hash)).map(|(hash, tip)| (*hash, tip.head.next_base_fee()));
+        let Some((newest, Some(base_fee))) = newest else { return Err(PoolError::Full) };
+        let world = match self.branches.world(&newest) {
+            Ok(world) => world,
+            Err(error) => {
+                self.failed(error);
+                return Err(PoolError::Full);
+            }
+        };
+        self.pool.add(bytes, world, base_fee)
+    }
+
+    /// How many transactions wait.
+    pub fn waiting(&self) -> usize {
+        self.pool.len()
+    }
+
+    /// Drops blocks that the engine doesn't need any more.
+    pub fn forget(&mut self, blocks: &[Hash]) -> Result<(), String> {
+        if self.problem.is_none() {
+            self.problem = self.try_forget(blocks).err();
+        }
+        self.problem.clone().map_or(Ok(()), Err)
+    }
+
+    fn try_forget(&mut self, blocks: &[Hash]) -> Result<(), String> {
+        for hash in blocks {
+            // Those after it go too, and would have to run again.
+            match self.branches.forget(hash) {
+                Ok(gone) => gone.iter().for_each(|hash| drop(self.tips.remove(hash))),
+                Err(BranchError::Unknown) => {}
+                Err(error) => return Err(format!("the state of a block to forget: {error:?}")),
+            }
+            self.drop_block(hash)?;
+        }
+        Ok(())
+    }
+
+    fn drop_block(&mut self, hash: &Hash) -> Result<(), String> {
+        self.here.remove(hash);
+        self.may_get_vote.remove(hash);
+        self.log.remove(hash).map_err(|error| format!("the log of blocks: {error:?}"))
+    }
+
+    /// A block with the best of the transactions that wait, on one that has run here, sealed by this member, which has to
+    /// lead the view. It isn't on the disk yet.
+    /// `proof` is the certificate of the newest commit that the leader knows. The time is the start of the slot at `now`.
+    pub fn build(&mut self, view: u64, parent: &Hash, proof: &Certificate, now: Time, seal: &Seal<'_>) -> Result<Link, String> {
+        let transactions = self.choose(parent)?;
+        if transactions.is_empty() {
+            return self.build_with(Vec::new(), view, parent, proof, now, seal);
+        }
+        let hashes: Vec<Hash> = transactions.iter().map(|bytes| keccak256(bytes)).collect();
+        let link = self.build_with(transactions, view, parent, proof, now, seal)?;
+        // The pool follows the rules of a block, so this only fails if there is a fault. A view without a block would be worse.
+        if self.execute(&link.hash, true) == Verdict::Good {
+            return Ok(link);
+        }
+        self.here.remove(&link.hash);
+        if let Some(problem) = &self.problem {
+            return Err(problem.clone());
+        }
+        for hash in &hashes {
+            self.pool.take_out(hash);
+        }
+        self.build_with(Vec::new(), view, parent, proof, now, seal)
+    }
+
+    fn choose(&mut self, parent: &Hash) -> Result<Vec<Vec<u8>>, String> {
+        if self.pool.len() == 0 {
+            return Ok(Vec::new());
+        }
+        let base_fee = self.tips.get(parent).ok_or("the parent hasn't run")?.head.next_base_fee().ok_or("there is no next base fee")?;
+        let world = match self.branches.world(parent) {
+            Ok(world) => world,
+            Err(error) => {
+                let what = format!("the state after the parent: {error:?}");
+                self.failed(error);
+                return Err(what);
+            }
+        };
+        let mut pick = self.pool.pick(world, base_fee, self.checks.genesis.settings.gas_limit, MOST_BYTES);
+        let mut transactions = Vec::new();
+        while let Some(waiting) = pick.next() {
+            transactions.push(waiting.bytes.clone());
+        }
+        Ok(transactions)
+    }
+
+    fn build_with(
+        &mut self,
+        transactions: Vec<Vec<u8>>,
+        view: u64,
+        parent: &Hash,
+        proof: &Certificate,
+        now: Time,
+        seal: &Seal<'_>,
+    ) -> Result<Link, String> {
+        let tip = self.tips.get(parent).ok_or("the parent hasn't run")?;
+        let settings = &self.checks.genesis.settings;
+        let start = self.checks.genesis.header.time.saturating_mul(1000);
+        let since = now.checked_sub(start).ok_or("the clock is before genesis")?;
+        let time = (start + since - since % settings.interval_ms.max(1)) / 1000;
+        let maker = self.checks.leader(view);
+        let rewards = settings.rewards(maker);
+        let mut extra = [&b"N42H"[..], &view.to_le_bytes()].concat();
+        // A certificate that isn't of a block before this one would make it bad. The newest commit can be one that isn't here.
+        if let Certificate::Of { block, .. } = proof {
+            if self.before(parent, block).is_some_and(|(number, _)| number > 0) {
+                extra.extend_from_slice(&proof.encode());
+            }
+        }
+        extra.extend_from_slice(&[0; SEAL_BYTES]);
+        let head = &tip.head;
+        let evidence = self.checks.evidence_after(head).ok_or("the committee has no evidence")?;
+        let mut header = Header {
+            parent: *parent,
+            maker,
+            state_root: tip.results.state_root,
+            transactions_root: list_root(&transactions),
+            receipts_root: tip.results.receipts_root,
+            bloom: tip.results.bloom,
+            number: head.number.checked_add(1).ok_or("there is no next number")?,
+            gas_used: tip.results.gas_used,
+            time,
+            extra,
+            base_fee: head.next_base_fee().ok_or("there is no next base fee")?,
+            rewards_root: rewards_root(&rewards),
+            requests_hash: tip.results.requests_hash,
+            evidence_root: evidence,
+            ..head.clone()
+        };
+        let seal = seal(&header.seal_hash().ok_or("the header has no place for a seal")?);
+        let length = header.extra.len();
+        header.extra[length - SEAL_BYTES..].copy_from_slice(&seal);
+        let block = Recorded { hash: header.hash(), header, transactions, rewards };
+        // The same check as for any other's block, before this one gets out.
+        self.arrived(&body::write(&block))
+    }
+}
+
+fn view_of(header: &Header) -> u64 {
+    header.extra().map_or(0, |extra| extra.view)
+}
+
+fn link(hash: &Hash, header: &Header) -> Link {
+    Link { hash: *hash, parent: header.parent, number: header.number, view: view_of(header), time: header.time }
+}

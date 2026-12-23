@@ -43,6 +43,11 @@
 - **`member` can wait for ever for a block that nobody has.** A member that lost its record of votes signs nothing until it
   has the block of its lock, and a floor from its operator doesn't change that, as it may have helped to commit the block.
   If a quorum needs this member, the chain stands. Ruling 52 (i) gives the operator a word for a lost block, which isn't
-  built yet. No program uses `member` so far.
+  built yet.
 - **Nobody may put back a copy of a member's folder, or of a file in it.** An older record forgets votes, and the member
   could vote twice. Some such copies are noticed, but not all of them.
+- **`pool` isn't ready for a chain that strangers can use.** Only `n42` has it, for throwaway chains. A stranger can keep others out of the
+  blocks at next to no cost: by a transaction that is never taken but makes room for older ones, or by one that declares
+  far more gas than it uses. It also recovers all signers of a transaction before it looks at cheaper reasons to refuse.
+- **The simulator says little of how fast a member recovers.** It waits as long as the engine's own longest patience
+  allows, so it finds a member that stands still for good, and not one that is only slow.

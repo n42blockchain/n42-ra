@@ -1,0 +1,431 @@
+//! The threads of a member, and what goes between them.
+
+use std::collections::VecDeque;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use ask::Reports;
+use gossip::router::{Peer, Verdict};
+use gossip::rpc::Id;
+use execute::transaction::TransactionError;
+use host::batch;
+use host::core::{work, Core, Done, Job, Order};
+use host::fetch::{Fetcher, Want};
+use host::start::{start, Disks, Ready};
+use host::worker::Worker;
+use keep::record::{Owner, RecordFile};
+use member::keys::{Bls, Keys};
+use member::member::{Config, Event, Time};
+use member::record::Record;
+use pool::PoolError;
+use peers::request::{Part, Request, UNAVAILABLE};
+use peers::{Node, Target};
+use profile::certificate::{Certificate, Committee};
+use profile::message::{Message, OpenError};
+use profile::views::{Schedule, Timers};
+use store::disk::Folder;
+use verify::archive::Sizes;
+use verify::chain::Chain;
+use verify::read::text;
+use wire::gossip::Topic;
+
+use crate::settings::Settings;
+
+/// How much one answer to a request for a range has at most.
+const RANGE_BLOCKS: u64 = 256;
+const RANGE_BYTES: usize = 32 << 20;
+/// How many blocks of others wait for the worker. While more do, new ones are left out, and the engine asks for what it needs.
+const MOST_WAITING: usize = 256;
+/// The same for messages with transactions, whose senders have to try again.
+const MOST_MESSAGES: usize = 64;
+/// More than a list may have, and than any transaction that is valid.
+const LONGEST_MESSAGE: usize = 600_000;
+/// How often the program says how it is.
+const REPORT: Duration = Duration::from_secs(10);
+
+/// What the engine's thread hears.
+enum Input {
+    Network(peers::Event),
+    Done(Done),
+    Written { ticket: u64 },
+    /// A thread can't go on.
+    Broken(String),
+}
+
+/// What the worker's thread hears.
+enum Task {
+    Job(Job),
+    Serve { peer: Peer, ticket: u64, request: Request },
+    /// A message with transactions.
+    Transactions { id: Id, message: Vec<u8> },
+}
+
+/// Who sent what a job is about.
+enum Source {
+    Nobody,
+    Peer(Peer),
+    Gossip(Id),
+}
+
+fn now() -> Time {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as u64)
+}
+
+pub fn run(settings: Settings) -> Result<(), String> {
+    let genesis = settings.genesis.header.hash();
+    let secret = || bls::SecretKey::from_bytes(&settings.bls).ok_or("the key for bls isn't one");
+    let committee = || Committee::new(&settings.genesis).ok_or("a member's key isn't a point of the group");
+    let (seal_key, key) = (secret()?, secret()?.public_key().to_bytes());
+    let mut members = settings.genesis.settings.members.iter();
+    let me = members.position(|member| member.key == key).ok_or("the key isn't that of a member")?;
+    let config = Config {
+        me,
+        genesis,
+        schedule: Schedule::new(&settings.genesis.settings),
+        timers: Timers::new(&settings.genesis.settings, settings.genesis.header.time),
+    };
+    let open = |part: &str| {
+        let path = format!("{}/{part}", settings.folder);
+        std::fs::create_dir_all(&path).map_err(|error| format!("{path}: {error}"))?;
+        Folder::open(&path).map_err(|error| format!("{path}: {error:?}"))
+    };
+    let disks = Disks { record: open("record")?, blocks: open("blocks")?, archive: open("archive")? };
+    let (owner, floor) = (Owner { genesis, key }, settings.floor);
+    let signer = ask::Bls { committee: committee()?, schedule: Schedule::new(&settings.genesis.settings), me, key: secret()? };
+    let keys = Bls { committee: committee()?, key: secret()? };
+    let committee = committee()?;
+    let ready = start(disks, Chain::start(settings.genesis)?, Sizes::USUAL, config, keys, owner, floor)?;
+    let Ready { core, worker, file, first, lost, is_repaired, moved } = ready;
+    if let Some(lost) = lost {
+        println!("odd: this member goes on without its record: {lost:?}");
+    }
+    if is_repaired {
+        println!("odd: one of the two copies of the record was damaged");
+    }
+    println!("member {me} starts after block {}, and {moved} blocks went into the archive now", worker.last_final().number);
+
+    let mut net = peers::Settings::new(settings.network, genesis);
+    net.topics = vec![Topic::Block, Topic::Consensus, Topic::Decisions, Topic::Transactions];
+    net.forwards = false;
+    net.listen = Some(settings.listen);
+    net.targets = settings.peers.iter().map(|address| Target { address: *address, id: None }).collect();
+    (net.serves_blocks, net.serves_reports) = (true, true);
+    let node = Arc::new(Node::start(net).map_err(|error| format!("the network: {error}"))?);
+    node.set_height(worker.last_final().number);
+    println!("listens on {}, as {}", settings.listen, node.id().to_text());
+
+    let (to_engine, input) = channel::<Input>();
+    let (to_worker, tasks) = channel::<Task>();
+    let crowd = Arc::new(AtomicUsize::new(0));
+    let (to_record, records) = channel::<(u64, Record)>();
+    let (its_node, its_engine) = (node.clone(), to_engine.clone());
+    spawn("network", move || {
+        loop {
+            // A quiet hour isn't the end.
+            let Some(event) = its_node.next(Instant::now() + Duration::from_secs(3600)) else { continue };
+            if its_engine.send(Input::Network(event)).is_err() {
+                return;
+            }
+        }
+    })?;
+    let (its_node, its_engine) = (node.clone(), to_engine.clone());
+    let its_crowd = crowd.clone();
+    spawn("blocks", move || work_on(worker, &tasks, &its_node, &its_engine, &seal_key, &its_crowd))?;
+    spawn("record", move || write_down(file, &records, &to_engine))?;
+
+    let mut engine = Engine {
+        core,
+        reports: Reports::new(signer, Vec::new()),
+        fetcher: Fetcher::new(),
+        committee,
+        node,
+        to_worker,
+        to_record,
+        crowd,
+        sources: VecDeque::new(),
+        began: Instant::now(),
+        said: Instant::now(),
+        told: 0,
+    };
+    for event in first {
+        engine.step(event)?;
+    }
+    engine.go_on(&input)
+}
+
+fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> Result<(), String> {
+    let thread = std::thread::Builder::new().name(name.to_string()).spawn(work);
+    thread.map(|_| ()).map_err(|error| format!("a thread: {error}"))
+}
+
+/// Does what has to be done with blocks, one after the other.
+fn work_on(
+    mut worker: Worker<Folder>,
+    tasks: &Receiver<Task>,
+    node: &Node,
+    engine: &Sender<Input>,
+    key: &bls::SecretKey,
+    crowd: &AtomicUsize,
+) {
+    while let Ok(task) = tasks.recv() {
+        let job = match task {
+            Task::Job(job) => job,
+            Task::Serve { peer, ticket, request } => {
+                node.answer(peer, ticket, &serve(&worker, request));
+                continue;
+            }
+            Task::Transactions { id, message } => {
+                crowd.fetch_sub(1, Ordering::SeqCst);
+                node.judge(&id, take_in(&mut worker, &message));
+                continue;
+            }
+        };
+        let done = work(&mut worker, job, now(), &|hash| key.sign(hash));
+        for refusal in worker.refusals.drain(..) {
+            println!("odd: {refusal}");
+        }
+        node.set_height(worker.last_final().number);
+        // Nothing that comes of a disk that failed may count.
+        let answer = match worker.problem() {
+            Some(problem) => Input::Broken(problem.to_string()),
+            None => Input::Done(done),
+        };
+        if engine.send(answer).is_err() || worker.problem().is_some() {
+            return;
+        }
+    }
+}
+
+/// Only what can't be read is the peer's fault (AM36, items 5 and 8).
+fn take_in(worker: &mut Worker<Folder>, message: &[u8]) -> Verdict {
+    let Ok(transactions) = batch::unpack(message) else { return Verdict::Reject };
+    for transaction in &transactions {
+        match worker.add_transaction(transaction) {
+            Err(PoolError::Transaction(TransactionError::Rlp(_))) => return Verdict::Reject,
+            _ => {}
+        }
+    }
+    Verdict::Accept
+}
+
+fn serve(worker: &Worker<Folder>, request: Request) -> Vec<Part> {
+    let mut parts = Vec::new();
+    match request {
+        Request::Block(hash) => parts.extend(worker.bytes(&hash).map(Part::Block)),
+        Request::Range { start, count } => {
+            let mut bytes = 0;
+            for number in (start..start.saturating_add(count.min(RANGE_BLOCKS))).take_while(|number| *number <= worker.last_final().number) {
+                let Some(block) = worker.final_bytes(number) else { break };
+                bytes += block.len();
+                if bytes > RANGE_BYTES && !parts.is_empty() {
+                    break;
+                }
+                parts.push(Part::Block(block));
+            }
+        }
+        Request::Status(_) | Request::Report(_) => {}
+    }
+    if parts.is_empty() {
+        parts.push(Part::Refused { code: UNAVAILABLE, reason: String::new() });
+    }
+    parts
+}
+
+/// Writes the newest record, which stands for all before it.
+fn write_down(mut file: RecordFile<Folder>, records: &Receiver<(u64, Record)>, engine: &Sender<Input>) {
+    while let Ok(mut newest) = records.recv() {
+        while let Ok(next) = records.try_recv() {
+            newest = next;
+        }
+        let (ticket, record) = newest;
+        let answer = match file.write(&record) {
+            Ok(()) => Input::Written { ticket },
+            Err(error) => Input::Broken(format!("the record: {error:?}")),
+        };
+        let is_over = matches!(answer, Input::Broken(_));
+        if engine.send(answer).is_err() || is_over {
+            return;
+        }
+    }
+}
+
+struct Engine {
+    core: Core<Bls>,
+    reports: Reports<ask::Bls>,
+    fetcher: Fetcher,
+    committee: Committee,
+    node: Arc<Node>,
+    to_worker: Sender<Task>,
+    to_record: Sender<(u64, Record)>,
+    /// How many messages with transactions the worker still has to look at.
+    crowd: Arc<AtomicUsize>,
+    /// One for each job that isn't done, in their order.
+    sources: VecDeque<Source>,
+    /// The clock of the reports never goes back.
+    began: Instant,
+    said: Instant,
+    /// The last final block that a line told of.
+    told: u64,
+}
+
+impl Engine {
+    fn go_on(&mut self, input: &Receiver<Input>) -> Result<(), String> {
+        loop {
+            self.reports.tick(self.steady(), self.core.durable(), &*self.node);
+            let wait = self.core.member().next_deadline().saturating_sub(now());
+            let wait = wait.min(self.reports.next_deadline().saturating_sub(self.steady())).min(1000);
+            match input.recv_timeout(Duration::from_millis(wait)) {
+                Ok(Input::Network(event)) => self.hear(event)?,
+                Ok(Input::Done(done)) => self.finish(done)?,
+                Ok(Input::Written { ticket }) => self.step(Event::Recorded { ticket })?,
+                Ok(Input::Broken(what)) => return Err(what),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err("a thread has ended".to_string()),
+            }
+            if now() >= self.core.member().next_deadline() {
+                self.step(Event::Tick)?;
+            }
+            let last = self.core.member().committed();
+            if last.number > self.told {
+                self.told = last.number;
+                println!("final {} {}", last.number, text(&last.hash));
+            }
+            if self.said.elapsed() >= REPORT {
+                self.said = Instant::now();
+                let member = self.core.member();
+                let (last, peers) = (member.committed(), self.node.peers().len());
+                println!("view {}, final block {} of view {}, {peers} peers", member.view(), last.number, last.view);
+            }
+        }
+    }
+
+    fn steady(&self) -> Time {
+        self.began.elapsed().as_millis() as u64
+    }
+
+    fn step(&mut self, event: Event) -> Result<(), String> {
+        let orders = self.core.step(now(), event);
+        self.obey(orders)
+    }
+
+    fn obey(&mut self, orders: Vec<Order>) -> Result<(), String> {
+        for order in orders {
+            match order {
+                Order::Work(job) => self.give(job, Source::Nobody)?,
+                Order::Write { ticket, record } => {
+                    self.to_record.send((ticket, record)).map_err(|_| "the thread of the record has ended")?;
+                }
+                // All of them read the same topic, so nothing goes to one alone.
+                Order::Send { message, .. } | Order::Broadcast { message } => self.publish(&message),
+                Order::Fetch { block } => self.fetch(Want::Block(block)),
+                Order::FetchRange { from } => self.fetch(Want::From(from)),
+                Order::Undecided { proof } => println!("odd: view {} made a block final that isn't known here", proof.view()),
+                Order::Accuse { member, phase, view, first, second } => {
+                    let line = format!("member {member} signed {} and {} as {phase:?} of view {view}", text(&first.0), text(&second.0));
+                    println!("odd: {line}: {} {}", text(&first.1), text(&second.1));
+                }
+                Order::Halt { reason } => println!("odd: this member has stopped for good: {reason:?}"),
+            }
+        }
+        Ok(())
+    }
+
+    fn give(&mut self, job: Job, source: Source) -> Result<(), String> {
+        self.sources.push_back(source);
+        self.to_worker.send(Task::Job(job)).map_err(|_| "the thread of the blocks has ended".to_string())
+    }
+
+    fn publish(&self, message: &Message) {
+        let topic = if matches!(message, Message::Decide { .. }) { Topic::Decisions } else { Topic::Consensus };
+        match topic.pack(&message.seal_for(&self.committee)) {
+            Some(data) => {
+                self.node.publish(topic, data);
+            }
+            None => println!("odd: a message is too long to send"),
+        }
+    }
+
+    fn fetch(&mut self, want: Want) {
+        let now = self.steady();
+        if let Some((peer, request)) = self.fetcher.want(now, want) {
+            if let Some(ticket) = self.node.ask(peer, request) {
+                self.fetcher.asked(now, ticket, peer, want);
+            }
+        }
+    }
+
+    fn finish(&mut self, mut done: Done) -> Result<(), String> {
+        let source = self.sources.pop_front().unwrap_or(Source::Nobody);
+        if let Some(block) = done.publish.take() {
+            match Topic::Block.pack(&block) {
+                Some(data) => {
+                    self.node.publish(Topic::Block, data);
+                }
+                None => println!("odd: a block is too long to send"),
+            }
+        }
+        let wrong = done.wrong.take();
+        match (&source, &wrong) {
+            (Source::Gossip(id), Some(_)) => self.node.judge(id, Verdict::Reject),
+            (Source::Gossip(id), None) => self.node.judge(id, Verdict::Accept),
+            (Source::Peer(peer), Some(_)) => self.node.expel(*peer, "it gave a wrong block"),
+            _ => {}
+        }
+        let orders = self.core.done(now(), done);
+        self.obey(orders)
+    }
+
+    fn hear(&mut self, event: peers::Event) -> Result<(), String> {
+        let (steady, member, durable) = (self.steady(), self.core.member(), self.core.durable());
+        let learned = self.reports.take(steady, &event, durable, || member.report(), &*self.node);
+        for event in learned {
+            self.step(event)?;
+        }
+        match event {
+            peers::Event::Came { peer, .. } => self.fetcher.came(peer),
+            peers::Event::Went { peer, .. } => self.fetcher.went(peer),
+            peers::Event::Height { peer, height } => self.fetcher.height(peer, height),
+            peers::Event::Check { topic: Topic::Block, id, data } => match Topic::Block.unpack(&data) {
+                Ok(_) if self.sources.len() >= MOST_WAITING => self.node.judge(&id, Verdict::Ignore),
+                Ok(block) => self.give(Job::Arrived { block }, Source::Gossip(id))?,
+                Err(_) => self.node.judge(&id, Verdict::Reject),
+            },
+            peers::Event::Check { topic: Topic::Transactions, id, data } => match Topic::Transactions.unpack(&data) {
+                Ok(message) if message.len() > LONGEST_MESSAGE => self.node.judge(&id, Verdict::Reject),
+                Ok(_) if self.crowd.load(Ordering::SeqCst) >= MOST_MESSAGES => self.node.judge(&id, Verdict::Ignore),
+                Ok(message) => {
+                    self.crowd.fetch_add(1, Ordering::SeqCst);
+                    let task = Task::Transactions { id, message };
+                    self.to_worker.send(task).map_err(|_| "the thread of the blocks has ended")?;
+                }
+                Err(_) => self.node.judge(&id, Verdict::Reject),
+            },
+            peers::Event::Check { topic, id, data } => {
+                let message = topic.unpack(&data).map_err(|_| OpenError::Malformed).and_then(|bytes| Message::open(&bytes, &self.committee));
+                // The engine checks the signatures. As this passes nothing on, no peer has to wait for that.
+                let verdict = if matches!(message, Err(OpenError::Malformed)) { Verdict::Reject } else { Verdict::Ignore };
+                self.node.judge(&id, verdict);
+                if let Ok(message) = message {
+                    self.step(Event::Received { message })?;
+                }
+            }
+            peers::Event::Part { ticket, peer, part } => match self.fetcher.part(ticket, part) {
+                Ok(Some(job)) => self.give(job, Source::Peer(peer))?,
+                Ok(None) => {}
+                Err(fault) => self.node.expel(peer, fault),
+            },
+            peers::Event::Done { ticket, peer, .. } => {
+                if let Some(job) = self.fetcher.done(ticket) {
+                    self.give(job, Source::Peer(peer))?;
+                }
+            }
+            peers::Event::Asked { request: Request::Report(_), .. } => {}
+            peers::Event::Asked { ticket, peer, request } => {
+                self.to_worker.send(Task::Serve { peer, ticket, request }).map_err(|_| "the thread of the blocks has ended")?;
+            }
+        }
+        Ok(())
+    }
+}

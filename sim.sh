@@ -16,6 +16,8 @@ jobs=() bad=0
 for ((i = 0; i < workers; i++)); do
   "$sim" $((seed + i * 1000003)) $((views / workers + 1)) $((i % 2 == 0 ? 4 : 7)) > "$folder/$i" 2>&1 & jobs+=($!)
 done
+# In a world of this one, a member far behind asks two traitors in a row, and waits long for each.
+"$sim" 1800997721 6900 7 > "$folder/$workers" 2>&1 & jobs+=($!)
 for job in "${jobs[@]}"; do wait "$job" || bad=1; done
 [ $bad = 0 ] || { grep -h '^BROKEN\|panicked' "$folder"/* >&2; echo "SIMULATION FAILED" >&2; exit 1; }
 [ "$(grep -hc '^no fork$' "$folder"/* | sort -u)" = 1 ] || { echo "SIMULATION FAILED: a run ended without a verdict" >&2; exit 1; }

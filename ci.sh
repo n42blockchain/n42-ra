@@ -66,9 +66,9 @@ wait $releasing || { cat "$scratch/release"; fail "the release build"; }
 
 ./table.sh
 # Short runs, all at once. `./storm.sh`, `./sim.sh`, `./trial.sh`, `./mutants.sh`, `./trial-mutants.sh` and
-# `./cluster.sh 3600` alone are the long ones.
+# `./cluster.sh 3600` alone are the long ones, and `./fleet.sh 600`.
 logs=$scratch/logs; mkdir "$logs"
-parts=("storm.sh 32000 640" "sim.sh 200000" "trial.sh 30000" "mutants.sh 2" "cluster.sh 10")
+parts=("storm.sh 32000 640" "sim.sh 200000" "trial.sh 30000" "mutants.sh 2" "cluster.sh 10" "fleet.sh 40")
 # Fast blocks, so that a member gets far behind within seconds.
 export INTERVAL=50
 declare -A running
