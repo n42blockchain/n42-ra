@@ -151,6 +151,21 @@ This is the crate `ask`:
   one who comes back this way may have too low a lock, and counts as faulty until it has a new one. With more than f such
   members and liars together there is a fork, and `trial.sh` checks that it finds one. The next standard will add a field.
 
+## A member that is stuck in a view
+
+Members that got a certificate and went on say nothing more about the old view, and gossip drops a Timeout that it has
+seen already. So a member that came back or timed out late asks the others for what led them on (VIEW_CERT_V1, draft 7).
+This is `Ways` in the crate `ask`:
+
+- It asks everyone once in the view in which it starts, as soon as the connection is up, and after each own Timeout at 1,
+  3 and 7 seconds and then every 8, until it leaves the view. Nobody is asked twice within 1.05 s.
+- It answers everyone once a second with `Member::way_out`: the certificate that leads furthest, if that is past the view
+  that was asked about. A certificate proves itself, so one that lost its record answers too. What a member keeps back
+  because its block is missing doesn't go out here either (ruling 52), but the best of the others does.
+- All strangers together get 14 answers a second when there are four members. A member whose node is known by its name
+  has its own, so strangers can't take that away. The program gets the names with the addresses.
+- An answer counts like the same certificate from gossip, and a false one is a fault of the peer that sent it.
+
 ## What the review and the simulator found
 
 None of it was a fork or a second vote. Most of it could stop a chain for good, and each point has a test.
