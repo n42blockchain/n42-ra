@@ -18,8 +18,6 @@
   on that.
 - **Profile 1's genesis files don't prove that members hold their BLS keys.** Without that one member can forge joined
   signatures. The standard's draft 2 of `blsPop` fixes it; `bls` can make and check such proofs, `profile` can't read them.
-- **`stream` knows only keys on secp256k1.** libp2p's own programs use Ed25519 unless told otherwise, and such a peer is
-  refused. All clients of the standard have secp256k1 (rule G1).
 - **`stream` has fixed windows.** A stream gets at most a window for each round trip. `peers` takes 16 MiB, and the
   smaller default is 256 KiB. The other clients let theirs grow.
 - **`stream` ends no silent connection by itself.** `peers` does, after 40 s, but only quick tests exist: none waits for
