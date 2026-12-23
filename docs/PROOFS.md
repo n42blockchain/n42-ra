@@ -6,12 +6,22 @@ one. The first build takes about 3 minutes with 56 threads, and 13 GB of memory.
 **Proved** of the crates that have a `BUILD.bazel`, tests included: no undefined behaviour. Whatever bytes come in, the code reads
 and writes only its own memory, with no use after free and no data race. That is what Rattle's Rust dialect proves without contracts.
 
+**Proved** of the marks of a member's votes (`Marks` in `profile/src/views.rt`), for all values:
+
+- `vote(view)` says yes only if the view is above each view that was marked before: with a vote, a vote to commit, a Timeout or the floor. `commit(view)`
+  the same, but the first vote may have been in the same view. A yes marks the view.
+- `vote`, `commit` and `give_up` lower no mark, whatever they say. After `give_up(view)` the mark of Timeouts is at `view` or above.
+- So for one and the same `Marks`, of two times that `vote` says yes, the second is for a later view. The same goes for `commit`. After a yes of `commit`, `vote` says
+  yes only above that view, and after `give_up` only above the view given up. Four functions in `view_tests.rt` put the steps together, each for one order of calls.
+
 **Not proved**:
 
-- **Anything about consensus.** No rule of voting, locking or finality is proved.
-- That anything else is correct. One function has a contract so far: `for_linux` of `node` gives Linux only paths that end at
-  their first zero and fit. Before that, a path with a zero in it would have been read wrongly. Nothing says that decoding inverts encoding, that a member votes
-  once in a view, or that a forged signature is refused. Only the tests speak for that.
+- **That a member votes rightly.** `Member` asks `vote` and `commit` before it signs, but no contract says so, nor that it signs only once the marks are
+  durable, that a start finds the marks that it wrote, or what `merge` gives. The rules for locks, for certificates and for finality have no contract either, so
+  neither safety nor progress of the chain is proved. The tests, the simulators and `trial-mutants.sh` speak for them.
+- That anything else is correct. One more function has a contract: `for_linux` of `node` gives Linux only paths that end at
+  their first zero and fit. Before that, a path with a zero in it would have been read wrongly. Nothing says that decoding inverts encoding, or that a forged
+  signature is refused. Only the tests speak for that.
 - That the code doesn't panic, end or run for ever. In this dialect an overflow or an index out of bounds panics.
 - What `build.sh` builds. It uses the same sources, but skips the proofs, and so gives no guarantee.
 

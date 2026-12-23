@@ -1,6 +1,6 @@
 #!/bin/bash
-# trial-mutants.sh: takes one rule at a time out of `crates/member`, and checks that its tests or the simulator notice. It
-# says which of them did, and in how many worlds. It needs `./build.sh release`. `trial-mutants.sh lines` only checks that each
+# trial-mutants.sh [NAME|lines]: takes one rule at a time out of `crates/member`, and checks that its tests or the simulator notice. It
+# says which of them did, and in how many worlds. It needs `./build.sh release`. With the NAME of a rule it tries only that one. `trial-mutants.sh lines` only checks that each
 # rule is still where this script looks for it, which takes a second and needs no build.
 set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
@@ -19,6 +19,8 @@ mutant() {
   sed -i "$2" "$there/crates/member/src/$file"
   [ "$1" = nothing ] || ! cmp -s "crates/member/src/$file" "$there/crates/member/src/$file" || { echo "$1: the rule is no longer where it was"; return 1; }
   "$there/build.sh" release trial > "$scratch/$1.build" 2>&1 || { echo "$1 doesn't compile"; cat "$scratch/$1.build"; return 1; }
+  # Some sign for ever without their rule, and would take all memory. Then they fail, and that counts as caught.
+  ulimit -v $((4 << 20))
   timeout 120 "$there/build.sh" test member > "$scratch/$1.test" 2>&1 || by+=" tests($(grep -c '^FAILED' "$scratch/$1.test" || true))"
   for members in 4 7; do
     # One that hangs, or takes too long, isn't noticed by that.
@@ -38,17 +40,19 @@ mutant() {
   echo "$1: caught by$by"
 }
 
-jobs=() bad=0 only=${1:-}
+jobs=() bad=0 tried=0 only=${1:-}
 start() {
   if [ "$only" = lines ]; then
     local file=crates/member/src/${3:-member.rt}
     { sed "$2" "$file" > "$scratch/line" && ! cmp -s "$scratch/line" "$file"; } || { echo "$1: the rule is no longer where it was"; bad=1; }
     return
   fi
+  [ -z "$only" ] || [ "$only" = "$1" ] || return 0
+  tried=$((tried + 1))
   while [ "$(jobs -rp | wc -l)" -ge "$at_once" ]; do sleep 0.2; done
   mutant "$@" & jobs+=($!)
 }
-[ "$only" = lines ] || mutant nothing '' || exit 1
+[ "$only" = lines ] || (mutant nothing '') || exit 1
 start no-vote-rule 's/^        is_safe$/        true/'
 start any-parent 's/^            if self\.block_of(justify) == block\.link\.parent \&\& /            if /'
 start any-header-view 's/^            && self\.config\.schedule\.is_in_order(justify\.view(), block\.link\.view, \*view)$//'
@@ -91,7 +95,8 @@ start unchecked-range 's/^        if !self\.keys\.is_valid(certificate, Phase::C
 start range-moves-nobody 's/^            self\.adopt(certificate, Phase::Commit, certificate\.view(), out);$//'
 start forget-stored-blocks 's/^            if block\.is_stored {$/            if false {/'
 start any-highest-after-a-start 's/^            let phase = phase_of(&record\.highest);$/            let phase = Some(Phase::Vote);/'
-start ignore-the-floor 's/let may_vote = self\.record\.marks\.may_vote/let may_vote = (Marks { floor: 0, ..self.record.marks }).may_vote/;s/{Entry, Schedule, Timers}/{Entry, Marks, Schedule, Timers}/;s/if !self\.record\.marks\.vote(self\.view) {/self.record.marks.voted = self.view; if false {/'
+# Three places keep a vote above the floor, and any one of them is enough.
+start ignore-the-floor 's/ \&\& marks\.floor < view$//;s/let may_vote = self\.record\.marks\.may_vote/let may_vote = (Marks { floor: 0, ..self.record.marks }).may_vote/;s/{Entry, Schedule, Timers}/{Entry, Marks, Schedule, Timers}/;s/if !self\.record\.marks\.vote(self\.view) {/self.record.marks.voted = self.view; if false {/'
 start highest-not-in-the-record 's/^            Some(Entering { lock: Some((lock, _)), \.\. }) if .*$//'
 start only-the-first-certificate 's/^            if known\.block != block || is_there || !is_useful {$/            if true {/'
 start commits-not-recorded 's/ || self\.record\.committed\.view() > self\.recorded {$/ {/'
@@ -122,4 +127,5 @@ start range-from-anywhere 's/^        if !starts_right || /        if /'
 start start-on-any-chain 's/^        if !is_halted \&\& (.*$/        if false {/'
 for job in "${jobs[@]}"; do wait "$job" || bad=1; done
 [ $bad = 0 ] || { echo "MUTANTS FAILED: something was missed" >&2; exit 1; }
+[ "$only" = lines ] || [ $tried -gt 0 ] || { echo "there is no mutant $only" >&2; exit 1; }
 [ "$only" = lines ] && echo "each rule is where its mutant looks" || echo "all mutants caught"
