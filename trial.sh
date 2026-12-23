@@ -1,6 +1,7 @@
 #!/bin/bash
 # trial.sh [WORLDS]: runs that many committees of 4, 7 and 10 members of Profile 1 in simulated time, and looks for forks
-# and for anything that is signed too early. Then it runs four worlds that break a rule, which must be noticed. It needs
+# and for anything that is signed too early. Then it runs worlds that lose blocks everywhere, which
+# the chain must survive, and four that break a rule, which must be noticed. It needs
 # `./build.sh release`.
 set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
@@ -29,6 +30,18 @@ notices() {
   grep -q "^BROKEN: .*$3" "$folder/$1" || { echo "TRIAL FAILED: nobody noticed $1" >&2; exit 1; }
   echo "noticed $1"
 }
+# survives FAULT MEMBERS WORLDS COUNT
+survives() {
+  timeout 60 "$trial" 7 $3 $2 $1 > "$folder/$1-$2" 2>&1 || true
+  grep -q '^no fork$' "$folder/$1-$2" || { grep -A14 '^BROKEN\|panicked' "$folder/$1-$2" >&2; echo "TRIAL FAILED: $1" >&2; exit 1; }
+  # A run where it never happened says nothing.
+  grep -q "^$4 [1-9]" "$folder/$1-$2" || { echo "TRIAL FAILED: no $4" >&2; exit 1; }
+  echo "survived $1 with $2 members"
+}
+survives lost-bodies 4 300 helps
+survives lost-bodies 7 150 lost-bodies
+survives lost-in-turn 4 200 reports-after-a-loss
+survives lost-in-turn 7 100 reports-after-a-loss
 notices early-records 7 'on the disk\|recorded'
 notices old-start 7 FORK
 notices lost-locks 7 FORK

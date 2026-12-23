@@ -57,6 +57,8 @@ struct Written {
     record: Record,
     /// The views that the floor should cover, by each way.
     cover: Option<[u64; 5]>,
+    /// What others told before the floor. No later Timeout may show a lower certificate.
+    owes: u64,
 }
 
 #[derive(Default)]
@@ -107,6 +109,11 @@ struct World {
     brought: Vec<(u64, u64)>,
     /// The operator's floor, until a record says that the member took it.
     given: Option<u64>,
+    /// The highest certificate that others told it since its last start.
+    told: u64,
+    /// The highest floor that the reports gave, and whether the operator gave one too.
+    collected: u64,
+    has_operator: bool,
     /// Votes and blocks whose write had no answer yet when a floor came.
     waiting: Vec<(u8, u64)>,
 }
@@ -124,6 +131,9 @@ impl World {
         self.asks.clear();
         self.cover = self.durable.cover;
         self.given = None;
+        self.told = 0;
+        self.collected = 0;
+        self.has_operator = false;
         self.known = NOTHING;
         self.known[0] = record.view;
         self.operator = record.marks.floor;
@@ -138,7 +148,18 @@ impl World {
     }
 
     fn step(&mut self, event: Event, found: &mut Found) {
-        let is_floor = if let Event::Floor { view } = &event { Some(*view) } else { None };
+        let is_floor = match &event {
+            Event::Floor { view } | Event::Collected { view } => Some(*view),
+            _ => None,
+        };
+        if let Event::Collected { view } = &event {
+            // It may have had a lock of any view up to this one, and no report has to show it.
+            self.collected = self.collected.max(*view);
+        }
+        if let Event::Floor { .. } = &event {
+            // The operator answers for those.
+            self.has_operator = true;
+        }
         if let (Some(view), false) = (is_floor, self.is_halted) {
             found.floors += 1;
             if let Some(Written { record, .. }) = self.pending.last() {
@@ -154,6 +175,12 @@ impl World {
         }
         if let Some(view) = is_floor {
             self.operator = self.operator.max(view);
+        }
+        if let Event::Reported { proof: Proof::Vote(certificate) | Proof::Commit(certificate) } = &event {
+            self.told = self.told.max(certificate.view());
+        }
+        if let Event::Reported { proof: Proof::Timeout(timeout) } = &event {
+            self.told = self.told.max(timeout.highest.view());
         }
         let actions = self.member.step(self.now, event);
         self.known[0] = self.known[0].max(self.member.view());
@@ -176,7 +203,10 @@ impl World {
                         self.fail("a record that takes something back".to_string(), found);
                     }
                     let cover = if record.abstains { None } else { self.cover };
-                    self.pending.push(Written { ticket, record, cover });
+                    // What others told before the floor may be a lock that it had. It may never forget that again.
+                    let last = self.pending.last().unwrap_or(&self.durable);
+                    let owes = if record.abstains { 0 } else if last.record.abstains && self.has_operator { self.told } else if last.record.abstains { self.told.max(self.collected) } else { last.owes };
+                    self.pending.push(Written { ticket, record, cover, owes });
                 }
                 Action::Build { view, parent, .. } => {
                     let parent = self.links[&parent];
@@ -192,6 +222,11 @@ impl World {
                 Action::Check { block } => self.asks.push(Event::Checked { block, verdict: Verdict::Good }),
                 Action::Run { block } => self.asks.push(Event::Ran { block, verdict: Verdict::Good }),
                 Action::Halt { .. } => self.is_halted = true,
+                Action::Broadcast { message: Message::Timeout { view, highest, .. } } if highest.view() < self.durable.owes => {
+                    let what = "a Timeout that hides a lock which others told before the floor";
+                    self.history.push(format!("Timeout({view}, QC {}) but was told {}", highest.view(), self.durable.owes));
+                    self.fail(what.to_string(), found);
+                }
                 _ => {}
             }
         }
@@ -205,7 +240,7 @@ impl World {
             let record = &self.durable.record;
             let marks = &record.marks;
             let is_durable = match phase {
-                Phase::Timeout => marks.timed_out >= view,
+                Phase::Timeout => marks.timed_out >= view && !record.abstains,
                 Phase::Vote => marks.voted >= view && !record.abstains,
                 Phase::Commit => marks.committed >= view && !record.abstains,
                 Phase::Proposal => record.sealed == Some((view, block)) && !record.abstains,
@@ -286,13 +321,13 @@ fn world(random: &mut Random, length: u64, found: &mut Found) {
     let most = view + 2 * tenure;
     let signed: Signed = Rc::new(RefCell::new(Vec::new()));
     let keys = Logged { plain: Plain { me, members: 4 }, signed: signed.clone() };
-    let durable = Written { ticket: 0, record: Record::lost(), cover: None };
+    let durable = Written { ticket: 0, record: Record::lost(), cover: None, owes: 0 };
     let member = Member::new(config, keys, Record::lost(), GENESIS, true).expect("right");
     let mut world = World {
         me, config, member, signed, seen_signed: 0, now: 1_000_000, links, durable, pending: Vec::new(), cover: None, known: NOTHING,
         asks: Vec::new(), stored: Vec::new(), votes: BTreeMap::new(), highest_signed: 0, highest_timeout: 0,
         history: vec![format!("me {me} tenure {tenure} certified {:?}", chain.iter().map(|block| block.view).collect::<Vec<u64>>())],
-        is_halted: false, brought: Vec::new(), given: None, waiting: Vec::new(), justified: 1, operator: 0,
+        is_halted: false, brought: Vec::new(), given: None, told: 0, collected: 0, has_operator: false, waiting: Vec::new(), justified: 1, operator: 0,
     };
     world.begin();
     world.step(Event::Start, found);
@@ -475,7 +510,11 @@ fn world(random: &mut Random, length: u64, found: &mut Found) {
                 queued = false;
                 let known = world.known.iter().max().copied().unwrap_or(0);
                 let view = match random.below(4) { 0 => 0, 1 => known.saturating_sub(1), 2 => known, _ => random.below(known + 2) };
-                (format!("Floor({view})"), Event::Floor { view })
+                if world.durable.record.abstains && random.one_in(2) {
+                    (format!("Collected({view})"), Event::Collected { view })
+                } else {
+                    (format!("Floor({view})"), Event::Floor { view })
+                }
             }
             11 if random.one_in(4) => {
                 queued = false;
