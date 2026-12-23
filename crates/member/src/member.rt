@@ -95,7 +95,8 @@ pub enum Event {
     Range { blocks: Vec<Link>, certificate: Certificate },
     /// Another member's report was checked by `read_report`. Its proof counts like any other certificate.
     Reported { proof: Proof },
-    /// In no later view may this member have signed before it lost its record. The member raises it to its own view.
+    /// In no later view may this member have signed before it lost its record. The member raises it if it has learned
+    /// more, and it counts once a record says so that doesn't abstain.
     Floor { view: u64 },
     /// The answer to `Action::Record`. A write that failed has none.
     Recorded { ticket: u64 },
@@ -231,6 +232,10 @@ pub struct Member<K> {
     entering: Option<Entering>,
     /// What came meanwhile.
     waiting: VecDeque<Message>,
+    /// One that came, and doesn't count yet.
+    floor: Option<u64>,
+    /// The highest view of the blocks that were on the disk at the start.
+    stored: u64,
     /// Proposals for views that no certificate led to yet.
     later: BTreeMap<u64, Proposal>,
     /// When to give up the view, or to say again that the member has.
@@ -355,6 +360,8 @@ impl<K: Keys> Member<K> {
             view: entry.view.max(1),
             entering: None,
             waiting: VecDeque::new(),
+            floor: None,
+            stored: 0,
             later: BTreeMap::new(),
             deadline: Time::MAX,
             held: None,
@@ -391,6 +398,11 @@ impl<K: Keys> Member<K> {
 
     pub fn view(&self) -> u64 {
         self.view
+    }
+
+    #[cfg(test)]
+    pub fn is_entering(&self) -> bool {
+        self.entering.is_some()
     }
 
     pub fn lock_view(&self) -> u64 {
@@ -454,21 +466,13 @@ impl<K: Keys> Member<K> {
             Event::Tick => {}
             Event::Received { message } => self.receive(now, message, &mut out),
             Event::Arrived { block } => self.arrived(block, false),
-            Event::Stored { block } => self.arrived(block, true),
+            Event::Stored { block } => {
+                self.stored = self.stored.max(block.view);
+                self.arrived(block, true)
+            }
             Event::Range { blocks, certificate } => self.take_range(&blocks, &certificate, &mut out),
             Event::Reported { proof } => self.take_report(proof, &mut out),
-            Event::Floor { view } => {
-                // A view that it came back to by the others' certificates is one that it may have been in before. A floor
-                // that doesn't cover it is wrong, or older than what this member has learned since. The record has that view
-                // even while the member still waits to enter it.
-                let came_to = self.record.view.max(self.view);
-                let seen = if self.record.abstains && came_to > 1 { came_to } else { 0 };
-                let floor = self.record.marks.floor.max(view).max(seen);
-                self.record.marks.floor = floor;
-                self.saved.marks.floor = floor;
-                self.record.abstains = false;
-                self.write(&mut out);
-            }
+            Event::Floor { view } => self.floor = Some(self.floor.unwrap_or(0).max(view)),
             Event::Built { view, block } => self.built(view, block, &mut out),
             Event::Checked { block, verdict } => {
                 if let Some(block) = self.blocks.get_mut(&block) {
@@ -492,9 +496,42 @@ impl<K: Keys> Member<K> {
             }
             Event::Recorded { ticket } => self.recorded(now, ticket, &mut out),
         }
+        self.take_floor(&mut out);
         self.go_on(now, &mut out);
         self.expect_record(now, &out);
         out
+    }
+
+    /// Ends the abstaining with the floor that came. What this member has learned meanwhile may show that it had been
+    /// further than the floor says. So this waits for all that is still to be read, and covers every view that the member
+    /// is in or could enter by what it has, and those of the blocks on its disk. A member that doesn't abstain takes a
+    /// higher floor at once.
+    fn take_floor(&mut self, out: &mut Vec<Action>) {
+        // Messages wait only while it enters a view.
+        if self.record.abstains && self.entering.is_some() {
+            return;
+        }
+        let Some(given) = self.floor.take() else { return };
+        let mut floor = given.max(self.record.marks.floor);
+        if self.record.abstains {
+            let schedule = &self.config.schedule;
+            let mut led_to = self.record.view.max(self.view).max(self.lock.view().saturating_add(1));
+            // The rest has always moved the view or the lock already, as far as the tests can tell.
+            if let Some(timeout) = &self.timeout {
+                led_to = led_to.max(schedule.after_timeout(timeout.view).unwrap_or(0));
+            }
+            for proposal in self.later.values() {
+                for justify in &proposal.justifies {
+                    led_to = led_to.max(justify.view().saturating_add(1));
+                }
+            }
+            // Every member is in view 1 at the start, which says nothing.
+            floor = floor.max(self.stored).max(if led_to > 1 { led_to } else { 0 });
+        }
+        self.record.marks.floor = floor;
+        self.saved.marks.floor = floor;
+        self.record.abstains = false;
+        self.write(out);
     }
 
     /// Does whatever has become possible.
@@ -647,7 +684,7 @@ impl<K: Keys> Member<K> {
             }
             // The member may be about to leave the view, or to give it up. That is signed only after this.
             Then::Commit { view, block } => {
-                if self.view == view {
+                if self.view == view && self.record.marks.floor < view {
                     self.send_vote(now, Phase::Commit, view, block, out);
                 }
             }
@@ -659,9 +696,10 @@ impl<K: Keys> Member<K> {
         }
     }
 
-    /// Whether the member may still sign for this view.
+    /// Whether the member may still sign for this view. A floor may have risen since that was recorded.
     fn is_in(&self, view: u64) -> bool {
-        self.view == view && self.entering.is_none() && self.record.marks.timed_out < view
+        let marks = &self.record.marks;
+        self.view == view && self.entering.is_none() && marks.timed_out < view && marks.floor < view
     }
 
     fn send_vote(&mut self, now: Time, phase: Phase, view: u64, block: Hash, out: &mut Vec<Action>) {
@@ -1559,7 +1597,8 @@ impl<K: Keys> Member<K> {
 
     fn built(&mut self, view: u64, link: Link, out: &mut Vec<Action>) {
         let is_taken = self.record.sealed.is_some_and(|(sealed, _)| sealed >= view);
-        if view != self.view || !self.building || is_taken || self.entering.is_some() {
+        let is_below = view <= self.record.marks.floor;
+        if view != self.view || !self.building || is_taken || is_below || self.entering.is_some() {
             return;
         }
         self.arrived(link, false);
