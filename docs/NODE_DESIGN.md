@@ -13,7 +13,7 @@ It runs only on throwaway chains with throwaway keys. Whether it ever joins a re
 | `peers` | Connections, gossip, requests | Yes. Forwarding is a setting |
 | `execute`, `evm` | Run a block on a state | Yes |
 | `follow` | Reads and checks blocks, runs them in a row | Yes. The checks move to a crate that both programs use |
-| Branches | Hold the results of blocks that aren't final | No |
+| Branches | Hold the results of blocks that aren't final | Yes, not used yet |
 | Archive | Blocks, results, state and the record on the disk | `store` has the log and the disk with faults |
 | Pool | Transactions that wait | No |
 | Host | Turns actions into work, and answers into events | No |
@@ -44,16 +44,24 @@ the second vote, the final certificate last. A test with the faulty disk stops b
 
 ## Branches
 
-A member runs blocks before they are final, and there may be several for one height. So the state of final blocks stays
-as it is, and each block above it has only its changes. A read goes from the block down to the final state. When a block
-becomes final, its changes go into the state, and all branches beside it are dropped.
+A member runs blocks before they are final, and there may be several for one height. There is one state only, which is
+that after one of the blocks. Each block that isn't final keeps what it changed, with the values before and after. To run
+a block on another branch, the node takes blocks back until both have the same past, and puts the others on that without
+running them. When a block becomes final, all beside it are dropped. This is `Branches` in `crates/execute`.
+
+An earlier plan was to leave the final state alone, and to look for each value from the block down. That makes every read
+slower, also when there is only one branch, which is nearly always.
 
 `BLOCKHASH` needs the hashes of the last 256 blocks, and some of them are on the branch and not final. Each branch finds
 them by its parents. A hash of the window that can't be found is a fault of this node: the block gets no verdict, and no
 vote. It never counts as zero (ruling 44 of the clients).
 
-The tree of the state depends on the order of all writes, so its root needs the same: each block keeps the twigs that it
-changed. This has to be measured first, as a block of 30 million gas can change thousands of slots.
+The tree of the state depends on the order of all writes. To forget a block it needs the old places of the keys that
+the block wrote, and a copy of the twig that wasn't full, which has 131 KB.
+
+Measured with the 973 blocks of a test chain, with 11,200 writes: a block took 3.3 ms to run on average, 0.002 ms to take
+back and 0.02 ms to put again. The largest one, with 164 writes, took 0.02 ms and 0.28 ms. By that, one with 100,000 writes
+would take about 0.2 s to put again, but none was measured. While nothing becomes final, each block stays in memory.
 
 ## A start
 
@@ -89,6 +97,7 @@ Each step ends with tests, broken rules that the tests must notice, and a review
 1. **A follower that keeps what it has**: archive, snapshots and a start in `follow --live`. It needs no key.
    *Done, as `follow --keep`, but not reviewed.*
 2. **Branches**, with random trees of blocks against the same blocks run in a row, and the measurement above.
+   *Written and measured, but not reviewed.*
 3. **The record on the disk**, with the faulty disk under it.
 4. **The host**, with the engine, in a fleet of ra alone on this machine: tenure 1 and 8, kills at any moment, a member that
    is away for thousands of blocks, one that loses its record.
