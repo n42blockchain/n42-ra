@@ -60,7 +60,7 @@ started by hand.
 | `verify` | Reads, checks and runs the blocks of a Profile 1 chain in a row, and keeps them on the disk |
 | `pool` | Transactions of Profile 1 that wait for a block, without input or output |
 | `follow` | A program that runs the blocks of a Profile 1 chain, recorded ones or those of the network, and compares every result |
-| `store` | The log with its snapshots, and the journal of votes |
+| `store` | The log with its snapshots, and a journal of votes that no member uses any more |
 | `member` | The consensus engine for Profile 1, also as a state machine |
 | `keep` | What a member of Profile 1 has on its disk: its record, the blocks that aren't final, and the rules of a start |
 | `inspect` | A program for the operator: whether this member's word counts that a block is lost |
@@ -81,7 +81,7 @@ started by hand.
 | `trial.sh` | Runs committees in simulated time with bad networks, crashes and traitors, and looks for forks |
 | `trial-mutants.sh` | Takes one safety rule at a time out of the engine, and checks that the tests or the simulator notice |
 | `fleet.sh` | Runs 4 real members, or `MEMBERS`, under load, kills them at random, and compares their blocks |
-| `flood.sh` | The same while strangers send false messages |
+| `flood.sh` | Runs 4 real members while strangers send false messages, and checks that blocks still come fast enough |
 | `lost.sh` | Runs 4 members of Profile 1, takes the record of one away, and checks when it signs again |
 
 They need `./build.sh release` first. `storm.sh` writes to `/data2/n42-build/ra` unless `STORM_FOLDER`

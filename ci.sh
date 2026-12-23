@@ -73,8 +73,8 @@ wait $releasing || { cat "$scratch/release"; fail "the release build"; }
 # Short runs, all at once. `./storm.sh`, `./trial.sh`, `./trial-mutants.sh` and `./fleet.sh 600` alone are the long ones.
 logs=$scratch/logs; mkdir "$logs"
 parts=("storm.sh 32000 640" "trial.sh 30000" "fleet.sh 40" "flood.sh fresh paupers" "lost.sh")
-# Fast blocks, so that a member gets far behind within seconds.
-export INTERVAL=50
+# `fleet.sh` has as many members as the chain that ra is made for.
+export MEMBERS=7
 declare -A running
 for part in "${parts[@]}"; do ./$part > "$logs/${part%% *}" 2>&1 & running[$part]=$!; done
 broken=

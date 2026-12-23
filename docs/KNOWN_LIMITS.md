@@ -26,6 +26,9 @@
   that time.
 - **`peers` has one lock for its router.** RPCs are read and hashed, and long messages framed, outside of it. A vote
   still can't overtake a block that is already on its way on the same stream.
+- **A member that catches up gives no votes for blocks.** It votes only for what it ran itself. So it counts as one of the t members that may fail.
+- **A snapshot holds up a member's work with blocks.** `n42` writes the whole state after every 500 final blocks, on the thread that checks, runs
+  and builds blocks. With many accounts that can cost a view. What the next line says of the size of the state is so for `n42` too.
 - **`follow` holds the whole state in memory.** With `--keep` it writes all of it to the disk after every 500 blocks, and
   waits for that. A state of more than 256 MiB gets no snapshot, so a start takes longer and longer. Nothing removes old
   blocks, and a start reads all of them. If a fault of this program made a wrong state, it stays in the snapshots after the
