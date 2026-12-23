@@ -1,0 +1,410 @@
+//! A random search over orders of events, durable writes and restarts of a member that lost its record.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use profile::certificate::{Certificate, Joined, Phase, Relayed, TimeoutCertificate};
+use profile::message::Message;
+use profile::report::Proof;
+use profile::views::{Schedule, Timers};
+use profile::Hash;
+
+use crate::keys::{Keys, Signature};
+use crate::member::{Action, Config, Event, Link, Member, Verdict};
+use crate::record::Record;
+use crate::tests::{certify, propose, relay, sign, timeout, new_view, Plain, GENESIS};
+
+type Signed = Rc<RefCell<Vec<(Phase, u64, Hash)>>>;
+
+struct Logged {
+    plain: Plain,
+    signed: Signed,
+}
+
+impl Keys for Logged {
+    fn members(&self) -> usize { self.plain.members() }
+    fn quorum(&self) -> usize { self.plain.quorum() }
+    fn sign(&self, phase: Phase, view: u64, block: &Hash) -> Signature {
+        self.signed.borrow_mut().push((phase, view, *block));
+        self.plain.sign(phase, view, block)
+    }
+    fn has_signed(&self, member: usize, phase: Phase, view: u64, block: &Hash, signature: &Signature) -> bool {
+        self.plain.has_signed(member, phase, view, block, signature)
+    }
+    fn is_valid(&self, certificate: &Certificate, phase: Phase) -> bool { self.plain.is_valid(certificate, phase) }
+    fn is_timeout(&self, certificate: &TimeoutCertificate) -> bool { self.plain.is_timeout(certificate) }
+    fn join(&self, votes: &[(usize, Signature)]) -> Option<Joined> { self.plain.join(votes) }
+}
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, bound: u64) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 33) % bound
+    }
+    fn one_in(&mut self, bound: u64) -> bool { self.below(bound) == 0 }
+}
+
+/// How a certificate that led to a view reached the member before the floor.
+const WAYS: [&str; 5] = ["entered", "queued behind an entry", "held for the next view", "a certificate of its own view", "a stored header"];
+const NOTHING: [u64; 5] = [0; 5];
+
+#[derive(Clone)]
+struct Written {
+    ticket: u64,
+    record: Record,
+    /// The views that the floor should cover, by each way.
+    cover: Option<[u64; 5]>,
+}
+
+#[derive(Default)]
+pub struct Found {
+    pub votes: u64,
+    pub commits: u64,
+    pub proposals: u64,
+    pub floors: u64,
+    pub restarts: u64,
+    pub reports: u64,
+    pub worlds: u64,
+    /// By the way, how often, and the first history.
+    pub broken: BTreeMap<String, (u64, String)>,
+}
+
+fn made(parent: Link, view: u64, kind: u64) -> Link {
+    let mut bytes = parent.hash.to_vec();
+    bytes.extend_from_slice(&view.to_le_bytes());
+    bytes.push(kind as u8);
+    Link { hash: crypto::sha256(&bytes), parent: parent.hash, number: parent.number + 1, view, time: parent.time + 8 }
+}
+
+struct World {
+    me: usize,
+    config: Config,
+    member: Member<Logged>,
+    signed: Signed,
+    seen_signed: usize,
+    now: u64,
+    links: BTreeMap<Hash, Link>,
+    durable: Written,
+    pending: Vec<Written>,
+    cover: Option<[u64; 5]>,
+    known: [u64; 5],
+    asks: Vec<Event>,
+    stored: Vec<Hash>,
+    votes: BTreeMap<(u8, u64), Hash>,
+    highest_signed: u64,
+    highest_timeout: u64,
+    history: Vec<String>,
+    is_halted: bool,
+    /// Votes and blocks whose write had no answer yet when a floor came.
+    waiting: Vec<(u8, u64)>,
+}
+
+impl World {
+    fn begin(&mut self) {
+        let record = self.durable.record.clone();
+        let head = match &record.committed {
+            Certificate::Start => GENESIS,
+            Certificate::Of { block, .. } => self.links[block],
+        };
+        let keys = Logged { plain: Plain { me: self.me, members: 4 }, signed: self.signed.clone() };
+        self.member = Member::new(self.config, keys, record.clone(), head, true).expect("the record is right");
+        self.pending.clear();
+        self.asks.clear();
+        self.cover = self.durable.cover;
+        self.known = NOTHING;
+        self.known[0] = record.view;
+        self.known[2] = record.highest.view() + 1;
+    }
+
+    fn fail(&mut self, what: String, found: &mut Found) {
+        let history = self.history.join("; ");
+        let entry = found.broken.entry(what).or_insert((0, history.clone()));
+        entry.0 += 1;
+        if history.len() < entry.1.len() { entry.1 = history; }
+    }
+
+    fn step(&mut self, event: Event, found: &mut Found) {
+        let is_floor = if let Event::Floor { view } = &event { Some(*view) } else { None };
+        if let (Some(view), false) = (is_floor, self.is_halted) {
+            found.floors += 1;
+            if let Some(Written { record, .. }) = self.pending.last() {
+                let marks = record.marks;
+                self.waiting.push((Phase::Vote as u8, marks.voted));
+                self.waiting.push((Phase::Commit as u8, marks.committed));
+                self.waiting.push((Phase::Proposal as u8, record.sealed.map_or(0, |(view, _)| view)));
+            }
+            let known = if self.cover.is_none() { self.known } else { NOTHING };
+            let mut cover = self.cover.unwrap_or(NOTHING);
+            for at in 0..5usize {
+                // View 1 needs no certificate, so nothing speaks against floor 0 there.
+                let came_to = if known[at] > 1 { known[at] } else { 0 };
+                cover[at] = cover[at].max(view).max(came_to);
+            }
+            self.cover = Some(cover);
+        }
+        let actions = self.member.step(self.now, event);
+        self.known[0] = self.known[0].max(self.member.view());
+        for action in actions {
+            match action {
+                Action::Record { ticket, record } => {
+                    self.known[0] = self.known[0].max(record.view);
+                    // A floor counts once a record says so. After a crash before that, its operator has to give it again.
+                    let cover = if record.abstains { None } else { self.cover };
+                    self.pending.push(Written { ticket, record, cover });
+                }
+                Action::Build { view, parent, .. } => {
+                    let parent = self.links[&parent];
+                    // Another one each time.
+                    let block = made(parent, view, 10 + self.history.len() as u64 % 200);
+                    self.links.insert(block.hash, block);
+                    self.asks.push(Event::Built { view, block });
+                }
+                Action::Check { block } => self.asks.push(Event::Checked { block, verdict: Verdict::Good }),
+                Action::Run { block } => self.asks.push(Event::Ran { block, verdict: Verdict::Good }),
+                Action::Halt { .. } => self.is_halted = true,
+                _ => {}
+            }
+        }
+        self.look(found);
+    }
+
+    fn look(&mut self, found: &mut Found) {
+        let new: Vec<(Phase, u64, Hash)> = self.signed.borrow()[self.seen_signed..].to_vec();
+        self.seen_signed += new.len();
+        for (phase, view, block) in new {
+            self.highest_signed = self.highest_signed.max(if let Phase::NewView = phase { 0 } else { view });
+            match phase {
+                Phase::Timeout => { self.highest_timeout = self.highest_timeout.max(view); continue; }
+                Phase::NewView => continue,
+                Phase::Vote => found.votes += 1,
+                Phase::Commit => found.commits += 1,
+                Phase::Proposal => found.proposals += 1,
+            }
+            let name = format!("{phase:?}");
+            if view <= self.highest_timeout { self.fail(format!("{name} after a Timeout"), found); }
+            if *self.votes.entry((phase as u8, view)).or_insert(block) != block { self.fail(format!("two of {name} in one view"), found); }
+            match self.cover {
+                None => self.fail(format!("{name} without a floor"), found),
+                Some(cover) => {
+                    for at in 0..5usize {
+                        if view <= cover[at] {
+                            let way = if self.waiting.contains(&(phase as u8, view)) { "its write waited when a second floor came" } else { WAYS[at] };
+                            self.fail(format!("{name} below the floor: {way}"), found);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((view, proof)) = self.member.report() {
+            found.reports += 1;
+            let leads_to = proof.leads_to(&self.config.schedule).unwrap();
+            if leads_to < self.highest_signed || leads_to < view { self.fail("a report below what it signed".to_string(), found); }
+            match self.cover {
+                None => self.fail("a report without a floor".to_string(), found),
+                Some(cover) if leads_to < cover[0] => self.fail("a report below the floor".to_string(), found),
+                _ => {}
+            }
+        }
+    }
+}
+
+pub fn search(seed: u64, first: u64, worlds: u64, length: u64, found: &mut Found) {
+    for number in first..first + worlds {
+        let mut random = Random(seed.wrapping_add(number.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+        random.below(2);
+        random.below(2);
+        world(&mut random, length, found);
+        found.worlds += 1;
+    }
+}
+
+fn world(random: &mut Random, length: u64, found: &mut Found) {
+    let me = random.below(4) as usize;
+    let tenure = [1u64, 2, 8][random.below(3) as usize];
+    let schedule = Schedule { members: 4, tenure, epoch_length: 200 };
+    let timers = Timers { genesis_time: 1000, interval: 8000, base: 12_000, most: 60_000, members: 4 };
+    let config = Config { me, genesis: GENESIS.hash, schedule, timers };
+    // The certified blocks of the chain, each on the one before.
+    let mut links = BTreeMap::from([(GENESIS.hash, GENESIS)]);
+    let mut chain = vec![GENESIS];
+    let mut view = 0;
+    for _ in 0..5u32 {
+        view += 1 + random.below(tenure + 2);
+        let block = made(chain[chain.len() - 1], view, 0);
+        links.insert(block.hash, block);
+        chain.push(block);
+    }
+    let most = view + 2 * tenure;
+    let signed: Signed = Rc::new(RefCell::new(Vec::new()));
+    let keys = Logged { plain: Plain { me, members: 4 }, signed: signed.clone() };
+    let durable = Written { ticket: 0, record: Record::lost(), cover: None };
+    let member = Member::new(config, keys, Record::lost(), GENESIS, true).expect("right");
+    let mut world = World {
+        me, config, member, signed, seen_signed: 0, now: 1_000_000, links, durable, pending: Vec::new(), cover: None, known: NOTHING,
+        asks: Vec::new(), stored: Vec::new(), votes: BTreeMap::new(), highest_signed: 0, highest_timeout: 0,
+        history: vec![format!("me {me} tenure {tenure} certified {:?}", chain.iter().map(|block| block.view).collect::<Vec<u64>>())],
+        is_halted: false, waiting: Vec::new(),
+    };
+    world.begin();
+    world.step(Event::Start, found);
+    // How eager the disk and the answers are in this world.
+    let (disk, answers, crashes) = (1 + random.below(4), 1 + random.below(3), 20 + random.below(200));
+    let quorum = |at: usize| -> Certificate {
+        if at == 0 { Certificate::Start } else { certify(Phase::Vote, chain[at].view, chain[at].hash) }
+    };
+    for _ in 0..length {
+        if world.is_halted { return; }
+        if random.one_in(disk) && !world.pending.is_empty() {
+            // Mostly in order, and sometimes an earlier one has no answer.
+            let at = if random.one_in(4) { random.below(world.pending.len() as u64) as usize } else { 0 };
+            let done = world.pending[at].clone();
+            world.pending.drain(..=at);
+            let ticket = done.ticket;
+            world.durable = done;
+            world.history.push(format!("Recorded {ticket}"));
+            world.step(Event::Recorded { ticket }, found);
+            continue;
+        }
+        if random.one_in(answers) && !world.asks.is_empty() {
+            let at = random.below(world.asks.len() as u64) as usize;
+            let answer = world.asks.remove(at);
+            if let Event::Checked { block, .. } | Event::Ran { block, .. } = &answer {
+                if !world.stored.contains(block) { world.stored.push(*block); }
+            }
+            world.history.push(format!("{answer:?}").chars().take(12).collect::<String>());
+            world.step(answer, found);
+            continue;
+        }
+        if random.one_in(crashes) {
+            // What was written without an answer may be there or not.
+            if !world.pending.is_empty() && random.one_in(2) {
+                let at = random.below(world.pending.len() as u64) as usize;
+                world.durable = world.pending[at].clone();
+            }
+            world.history.push(format!("restart with the record of view {}, abstains {}", world.durable.record.view, world.durable.record.abstains));
+            found.restarts += 1;
+            world.begin();
+            world.step(Event::Start, found);
+            let stored = world.stored.clone();
+            for hash in stored {
+                let block = world.links[&hash];
+                world.step(Event::Stored { block }, found);
+            }
+            continue;
+        }
+        // Mostly near the view that it is in.
+        let view = if random.one_in(4) { 1 + random.below(most) } else { world.member.view().max(1) + random.below(tenure.min(3) + 1) };
+        // The highest certified block before that view, or any before it.
+        let highest = chain.iter().rposition(|block| block.view < view).unwrap_or(0);
+        let below = if random.one_in(4) { random.below(highest as u64 + 1) as usize } else { highest };
+        let sender = (me + 1 + random.below(3) as usize) % 4;
+        let now_in = world.member.view();
+        let is_queued = world.member.is_entering();
+        // The view that the certificates in it lead to, and whether it is a message.
+        let mut leads: Vec<(usize, u64)> = Vec::new();
+        let mut queued = is_queued;
+        let of_qc = |leads: &mut Vec<(usize, u64)>, view: u64, about: u64| {
+            if view == 0 { return; }
+            if view != now_in { leads.push((0, view + 1)); } else { leads.push((if about > view { 2 } else { 3 }, view + 1)); }
+        };
+        let (name, event) = match random.below(13) {
+            0 | 1 => {
+                let certificate = timeout(view, quorum(below));
+                leads.push((0, schedule.after_timeout(view).unwrap()));
+                of_qc(&mut leads, chain[below].view, view);
+                (format!("TC({view}, QC {}) in a Timeout", chain[below].view), relay(sender, view, Certificate::Start, &certificate))
+            }
+            2 => {
+                let after = schedule.after_timeout(view).unwrap();
+                let leader = schedule.leader(after) as usize;
+                leads.push((0, after));
+                of_qc(&mut leads, chain[below].view, after);
+                (format!("NewView({after}) by TC({view}, QC {})", chain[below].view), new_view(leader, after, timeout(view, quorum(below))))
+            }
+            3 => {
+                of_qc(&mut leads, chain[below].view, view);
+                let message = Message::Timeout {
+                    view, highest: quorum(below), sender: sender as u32, signature: sign(sender, Phase::Timeout, view, &[0; 32]), timeout: None,
+                };
+                (format!("Timeout({view}, QC {}) of {sender}", chain[below].view), Event::Received { message })
+            }
+            4 | 5 | 6 => {
+                // For the view that it is in, mostly.
+                let view = if random.one_in(5) { view } else { now_in.max(1) };
+                let highest = chain.iter().rposition(|block| block.view < view).unwrap_or(0);
+                let certified = chain.iter().find(|block| block.view == view).copied();
+                let block = match certified {
+                    Some(block) if !random.one_in(4) => block,
+                    _ => made(chain[highest], view, 1 + random.below(2)),
+                };
+                let leader = schedule.leader(view) as usize;
+                if leader == me { continue; }
+                world.links.insert(block.hash, block);
+                let arrived = random.one_in(4);
+                for block in chain[1..=highest].to_vec() { world.step(Event::Arrived { block }, found); }
+                if !arrived { world.step(Event::Arrived { block }, found); }
+                of_qc(&mut leads, chain[highest].view, view);
+                (format!("Proposal({view}, QC {})", chain[highest].view), propose(leader, view, block, quorum(highest)))
+            }
+            7 => {
+                let at = 1 + random.below(chain.len() as u64 - 1) as usize;
+                let at = chain.iter().position(|block| block.view == now_in && now_in > 0).unwrap_or(at);
+                let block = chain[at];
+                of_qc(&mut leads, block.view, block.view);
+                world.step(Event::Arrived { block }, found);
+                (format!("Prepared({})", block.view), Event::Received { message: Message::Prepared { view: block.view, block: block.hash, certificate: quorum(at) } })
+            }
+            8 if random.one_in(3) => {
+                let block = chain[1 + random.below(chain.len() as u64 - 1) as usize];
+                leads.push((0, block.view + 1));
+                let certificate = certify(Phase::Commit, block.view, block.hash);
+                (format!("Decide({})", block.view), Event::Received { message: Message::Decide { view: block.view, block: block.hash, certificate } })
+            }
+            8 => {
+                queued = false;
+                let block = chain[below];
+                of_qc(&mut leads, block.view, block.view + 1);
+                (format!("Reported QC({})", block.view), Event::Reported { proof: Proof::Vote(quorum(below)) })
+            }
+            9 => {
+                queued = false;
+                leads.push((0, schedule.after_timeout(view).unwrap()));
+                of_qc(&mut leads, chain[below].view, view);
+                (format!("Reported TC({view}, QC {})", chain[below].view), Event::Reported { proof: Proof::Timeout(timeout(view, quorum(below))) })
+            }
+            10 => {
+                if world.cover.is_some() && !random.one_in(6) { continue; }
+                queued = false;
+                let known = world.known.iter().max().copied().unwrap_or(0);
+                let view = match random.below(4) { 0 => 0, 1 => known.saturating_sub(1), 2 => known, _ => random.below(known + 2) };
+                (format!("Floor({view})"), Event::Floor { view })
+            }
+            11 if random.one_in(4) => {
+                queued = false;
+                // It was there before the record was lost.
+                if world.history.iter().any(|line| line.starts_with("restart") || line.starts_with("Stored")) { continue; }
+                let block = made(chain[highest], view, 3);
+                world.links.insert(block.hash, block);
+                leads.push((4, view));
+                (format!("Stored({view})"), Event::Stored { block })
+            }
+            _ => {
+                let wanted = world.member.next_deadline();
+                world.now = if wanted > world.now && wanted < world.now + 9000 && random.one_in(2) { wanted } else { world.now };
+                world.now += if random.one_in(8) { random.below(15_000) } else { random.below(1500) };
+                queued = false;
+                ("Tick".to_string(), Event::Tick)
+            }
+        };
+        world.history.push(if queued { format!("{name} queued") } else { name });
+        world.step(event, found);
+        for (way, lead) in leads {
+            let way = if queued { 1 } else { way };
+            world.known[way] = world.known[way].max(lead);
+        }
+    }
+}
