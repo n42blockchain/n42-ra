@@ -30,21 +30,22 @@ use profile::{Address, Hash};
 use store::disk::Disk;
 use verify::body;
 use verify::read::{hex, Recorded};
+use wire::gossip::Topic;
 
 use crate::shape::{data, list, number, small};
 
 /// How many questions may come together.
 const MOST_TOGETHER: usize = 1000;
 /// After how many bytes the questions that came together get no more answers.
-const LONGEST_ANSWER: usize = 64 << 20;
+const LONGEST_ANSWER: usize = 16 << 20;
 /// What a maker gets at least by the pool's rule, in wei per gas.
 const TIP: u64 = 1_000_000_000;
 
 /// What only the node knows.
 pub trait Outside {
     fn peers(&self) -> usize;
-    /// Gives a message with transactions to the network.
-    fn publish(&self, message: Vec<u8>);
+    /// Gives a message about transactions to the network, as `Topic::pack` made it.
+    fn publish(&self, data: Vec<u8>);
 }
 
 /// Why there is no answer, with the number that JSON-RPC has for it.
@@ -103,13 +104,13 @@ pub fn answer<D: Disk + 'static>(text: &str, hands: &Hands<'_, D>) -> String {
         }
         Ok(Json::List(all)) => {
             let mut length = 0;
-            list(all.iter().map(|one| {
+            list(all.into_iter().map(|one| {
                 let text = answer_one(one, hands, length > LONGEST_ANSWER);
                 length += text.len();
                 text
             }))
         }
-        Ok(one) => answer_one(&one, hands, false),
+        Ok(one) => answer_one(one, hands, false),
     }
 }
 
@@ -129,21 +130,27 @@ fn member<'a>(object: &'a Json, name: &str) -> Option<&'a Json> {
     all.iter().find(|(key, _)| key == name).map(|(_, value)| value)
 }
 
-fn answer_one<D: Disk + 'static>(question: &Json, hands: &Hands<'_, D>, is_full: bool) -> String {
-    let id = match member(question, "id") {
+fn answer_one<D: Disk + 'static>(mut question: Json, hands: &Hands<'_, D>, is_full: bool) -> String {
+    // Taken out, as a copy of long parameters would double what a caller can use up.
+    let mut take = |name: &str| {
+        let Json::Object(all) = &mut question else { return None };
+        let at = all.iter().position(|(key, _)| key == name)?;
+        Some(all.swap_remove(at).1)
+    };
+    let id = match take("id") {
         Some(Json::Number(id)) => id.to_string(),
         // The parser lets nothing in that would need an escape.
         Some(Json::Text(id)) => format!("\"{id}\""),
         _ => "null".to_string(),
     };
-    let params = match member(question, "params") {
-        Some(Json::List(params)) => Some(params.clone()),
+    let params = match take("params") {
+        Some(Json::List(params)) => Some(params),
         None => Some(Vec::new()),
         _ => None,
     };
-    let result = match (member(question, "method"), params) {
+    let result = match (take("method"), params) {
         _ if is_full => Err(failed("the answers together are too long")),
-        (Some(Json::Text(method)), Some(params)) => call(hands, method, params),
+        (Some(Json::Text(method)), Some(params)) => call(hands, &method, params),
         _ => Err(Wrong(-32600, "no method, or parameters that are no list".to_string())),
     };
     reply(&id, result)
@@ -262,7 +269,7 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
                     other => failed(&format!("the pool doesn't take it: {other:?}")),
                 })
             })?;
-            message.into_iter().for_each(|message| hands.outside.publish(message));
+            message.into_iter().filter_map(|message| Topic::Transactions.pack(&message)).for_each(|data| hands.outside.publish(data));
             data(&hash)
         }
         _ => return Err(Wrong(-32601, format!("no method {method}"))),
@@ -278,11 +285,11 @@ fn fees<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<Stri
     };
     let shares: Vec<u64> = match params.get(2) {
         None | Some(Json::Null) => Vec::new(),
-        Some(Json::List(all)) => {
+        Some(Json::List(all)) if all.len() <= 100 => {
             let share = |one: &Json| if let Json::Number(share @ 0..=100) = one { Ok(*share) } else { Err(input("a percentile has to be a whole number up to 100")) };
             all.iter().map(share).collect::<Result<_, _>>()?
         }
-        _ => return Err(input("percentiles that are no list")),
+        _ => return Err(input("percentiles that are no list of at most 100")),
     };
     if !shares.is_sorted() {
         return Err(input("percentiles that don't rise"));
@@ -349,9 +356,9 @@ fn kept<D: Disk>(worker: &Worker<D>) -> Result<&Receipts<D>, Wrong> {
     worker.receipts().ok_or(failed("this node keeps no receipts"))
 }
 
-/// `hex` takes a line for nothing, which has no place here.
+/// `hex` takes a line for nothing, and a number may have a sign, which have no place here.
 fn digits(text: &str) -> Option<&str> {
-    text.strip_prefix("0x").filter(|digits| *digits != "-")
+    text.strip_prefix("0x").filter(|digits| *digits != "-" && !digits.starts_with('+'))
 }
 
 fn bytes(params: &[Json], at: usize) -> Result<Vec<u8>, Wrong> {
@@ -372,8 +379,7 @@ fn word(params: &[Json], at: usize) -> Result<Hash, Wrong> {
 
 fn small_number(value: &Json) -> Result<u64, Wrong> {
     let Json::Text(text) = value else { return Err(input("a number has to be text in hex")) };
-    let digits = text.strip_prefix("0x").filter(|digits| !digits.is_empty());
-    digits.and_then(|digits| u64::from_str_radix(digits, 16).ok()).ok_or(input("a parameter is no number"))
+    digits(text).and_then(|digits| u64::from_str_radix(digits, 16).ok()).ok_or(input("a parameter is no number"))
 }
 
 /// The number that a block parameter stands for. Nothing if it names a block by a hash that isn't final here.

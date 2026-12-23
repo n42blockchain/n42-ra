@@ -24,7 +24,11 @@
   that time.
 - **JSON-RPC is there in part, and only with `--http PORT`, on 127.0.0.1.** The state is that of the latest final block:
   a question about an older one gets an error. Receipts and logs are kept from the first start with `--http` on; earlier
-  ones are missing, and a question about them gets an error too. `pending` is the same as `latest`, also for a nonce.
+  ones are missing, and a question about them gets an error too, or `null` if it names a transaction. They are never
+  removed, all their places are in memory, and a start reads them all. A fault of their disk stops the member, as any other does.
+  Questions run on the thread that runs the blocks: one of them can hold it for a call of a block's gas, and all together for a
+  fifth of the time. There are at most 32 callers, 1 MiB in a question, 100,000 blocks, 10,000 logs and about 16 MiB in an answer.
+  Pages in a browser get none. `pending` is the same as `latest`, also for a nonce.
   `eth_syncing` always says no, even while a member catches up. Not there yet: filters, subscriptions, `eth_getProof`,
   `txpool_*`, `debug_*` and `trace_*`. Calls with overrides of the state, authorizations or blobs get an error. Nothing here signs, and nothing will.
 - **`peers` has one lock for its router.** RPCs are read and hashed, and long messages framed, outside of it. A vote
