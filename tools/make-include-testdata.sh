@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 [ "$(sha256sum < "$1" | cut -d' ' -f1)" = 1579105f5eb766b2b1b048e33cbddaeb7be6e25570d10b793df165824440fdcc ]
 jq -c '{
-  schema, chainId: .chain.chainId,
+  schema, chainId: .chain.chainId, secrets: (.keys | map_values(.secret)),
   vectors: [.vectors[] | {
     name, parent, header: .header.rlp, votedBlockHash, maxBlockBytes, parentState, expectedPostStateRoot,
     body: (.body | if .transactionTemplate then .transactionTemplate |= del(.rule) else . end),
