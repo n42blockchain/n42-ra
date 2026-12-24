@@ -147,6 +147,8 @@ start own-key-in-a-message 's/^        self\.hear_message(\&message, out);$//'
 start own-key-heard-twice 's/^        if !self\.record\.abstains \&\& self\.record\.is_counted {$/        if false {/'
 start reports-end-a-wait-for-the-own-key 's/|floor| !self\.record\.has_heard || is_later(floor)/|_| true/'
 start forks-shown-by-headers 's/^        if let Some(proofs) = self\.fork() {$/        if let Some(proofs) = None {/'
+start commit-of-a-range-told-late 's/^        self\.tell(certificate);$//'
+start two-commits-of-one-view 's/^            if let Some(told) = self\.told\.values().*$/            if let Some(told) = None {/'
 start start-on-any-chain 's/^        if !is_halted \&\& (.*$/        if false {/'
 for job in "${jobs[@]}"; do wait "$job" || bad=1; done
 [ $bad = 0 ] || { echo "MUTANTS FAILED: something was missed" >&2; exit 1; }
