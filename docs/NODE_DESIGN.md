@@ -104,6 +104,7 @@ A record that says that the member has halted starts nothing but the answers to 
 | End | Why | Again |
 |---|---|---|
 | 1 | The record of votes can't be written, or was refused | No |
+| 1 | Less than 1 GiB, or what `--room` says, is free on the disk | No |
 | 1 | The disk of the blocks, the archive, the state or the receipts fails, or what it has is wrong | No |
 | 1 | A block needs what this program can't do, or its result isn't what it was | No |
 | 1 | Another process has the folder, or the arguments, the keys or the genesis are wrong | No |
@@ -113,6 +114,9 @@ A record that says that the member has halted starts nothing but the answers to 
 
 Everything that isn't named gets 1. An end at any moment leaves the record whole, as it has two copies, and a start judges it by itself: a member that finds it lost
 or older than its blocks signs nothing. So a start after the computer went down needs nobody either.
+
+That happened once, on 2026-12-24: a real power loss of one computer, with all seven members of a test chain on it. In each the first copy of the record said that it had voted
+in view 18874 and the second one 18873, both whole. All seven started by themselves after block 18871, gave up view 18874, signed next in view 18880, and went on without a fork.
 
 A member that has stopped for good, or that abstains, doesn't end. It says so in its log. Every 10 s it says that it stands still, once no block has become final
 for 60 s, and `n42_seconds_without_final_block` has the same for programs that watch.

@@ -66,7 +66,9 @@ for me in 0 1 2 3; do kill -0 "${members[me]}" 2> /dev/null || fail "member $me 
 # A service may start a member again after 75 and not after 1. No second process gets a folder, and a port that is taken is no fault of the member's.
 code() { local status=0; wait "$1" || status=$?; [ $status = "$2" ] || fail "it ended with $status, and not $2"; }
 first=${members[3]}; AT=$((base + 4)) start 3 log-second; code "${members[3]}" 1
-kill -KILL "$first"; wait "$first" 2> /dev/null || true; AT=$base start 3 log-port; code "${members[3]}" 75; unset 'members[3]'
+kill -KILL "$first"; wait "$first" 2> /dev/null || true; AT=$base start 3 log-port; code "${members[3]}" 75
+# It ends in good order before the disk is full.
+start 3 log-full --room 1000000000; code "${members[3]}" 1; grep -q "before the disk is full" "$folder/log-full" || fail "it ended for another reason"; unset 'members[3]'
 
 # The same number with two hashes is a fork.
 [ -z "$(awk '$1 == "final" { print $2, $3 }' "$folder"/log-* | sort -u | awk '{ print $1 }' | uniq -d)" ] || fail "FORK"
