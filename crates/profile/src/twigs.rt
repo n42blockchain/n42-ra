@@ -74,17 +74,26 @@ pub struct Then<'a> {
     past: &'a [Past],
 }
 
-pub struct Twigs {
-    twigs: Vec<Twig>,
-    entries: BTreeMap<Hash, Entry>,
-    next: usize,
+/// What is new and goes to the disk. If a slot or a twig is there twice, the last one counts, as others may be of blocks that were taken back.
+#[derive(Clone, Default)]
+pub struct Fresh {
+    /// Slot, key and value.
+    pub entries: Vec<(usize, Hash, Vec<u8>)>,
     /// The number and the leaves of each twig that has become full. Proofs need them, and the tree doesn't.
     pub filled: Vec<(usize, Vec<Hash>)>,
 }
 
+#[derive(Clone)]
+pub struct Twigs {
+    twigs: Vec<Twig>,
+    entries: BTreeMap<Hash, Entry>,
+    next: usize,
+    pub fresh: Fresh,
+}
+
 impl Twigs {
     pub fn new() -> Twigs {
-        Twigs { twigs: Vec::new(), entries: BTreeMap::new(), next: 0, filled: Vec::new() }
+        Twigs { twigs: Vec::new(), entries: BTreeMap::new(), next: 0, fresh: Fresh::default() }
     }
 
     pub fn get(&self, key: &Hash) -> Option<&[u8]> {
@@ -108,15 +117,11 @@ impl Twigs {
         self.next / SLOTS
     }
 
-    /// Those of all keys.
-    pub fn values(&self) -> impl Iterator<Item = &[u8]> {
-        self.entries.values().map(|entry| &entry.value[..])
-    }
-
-    /// All of it: how many slots were taken, the hashes of what was in them, and each key with its slot and value.
+    /// All but the entries: how many slots were taken, which are live, and the hashes of what was in them.
     pub fn encode(&self, out: &mut Writer) {
         out.u64(self.next as u64);
         for twig in &self.twigs {
+            out.fixed(&twig.live);
             if twig.nodes.is_empty() {
                 out.fixed(&twig.leaves_root);
             } else {
@@ -125,17 +130,9 @@ impl Twigs {
                 }
             }
         }
-        out.count(self.entries.len());
-        for (key, entry) in &self.entries {
-            out.fixed(key);
-            out.u64(entry.slot as u64);
-            out.bytes(&entry.value);
-        }
     }
 
-    /// The other way round. The caller compares the root. That shows
-    /// whether the right slots are live, but not whether a value is right that is in a full twig: its leaves are gone. So
-    /// the bytes need a checksum of their own.
+    /// The other way round, and `load` has to come next. The caller compares the root.
     pub fn decode(input: &mut Reader) -> Option<Twigs> {
         let next = usize::try_from(input.u64().ok()?).ok()?;
         let (full, left) = (next / SLOTS, next % SLOTS);
@@ -144,28 +141,30 @@ impl Twigs {
         }
         let mut tree = Twigs { next, ..Twigs::new() };
         for at in 0..next.div_ceil(SLOTS) {
+            let live = input.array::<{ SLOTS / 8 }>().ok()?;
             let count = if at < full { 1 } else { left };
             let hashes = (0..count).map(|_| input.array::<32>().ok()).collect::<Option<Vec<Hash>>>()?;
             let nodes = if at < full { Vec::new() } else { heap(&hashes) };
             let leaves_root = if at < full { hashes[0] } else { nodes[1] };
-            tree.twigs.push(Twig { nodes, leaves_root, live: [0; SLOTS / 8], root: [0; 32], is_changed: true });
-        }
-        for _ in 0..input.count(u32::MAX as usize, 44).ok()? {
-            let key = input.array::<32>().ok()?;
-            let slot = usize::try_from(input.u64().ok()?).ok().filter(|slot| *slot < next)?;
-            let value = input.bytes(u32::MAX as usize).ok()?.to_vec();
-            let bit = 1u8 << (slot % 8);
-            let nodes = &tree.twigs[slot / SLOTS].nodes;
-            if !nodes.is_empty() && nodes[SLOTS + slot % SLOTS] != leaf(&key, &value) {
-                return None;
-            }
-            let live = &mut tree.twigs[slot / SLOTS].live[slot % SLOTS / 8];
-            if *live & bit != 0 || tree.entries.insert(key, Entry { slot, value }).is_some() {
-                return None;
-            }
-            *live |= bit;
+            tree.twigs.push(Twig { nodes, leaves_root, live, root: [0; 32], is_changed: true });
         }
         Some(tree)
+    }
+
+    /// Takes the live entries from where `fresh` went. Each has to be the one whose hash is in the tree, or this gives its slot.
+    pub fn load(&mut self, leaves: &dyn Fn(usize) -> Option<Vec<Hash>>, entry: &dyn Fn(usize) -> Option<(Hash, Vec<u8>)>) -> Result<(), usize> {
+        for (at, twig) in self.twigs.iter().enumerate() {
+            let live: Vec<usize> = (0..SLOTS).filter(|slot| twig.live[slot / 8] >> (slot % 8) & 1 == 1).collect();
+            let Some(first) = live.first() else { continue };
+            let nodes = if twig.nodes.is_empty() { leaves(at).map(|leaves| heap(&leaves)) } else { Some(twig.nodes.clone()) };
+            let nodes = nodes.filter(|nodes| nodes[1] == twig.leaves_root).ok_or(at * SLOTS + first)?;
+            for within in live {
+                let slot = at * SLOTS + within;
+                let (key, value) = entry(slot).filter(|(key, value)| leaf(key, value) == nodes[SLOTS + within]).ok_or(slot)?;
+                self.entries.insert(key, Entry { slot, value });
+            }
+        }
+        Ok(())
     }
 
     /// Applies the changes of one block, each key at most once, and returns the new root.
@@ -211,7 +210,8 @@ impl Twigs {
             self.twigs.push(Twig::new());
         }
         let leaves = self.twigs[slot / SLOTS].fill(slot % SLOTS, leaf(&key, &value));
-        self.filled.extend(leaves.map(|leaves| (slot / SLOTS, leaves)));
+        self.fresh.filled.extend(leaves.map(|leaves| (slot / SLOTS, leaves)));
+        self.fresh.entries.push((slot, key, value.clone()));
         self.entries.insert(key, Entry { slot, value });
     }
 
@@ -250,7 +250,7 @@ impl<'a> Then<'a> {
     /// The root, and for each key that it has its value, in the form that all clients have (version 2 of gov5): 2, the key, its slot,
     /// 11 and the hashes beside its way up in the twig, the twig's live bits, how many hashes are beside the way from there to the root,
     /// those, and the value behind its length. The numbers are little-endian. A key that isn't there has no proof. `leaves` gives
-    /// those of a full twig that isn't in `filled` any more. `None` if they aren't the right ones.
+    /// those of a full twig that isn't in `fresh` any more. `None` if they aren't the right ones.
     pub fn prove(&self, keys: &[Hash], leaves: &dyn Fn(usize) -> Option<Vec<Hash>>) -> Option<(Hash, Vec<Option<Vec<u8>>>)> {
         let next = self.past.first().map_or(self.tree.next, |block| block.next);
         // These had other live bits, and the last one other leaves too.
@@ -271,8 +271,7 @@ impl<'a> Then<'a> {
             let twig = &self.tree.twigs[at];
             let mut nodes = twig.nodes.clone();
             if nodes.is_empty() {
-                // The last one counts, as others may be of blocks that were taken back.
-                let filled = self.tree.filled.iter().rev().find(|(number, _)| *number == at);
+                let filled = self.tree.fresh.filled.iter().rev().find(|(number, _)| *number == at);
                 nodes = heap(&filled.map(|(_, leaves)| leaves.clone()).or_else(|| leaves(at))?);
             }
             if nodes[1] != twig.leaves_root {

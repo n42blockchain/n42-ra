@@ -6,6 +6,7 @@
 
 use prim::{Reader, Writer};
 use profile::certificate::Certificate;
+use profile::twigs::Fresh;
 use profile::Hash;
 use store::disk::{Disk, DiskError};
 use store::log::{Log, LogError};
@@ -13,8 +14,8 @@ use store::log::{Log, LogError};
 use crate::body;
 use crate::chain::Chain;
 use crate::checks::Problem;
-use crate::leaves::Leaves;
 use crate::read::Recorded;
+use crate::state::State;
 
 /// The largest blocks are longer than a record may be.
 const PIECE: usize = 4 << 20;
@@ -48,7 +49,8 @@ pub struct Archive<D> {
     proof: Certificate,
     /// The first record of each block, from block 1 on.
     starts: Vec<u64>,
-    leaves: Option<Leaves<D>>,
+    /// Without it there is no snapshot, and a start runs all blocks.
+    state: Option<State<D>>,
 }
 
 /// What a start found.
@@ -69,19 +71,19 @@ fn text(error: LogError) -> String {
     format!("the archive: {error:?}")
 }
 
-fn of_leaves(error: DiskError) -> String {
-    format!("the leaves of the state: {error:?}")
+fn of_state(error: DiskError) -> String {
+    format!("the files of the state: {error:?}")
 }
 
 impl<D: Disk> Archive<D> {
     /// Opens the archive of this chain, or begins one. `chain` is at genesis, and comes back at the last block kept.
-    pub fn open(disk: D, chain: Chain, sizes: Sizes) -> Result<(Archive<D>, Chain, Found), String> {
-        Archive::open_as(disk, None, chain, sizes, false)
+    /// `state` is a folder for the state's entries. If some are missing there, or without it, all blocks run again.
+    pub fn open(disk: D, state: Option<D>, chain: Chain, sizes: Sizes) -> Result<(Archive<D>, Chain, Found), String> {
+        Archive::open_as(disk, state, chain, sizes, false)
     }
 
     /// The same for an archive that has the certificate of each commit. The chain comes back at the last block that has one,
     /// which `proof` gives. A crash between the blocks and their certificate leaves some that come again.
-    /// `state` is a folder for the leaves of the state's full twigs. If some are missing there, all blocks run again.
     pub fn open_proved(disk: D, state: Option<D>, chain: Chain, sizes: Sizes) -> Result<(Archive<D>, Chain, Found), String> {
         Archive::open_as(disk, state, chain, sizes, true)
     }
@@ -92,20 +94,23 @@ impl<D: Disk> Archive<D> {
 
     fn open_as(disk: D, state: Option<D>, mut chain: Chain, sizes: Sizes, is_proved: bool) -> Result<(Archive<D>, Chain, Found), String> {
         let (log, recovered) = Log::open(disk, SEGMENT).map_err(text)?;
-        let mut archive = Archive { log, sizes, new_blocks: 0, new_bytes: 0, proof: Certificate::Start, starts: Vec::new(), leaves: None };
-        archive.leaves = state.map(Leaves::open).transpose().map_err(of_leaves)?;
-        archive.keep_leaves(chain.world().take_filled())?;
+        let mut archive = Archive { log, sizes, new_blocks: 0, new_bytes: 0, proof: Certificate::Start, starts: Vec::new(), state: None };
+        archive.state = state.map(State::open).transpose().map_err(of_state)?;
         let mut found = Found { snapshot: 0, again: 0, cut: recovered.cut, damaged: recovered.damaged_snapshots, unproved: 0 };
         let mut next = archive.log.first();
-        if let Some(snapshot) = recovered.snapshot {
-            let parts = read_snapshot(&snapshot.state).and_then(|(state, proof, starts)| Some((chain.later(state)?, proof, starts)));
-            let (later, proof, starts) =
+        if let (Some(snapshot), Some(state)) = (recovered.snapshot, &archive.state) {
+            let parts = read_snapshot(&snapshot.state).and_then(|(rest, proof, starts)| Some((chain.later(rest)?, proof, starts)));
+            let (mut later, proof, starts) =
                 parts.ok_or("the archive is of another chain or another version of this program, or its snapshot is wrong")?;
-            let have = archive.leaves.as_ref().map(|leaves| leaves.count()).transpose().map_err(of_leaves)?;
-            if have.is_none_or(|have| have >= later.2.full_twigs() as u64) {
+            if state.has(later.2.slots()).map_err(of_state)? {
+                let wrong = |slot| format!("the state after block {}: entry {slot} in the files of the state is wrong. Move their folder away, and the next start makes it again from the archive", snapshot.number);
+                later.2.load(&|twig| state.leaves(twig), &|slot| state.entry(slot)).map_err(wrong)?;
                 (chain, archive.proof, archive.starts) = (chain.at(later), proof, starts);
                 (found.snapshot, next) = (chain.head().number, snapshot.number + 1);
             }
+        }
+        if found.snapshot == 0 {
+            archive.keep_state(&chain.world().take_fresh())?;
         }
         let (mut block, mut start): (Option<Vec<u8>>, u64) = (None, 0);
         // Those that wait for the certificate of their commit.
@@ -176,15 +181,14 @@ impl<D: Disk> Archive<D> {
         }
     }
 
-    /// Keeps those that `World::take_filled` gives for final blocks. A start runs the blocks after the last snapshot again and writes theirs
-    /// once more, so they have to be durable only before a snapshot is.
-    fn keep_leaves(&mut self, filled: Vec<(usize, Vec<Hash>)>) -> Result<(), String> {
-        let Some(leaves) = &mut self.leaves else { return Ok(()) };
-        filled.iter().try_for_each(|(twig, of)| leaves.write(*twig, of)).map_err(of_leaves)
+    /// Keeps what `World::take_fresh` gives for final blocks. A start runs the blocks after the last snapshot again and writes theirs
+    /// once more, so it has to be durable only before a snapshot is.
+    fn keep_state(&mut self, fresh: &Fresh) -> Result<(), String> {
+        self.state.as_mut().map_or(Ok(()), |state| state.write(fresh)).map_err(of_state)
     }
 
     pub fn leaves(&self, twig: usize) -> Option<Vec<Hash>> {
-        self.leaves.as_ref()?.read(twig)
+        self.state.as_ref()?.leaves(twig)
     }
 
     fn run_again(&mut self, chain: &mut Chain, bytes: &[u8], found: &mut Found) -> Result<(), String> {
@@ -192,7 +196,7 @@ impl<D: Disk> Archive<D> {
         let read = body::header(bytes).and_then(|header| chain.checks().read(bytes, header));
         let read = read.map_err(|error| format!("block {number} of the archive: {error}"))?;
         chain.add(&read).map_err(|problem| format!("block {number} of the archive: {}", problem.what))?;
-        self.keep_leaves(chain.world().take_filled())?;
+        self.keep_state(&chain.world().take_fresh())?;
         found.again += 1;
         self.new_blocks += 1;
         Ok(())
@@ -200,14 +204,15 @@ impl<D: Disk> Archive<D> {
 
     /// The same for a block of a file. If the file has the block after it, final or not, that has to repeat the results that
     /// it had here. Else this keeps nothing, and gives the block that shows another result.
-    pub fn add_from(&mut self, file: &[Recorded], block: &Recorded, chain: &Chain) -> Result<(), (Recorded, Problem)> {
+    pub fn add_from(&mut self, file: &[Recorded], block: &Recorded, chain: &mut Chain) -> Result<(), (Recorded, Problem)> {
         chain.compare_with(file)?;
         self.add(block, chain).map_err(|what| (block.clone(), Problem { what, details: String::new() }))
     }
 
     /// Keeps the last block of `chain`, which has just run.
-    pub fn add(&mut self, block: &Recorded, chain: &Chain) -> Result<(), String> {
+    pub fn add(&mut self, block: &Recorded, chain: &mut Chain) -> Result<(), String> {
         self.append(block)?;
+        self.keep_state(&chain.world().take_fresh())?;
         if self.is_snapshot_due() {
             self.snapshot(&chain.encode())?;
         }
@@ -232,7 +237,7 @@ impl<D: Disk> Archive<D> {
     }
 
     fn is_snapshot_due(&self) -> bool {
-        self.new_blocks >= self.sizes.blocks || self.new_bytes >= self.sizes.bytes
+        self.state.is_some() && (self.new_blocks >= self.sizes.blocks || self.new_bytes >= self.sizes.bytes)
     }
 
     /// Makes all blocks so far durable.
@@ -246,7 +251,7 @@ impl<D: Disk> Archive<D> {
         &mut self,
         blocks: &[&Recorded],
         proof: &Certificate,
-        filled: Vec<(usize, Vec<Hash>)>,
+        fresh: &Fresh,
         state: &mut dyn FnMut() -> Result<Vec<u8>, String>,
     ) -> Result<(), String> {
         for block in blocks {
@@ -255,9 +260,8 @@ impl<D: Disk> Archive<D> {
         self.log.append(&[&[PROOF][..], &proof.encode()].concat()).map_err(text)?;
         self.proof = proof.clone();
         // Not before the certificate, as a start couldn't go back to the last block that has one.
-        self.keep_leaves(filled)?;
+        self.keep_state(fresh)?;
         if self.is_snapshot_due() {
-            self.leaves.as_mut().map_or(Ok(()), |leaves| leaves.sync()).map_err(of_leaves)?;
             self.snapshot(&state()?)?;
         }
         self.commit()
@@ -265,6 +269,7 @@ impl<D: Disk> Archive<D> {
 
     fn snapshot(&mut self, state: &[u8]) -> Result<(), String> {
         (self.new_blocks, self.new_bytes) = (0, 0);
+        self.state.as_mut().map_or(Ok(()), |state| state.sync()).map_err(of_state)?;
         let mut out = Writer::new();
         out.bytes(&self.proof.encode());
         out.count(self.starts.len());
