@@ -9,8 +9,9 @@
   reports the bytes left out. Nothing may assume that the log holds all that another file refers to.
 - **A key is guarded by its folder.** The lock is on the folder and not on the key, so a copied or restored folder can
   sign twice. Never copy one, and never restore a backup of it.
-  A member that hears its own key in a later view than its record knows of waits for a commit above that, once, and then
-  stops for good. That limits the harm and doesn't prevent it. After a restart it doesn't compare the blocks that it signed before.
+  A member that hears its own key in a later view than its record knows of stops for good. One that lost its record before
+  waits the first time for a commit above that, which doesn't show that no other process runs. That limits the harm and doesn't
+  prevent it. After a restart it doesn't compare the blocks that it signed before.
 - **A failed sync of a folder's names is trusted when the process starts again.** File systems with a journal stop after
   such a failure, but nothing here checks that.
 - **`n42` ends before the disk is full.** With less than 10 GiB left it says so every 10 s, and with less than 5 GiB, or what `--room` says, it signs no more, ends with 1 and leaves the reason in `stop_reason.txt`. Without that room it doesn't start. It looks every 10 s, so a disk that others fill faster can still make a write fail, which ends it too.

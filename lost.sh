@@ -29,6 +29,7 @@ within() {
   until "$@"; do [ $SECONDS -lt $until ] || fail "$what"; sleep 0.2; done
 }
 has() { [ "$(last "$1")" -ge "$2" ]; }
+code() { local status=0; wait "$1" || status=$?; [ $status = "$2" ] || fail "it ended with $status, and not $2"; }
 
 for me in 0 1 2 3; do start $me log-$me --new; done
 within 40 "no blocks are final" has log-2 3
@@ -60,19 +61,23 @@ awk '/^the reports of the others give the floor/ { given = NR; floor = $NF }
        print "floor " floor ", commit of view " commit ", first signature in view " view " and not up to " above
        exit !(given && given < free && free < signed && commit > floor && above >= commit && view > above)
      }' "$folder/log-again" || fail "it signed too early"
-# A second process with the key of member 2 begins with nothing, and the first one ends. It hears what its key signed, and signs only
-# above that, once there is a commit above.
+# A second process with the key of member 2 begins with nothing, and the first one ends. It hears what its key signed, and stops for good.
+# While member 3 stands still each certificate needs that key. With four members a second process may hear nothing of it, and signs.
+# The first one had a floor. It goes on.
 first=${members[2]}; mkdir "$folder/second"
-IN=second AT=$((base + 4)) start 2 log-second-key --new; members+=("$first")
+IN=second start 2 log-head --consensus.first-start-head 0:0x00; code "${members[2]}" 1
+genesis=$(grep -o -m 1 "0:0x[0-9a-f]*" "$folder/log-head")
+[ -n "$genesis" ] && [ -z "$(ls "$folder/second")" ] || fail "it begins with another block"
+kill -STOP "${members[3]}"; sleep 1; before_stop=$(last log-0)
+within 40 "three members make no blocks" has log-0 $((before_stop + 2))
+IN=second AT=$((base + 4)) start 2 log-second-key --consensus.first-start-head "$genesis"; members+=("$first")
 sleep 2; kill -0 "$first" || fail "the first process ended"
 kill -KILL "$first"; wait "$first" 2> /dev/null || true
-within 60 "it doesn't hear its own key" grep -q "^ERROR: this key has signed elsewhere, in view" "$folder/log-second-key"
-within 60 "it never signs again" grep -q "^may sign above view" "$folder/log-second-key"
+within 60 "it doesn't hear its own key" grep -q "^ERROR: this member has stopped for good, and signs nothing: this member's key signed elsewhere" "$folder/log-second-key"
 sleep 5; kill -KILL "${members[2]}"; wait "${members[2]}" 2> /dev/null || true
-awk '/^ERROR: this key has signed elsewhere/ { split($9, part, ":"); heard = part[1] + 0 }
-     /^own signature/ && heard { split($4, part, "="); if (part[2] <= heard) wrong = 1; signed++ }
-     END { print "heard its key in view " heard ", and signed " signed + 0 " times above"; exit wrong || !signed }' "$folder/log-second-key" || fail "it signed too early"
-IN=second start 2 log-second-on
+! awk '/^ERROR: this member has stopped for good/ { over = 1 } /^own signature/ && (over || !/kind=timeout view=1 /)' "$folder/log-second-key" | grep . || fail "it signs"
+kill -CONT "${members[3]}"; start 2 log-first-on; members=("${members[@]:0:4}")
+within 40 "the first one doesn't go on" grep -q "^own signature" "$folder/log-first-on"
 # The same happens to another one, which first starts without a floor, and then its operator gives one. Its record of the first
 # start knows nothing, so the operator is heard.
 kill -KILL "${members[1]}"; wait "${members[1]}" 2> /dev/null || true
@@ -88,7 +93,6 @@ within 20 "it follows no more" has log-floor $(($(last log-0) + 3))
 
 for me in 0 1 2 3; do kill -0 "${members[me]}" 2> /dev/null || fail "member $me has ended"; done
 # A service may start a member again after 75 and not after 1. No second process gets a folder, and a port that is taken is no fault of the member's.
-code() { local status=0; wait "$1" || status=$?; [ $status = "$2" ] || fail "it ended with $status, and not $2"; }
 first=${members[3]}; AT=$((base + 4)) start 3 log-second; code "${members[3]}" 1
 kill -KILL "$first"; wait "$first" 2> /dev/null || true; AT=$base start 3 log-port; code "${members[3]}" 75
 # No start makes the folder of a member that is lost.
