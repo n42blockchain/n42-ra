@@ -60,7 +60,7 @@ started by hand.
 | `execute` | Transactions, receipts, requests, and whole blocks of Profile 1 |
 | `verify` | Reads, checks and runs the blocks of a Profile 1 chain in a row, and keeps them on the disk |
 | `pool` | Transactions of Profile 1 that wait for a block, without input or output |
-| `follow` | A program that runs the blocks of a Profile 1 chain, recorded ones or those of the network, and compares every result |
+| `follow` | A program that runs the blocks of a Profile 1 chain, recorded ones or those of a member's archive, and compares every result |
 | `store` | The log with its snapshots |
 | `member` | The consensus engine for Profile 1, also as a state machine |
 | `keep` | What a member of Profile 1 has on its disk: its record, the blocks that aren't final, and the rules of a start |

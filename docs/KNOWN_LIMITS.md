@@ -41,9 +41,6 @@
   waits for that. A state of more than 256 MiB gets no snapshot, so a start takes longer and longer. Nothing removes old
   blocks, and a start reads all of them. If a fault of this program made a wrong state, it stays in the snapshots after the
   fault is mended, so the folder has to go then.
-- **`follow --live` runs a block only when a certificate makes it final,** so it is behind by that much. It gets no
-  further if 1 GiB of blocks follow each other of which none shows a certificate. If its own line is slow, it may ask up
-  to four peers for the same blocks.
 - **No real power loss was tested.** Only the simulated disk has them.
 - **`member` can wait for ever for a block that nobody has.** A member that lost its record of votes signs nothing until it
   has the block of its lock, and a floor from its operator doesn't change that, as it may have helped to commit the block.

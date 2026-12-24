@@ -101,7 +101,7 @@ A record that says that the member has halted starts nothing but the answers to 
 
 - `Send`, `Broadcast`: gossip goes to all, also for `Send`, as in the other clients.
 - `Publish`: the topic of blocks. The node publishes nothing else that it didn't get from the engine.
-- `Fetch`, `FetchRange`: a request to one peer, and to another one after a failure. The rules of `follow --live` stay.
+- `Fetch`, `FetchRange`: a request to one peer, and to another one after a failure.
 - `Undecided`, `Accuse`, `Halt`: into a file, and a line for the operator. The proof goes into no
   block yet. Two sealed headers of one view aren't kept, as nothing that a member signs is in them.
 
@@ -115,7 +115,7 @@ by the same maker is evidence and not work: only the first one is checked before
 
 Each step ends with tests, broken rules that the tests must notice, and a review by somebody else.
 
-1. **A follower that keeps what it has**: archive, snapshots and a start in `follow --live`. It needs no key.
+1. **A follower that keeps what it has**: archive, snapshots and a start. It needs no key.
    *Done, as `follow --keep`, and reviewed.*
 2. **Branches**, with random trees of blocks against the same blocks run in a row, and the measurement above.
    *Written, measured and reviewed. `forget`, which drops a single block, is newer than the review.*
@@ -160,4 +160,4 @@ Each step ends with tests, broken rules that the tests must notice, and a review
 6. **A mixed fleet** with throwaway keys, only once all of the above has been reviewed and on the word of those who run the
    other clients.
 
-Left for after that: blobs, the service for phones, forwarding in `follow`, and the proofs (M6 of [PLAN.md](PLAN.md)).
+Left for after that: blobs, the service for phones, and the proofs (M6 of [PLAN.md](PLAN.md)).
