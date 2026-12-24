@@ -39,6 +39,7 @@ fn record(joined: &Joined, at: u64) -> Record {
         timeouts: at % 3,
         refused: (0..at % 17).map(|number| [number as u8; 32]).collect(),
         abstains: false,
+        is_given: false,
         halted: None,
     }
 }
@@ -592,7 +593,7 @@ fn a_start_goes_on_with_its_record() {
             // The stored blocks always come before the floor.
             let link = Link { hash: [3; 32], parent: [0; 32], number: 1, view: 14, time: 9 };
             let mut expected = vec![Event::Start, Event::Stored { block: link }];
-            expected.extend(floor.map(|view| Event::Floor { view }));
+            expected.extend(floor.map(|view| Event::Collected { view }));
             assert_eq!(format!("{:?}", started.first_events(&[link])), format!("{expected:?}"));
         }
     }
@@ -624,14 +625,14 @@ fn a_record_older_than_a_checked_block_is_a_lost_one() {
     let disk = disk();
     let (found, _) = begin(&disk, &blocks, 2, Some(18)).unwrap();
     // A record of no view yet: the engine begins in view 1, and not ahead of the others with nothing to show.
-    assert_eq!((found.abstains, found.marks.floor, found.view), (false, 18, 0));
-    // It counts from now on, also if the member stops again before it has done anything.
+    assert_eq!((found.abstains, found.marks.floor, found.view), (true, 18, 0));
+    // It counts from now on, also if the member stops again before it has done anything. It still abstains then.
     assert_eq!(begin(&disk, &blocks, 2, None), Ok((found.clone(), None)));
     assert_eq!(begin(&disk, &blocks, 2, Some(18)), Ok((found.clone(), None)));
     // The floor isn't needed at the next start, and a wrong one does no harm.
     let mut file = RecordFile::open(disk.clone(), OWNER).unwrap().file;
-    file.write(&Record { view: 19, ..found.clone() }).unwrap();
-    assert_eq!(begin(&disk, &blocks, 2, Some(0)), Ok((Record { view: 19, ..found }, None)));
+    file.write(&Record { view: 19, abstains: false, ..found.clone() }).unwrap();
+    assert_eq!(begin(&disk, &blocks, 2, Some(0)), Ok((Record { view: 19, abstains: false, ..found }, None)));
 }
 
 #[test]
@@ -673,8 +674,8 @@ fn an_abstaining_member_stays_one_when_it_starts_again() {
     file.write(&later).unwrap();
     assert_eq!(begin(&disk, &[], 0, Some(0)).err(), Some(StartError::FloorTooLow { known: 16 }));
     let started = start(disk, OWNER, &[], &parent_of, &is_commit, &Certificate::Start, Some(3)).unwrap();
-    assert!(*started.file.record() == later);
-    assert!(matches!(started.first_events(&[])[..], [Event::Start, Event::Floor { view: 3 }]));
+    assert!(*started.file.record() == Record { marks: Marks { floor: 3, ..later.marks }, is_given: true, ..later });
+    assert!(matches!(started.first_events(&[])[..], [Event::Start, Event::Collected { view: 3 }]));
 }
 
 /// The file with the record is gone, but not the one with its number.
@@ -692,6 +693,78 @@ fn who_had_a_record_cant_begin_with_floor_zero() {
     RecordFile::create(disk.clone(), OWNER, Record::new()).unwrap();
     disk.remove("record").unwrap();
     assert_eq!(begin(&disk, &[], 0, Some(2)).unwrap().0.marks.floor, 2);
+}
+
+/// A floor stops a second vote in an old view, but brings no lost lock back. So the member may sign only after a commit above
+/// it, whether it stops before that or not.
+#[test]
+fn a_floor_of_the_operator_alone_ends_no_abstaining() {
+    let disk = FaultyDisk::new(1);
+    for (floor, kept) in [(Some(40), 40), (None, 40), (Some(30), 40), (Some(50), 50), (None, 50)] {
+        let started = start(disk.clone(), OWNER, &[], &parent_of, &is_commit, &final_in(2), floor).unwrap();
+        assert!(started.file.record().abstains && started.file.record().marks.floor == kept);
+        let given = started.first_events(&[]).into_iter().find_map(|event| if let Event::Collected { view } = event { Some(view) } else { None });
+        // A start that names none brings it back, or a commit above it could never end the abstaining.
+        assert_eq!(given, Some(kept));
+    }
+}
+
+/// What the disk shows isn't a floor that anybody gave, so a start without one ends nothing by itself.
+#[test]
+fn only_a_given_floor_comes_back() {
+    let disk = FaultyDisk::new(1);
+    for floor in [None, None, Some(30), None] {
+        let started = start(disk.clone(), OWNER, &[seen(9, Origin::Check)], &parent_of, &is_commit, &Certificate::Start, floor).unwrap();
+        let is_told = started.first_events(&[]).len() == 2;
+        assert_eq!((started.file.record().marks.floor, is_told), if started.file.record().is_given { (30, true) } else { (9, false) });
+    }
+    assert!(begin(&disk, &[], 0, None).unwrap().0.is_given);
+}
+
+/// Its floor may have been given without any wait for a commit.
+#[test]
+fn a_record_of_the_first_form_starts_nobody() {
+    let disk = FaultyDisk::new(1);
+    RecordFile::create(disk.clone(), OWNER, record(&joined(4), 5)).unwrap();
+    for at in [0, COPY] {
+        disk.clone().write_at("record", at, b"n42reco1").unwrap();
+    }
+    for floor in [None, Some(40)] {
+        assert_eq!(begin(&disk, &[], 0, floor).err(), Some(StartError::Record(RecordError::OldForm)));
+    }
+    // The way on: the folder of the record is new, and the one of the blocks stays. It signs nothing at first.
+    let (record, _) = begin(&FaultyDisk::new(1), &[seen(9, Origin::Check)], 0, None).unwrap();
+    assert_eq!((record.abstains, record.is_given, record.marks.floor), (true, false, 9));
+}
+
+/// A crash or a failure at each step while a higher floor is written down. The member goes on abstaining, and once it has
+/// started, the higher floor stays, also if the next start names none.
+#[test]
+fn a_crash_while_a_floor_is_raised_keeps_the_abstaining() {
+    let mut made = 0;
+    let last = final_in(2);
+    let begin = |disk: &FaultyDisk, floor| start(disk.clone(), OWNER, &[], &parent_of, &is_commit, &last, floor);
+    for mode in 0..3u32 {
+        for steps in 0..12u64 {
+            for seed in 0..20u64 {
+                let disk = FaultyDisk::new(seed * 100 + steps);
+                begin(&disk, Some(40)).unwrap();
+                if mode == 2 { disk.fail_after(steps) } else { disk.crash_after(steps) }
+                let is_made = begin(&disk, Some(50)).is_ok();
+                match mode {
+                    0 => disk.restart_after_kill(),
+                    1 => disk.restart_after_power_loss(),
+                    _ => disk.fail_after(u64::MAX),
+                }
+                made += is_made as u32;
+                let started = begin(&disk, None).unwrap();
+                let found = started.file.record();
+                assert!(found.abstains && started.lost.is_none(), "{mode} {steps} {seed}");
+                assert!(found.marks.floor == 50 || (found.marks.floor == 40 && !is_made), "{mode} {steps} {seed}");
+            }
+        }
+    }
+    assert!(made > 20 && made < 700, "{made}");
 }
 
 /// An older record still knows a lock that others may not tell. It counts if its block is here, with all before it.
@@ -730,8 +803,8 @@ fn a_floor_at_the_second_start_is_as_good_as_one_at_the_first() {
     let (first, _) = begin(&disk, &blocks, 2, None).unwrap();
     assert_eq!((first.abstains, first.view, first.marks.floor), (true, 0, 31));
     let started = start(disk.clone(), OWNER, &blocks, &parent_of, &is_commit, &final_in(2), Some(40)).unwrap();
-    assert!(started.lost.is_none() && *started.file.record() == first);
-    assert_eq!(begin(&disk, &blocks, 2, Some(0)).err(), Some(StartError::FloorTooLow { known: 31 }));
+    assert!(started.lost.is_none() && *started.file.record() == Record { marks: Marks { floor: 40, ..first.marks }, is_given: true, ..first });
+    assert_eq!(begin(&disk, &blocks, 2, Some(0)).err(), Some(StartError::FloorTooLow { known: 40 }));
 }
 
 /// The archive may be behind an older record too.
