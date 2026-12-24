@@ -15,6 +15,8 @@
 - **Old blocks stay on the disk, unless `--keep BLOCKS` says how many of the last ones are enough.** Then files of 64 MiB with only older blocks go, and so do their receipts, at a snapshot
   every 500 blocks. Peers can't get them here any more, and a question for one gets the error 4444. If the state is damaged later, the folder is of no use, as the first blocks can't
   run again. So some members of a chain should keep all. The hash of each final block, and where it began, stay in memory in any case.
+- **A snapshot has at most 256 MiB.** It takes 56 bytes for each block and 288 for each 2048 writes ever made, so it comes to that after about 90 days of 2 s blocks with 100 writes each. The node
+  goes on then, and says "the state is too large for a snapshot" every 500 blocks. But a start runs all blocks since the last snapshot again, and nothing old goes from the disk any more.
 - **Evidence of double votes is incomplete.** A message with a false certificate isn't looked at, though its signature may be true. A member compares
   the votes that it passes on or collects, only if the view is one of the last twelve, and as a leader only if the first came in time. It keeps at most 16 cases of each member
   in `equivocations.jsonl`. Nothing acts on that.
