@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use evm::{run_system, End, NotSupported, Source, Word};
+use prim::parts::{by_parts, in_parts};
 use profile::number::U256;
 use profile::twigs::Change;
 use profile::{Address, Hash};
@@ -113,7 +114,7 @@ pub fn execute_for_now(world: &mut World, block: &Block<'_>, reads: &[Read]) -> 
 /// Ends the state, and makes the root of the receipts and their bloom filter at the same time.
 fn beside<T>(receipts: &[Receipt], finish: impl FnOnce() -> T) -> (T, (Hash, [u8; 256])) {
     let hashes = || (receipts_root(receipts), bloom(receipts));
-    if receipts.len() < FEW {
+    if receipts.len() < 128 {
         return (finish(), hashes());
     }
     std::thread::scope(|scope| {
@@ -230,44 +231,13 @@ pub type Read = Result<Transaction, TransactionError>;
 
 /// How many transactions are read at once.
 const BATCH: usize = 512;
-/// How many threads read a batch, unless it has fewer than `FEW`.
-const THREADS: usize = 8;
-const FEW: usize = 32;
+/// How many of them one thread runs at least. Some take much longer than a transfer.
+const FEW: usize = 16;
 
 /// Reads transactions, and recovers their senders, which takes most of the time of a simple one. No result depends on
 /// another transaction, so several threads can do it.
 pub fn read_all(transactions: &[Vec<u8>], chain: u64) -> Vec<Read> {
-    by_parts(transactions, |part| Transaction::read_some(part, chain))
-}
-
-/// Does the same with each of many things, in several threads if there are more than a few.
-pub fn in_parts<T: Sync, R: Send>(things: &[T], each: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    by_parts(things, |part| part.iter().map(|thing| each(thing)).collect())
-}
-
-/// The same for what does a part of them at once.
-fn by_parts<T: Sync, R: Send>(things: &[T], do_part: impl Fn(&[T]) -> Vec<R> + Sync) -> Vec<R> {
-    if things.len() < FEW {
-        return do_part(things);
-    }
-    let do_part = &do_part;
-    std::thread::scope(|scope| {
-        let mut parts = Vec::new();
-        for part in things.chunks(things.len().div_ceil(THREADS)) {
-            parts.push((part, std::thread::Builder::new().spawn_scoped(scope, move || do_part(part))));
-        }
-        let mut all = Vec::with_capacity(things.len());
-        for (part, thread) in parts {
-            all.extend(match thread {
-                Ok(thread) => match thread.join() {
-                    Ok(done) => done,
-                },
-                // The system gives no more threads.
-                Err(_) => do_part(part),
-            });
-        }
-        all
-    })
+    by_parts(transactions, 64, |part| Transaction::read_some(part, chain))
 }
 
 /// An account, or one of its slots.
@@ -310,11 +280,11 @@ struct Tried {
 /// `left` is the gas for this of the whole block. A block that members vote for declares no more, and a bad one could take much longer without it.
 fn try_all(world: &World, block: &Block<'_>, head: &evm::Block, reads: &[Read], left: &mut u64) -> Vec<Option<Tried>> {
     let gas = reads.iter().filter_map(|read| read.as_ref().ok()).fold(0u64, |sum, transaction| sum.saturating_add(transaction.gas));
-    if reads.len() < FEW || gas > *left {
+    if reads.len() <= FEW || gas > *left {
         return reads.iter().map(|_| None).collect();
     }
     *left -= gas;
-    in_parts(reads, |read| {
+    in_parts(reads, FEW, |read| {
         let transaction = check(world, block, &BlockGas::default(), read.clone()).ok()?;
         let watched = Watched { world, read: RefCell::new(BTreeSet::new()) };
         let mut done = evm::run(&watched, head, &transaction).ok()?;
@@ -410,7 +380,7 @@ fn ready(transaction: Transaction, balance: U256, base_fee: U256) -> Result<evm:
     let (price, tip) = transaction.price(base_fee).ok_or(Invalid::Alone(TransactionError::Fee))?;
 
     // A block can have 60,000 of them, and each takes as long as a sender.
-    let authorizations = in_parts(&transaction.authorizations, |one| evm::Authorization {
+    let authorizations = in_parts(&transaction.authorizations, 8, |one| evm::Authorization {
         chain: to_word(one.chain),
         address: one.address,
         nonce: one.nonce,
