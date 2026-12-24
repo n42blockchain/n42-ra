@@ -125,21 +125,37 @@ fn read<D: Disk>(disk: &D, name: &str, hash: &Hash, view: u64) -> Result<Option<
     Ok(is_right.then(|| bytes.to_vec()))
 }
 
+fn write<D: Disk>(disk: &mut D, name: &str, hash: &Hash, view: u64, bytes: &[u8]) -> Result<(), DiskError> {
+    let mut out = Writer::new();
+    out.fixed(&MAGIC);
+    out.u64(bytes.len() as u64);
+    out.fixed(bytes);
+    out.fixed(&checksum(hash, view, bytes));
+    disk.write_at(name, 0, &out.finish())?;
+    disk.sync(name)?;
+    disk.close(name);
+    Ok(())
+}
+
 impl<D: Disk> Blocks<D> {
     /// The disk has to be a folder for this alone. Gives all blocks that are there, by their views.
     pub fn open(mut disk: D) -> Result<(Blocks<D>, Vec<Found>), BlocksError> {
         let mut found = Vec::new();
+        // Nobody relies on it, as it never got its name.
+        if disk.list().map_err(BlocksError::Disk)?.contains(&TEMPORARY.to_string()) {
+            disk.remove(TEMPORARY).map_err(BlocksError::Disk)?;
+        }
         for name in disk.list().map_err(BlocksError::Disk)? {
-            if name == TEMPORARY {
-                // Nobody relies on it, as it never got its name.
-                disk.remove(TEMPORARY).map_err(BlocksError::Disk)?;
-                continue;
-            }
             let Some((hash, view, origin)) = read_name(&name) else { return Err(BlocksError::Stranger(name)) };
             let bytes = read(&disk, &name, &hash, view).map_err(BlocksError::Disk)?;
+            // It may never have become durable, though it can be read: after a sync that failed, the next one says nothing. So it is written
+            // once more, and not in its place, as others may rely on it.
+            if let Some(bytes) = &bytes {
+                let written = disk.create(TEMPORARY).and_then(|_| write(&mut disk, TEMPORARY, &hash, view, bytes));
+                written.and_then(|_| disk.rename(TEMPORARY, &name)).map_err(BlocksError::Disk)?;
+            }
             found.push(Found { hash, view, origin, bytes });
         }
-        // The contents were durable before they got their names. The names may not be, if only the program ended.
         disk.sync_names().map_err(BlocksError::Disk)?;
         found.sort_by(|left, right| (left.view, left.hash).cmp(&(right.view, right.hash)));
         let mut held = BTreeMap::new();
@@ -172,25 +188,16 @@ impl<D: Disk> Blocks<D> {
             self.disk.rename(&old, &name).and_then(|_| self.disk.sync_names()).map_err(BlocksError::Disk)?;
         }
         if before.is_none_or(|before| before.is_damaged) {
-            self.write(&name, &hash, view, bytes).map_err(BlocksError::Disk)?;
+            // A crash can leave a part of it, which counts as damaged. One that is damaged keeps its name, as that says where this member
+            // may have voted.
+            if before.is_none() {
+                self.disk.create(&name).map_err(BlocksError::Disk)?;
+            }
+            write(&mut self.disk, &name, &hash, view, bytes).and_then(|_| self.disk.sync_names()).map_err(BlocksError::Disk)?;
         }
         self.stopped = false;
         self.held.insert(hash, Held { view, origin, is_damaged: false });
         Ok(())
-    }
-
-    fn write(&mut self, name: &str, hash: &Hash, view: u64, bytes: &[u8]) -> Result<(), DiskError> {
-        let mut out = Writer::new();
-        out.fixed(&MAGIC);
-        out.u64(bytes.len() as u64);
-        out.fixed(bytes);
-        out.fixed(&checksum(hash, view, bytes));
-        self.disk.create(TEMPORARY)?;
-        self.disk.write_at(TEMPORARY, 0, &out.finish())?;
-        self.disk.sync(TEMPORARY)?;
-        self.disk.rename(TEMPORARY, name)?;
-        self.disk.close(name);
-        self.disk.sync_names()
     }
 
     /// The engine has forgotten it, or it is final and durable elsewhere. A crash may bring it back.
