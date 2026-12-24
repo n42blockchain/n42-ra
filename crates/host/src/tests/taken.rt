@@ -339,6 +339,8 @@ enum Way {
     NextSlot,
     /// Its pages have one twig each, and may name one slot more from the second on.
     Pages { is_wrong: bool },
+    /// It answers only every fourth question. To the others it says that it has given enough for a while.
+    Limited,
     /// It ends each answer after its first part.
     Short,
 }
@@ -352,7 +354,7 @@ fn nearly_full_giver() -> Worker<FaultyDisk> {
 
 /// What came of all these peers, and how often each was asked.
 fn taken_from(giver: &mut Worker<FaultyDisk>, ways: &[Way], disks: &Three, rounds: usize) -> (Result<(), String>, Vec<usize>) {
-    let (mut asked, mut left) = (vec![0; ways.len()], rounds);
+    let (mut asked, mut left, mut free) = (vec![0; ways.len()], rounds, std::time::Instant::now());
     let mut peers = || {
         left = left.saturating_sub(1);
         if left == 0 { Vec::new() } else { (0..ways.len()).collect() }
@@ -367,6 +369,14 @@ fn taken_from(giver: &mut Worker<FaultyDisk>, ways: &[Way], disks: &Three, round
         };
         match ways[peer] {
             Way::Honest => {}
+            Way::Limited => {
+                let now = std::time::Instant::now();
+                assert!(now >= free, "it was asked too early");
+                if asked[peer] % 4 != 0 {
+                    free = now + std::time::Duration::from_millis(150);
+                    return vec![Part::Refused { code: peers::request::TOO_OFTEN, reason: "150".to_string() }];
+                }
+            }
             Way::Silent { after } => parts.truncate(if asked[peer] > after { 0 } else { usize::MAX }),
             Way::Short => parts.truncate(1),
             Way::Liar { protocol, at } if protocol == request.protocol() => {
@@ -439,6 +449,14 @@ fn a_wrong_next_slot_costs_one_attempt() {
     }
 }
 
+/// Three refusals in a row aren't three faults, and one that has given enough isn't asked before its time.
+#[test]
+fn a_giver_may_say_that_it_is_enough_for_now() {
+    let (mut giver, disks) = (nearly_full_giver(), three(6));
+    let (result, asked) = taken_from(&mut giver, &[Way::Limited], &disks, 2);
+    assert_eq!((result, asked[0] % 4), (Ok(()), 0));
+}
+
 /// Without an honest peer it tries again in each round, and nothing on the disk counts.
 #[test]
 fn liars_alone_give_no_state() {
@@ -454,4 +472,31 @@ fn liars_alone_give_no_state() {
     used[2].clone().create("something").unwrap();
     let (result, asked) = taken_from(&mut giver, &[Way::Honest], &used, 2);
     assert!(result.unwrap_err().contains("has a chain") && asked == [0]);
+}
+
+/// The same over TCP, with a peer that doesn't know these protocols beside the one that gives.
+#[test]
+fn a_state_comes_over_the_network() {
+    use peers::{Event as Heard, Node, Settings, Target};
+    let genesis = own().header.hash();
+    let settings = |key: u8| Settings::new(secp::SecretKey::from_bytes(&[key; 32]).unwrap(), genesis);
+    let listen = |key: u8, serves| Node::start(Settings { listen: Some("127.0.0.1:0".parse().unwrap()), serves, ..settings(key) }).unwrap();
+    let nodes = [listen(1, &[]), listen(2, &[STATE_BLOCKS, STATE_PAGE, STATE_TWIGS, STATE_CODES, peers::request::RANGE])];
+    let targets = nodes.iter().map(|node| Target { address: node.address().unwrap(), id: Some(node.id()) }).collect();
+    let disks = three(5);
+    let others = Disks { record: FaultyDisk::new(7), blocks: disks[2].clone(), archive: disks[0].clone(), state: disks[1].clone(), receipts: None };
+    let net = Settings { targets, ..settings(3) };
+    let taker = std::thread::spawn(move || take::take_from(net, others, nearly_full_chain(), SIZES, std::time::Duration::from_secs(1)));
+    let mut giver = nearly_full_giver();
+    while !taker.is_finished() {
+        let Some(Heard::Asked { ticket, peer, request }) = nodes[1].next(std::time::Instant::now() + std::time::Duration::from_millis(100)) else { continue };
+        let parts = match request {
+            Request::State { protocol, body } => give(&mut giver, protocol, &body),
+            Request::Range { start, count } => (start..start + count).map_while(|number| giver.final_bytes(number)).map(Part::Block).collect(),
+            other => panic!("{other:?}"),
+        };
+        nodes[1].answer(peer, ticket, &parts);
+    }
+    assert_eq!(taker.join().unwrap(), Ok(()));
+    assert_eq!(open_nearly_full(&disks).worker.last_final().number, 2);
 }
