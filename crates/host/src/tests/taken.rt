@@ -1,0 +1,328 @@
+//! A node that begins after a final block, with the state that another one gives.
+
+use std::sync::Arc;
+
+use super::*;
+use verify::archive::empty;
+use verify::state::State;
+use verify::taken::{Base, Taking};
+
+fn asked(worker: &mut Worker<FaultyDisk>, protocol: &str, body: &[u8]) -> Vec<Vec<u8>> {
+    let parts = give(worker, protocol, body).into_iter();
+    parts.filter_map(|part| if let Part::State { code: 0, body } = part { Some(body) } else { None }).collect()
+}
+
+fn headers(worker: &Worker<FaultyDisk>, from: u64) -> Vec<Header> {
+    (from..=worker.last_final().number).map(|number| body::header(&worker.final_bytes(number).unwrap()).unwrap()).collect()
+}
+
+/// What another node gives of its state: its headers, the pages with one twig each, the twigs, and all codes.
+struct Pieces {
+    headers: Vec<Header>,
+    newest: u64,
+    pages: Vec<Vec<u8>>,
+    twigs: Vec<Vec<u8>>,
+    codes: Vec<Vec<u8>>,
+}
+
+fn pieces(giver: &mut Worker<FaultyDisk>, from: u64) -> Pieces {
+    let (headers, newest) = (headers(giver, from), giver.last_final().number - 1);
+    let base = Base::find(giver.checks(), &headers, newest).unwrap();
+    let block = base.tip.head.hash();
+    let (mut pages, mut twigs, mut codes) = (Vec::new(), Vec::new(), Vec::new());
+    loop {
+        let first = pages.len() as u64;
+        let body = [&block[..], &first.to_le_bytes(), &[1, 0, 0, 0], &[0; 4]].concat();
+        pages.extend(asked(giver, STATE_PAGE, &body));
+        twigs.extend(asked(giver, STATE_TWIGS, &[&body[..44], &[0; 16]].concat()));
+        let page = base.page(&pages[first as usize], first).unwrap();
+        for entry in page.twig(&twigs[first as usize]).unwrap().1.entries.iter().filter(|entry| entry.name.len() == 20) {
+            codes.extend(asked(giver, STATE_CODES, &[&[1, 0][..], &Account::decode(&entry.value).unwrap().code_hash].concat()));
+        }
+        if page.count == pages.len() as u64 {
+            break;
+        }
+    }
+    Pieces { headers, newest, pages, twigs, codes }
+}
+
+/// Of the chain of `four`, where the first twig is full.
+fn nearly_full_pieces() -> &'static Pieces {
+    static PIECES: OnceLock<Pieces> = OnceLock::new();
+    PIECES.get_or_init(|| {
+        let mut giver = open_nearly_full(&three(0)).worker;
+        giver.keep_past();
+        end_all(&mut giver, blocks_of_four()).unwrap();
+        pieces(&mut giver, 1)
+    })
+}
+
+/// As they take long to make.
+fn blocks_of_four() -> &'static [(Vec<u8>, Certificate)] {
+    static BLOCKS: OnceLock<Vec<(Vec<u8>, Certificate)>> = OnceLock::new();
+    BLOCKS.get_or_init(four)
+}
+
+/// Takes all of it, as long as the disks go.
+fn take(pieces: &Pieces, mut chain: Chain, archive: &FaultyDisk, state: &FaultyDisk) -> Result<(), String> {
+    let log = empty(archive.clone(), SIZES)?;
+    let state = Arc::new(State::open(state.clone()).map_err(|error| format!("{error:?}"))?);
+    let base = Base::find(chain.checks(), &pieces.headers, pieces.newest).unwrap();
+    let pages = pieces.pages.iter().enumerate().map(|(at, page)| base.page(page, at as u64).unwrap()).collect();
+    let mut taking = Taking::new(&mut chain, state, base, pages)?;
+    for twig in &pieces.twigs {
+        assert!(taking.twig(twig)?);
+        assert!(!taking.twig(twig)?);
+    }
+    for code in &pieces.codes {
+        let is_missing = taking.lacks().contains(&crypto::keccak256(code));
+        assert_eq!(taking.code(code.clone())?, is_missing);
+    }
+    taking.finish(chain, log)
+}
+
+fn nearly_full_chain() -> Chain {
+    trusting_chain(nearly_full(), |_, _, root| Some(*root))
+}
+
+/// The last block that has a certificate, and one after it that has one too, so that the header between them counts.
+#[test]
+fn only_a_block_under_a_commit_is_a_base() {
+    let (chain, pieces) = (nearly_full_chain(), nearly_full_pieces());
+    let find = |headers: &[Header], newest| Base::find(chain.checks(), headers, newest).map(|base| base.tip.head.number);
+    let all = &pieces.headers;
+    assert_eq!((all.len(), find(all, 9), find(all, 2), find(all, 1), find(all, 0)), (4, Some(2), Some(2), Some(1), None));
+    let base = Base::find(chain.checks(), all, 9).unwrap();
+    assert_eq!((base.tip.results.state_root, base.tip.newest), (all[2].state_root, (1, 1)));
+    // Without the header that shows the commit of block 3, nobody says that the root in block 3 is right.
+    assert_eq!((find(&all[..3], 9), find(&all[..2], 9), find(&[], 9)), (Some(1), None, None));
+    // Not those from the first block on, of another chain, or with a gap.
+    assert_eq!(find(&all[1..], 9), None);
+    let genesis = trusting_chain(Genesis::read(&recorded("requests").0).unwrap(), |_, _, root| Some(*root));
+    assert!(Base::find(genesis.checks(), all, 9).is_none());
+    assert_eq!(find(&[&all[..1], &all[2..]].concat(), 9), None);
+    // Another root changes the hash, and the last header can show any certificate, but not with the committee's signatures.
+    let mut others = all.clone();
+    others[2].state_root[0] ^= 1;
+    assert_eq!(find(&others, 9), None);
+    others[3].parent = others[2].hash();
+    assert_eq!(find(&others, 9), Some(1));
+    let length = others[3].extra.len();
+    let mut forged = proof(3, others[2].hash()).encode();
+    forged[60] ^= 1;
+    others[3].extra = [&others[3].extra[..12], &forged, &others[3].extra[length - SEAL_BYTES..]].concat();
+    assert_eq!(find(&others, 9), Some(1));
+}
+
+#[test]
+fn a_chain_goes_on_from_the_state_of_others() {
+    let (pieces, blocks) = (nearly_full_pieces(), blocks_of_four());
+    let mut other = open_nearly_full(&three(0)).worker;
+    end_all(&mut other, blocks).unwrap();
+    let disks = three(1);
+    take(pieces, nearly_full_chain(), &disks[0], &disks[1]).unwrap();
+    // It isn't taken twice, and no blocks or votes came with it.
+    assert!(take(pieces, nearly_full_chain(), &disks[0], &disks[1]).unwrap_err().contains("has a chain"));
+    assert!(disks[2].list().unwrap().is_empty());
+    for restarts in [false, true] {
+        let mut worker = open_nearly_full(&disks).worker;
+        assert_eq!((worker.last_final().number, worker.first_block(), worker.proof()), if restarts { (4, 3, &blocks[3].1) } else { (2, 3, &blocks[1].1) });
+        assert!((worker.final_bytes(1), worker.final_bytes(2)) == (None, None) && worker.number_of(&worker.checks().genesis.header.hash()) == Some(0));
+        worker.keep_past();
+        end_all(&mut worker, blocks).unwrap();
+        assert_eq!(worker.final_bytes(3).as_ref(), Some(&blocks[2].0));
+        let last = worker.last_final();
+        assert_eq!((last, &worker.tip(&last.hash).unwrap().results), (other.last_final(), &other.tip(&last.hash).unwrap().results));
+        // The leaves of the full twig came with it.
+        assert!(is_proved(&mut worker));
+    }
+}
+
+/// These blocks of another client make contracts, whose codes genesis doesn't have.
+#[test]
+fn the_codes_come_with_the_state() {
+    let (genesis, blocks, pieces) = contracts();
+    let mut chain = trusting(genesis);
+    assert!(pieces.codes.iter().any(|code| chain.world().codes().length(&crypto::keccak256(code)).is_none()));
+    let (archive, state) = (FaultyDisk::new(3), FaultyDisk::new(4));
+    let less = Pieces { codes: Vec::new(), headers: pieces.headers.clone(), pages: pieces.pages.clone(), twigs: pieces.twigs.clone(), ..*pieces };
+    assert!(take(&less, chain, &archive, &state).unwrap_err().contains("isn't whole"));
+    take(pieces, trusting(genesis), &archive, &state).unwrap();
+    let mut worker = Worker::open(archive, state, FaultyDisk::new(5), trusting(genesis), SIZES).unwrap().worker;
+    go_on(&mut worker, blocks, &mut Vec::new()).unwrap();
+    let last = blocks[blocks.len() - 1].hash;
+    assert_eq!(worker.tip(&last).unwrap().results, *alone(genesis, blocks).results());
+    for code in &pieces.codes {
+        assert_eq!(evm::Source::code(worker.world(&last).unwrap(), &crypto::keccak256(code)), *code);
+    }
+}
+
+/// Blocks of another client, whose giver has all pieces ready.
+fn contracts() -> &'static (String, Vec<Recorded>, Pieces) {
+    static CONTRACTS: OnceLock<(String, Vec<Recorded>, Pieces)> = OnceLock::new();
+    CONTRACTS.get_or_init(|| {
+        let (genesis, blocks) = recorded("contracts");
+        let mut giver = open(&[FaultyDisk::new(1), FaultyDisk::new(2)], &genesis).unwrap().worker;
+        giver.keep_past();
+        go_on(&mut giver, &blocks, &mut Vec::new()).unwrap();
+        let pieces = pieces(&mut giver, 1);
+        (genesis, blocks, pieces)
+    })
+}
+
+/// The disks stop at some of the operations, and at each of the last ones, which say what counts. Then there is nothing, and it can begin again, or all of it.
+fn taken_after_a_crash(is_power: bool, which: usize) {
+    let (genesis, blocks, pieces) = contracts();
+    let expected = alone(genesis, blocks);
+    let whole = three(0);
+    take(pieces, trusting(genesis), &whole[0], &whole[1]).unwrap();
+    let count = whole[which].operations();
+    for stop in (0..count - 5).step_by(count as usize / 4).chain(count - 5..=count) {
+        let disks = three(stop);
+        disks[which].crash_after(stop);
+        let is_over = take(pieces, trusting(genesis), &disks[0], &disks[1]).is_ok();
+        assert_eq!(is_over, stop == count);
+        for disk in &disks {
+            if is_power { disk.restart_after_power_loss() } else { disk.restart_after_kill() }
+        }
+        let again = take(pieces, trusting(genesis), &disks[0], &disks[1]);
+        assert!(again.as_ref().err().is_none_or(|error| error.contains("has a chain")) && (!is_over || again.is_err()), "{stop} {again:?}");
+        let mut worker = Worker::open(disks[0].clone(), disks[1].clone(), disks[2].clone(), trusting(genesis), SIZES).unwrap().worker;
+        assert!(worker.last_final().number > 0 && worker.first_block() == worker.last_final().number + 1);
+        go_on(&mut worker, blocks, &mut Vec::new()).unwrap();
+        assert_eq!(worker.tip(&blocks[blocks.len() - 1].hash).unwrap().results, *expected.results());
+    }
+}
+
+#[test]
+fn a_kill_in_the_archive_leaves_no_half_of_a_state() {
+    taken_after_a_crash(false, 0);
+}
+
+#[test]
+fn a_kill_in_the_state_leaves_no_half_of_it() {
+    taken_after_a_crash(false, 1);
+}
+
+#[test]
+fn a_power_loss_in_the_archive_leaves_no_half_of_a_state() {
+    taken_after_a_crash(true, 0);
+}
+
+#[test]
+fn a_power_loss_in_the_state_leaves_no_half_of_it() {
+    taken_after_a_crash(true, 1);
+}
+
+/// What says that all is here isn't durable before the rest. What a disk loses depends on its seed.
+#[test]
+fn a_state_is_durable_once_it_counts() {
+    for seed in 0..6u64 {
+        let disks = three(seed);
+        take(nearly_full_pieces(), nearly_full_chain(), &disks[0], &disks[1]).unwrap();
+        disks.iter().for_each(|disk| disk.restart_after_power_loss());
+        let mut worker = open_nearly_full(&disks).worker;
+        end_all(&mut worker, blocks_of_four()).unwrap();
+        assert!(is_proved(&mut worker), "{seed}");
+    }
+}
+
+/// A start after a crash, without another try to take the state, finds an empty archive and begins at genesis.
+#[test]
+fn half_of_a_state_isnt_used() {
+    let (pieces, disks) = (nearly_full_pieces(), three(3));
+    let mut chain = nearly_full_chain();
+    let state = Arc::new(State::open(disks[1].clone()).unwrap());
+    let base = || Base::find(nearly_full_chain().checks(), &pieces.headers, 9).unwrap();
+    let page = |at: usize| base().page(&pieces.pages[at], at as u64).unwrap();
+    // The page that ends the state has to be there first.
+    let before = disks[1].operations();
+    assert!(Taking::new(&mut chain, state.clone(), base(), vec![page(0)]).err().unwrap().contains("the end"));
+    let mut other = page(1);
+    other.next += 1;
+    assert!(Taking::new(&mut chain, state.clone(), base(), vec![page(0), other]).err().unwrap().contains("together"));
+    assert!(Taking::new(&mut chain, state.clone(), base(), vec![page(1)]).err().unwrap().contains("together"));
+    assert!(Taking::new(&mut chain, state.clone(), base(), Vec::new()).is_err());
+    assert_eq!(disks[1].operations(), before);
+    let mut taking = Taking::new(&mut chain, state, base(), vec![page(0), page(1)]).unwrap();
+    // Not in another order, and not with another byte.
+    let mut wrong = pieces.twigs[0].clone();
+    wrong[400] ^= 1;
+    assert!(!taking.twig(&pieces.twigs[1]).unwrap() && !taking.twig(&wrong).unwrap() && !taking.code(vec![1]).unwrap());
+    assert!(taking.twig(&pieces.twigs[0]).unwrap());
+    assert!(taking.finish(chain, empty(disks[0].clone(), SIZES).unwrap()).unwrap_err().contains("isn't whole"));
+    let mut worker = open_nearly_full(&disks).worker;
+    assert_eq!(worker.last_final().number, 0);
+    end_all(&mut worker, blocks_of_four()).unwrap();
+}
+
+/// Nothing can make the state again if its first blocks never were here, and the operator has to know that.
+#[test]
+fn a_damaged_state_has_to_be_fetched_again() {
+    for later in [0, 1, 2] {
+        let disks = three(later as u64);
+        take(nearly_full_pieces(), nearly_full_chain(), &disks[0], &disks[1]).unwrap();
+        // Also with a block after it.
+        end_all(&mut open_nearly_full(&disks).worker, &blocks_of_four()[..2 + later]).unwrap();
+        let again = |state: &FaultyDisk| {
+            Worker::open(disks[0].clone(), state.clone(), disks[2].clone(), nearly_full_chain(), SIZES).err().unwrap()
+        };
+        let moved = again(&FaultyDisk::new(9));
+        assert!(moved.contains("less than the snapshot counts") && moved.contains("fetch the state again"), "{moved}");
+        disks[1].flip("entries", 128 * 100 + 5);
+        let damaged = again(&disks[1]);
+        assert!(damaged.contains("entry 100 in") && damaged.contains("fetch the state again") && !damaged.contains("Move"), "{damaged}");
+        // The same without any snapshot that can be read, once there are blocks.
+        for name in disks[0].list().unwrap().iter().filter(|name| name.starts_with("snapshot") && later > 0) {
+            disks[0].flip(name, 60);
+        }
+        assert!(later == 0 || again(&disks[1]).contains("fetch the state again"));
+    }
+}
+
+/// It begins after block 260, and knows the blocks from 5 on. A header may still show the commit of an older one.
+#[test]
+fn blocks_from_before_the_state_arent_missed() {
+    let open = |disks: &Three| Worker::open(disks[0].clone(), disks[1].clone(), disks[2].clone(), trusting_chain(own(), |_, _, root| Some(*root)), Sizes::USUAL).unwrap().worker;
+    let mut giver = open(&three(0));
+    giver.keep_past();
+    let (mut parent, mut links) = (giver.last_final(), Vec::new());
+    for number in 1..=264u64 {
+        let shown = match number {
+            260..=262 | 264 => proof(number - 1, parent.hash),
+            // Its leader has lost all but this old one.
+            263 => proof(3, links[2]),
+            _ => Certificate::Start,
+        };
+        parent = giver.build(number, &parent.hash, &shown, (parent.time + 8) * 1000, &|_| [0; SEAL_BYTES]).unwrap();
+        assert_eq!(giver.run(&parent.hash), Verdict::Good);
+        links.push(parent.hash);
+        if [250, 262].contains(&number) {
+            giver.commit(&links[giver.last_final().number as usize..], &proof(number, parent.hash)).unwrap();
+        }
+    }
+    // Too few of them, and just enough.
+    assert!(Base::find(giver.checks(), &headers(&giver, 6), 261).is_none());
+    let disks = three(1);
+    take(&pieces(&mut giver, 5), trusting_chain(own(), |_, _, root| Some(*root)), &disks[0], &disks[1]).unwrap();
+
+    let mut worker = open(&disks);
+    assert_eq!((worker.last_final().number, worker.number_of(&links[3]), worker.number_of(&links[4])), (260, None, Some(5)));
+    let bring = |worker: &mut Worker<FaultyDisk>, number: usize| worker.arrived(&giver.bytes(&links[number - 1]).unwrap()).unwrap().hash;
+    for number in [261, 262] {
+        let hash = bring(&mut worker, number);
+        assert_eq!(worker.run(&hash), Verdict::Good);
+    }
+    let world = worker.world(&links[260]).unwrap();
+    assert!((5..=260).all(|number| evm::Source::block_hash(world, number) == Some(links[number as usize - 1])));
+    // The committee's word is enough only if it has made this block final too.
+    let old = bring(&mut worker, 263);
+    assert_eq!((worker.run(&old), worker.problem()), (Verdict::NotYet, None));
+    bring(&mut worker, 264);
+    assert_eq!((worker.run(&old), worker.run(&links[263])), (Verdict::Good, Verdict::Good));
+    worker.commit(&links[260..263], &proof(263, old)).unwrap();
+    // Anybody can send that commit again, and it's no reason to stop.
+    assert!(work(&mut worker, Job::Compare { block: links[2] }, 0, &sealer(1)).event.is_none());
+    drop(worker);
+    assert_eq!(open(&disks).last_final().hash, old);
+}
