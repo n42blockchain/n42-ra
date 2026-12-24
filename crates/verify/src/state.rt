@@ -1,0 +1,103 @@
+//! The entries of the state's tree, the leaves of its full twigs and the codes, each in a file of its own, at a place that their number gives. They never
+//! change once their blocks are final. Blocks that run again after a crash write the same bytes there once more.
+
+use std::sync::{Mutex, MutexGuard};
+
+use profile::twigs::{Fresh, Kept};
+use profile::Hash;
+use store::disk::{Disk, DiskError};
+
+const ENTRIES: &str = "entries";
+const LEAVES: &str = "leaves";
+const CODES: &str = "codes";
+/// The key, the length of the value in one byte, the value, zeros, and 8 bytes of a hash of all that and of the place. The longest value is an account of 76 bytes.
+const ENTRY: usize = 128;
+const CHECKED: usize = ENTRY - 8;
+const TWIG: usize = 2048;
+
+pub struct State<D> {
+    disk: Mutex<D>,
+}
+
+impl<D: Disk> State<D> {
+    pub fn open(mut disk: D) -> Result<State<D>, DiskError> {
+        for file in [ENTRIES, LEAVES, CODES] {
+            if !disk.list()?.iter().any(|name| name == file) {
+                disk.create(file)?;
+            }
+        }
+        disk.sync_names()?;
+        Ok(State { disk: Mutex::new(disk) })
+    }
+
+    fn disk(&self) -> MutexGuard<'_, D> {
+        self.disk.lock().unwrap_or_else(|gone| gone.into_inner())
+    }
+
+    /// Whether so many slots and bytes of codes are here, from the first one on.
+    pub fn has(&self, slots: usize, codes: u64) -> Result<bool, DiskError> {
+        let disk = self.disk();
+        Ok(disk.length(ENTRIES)? >= (slots * ENTRY) as u64 && disk.length(LEAVES)? >= (slots / TWIG * TWIG * 32) as u64 && disk.length(CODES)? >= codes)
+    }
+
+    /// All of it is durable after `sync`.
+    pub fn write(&self, fresh: &Fresh) -> Result<(), DiskError> {
+        for (twig, leaves) in &fresh.filled {
+            self.disk().write_at(LEAVES, (twig * TWIG * 32) as u64, &leaves.concat())?;
+        }
+        for (at, code) in &fresh.codes {
+            self.disk().write_at(CODES, *at, code)?;
+        }
+        // Those that lie side by side go in one piece.
+        let (mut bytes, mut end) = (Vec::new(), 0);
+        for (slot, (key, value)) in &fresh.entries {
+            if *slot != end {
+                self.write_before(end, &bytes)?;
+                bytes.clear();
+            }
+            bytes.extend_from_slice(key);
+            bytes.push(value.len() as u8);
+            bytes.extend_from_slice(value);
+            bytes.resize(bytes.len().next_multiple_of(ENTRY) - 8, 0);
+            let check = check(*slot, &bytes[bytes.len() - CHECKED..]);
+            bytes.extend_from_slice(&check);
+            end = slot + 1;
+        }
+        self.write_before(end, &bytes)
+    }
+
+    fn write_before(&self, end: usize, bytes: &[u8]) -> Result<(), DiskError> {
+        if bytes.is_empty() { Ok(()) } else { self.disk().write_at(ENTRIES, (end * ENTRY - bytes.len()) as u64, bytes) }
+    }
+
+    pub fn sync(&self) -> Result<(), DiskError> {
+        self.disk().sync(ENTRIES)?;
+        self.disk().sync(CODES)?;
+        self.disk().sync(LEAVES)
+    }
+}
+
+fn check(slot: usize, bytes: &[u8]) -> [u8; 8] {
+    crypto::blake3(&[&(slot as u64).to_le_bytes(), bytes].concat())[..8].try_into().unwrap()
+}
+
+impl<D: Disk> Kept for State<D> {
+    /// Whoever asks compares their hash.
+    fn leaves(&self, twig: usize) -> Option<Vec<Hash>> {
+        let bytes = self.disk().read_at(LEAVES, (twig * TWIG * 32) as u64, TWIG * 32).ok()?;
+        Some(bytes.chunks_exact(32).map(|leaf| leaf.try_into().unwrap()).collect())
+    }
+
+    /// Likewise.
+    fn code(&self, at: u64, length: usize) -> Option<Vec<u8>> {
+        self.disk().read_at(CODES, at, length).ok()
+    }
+
+    fn entry(&self, slot: usize) -> Option<(Hash, Vec<u8>)> {
+        let bytes = self.disk().read_at(ENTRIES, (slot * ENTRY) as u64, ENTRY).ok()?;
+        if check(slot, &bytes[..CHECKED]) != bytes[CHECKED..] {
+            return None;
+        }
+        Some((bytes[..32].try_into().unwrap(), bytes.get(33..33 + bytes[32] as usize)?.to_vec()))
+    }
+}

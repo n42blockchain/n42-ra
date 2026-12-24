@@ -3,12 +3,12 @@
 use std::fs::read_to_string;
 
 use profile::certificate::Certificate;
-use store::disk::Folder;
+use store::disk::{Disk, Folder};
 use store::faulty::FaultyDisk;
 
 use verify::archive::{Archive, Found, Sizes};
 use verify::chain::Chain;
-use verify::read::{blocks, hex, Recorded};
+use verify::read::{blocks, Recorded};
 
 use crate::archived;
 
@@ -23,8 +23,13 @@ fn start(genesis: &str) -> Chain {
 }
 
 /// Snapshots after every third block, and several records for each block.
-fn open(disk: &FaultyDisk, genesis: &str) -> Result<(Archive<FaultyDisk>, Chain, Found), String> {
-    Archive::open(disk.clone(), start(genesis), Sizes { piece: 300, blocks: 3, bytes: u64::MAX })
+fn open(disks: &[FaultyDisk; 2], genesis: &str) -> Result<(Archive<FaultyDisk>, Chain, Found), String> {
+    Archive::open(disks[0].clone(), Some(disks[1].clone()), start(genesis), Sizes { piece: 300, blocks: 3, bytes: u64::MAX })
+}
+
+/// One for the blocks, and one for the state.
+fn two(seed: u64) -> [FaultyDisk; 2] {
+    [FaultyDisk::new(seed), FaultyDisk::new(seed + 1000)]
 }
 
 /// Adds the blocks after the chain's last one.
@@ -53,7 +58,7 @@ fn a_chain_goes_on_where_it_was() {
     for name in ["requests", "contracts"] {
         let (genesis, blocks) = recorded(name);
         let states = states(&genesis, &blocks);
-        let disk = FaultyDisk::new(1);
+        let disk = two(1);
         for end in 0..=blocks.len() {
             let (mut archive, mut chain, found) = open(&disk, &genesis).unwrap();
             let before = end.saturating_sub(1);
@@ -68,14 +73,13 @@ fn a_chain_goes_on_where_it_was() {
 }
 
 /// It stops before each write in turn, and the power goes off. What is durable then comes back, and nothing wrong.
-#[test]
-fn a_crash_at_any_time_leaves_a_right_chain() {
+fn crash(which: usize) {
     let (genesis, blocks) = recorded("requests");
     let states = states(&genesis, &blocks);
     let mut crashes = 0;
     for steps in 0..1000u64 {
-        let disk = FaultyDisk::new(steps);
-        disk.crash_after(steps);
+        let disk = two(steps);
+        disk[which].crash_after(steps);
         let mut durable = 0;
         let result = open(&disk, &genesis).and_then(|(mut archive, mut chain, _)| {
             for end in 1..=blocks.len() {
@@ -89,10 +93,10 @@ fn a_crash_at_any_time_leaves_a_right_chain() {
         }
         crashes += 1;
         // The next start is cut off as well.
-        disk.restart_after_power_loss();
-        disk.crash_after(steps % 7);
+        disk.iter().for_each(|disk| disk.restart_after_power_loss());
+        disk[steps as usize % 2].crash_after(steps % 7);
         let _ = open(&disk, &genesis);
-        disk.restart_after_power_loss();
+        disk.iter().for_each(|disk| disk.restart_after_power_loss());
         let (mut archive, mut chain, _) = open(&disk, &genesis).unwrap();
         let height = chain.head().number as usize;
         assert!(height >= durable && chain.encode() == states[height], "{steps}");
@@ -101,20 +105,39 @@ fn a_crash_at_any_time_leaves_a_right_chain() {
         drop(archive);
         assert!(open(&disk, &genesis).unwrap().1.encode() == states[blocks.len()], "{steps}");
     }
-    assert!(crashes > 40 && crashes < 1000, "{crashes}");
+    assert!(crashes > 10 && crashes < 1000, "{crashes}");
+}
+
+#[test]
+fn a_crash_of_the_blocks_at_any_time_leaves_a_right_chain() {
+    crash(0);
+}
+
+#[test]
+fn a_crash_of_the_state_at_any_time_leaves_a_right_chain() {
+    crash(1);
 }
 
 /// A snapshot is due after so many bytes as well.
 #[test]
 fn long_blocks_make_a_snapshot_due() {
     let (genesis, blocks) = recorded("requests");
-    let disk = FaultyDisk::new(5);
+    let disk = two(5);
     let sizes = Sizes { piece: 300, blocks: u64::MAX, bytes: 1500 };
-    let (mut archive, mut chain, _) = Archive::open(disk.clone(), start(&genesis), sizes).unwrap();
+    let (mut archive, mut chain, _) = Archive::open(disk[0].clone(), Some(disk[1].clone()), start(&genesis), sizes).unwrap();
     go_on(&mut archive, &mut chain, &blocks).unwrap();
     drop(archive);
-    let (_, _, found) = Archive::open(disk, start(&genesis), sizes).unwrap();
-    assert!(found.snapshot > 0 && found.snapshot + found.again == blocks.len() as u64);
+    let again = |state: Option<FaultyDisk>| Archive::open(disk[0].clone(), state, start(&genesis), sizes).map(|(_, _, found)| (found.snapshot, found.again));
+    let (snapshot, some) = again(Some(disk[1].clone())).unwrap();
+    assert!(snapshot > 0 && snapshot + some == blocks.len() as u64);
+    // Without the files of the state all blocks run again. A wrong entry isn't taken, and stops the start.
+    for state in [None, Some(FaultyDisk::new(6))] {
+        assert_eq!(again(state), Ok((0, blocks.len() as u64)));
+    }
+    for at in 0..disk[1].length("entries").unwrap() / 128 {
+        disk[1].flip("entries", 128 * at + 3);
+    }
+    assert!(again(Some(disk[1].clone())).unwrap_err().contains("in the files of the state is wrong"));
 }
 
 /// A folder of another chain, a damaged snapshot, and one that doesn't fit together.
@@ -122,7 +145,7 @@ fn long_blocks_make_a_snapshot_due() {
 fn a_wrong_archive_is_refused() {
     let (genesis, blocks) = recorded("requests");
     let (other, _) = recorded("contracts");
-    let disk = FaultyDisk::new(3);
+    let disk = two(3);
     let (mut archive, mut chain, _) = open(&disk, &genesis).unwrap();
     go_on(&mut archive, &mut chain, &blocks[..2]).unwrap();
     drop(archive);
@@ -130,7 +153,7 @@ fn a_wrong_archive_is_refused() {
     let (mut archive, mut chain, _) = open(&disk, &genesis).unwrap();
     go_on(&mut archive, &mut chain, &blocks).unwrap();
     drop(archive);
-    assert!(open(&disk, &other).err().unwrap().contains("another chain"));
+    assert!(open(&disk, &other).err().unwrap().contains("block 1 of the archive"));
 
     let bytes = chain.encode();
     for end in (0..bytes.len()).step_by(bytes.len() / 50) {
@@ -146,13 +169,7 @@ fn a_wrong_archive_is_refused() {
         wrong[at] ^= 1;
         assert!(start(&genesis).restore(&wrong).is_none(), "{at}");
     }
-    // The start of the code of a contract that every chain has.
-    let code = hex("3373fffffffffffffffffffffffffffffffffffffffe").unwrap();
-    let at = (0..bytes.len() - 22).find(|at| bytes[*at..*at + 22] == code[..]).unwrap();
-    let mut wrong = bytes.clone();
-    wrong[at + 1] ^= 1;
-    assert!(start(&genesis).restore(&wrong).is_none());
-    // The end holds the tree, and before it are the accounts and slots, which these few blocks have all in one twig.
+    // The end holds the tree, all of it in one twig here.
     for at in (bytes.len() - 2000..bytes.len()).step_by(41) {
         let mut wrong = bytes.clone();
         wrong[at] ^= 1;
@@ -164,12 +181,12 @@ fn a_wrong_archive_is_refused() {
 fn keep(disk: &FaultyDisk, file: &[Recorded]) -> Result<u64, String> {
     let fresh = Chain::start(super::genesis()).unwrap();
     let sizes = Sizes { piece: 300, blocks: 2, bytes: u64::MAX };
-    let (mut archive, mut chain, _) = Archive::open(disk.clone(), fresh, sizes)?;
+    let (mut archive, mut chain, _) = Archive::open(disk.clone(), None, fresh, sizes)?;
     let (first, last) = (chain.head().number, chain.final_among(file)?);
     chain.compare_with(file).map_err(|(_, problem)| problem.what)?;
     for block in file.iter().filter(|block| block.header.number > first && block.header.number <= last) {
         chain.add(block).map_err(|problem| problem.what)?;
-        archive.add_from(file, block, &chain).map_err(|(_, problem)| problem.what)?;
+        archive.add_from(file, block, &mut chain).map_err(|(_, problem)| problem.what)?;
     }
     archive.commit()?;
     Ok(chain.head().number)
@@ -235,16 +252,23 @@ fn the_archive_of_a_member_gives_all_its_blocks() {
     // The last block for which a later one shows a certificate.
     let (last, proof) = blocks.iter().filter_map(shown).filter_map(|proof| Some((place(&proof)?, proof))).last().unwrap();
     let path = std::env::temp_dir().join(format!("n42-follow-{}", std::process::id())).to_str().unwrap().to_string();
+    let open = |part: &str| {
+        Folder::create(&format!("{path}{part}")).unwrap();
+        Folder::open(&format!("{path}{part}")).unwrap()
+    };
     Folder::create(&path).unwrap();
     // With snapshots in between, after which a member itself doesn't run the blocks before them again.
     let sizes = Sizes { piece: 300, blocks: 3, bytes: u64::MAX };
-    let (mut archive, mut chain, _) = Archive::open_proved(Folder::open(&path).unwrap(), Chain::new(&genesis).unwrap(), sizes).unwrap();
+    let (mut archive, mut chain, _) = Archive::open_proved(open("/archive"), Some(open("/state")), Chain::new(&genesis).unwrap(), sizes).unwrap();
     let all: Vec<&Recorded> = blocks[..=last].iter().collect();
-    all.iter().for_each(|block| chain.add(block).unwrap());
-    archive.commit_with(&all, &proof, &mut || Ok(chain.encode())).unwrap();
+    for block in &all {
+        chain.add(block).unwrap();
+    }
+    let fresh = chain.world().take_fresh();
+    archive.commit_with(&all, &proof, &fresh, &mut || Ok(chain.encode())).unwrap();
     let hashes = |blocks: &[Recorded]| blocks.iter().map(|block| block.hash).collect::<Vec<_>>();
     // The member still has it open.
-    let found = archived(&"testdata/recorded/contracts-genesis.json".to_string(), &path);
+    let found = archived(&"testdata/recorded/contracts-genesis.json".to_string(), &format!("{path}/archive"));
     std::fs::remove_dir_all(&path).unwrap();
     assert_eq!(hashes(&found.unwrap()), hashes(&blocks[..=last]));
 }

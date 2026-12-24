@@ -1,0 +1,98 @@
+//! The codes of all contracts. Each has a place behind the one before it, as the entries of the state's tree have, so that another branch
+//! uses the places again of a block that is taken back.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use crypto::keccak256;
+use prim::{Reader, Writer};
+use profile::twigs::{Kept, Lately};
+use profile::Hash;
+
+/// How many bytes of codes are kept in memory at least, of those that ran last. There are never more than twice as many, and one code.
+const LATELY: usize = 8 << 20;
+
+#[derive(Clone)]
+pub struct Codes {
+    /// Where each begins, and its length.
+    places: BTreeMap<Hash, (u64, u32)>,
+    end: u64,
+    /// By their places.
+    fresh: BTreeMap<u64, Vec<u8>>,
+    lately: RefCell<Lately<Hash, Vec<u8>>>,
+    pub kept: Option<Arc<dyn Kept>>,
+}
+
+impl Codes {
+    pub fn new() -> Codes {
+        Codes { places: BTreeMap::new(), end: 0, fresh: BTreeMap::new(), lately: RefCell::new(Lately::new(LATELY)), kept: None }
+    }
+
+    /// `false` if it is here already.
+    pub fn add(&mut self, hash: Hash, code: Vec<u8>) -> bool {
+        if self.places.contains_key(&hash) {
+            return false;
+        }
+        self.places.insert(hash, (self.end, code.len() as u32));
+        let at = self.end;
+        self.end += code.len() as u64;
+        self.fresh.insert(at, code);
+        true
+    }
+
+    /// Only for those that came last.
+    pub fn remove(&mut self, hash: &Hash) {
+        if let Some((at, _)) = self.places.remove(hash) {
+            self.end = self.end.min(at);
+            // Else a longer one's rest would be written over what comes here next.
+            self.fresh.split_off(&self.end);
+        }
+    }
+
+    pub fn length(&self, hash: &Hash) -> Option<usize> {
+        self.places.get(hash).map(|(_, length)| *length as usize)
+    }
+
+    /// Nobody can run a block without its codes, so the program ends if one is damaged.
+    pub fn get(&self, hash: &Hash) -> Vec<u8> {
+        let (at, length) = *self.places.get(hash).expect("every account's code came with it");
+        if length == 0 {
+            return Vec::new();
+        }
+        if let Some(code) = self.fresh.get(&at) {
+            return code.clone();
+        }
+        let read = || self.kept.as_ref()?.code(at, length as usize).filter(|code| keccak256(code) == *hash);
+        let code = self.lately.borrow_mut().get(hash, length as usize, read);
+        code.unwrap_or_else(|| panic!("the code at {at} in the files of the state is wrong. Move their folder away, and the next start makes it again from the archive"))
+    }
+
+    pub fn take_fresh(&mut self) -> BTreeMap<u64, Vec<u8>> {
+        if self.kept.is_some() { std::mem::take(&mut self.fresh) } else { BTreeMap::new() }
+    }
+
+    /// The first place that is free.
+    pub fn end(&self) -> u64 {
+        self.end
+    }
+
+    pub fn encode(&self, out: &mut Writer) {
+        out.count(self.places.len());
+        for (hash, (at, length)) in &self.places {
+            out.fixed(hash);
+            out.u64(*at);
+            out.u64(*length as u64);
+        }
+    }
+
+    pub fn decode(input: &mut Reader) -> Option<Codes> {
+        let mut codes = Codes::new();
+        for _ in 0..input.count(u32::MAX as usize, 48).ok()? {
+            let (hash, at, length) = (input.array::<32>().ok()?, input.u64().ok()?, input.u64().ok()?);
+            codes.places.insert(hash, (at, u32::try_from(length).ok()?));
+            codes.end = codes.end.max(at.checked_add(length)?);
+        }
+        Some(codes)
+    }
+}

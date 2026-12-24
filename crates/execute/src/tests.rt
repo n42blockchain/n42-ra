@@ -2,12 +2,14 @@
 
 use std::collections::BTreeMap;
 use std::fs::read_to_string;
+use std::sync::{Arc, Mutex};
 
 use evm::{Log, Source};
 use profile::account::Account;
 use profile::genesis::Genesis;
 use profile::number::{hex_digit, U256};
 use profile::rlp::{RlpError, Writer};
+use profile::twigs::Fresh;
 use profile::{Address, Hash};
 
 use crate::branches::{BranchError, Branches};
@@ -632,15 +634,20 @@ fn every_block_of_the_window_has_its_hash() {
 #[test]
 fn the_window_reaches_over_a_restart() {
     let mut world = world_with_requests(&storing_hashes());
+    let kept = Arc::new(Mutex::new(Fresh::default()));
+    world.keep_in(kept.clone());
     for number in 1..=600u64 {
         if [1u64, 2, 3, 4, 255, 256, 257, 300, 301, 556, 557].contains(&number) {
             let mut out = prim::Writer::new();
             let root = world.finish().0;
             world.encode(&mut out);
             let bytes = out.finish();
+            kept.lock().unwrap().extend(world.take_fresh());
             world = World::decode(&mut prim::Reader::new(&bytes), &root).unwrap();
+            world.load(kept.clone()).unwrap();
         }
         run_with_requests(&mut world, number, hash_of(number - 1), &[]).unwrap();
+        kept.lock().unwrap().extend(world.take_fresh());
         for (at, distance) in DISTANCES.iter().enumerate() {
             let mut slot = [0u8; 32];
             slot[31] = at as u8;
@@ -819,12 +826,14 @@ fn branches_give_what_a_single_chain_gives() {
         let genesis = [seed as u8; 32];
         let mut world = world_with_requests(BUSY);
         let root = world.finish().0;
-        let mut alone = BTreeMap::from([(genesis, (state_of(&world), root))]);
+        let mut alone = BTreeMap::from([(genesis, (world.clone(), root))]);
         let mut branches = Branches::new(world, genesis, 0);
         // With few of them the oldest states go sooner.
         let limit = if seed % 2 == 0 { usize::MAX } else { 60 };
         branches.keep_past(limit);
-        let mut finals = vec![genesis];
+        // Of each final block its state root and the accounts that get ether.
+        let shown = |(world, root): &(World, Hash)| (*root, (1..10u8).map(|name| world.account(&[name; 20])).collect::<Vec<Account>>());
+        let mut finals = vec![shown(&alone[&genesis])];
         // The blocks before each, with their times and rewards.
         let mut pasts: BTreeMap<Hash, Vec<(u64, Vec<(Address, U256)>)>> = BTreeMap::from([(genesis, Vec::new())]);
         for time in 1..=90u64 {
@@ -845,13 +854,11 @@ fn branches_give_what_a_single_chain_gives() {
             assert!(branches.keep(hash) && !branches.keep(hash));
 
             // The chain of its own goes on from the state after the parent there.
-            let (bytes, root) = &alone[&parent];
-            let mut world = World::decode(&mut prim::Reader::new(bytes), root).unwrap();
+            let mut world = alone[&parent].0.clone();
             let expected = execute(&mut world, &block_on(number, time, parent, &rewards)).unwrap();
             assert_eq!(outcome, expected);
-            let state = state_of(&world);
-            assert!(state_of(branches.world(&hash).unwrap()) == state);
-            alone.insert(hash, (state, expected.state_root));
+            assert!(state_of(branches.world(&hash).unwrap()) == state_of(&world));
+            alone.insert(hash, (world, expected.state_root));
             pasts.insert(hash, past);
             most = most.max(branches.count());
 
@@ -881,17 +888,15 @@ fn branches_give_what_a_single_chain_gives() {
                 assert_eq!(path.last().copied().unwrap_or(last), chosen);
                 dropped += gone.len();
                 // Each final block still has its state, wherever the only one there is now.
-                finals.extend(&path);
+                finals.extend(path.iter().map(|hash| shown(&alone[hash])));
                 let oldest = branches.oldest() as usize;
                 assert!(limit == 60 || oldest == 0);
                 shortened |= oldest > 0 && oldest + 1 < finals.len();
                 assert!((0..oldest).all(|number| branches.then(number as u64).is_none()));
-                for (number, hash) in finals.iter().enumerate().skip(oldest) {
-                    let (bytes, root) = &alone[hash];
-                    let world = World::decode(&mut prim::Reader::new(bytes), root).unwrap();
+                for (number, (root, accounts)) in finals.iter().enumerate().skip(oldest) {
                     let then = branches.then(number as u64).unwrap();
-                    assert_eq!(then.tree.prove(&[], &|_| None).unwrap().0, *root);
-                    assert!((1..10u8).all(|name| then.account(&[name; 20]) == world.account(&[name; 20])), "{number}");
+                    assert_eq!(then.tree.prove(&[]).unwrap().0, *root);
+                    assert!((1..10u8).all(|name| then.account(&[name; 20]) == accounts[name as usize - 1]), "{number}");
                 }
                 assert!(branches.then(finals.len() as u64).is_none());
                 let final_past = pasts[&chosen].clone();
@@ -905,6 +910,40 @@ fn branches_give_what_a_single_chain_gives() {
         }
     }
     assert!(most > 10 && dropped > 50 && forgotten > 50 && shortened, "{most} {dropped} {forgotten} {shortened}");
+}
+
+/// Two branches fill the same twig with other leaves, and the one that did it first becomes final. The last leaves that were given out are its own then.
+#[test]
+fn the_leaves_of_a_full_twig_are_those_of_the_final_branch() {
+    let mut world = world_with_requests(BUSY);
+    let person = |number: u32| -> Address { std::array::from_fn(|at| if at < 4 { number.to_le_bytes()[at] } else { 0x77 }) };
+    for number in 0..2040 {
+        world.add(person(number), Account { nonce: 1, balance: U256::from_u64(5), code_hash: crypto::keccak256(&[]) }, Vec::new());
+    }
+    world.finish();
+    let genesis = [1; 32];
+    let kept = Arc::new(Mutex::new(Fresh::default()));
+    world.keep_in(kept.clone());
+    let mut branches = Branches::new(world, genesis, 0);
+    kept.lock().unwrap().extend(branches.take_fresh());
+    let rewards: Vec<Vec<(Address, U256)>> = (0..2u8).map(|branch| (1..20u8).map(|name| ([name + 40 * branch; 20], U256::from_u64(9))).collect()).collect();
+    for branch in [0usize, 1] {
+        branches.run(&block_on(1, branch as u64 + 1, genesis, &rewards[branch])).unwrap();
+        assert!(branches.keep([branch as u8 + 2; 32]));
+        let fresh = branches.take_fresh();
+        assert_eq!(fresh.filled.len(), 1);
+        kept.lock().unwrap().extend(fresh);
+    }
+    let filled = kept.lock().unwrap().filled.clone();
+    assert_ne!(filled[0], filled[1]);
+    branches.finalize(&[2; 32]).unwrap();
+    kept.lock().unwrap().extend(branches.take_fresh());
+    let keys = [profile::account::account_key(&person(0))];
+    let then = branches.then(1).unwrap();
+    assert!(then.tree.prove(&keys).unwrap().1[0].is_some());
+    // With the other branch's there is no proof, and no wrong one either.
+    kept.lock().unwrap().filled = filled;
+    assert!(then.tree.prove(&keys).is_none());
 }
 
 #[test]
@@ -931,6 +970,8 @@ fn a_branch_refuses_what_it_cannot_run() {
 fn steps_go_back_and_come_again() {
     let mut dice = Dice(5);
     let mut world = World::new(&genesis("state"));
+    let kept = Arc::new(Mutex::new(Fresh::default()));
+    world.keep_in(kept.clone());
     let mut steps = Vec::new();
     let mut states = vec![(state_of(&world), world.finish().0)];
     for number in 0..24u64 {
@@ -939,7 +980,8 @@ fn steps_go_back_and_come_again() {
             world.set_slot([dice.below(3) as u8; 20], [dice.below(250) as u8; 32], U256::from_u64(dice.below(4)));
         }
         for _ in 0..dice.below(5) {
-            let code = vec![0x5f, dice.below(6) as u8];
+            // Of different lengths, so that others lie across the end of one that is taken back.
+            let code = vec![0x5f; dice.below(60) as usize + 1];
             let hash = crypto::keccak256(&code);
             let account = evm::Account { nonce: dice.below(3), balance: to_word(U256::from_u64(0)), code_hash: hash };
             let mut changes = evm::Changes { accounts: Vec::new(), slots: Vec::new(), codes: Vec::new(), logs: Vec::new() };
@@ -969,6 +1011,16 @@ fn steps_go_back_and_come_again() {
             at += 1;
         }
         assert!(state_of(&world) == states[at].0);
+        // Now and then it goes to the disk, as it is then, and comes back with all codes.
+        if round % 3 == 0 {
+            kept.lock().unwrap().extend(world.take_fresh());
+            let mut again = World::decode(&mut prim::Reader::new(&states[at].0), &states[at].1).unwrap();
+            again.load(kept.clone()).unwrap();
+            for code in (1..=60).map(|length| vec![0x5fu8; length]) {
+                let hash = crypto::keccak256(&code);
+                assert!(again.codes().length(&hash).is_none_or(|_| again.code(&hash) == code && world.code(&hash) == code));
+            }
+        }
         // The end of a block that wrote nothing gives the root.
         assert_eq!(world.finish(), (states[at].1, Vec::new()));
     }

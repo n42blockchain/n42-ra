@@ -11,7 +11,7 @@
   sign twice. Never copy one, and never restore a backup of it.
 - **A failed sync of a folder's names is trusted when the process starts again.** File systems with a journal stop after
   such a failure, but nothing here checks that.
-- **`n42` doesn't watch how full its disk is.** It goes on until a write fails, and then it ends. The first chain's node ended while there was still room.
+- **`n42` only warns of a full disk.** With less than 4 GiB left it says so every 10 s. It goes on until a write fails, and then it ends. The first chain's node ended while there was still room.
 - **Nothing removes old blocks from the disk,** and the hash of each final block stays in memory.
 - **Evidence of double votes is incomplete.** A message with a false certificate isn't looked at, though its signature may be true. Only the member that receives both votes can see them, it compares
   them only if the first came in time and the view is one of the last twelve, and it keeps what it finds in a file, once for each member. Nothing acts
@@ -27,7 +27,8 @@
   name it. It checks all votes that it hears, though it needs only blocks and commits.
 - **JSON-RPC is there in part, and only with `--http PORT`, on 127.0.0.1.** The state is there after each of the last 256
   final blocks, and after none before the last start: a question about an older one gets the error 4444, which says
-  which ones there are. What those blocks replaced is in memory, up to about a million values or 200 MiB: full blocks of 480 million
+  which ones there are. What those blocks replaced is in memory, up to about a million values. These took 80 MB, as measured
+  with made-up blocks of 4,000 and of 40,000 writes, and not yet with other clients. Full blocks of 480 million
   gas with the cheapest writes leave only about 8 states. Receipts and logs are kept only while `--http` is on, and not of a block with
   more than 8 MiB of them, which needs over 60 million gas. The others are missing, and a question about them gets an error too, or `null` if it names a transaction. They are never
   removed, all their places are in memory, and a start reads them all. On disk they take about 160 bytes a transaction, by 3232 small ones
@@ -46,10 +47,9 @@
 - **`peers` has one lock for its router.** RPCs are read and hashed, and long messages framed, outside of it. A vote
   still can't overtake a block that is already on its way on the same stream.
 - **A member that catches up gives no votes for blocks.** It votes only for what it ran itself. So it counts as one of the t members that may fail.
-- **A snapshot holds up a member's work with blocks.** `n42` writes the whole state after every 500 final blocks, on the thread that checks, runs
-  and builds blocks. With many accounts that can cost a view.
-- **`n42` and `follow` are for small states.** The whole state is in memory, about 275 bytes for each account and each storage slot, as measured with
-  64,000 of them. So 3.9 million take 1 GB, without the snapshot after every 500 blocks (`follow` makes them with `--keep`), which needs several copies of the encoded state for a moment. A state of more than 256 MiB gets no snapshot, so a start takes longer and longer. Nothing removes old
+- **`n42` and `follow` are for small states.** In memory are the hash of each contract code, and the place of each account and each storage slot, about 25 bytes for
+  each, as measured with 700,000 of them. A start reads all of them from the disk: 7 seconds with these after 10 million writes, on a busy machine. If an entry turns out
+  to be damaged later, the program ends and says which folder has to go. On disk each account or slot that was ever written keeps 160 bytes, also when it has changed since. Nothing removes old
   blocks, and a start reads all of them. If a fault of this program made a wrong state, it stays in the snapshots after the
   fault is mended, so the folder has to go then.
 - **No real power loss was tested.** Only the simulated disk has them.

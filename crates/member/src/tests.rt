@@ -214,20 +214,28 @@ impl Random {
 /// Runs a committee whose messages take different times, and of which some members are away. Gives the final blocks of
 /// each.
 fn run(members: usize, tenure: u64, seed: u64, slots: u64, away: &[usize]) -> Vec<Vec<Hash>> {
+    run_from(members, tenure, seed, slots, away, &Record::new(), &[GENESIS], 0)
+}
+
+/// The same from a record that all have, and whose last final block is the first of these. All get this floor, and nobody signs up to it.
+fn run_from(members: usize, tenure: u64, seed: u64, slots: u64, away: &[usize], record: &Record, known: &[Link], floor: u64) -> Vec<Vec<Hash>> {
     let mut random = Random(seed);
     let mut queue: BTreeMap<(Time, u64), (usize, Event)> = BTreeMap::new();
     let mut all: Vec<Member<Plain>> = Vec::new();
     let mut links: BTreeMap<Hash, Link> = BTreeMap::new();
     let mut chains: Vec<Vec<Hash>> = vec![Vec::new(); members];
-    links.insert(GENESIS.hash, GENESIS);
+    links.extend(known.iter().map(|link| (link.hash, *link)));
     let mut order = 0u64;
     let mut timers = vec![Time::MAX; members];
     for me in 0..members {
         let is_away = away.contains(&me);
         let keys = Plain { me, members };
-        all.push(Member::new(config(me, members, tenure), keys, Record::new(), GENESIS, true).expect("the record is right"));
+        all.push(Member::new(config(me, members, tenure), keys, record.clone(), known[0], true).expect("the record is right"));
         if !is_away {
-            queue.insert((BEGIN + random.below(200), order), (me, Event::Start));
+            let begin = BEGIN + random.below(200);
+            queue.insert((begin, order), (me, Event::Start));
+            order += 1;
+            queue.insert((begin, order), (me, Event::Collected { view: floor }));
         }
         order += 1;
     }
@@ -243,6 +251,11 @@ fn run(members: usize, tenure: u64, seed: u64, slots: u64, away: &[usize]) -> Ve
             timers[at] = Time::MAX;
         }
         for action in all[at].step(now, event) {
+            if let Action::Send { message: Message::Vote(Vote { view, .. }) | Message::Commit(Vote { view, .. }), .. }
+            | Action::Broadcast { message: Message::Proposal { view, .. } } = &action
+            {
+                assert!(*view > floor, "{action:?}");
+            }
             let mut later = |to: usize, after: u64, event: Event| {
                 if away.contains(&to) {
                     return;
@@ -313,6 +326,26 @@ fn a_block_becomes_final_in_each_slot() {
             for chain in &chains {
                 assert!(chain.len() + 1 >= longest.len(), "{members} {tenure} {seed}: one is behind");
                 assert_eq!(*chain, longest[..chain.len()]);
+            }
+        }
+    }
+}
+
+/// Each has its whole record, so nobody abstains until a commit. Else nobody could make one.
+#[test]
+fn a_floor_for_all_members_does_not_end_the_chain() {
+    let first = block(GENESIS, 5, 0);
+    let second = block(first, 6, 0);
+    let lock = certify(Phase::Vote, 6, second.hash);
+    let mut record = Record { view: 7, highest: lock.clone(), lock, committed: certify(Phase::Commit, 5, first.hash), ..Record::new() };
+    (record.marks.voted, record.marks.committed) = (6, 6);
+    for floor in [6u64, 7, 20, 40] {
+        for seed in 0..5u64 {
+            let chains = run_from(4, 8, seed, 100, &[], &record, &[first, second], floor);
+            for chain in &chains {
+                assert!(chain.len() > 30 && chain[0] == second.hash, "{floor} {seed}: {} blocks", chain.len());
+                let least = chain.len().min(chains[0].len());
+                assert_eq!(chain[..least], chains[0][..least]);
             }
         }
     }
@@ -2074,6 +2107,73 @@ fn the_archive_tells_of_a_commit_that_is_too_old() {
         let forged = Message::Decide { view: 5, block: [9; 32], certificate: certify(Phase::Vote, 5, [9; 32]) };
         assert_eq!((one.step(Event::Received { message: forged }), one.member.forged()), (vec![], 1));
         assert!(one.step(Event::Foreign).contains(&Action::Halt { reason: Halt::Conflict }));
+    }
+}
+
+/// It is evidence, and nothing to build on.
+#[test]
+fn no_lock_rises_to_a_commit_of_another_chain() {
+    let first = block(GENESIS, 1, 0);
+    let other = Link { number: 2, ..block(GENESIS, 2, 1) };
+    let proof = certify(Phase::Commit, 2, other.hash);
+    let ways = [
+        decide(2, other.hash),
+        give_up(3, 2, proof.clone()),
+        new_view(1, 8, timeout(7, proof.clone())),
+    ];
+    for way in ways {
+        let mut one = One::new(2);
+        one.steps([Event::Arrived { block: first }]);
+        one.steps(good(first));
+        one.steps([decide(1, first.hash), Event::Arrived { block: other }]);
+        assert_eq!(one.member.lock_view(), 1);
+        assert!(one.step(way).contains(&Action::Halt { reason: Halt::Conflict }));
+        let record = one.records.last().expect("it wrote");
+        assert_eq!((one.member.lock_view(), record.lock.view(), record.highest.view(), record.timeout.is_none()), (1, 1, 1, true));
+    }
+}
+
+/// The message that shows it also asks for a Timeout, as in ruling 52.
+#[test]
+fn a_member_that_halts_signs_nothing_in_the_same_step() {
+    let (first, other) = (block(GENESIS, 1, 0), Link { number: 2, ..block(GENESIS, 2, 1) });
+    let mut one = One::new(2);
+    one.steps([Event::Arrived { block: first }]);
+    one.steps(good(first));
+    one.step(decide(1, first.hash));
+    let mut record = one.records.last().expect("it wrote").clone();
+    (record.view, record.marks.timed_out, record.highest) = (27, 27, certify(Phase::Vote, 26, [120; 32]));
+    let foreign = certify(Phase::Commit, 2, other.hash);
+    for (highest, halts) in [(Certificate::Start, false), (foreign, true)] {
+        one.member = start(2, 8, record.clone(), first).expect("the record is right");
+        one.steps([Event::Start, Event::Arrived { block: other }]);
+        let actions = one.step(give_up(3, 26, highest));
+        assert_eq!(actions.contains(&Action::Halt { reason: Halt::Conflict }), halts, "{actions:?}");
+        assert_eq!(timeouts(&actions).len(), !halts as usize, "{actions:?}");
+    }
+}
+
+/// Of a view that is long over, in messages that lead nowhere.
+#[test]
+fn an_old_commit_of_another_chain_stops_wherever_it_is() {
+    let (blocks, other) = (chain_to(9), block(GENESIS, 5, 1));
+    let stops = |actions: &[Action]| actions.contains(&Action::Halt { reason: Halt::Conflict });
+    for (phase, hash) in [(Phase::Commit, other.hash), (Phase::Vote, other.hash), (Phase::Commit, blocks[5].hash)] {
+        let old = certify(phase, 5, hash);
+        let relayed = |view: u64| match give_up(3, view, Certificate::Start) {
+            Event::Received { message: Message::Timeout { view, highest, sender, signature, .. } } => {
+                Event::Received { message: Message::Timeout { view, highest, sender, signature, timeout: Some(timeout(6, old.clone())) } }
+            }
+            other => other,
+        };
+        for way in [give_up(3, 10, old.clone()), relayed(10), new_view(1, 8, timeout(7, old.clone()))] {
+            let mut one = One::new(2);
+            for one_by_one in &blocks[1..] {
+                one.steps([Event::Arrived { block: *one_by_one }, decide(one_by_one.view, one_by_one.hash)]);
+            }
+            assert_eq!((one.member.view(), one.member.committed()), (10, blocks[9]));
+            assert_eq!((stops(&one.step(way)), one.member.forged()), (phase == Phase::Commit && hash == other.hash, 0));
+        }
     }
 }
 
