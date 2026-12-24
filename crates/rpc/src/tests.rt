@@ -333,6 +333,44 @@ fn receipts_and_logs_are_those_that_the_chain_agreed_on() {
 }
 
 #[test]
+fn a_call_can_have_another_state() {
+    let (worker, _) = worker();
+    let worker = RefCell::new(worker);
+    // The contract with the hashes of the last blocks: slot 0 has that of genesis.
+    let history = "0x0000f90827f1c53a10cb7a02335b175320002935";
+    let number = |last: u8| { let mut word = [0u8; 32]; word[31] = last; data(&word) };
+    let ask = |method: &str, fields: &str, rest: &str| result(&worker, method, &format!("[{{\"to\":\"{history}\"}},\"latest\",{{\"{history}\":{{{fields}}}}}{rest}]"));
+    // One code gives what slot 0 has, and the other its own balance.
+    let (slot, balance) = ("\"code\":\"0x5f545f5260205ff3\"", "\"code\":\"0x475f5260205ff3\"");
+    let genesis = data(&worker.borrow().checks().genesis.header.hash());
+    assert_eq!(ask("eth_call", slot, ""), genesis);
+    assert_eq!(ask("eth_call", &format!("{slot},\"state\":null,\"stateDiff\":{{\"0x1\":\"0x2a\"}}"), ""), genesis);
+    assert_eq!(ask("eth_call", &format!("{slot},\"stateDiff\":{{\"0x0\":\"0x2a\"}}"), ""), number(42));
+    assert_eq!(ask("eth_call", &format!("{slot},\"state\":{{\"0x1\":\"0x2a\"}}"), ""), number(0));
+    assert_eq!(ask("eth_call", &format!("{balance},\"balance\":\"0x7\""), ""), number(7));
+    // It makes an empty contract, whose address comes from the nonce.
+    let made = |nonce: &str| ask("eth_call", &format!("\"code\":\"0x5f5f5ff05f5260205ff3\",\"nonce\":\"{nonce}\""), "");
+    assert!(made("0x5") != made("0x6") && made("0x5") != number(0) && made("0x5").len() == 68);
+    // Nobody has this ether but by the change, and an estimate and a trace know of it too.
+    let send = |more: &str| format!("[{{\"from\":\"0x{}\",\"to\":\"0x{}\",\"value\":\"0x1\"}},\"latest\"{more}]", "77".repeat(20), "78".repeat(20));
+    let funds = format!("{{\"0x{}\":{{\"balance\":\"0xffffffffffffffffffff\"}}}}", "77".repeat(20));
+    assert_eq!(result(&worker, "eth_estimateGas", &send("")), "-32000");
+    assert!(result(&worker, "eth_estimateGas", &send(&format!(",{funds}"))).starts_with("\"0x"));
+    let traced = result(&worker, "debug_traceCall", &send(&format!(",{{\"tracer\":\"callTracer\",\"stateOverrides\":{funds}}}")));
+    assert!(parse(&traced).is_ok_and(|call| member(&call, "error").is_none() && member(&call, "value").is_some()), "{traced}");
+    assert_eq!(result(&worker, "debug_traceCall", &send(",{\"tracer\":\"callTracer\",\"blockOverrides\":{}}")), "-32602");
+    // What isn't known, or contradicts itself, is refused.
+    for fields in ["\"movePrecompileToAddress\":\"0x1\"", "\"state\":{},\"stateDiff\":{}", "\"nonce\":7", "\"balance\":\"ether\""] {
+        assert_eq!(ask("eth_call", fields, ""), "-32602", "{fields}");
+    }
+    assert_eq!(ask("eth_call", slot, ",{\"number\":\"0x1\"}"), "-32602");
+    let identity = format!("0x{}4", "0".repeat(39));
+    assert_eq!(result(&worker, "eth_call", &format!("[{{\"to\":\"{identity}\"}},\"latest\",{{\"{identity}\":{{{slot}}}}}]")), "-32602");
+    // Nothing of it stays.
+    assert_ne!(result(&worker, "eth_getCode", &format!("[\"{history}\",\"latest\"]")), "\"0x5f545f5260205ff3\"");
+}
+
+#[test]
 fn calls_run_on_the_latest_state_and_change_nothing() {
     let (worker, blocks) = worker();
     let chain = worker.checks().genesis.settings.chain;
@@ -354,7 +392,7 @@ fn calls_run_on_the_latest_state_and_change_nothing() {
     assert_eq!(result(&worker, "eth_call", "[{\"data\":\"0x5f5ffd\"},\"latest\"]"), "3");
     assert_eq!(result(&worker, "eth_call", "[{\"data\":\"0xfe\"},\"latest\"]"), "-32000");
     // Not an answer that leaves the change out.
-    assert_eq!(result(&worker, "eth_call", "[{\"data\":\"0xfe\"},\"latest\",{}]"), "-32602");
+    assert_eq!(result(&worker, "eth_call", &format!("[{{{good}}},\"latest\",{{}},{{}}]")), "-32602");
     let rich = data(&rich);
     // EIP-2780: to oneself it costs no more than this.
     assert_eq!(result(&worker, "eth_estimateGas", &format!("[{{\"from\":{rich},\"to\":{rich},\"value\":\"0x1\"}}]")), small(execute::gas::TRANSACTION));
@@ -586,7 +624,7 @@ fn a_trace_of_a_block_pays_what_the_receipts_say() {
     let (worker, blocks) = worker();
     let worker = RefCell::new(worker);
     let options = "{\"tracer\":\"callTracer\"}";
-    let mut count = 0;
+    let (mut count, mut log_count) = (0, 0);
     for (number, block) in blocks[..FINAL].iter().enumerate() {
         let of = |name: &str| result(&worker, name, &format!("[{},{options}]", small(number as u64 + 1)));
         let text = of("debug_traceBlockByNumber");
@@ -604,7 +642,18 @@ fn a_trace_of_a_block_pays_what_the_receipts_say() {
             let Some(Json::Text(hash)) = member(one, "txHash") else { panic!() };
             let alone = result(&worker, "debug_traceTransaction", &format!("[\"{hash}\",{options}]"));
             assert_eq!(parse(&alone).as_ref(), Ok(calls));
-            let flat = result(&worker, "trace_transaction", &format!("[\"{hash}\"]"));
+            // All calls together have the logs of the receipt, but not in its order.
+            let with = result(&worker, "debug_traceTransaction", &format!("[\"{hash}\",{{\"tracer\":\"callTracer\",\"tracerConfig\":{{\"withLog\":true}}}}]"));
+            let logs_of = |json: &Json| match member(json, "logs") {
+                Some(Json::List(logs)) => logs.iter().map(|log| format!("{:?}", ["address", "topics", "data"].map(|name| member(log, name)))).collect(),
+                _ => Vec::new(),
+            };
+            let (mut logs, mut expected): (Vec<String>, Vec<String>) = (calls_of(&with).iter().flat_map(|(_, call)| logs_of(call)).collect(), logs_of(receipt));
+            logs.sort();
+            expected.sort();
+            assert_eq!(logs, expected);
+            log_count += logs.len();
+            let flat = result(&worker, "trace_transaction, &format!("[\"{hash}\"]"));
             let end = format!(",\"transactionHash\":\"{hash}\",\"transactionPosition\":{}}}]", member(receipt, "transactionIndex").map(small_index).unwrap());
             assert!(flat.starts_with("[{\"type\":\"c") && flat.ends_with(&end), "{flat}");
             flats.push(flat.trim_matches(&['[', ']'][..]).to_string());
@@ -613,10 +662,10 @@ fn a_trace_of_a_block_pays_what_the_receipts_say() {
         let whole = result(&worker, "trace_block", &format!("[{}]", small(number as u64 + 1)));
         assert_eq!(whole.trim_matches(&['[', ']'][..]), flats.join(","));
     }
-    assert!(count > 10, "{count}");
+    assert!(count > 10 && log_count > 10, "{count} {log_count}");
     assert_eq!(result(&worker, "trace_transaction", &format!("[{}]", data(&[7; 32]))), "null");
     let hash = data(&keccak256(blocks[..FINAL].iter().flat_map(|block| &block.transactions).next().unwrap()));
-    for options in ["", ",{}", ",{\"tracer\":\"prestateTracer\"}", ",{\"tracer\":\"callTracer\",\"tracerConfig\":{\"withLog\":true}}"] {
+    for options in ["", ",{}", ",{\"tracer\":\"prestateTracer\"}"] {
         assert_eq!(result(&worker, "debug_traceTransaction", &format!("[{hash}{options}]")), "-32602");
     }
 }
@@ -648,6 +697,22 @@ fn a_trace_shows_each_kind_of_call() {
     }
     assert_eq!((member(&calls[5].1, "error"), member(&calls[5].1, "to")), (Some(&Json::Text("execution reverted".to_string())), None));
     assert_eq!(calls_of(&ask(&code, ",\"tracerConfig\":{\"onlyTopCall\":true}")).len(), 1);
+    // A log, a creation that writes one and reverts, and another log.
+    let text = ask("60016000a06760006000a05f5ffd60c01b5f5260085f5ff050600760016000a100", ",\"tracerConfig\":{\"withLog\":true}");
+    let calls = calls_of(&text);
+    let address = member(&calls[0].1, "to").unwrap();
+    let log = |topics: Vec<Json>, data: &str, position: &str| {
+        let text = |text: &str| Json::Text(text.to_string());
+        [Some(address.clone()), Some(Json::List(topics)), Some(text(data)), Some(text(position))]
+    };
+    let Some(Json::List(logs)) = member(&calls[0].1, "logs") else { panic!("{text}") };
+    let logs: Vec<[Option<Json>; 4]> = logs.iter().map(|log| ["address", "topics", "data", "position"].map(|name| member(log, name).cloned())).collect();
+    assert_eq!(logs, [log(Vec::new(), "0x00", "0x0"), log(vec![Json::Text(format!("0x{}7", "0".repeat(63)))], "0x60", "0x1")]);
+    assert!(calls.len() == 2 && member(&calls[1].1, "logs").is_none(), "{text}");
+    // Nobody can pay what this one sends along, so it never begins. It is shown all the same, as in the other clients.
+    let calls = calls_of(&ask("600060006001f05000", ""));
+    assert_eq!((calls.len(), member(&calls[1].1, "type")), (2, Some(&Json::Text("CREATE".to_string()))));
+    assert_eq!((member(&calls[1].1, "gasUsed"), member(&calls[1].1, "error").is_some()), (Some(&Json::Text("0x0".to_string())), true));
     // It gives all its memory of 1 MiB to 20 calls: too much to show, but no fault.
     assert_eq!(ask(&["60006000621000006000600461fffffa50"; 20].concat(), ""), "-32000");
 }

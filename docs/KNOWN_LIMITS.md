@@ -40,10 +40,10 @@
   key that isn't there, and not after the latest final block, as no final header has that root yet. The hashes that it needs are kept only while `--http` is on, 64 KiB for
   2048 writes, so a member has to have it from its first start. `eth_getProof` isn't there, as Ethereum's form can't show this tree. Not there yet: `trace_*` but `trace_transaction` and `trace_block`,
   and all of `debug_*` but the four `getRaw...` and `traceTransaction`, `traceBlockByNumber`, `traceBlockByHash` and `traceCall`. The four know only the
-  `callTracer`, without logs. All of these run a block again whose state before is kept. A call that halted has no reason but "execution halted",
+  `callTracer`. All of these run a block again whose state before is kept. A call that halted has no reason but "execution halted",
   and calls that take more than 8 MiB together get an error.
   Estimates may differ between clients: some give the least gas that suffices, some allow 1.5 % more, some give at least 21000.
-  Calls with overrides of the state, authorizations or blobs get an error. Nothing here signs, and nothing will.
+  Calls in a changed block (`blockOverrides`), with a moved or replaced precompile, authorizations or blobs get an error. Nothing here signs, and nothing will.
 - **`peers` has one lock for its router.** RPCs are read and hashed, and long messages framed, outside of it. A vote
   still can't overtake a block that is already on its way on the same stream.
 - **A member that catches up gives no votes for blocks.** It votes only for what it ran itself. So it counts as one of the t members that may fail.
