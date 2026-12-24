@@ -1,5 +1,5 @@
 #!/bin/bash
-# trial.sh [WORLDS]: runs that many committees of 4, 7 and 10 members of Profile 1 in simulated time, and looks for forks
+# trial.sh [WORLDS]: runs that many committees of 4 to 13 members of Profile 1 in simulated time, and looks for forks
 # and for anything that is signed too early. Then it runs worlds that lose blocks everywhere, which
 # the chain must survive, and four that break a rule, which must be noticed. It needs
 # `./build.sh release`.
@@ -11,12 +11,12 @@ worlds=${1:-100000} workers=${WORKERS:-15}
 trial=$PWD/build/release/trial
 folder=$(mktemp -d "${TMPDIR:-/tmp}/n42-ra-trial.XXXXXX")
 trap 'rm -rf "$folder"' EXIT
-seed=${SEED:-$(date +%s)} sizes=(4 7 10)
+seed=${SEED:-$(date +%s)} sizes=(4 7 10 5 6 8 13)
 echo "seed $seed"
 
 jobs=() bad=0
 for ((i = 0; i < workers; i++)); do
-  "$trial" $((seed + i * 1000003)) $((worlds / workers + 1)) ${sizes[i % 3]} > "$folder/$i" 2>&1 & jobs+=($!)
+  "$trial" $((seed + i * 1000003)) $((worlds / workers + 1)) ${sizes[i % ${#sizes[@]}]} > "$folder/$i" 2>&1 & jobs+=($!)
 done
 for job in "${jobs[@]}"; do wait "$job" || bad=1; done
 [ $bad = 0 ] || { grep -h -A14 '^BROKEN\|panicked' "$folder"/* >&2; echo "TRIAL FAILED" >&2; exit 1; }
