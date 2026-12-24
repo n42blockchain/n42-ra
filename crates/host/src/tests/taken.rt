@@ -1,10 +1,11 @@
 //! A node that begins after a final block, with the state that another one gives.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::*;
 use crate::start::Disks;
-use crate::take;
+use crate::take::{self, Patience};
 use peers::request::Request;
 use verify::archive::empty;
 use verify::state::State;
@@ -339,6 +340,10 @@ enum Way {
     NextSlot,
     /// Its pages have one twig each, and may name one slot more from the second on.
     Pages { is_wrong: bool },
+    /// Its answers take 60 ms, and have one page or nothing.
+    Slow { is_empty: bool },
+    /// It always says that it has given enough.
+    Closed,
     /// It answers only every fourth question. To the others it says that it has given enough for a while.
     Limited,
     /// It offers the last numbers there are, and has a block for them.
@@ -356,6 +361,10 @@ fn nearly_full_giver() -> Worker<FaultyDisk> {
 
 /// What came of all these peers, and how often each was asked.
 fn taken_from(giver: &mut Worker<FaultyDisk>, ways: &[Way], disks: &Three, rounds: usize) -> (Result<(), String>, Vec<usize>) {
+    taken_within(giver, ways, disks, rounds, Patience::USUAL)
+}
+
+fn taken_within(giver: &mut Worker<FaultyDisk>, ways: &[Way], disks: &Three, rounds: usize, patience: Patience) -> (Result<(), String>, Vec<usize>) {
     let (mut asked, mut left, mut free) = (vec![0; ways.len()], rounds, std::time::Instant::now());
     let mut peers = || {
         left = left.saturating_sub(1);
@@ -368,13 +377,18 @@ fn taken_from(giver: &mut Worker<FaultyDisk>, ways: &[Way], disks: &Three, round
             return vec![if request.protocol() == STATE_BLOCKS { Part::State { code: 0, body: offer } } else { Part::Block(giver.final_bytes(1).unwrap()) }];
         }
         let mut parts = match &request {
-            Request::State { protocol: STATE_PAGE, body } if matches!(ways[peer], Way::Pages { .. }) => give(giver, STATE_PAGE, &[&body[..40], &[1, 0, 0, 0], &body[44..]].concat()),
+            Request::State { protocol: STATE_PAGE, body } if matches!(ways[peer], Way::Pages { .. } | Way::Slow { .. }) => give(giver, STATE_PAGE, &[&body[..40], &[1, 0, 0, 0], &body[44..]].concat()),
             Request::State { protocol, body } => give(giver, protocol, body),
             Request::Range { start, count } => (*start..start + count).map_while(|number| giver.final_bytes(number)).map(Part::Block).collect(),
             other => panic!("{other:?}"),
         };
         match ways[peer] {
             Way::Honest | Way::Far { .. } => {}
+            Way::Slow { is_empty } => {
+                std::thread::sleep(Duration::from_millis(60));
+                parts.truncate(if is_empty { 0 } else { usize::MAX });
+            }
+            Way::Closed => return vec![Part::Refused { code: peers::request::TOO_OFTEN, reason: "1".to_string() }],
             Way::Limited => {
                 let now = std::time::Instant::now();
                 assert!(now >= free, "it was asked too early");
@@ -408,7 +422,7 @@ fn taken_from(giver: &mut Worker<FaultyDisk>, ways: &[Way], disks: &Three, round
         parts
     };
     let disks = Disks { record: FaultyDisk::new(7), blocks: disks[2].clone(), archive: disks[0].clone(), state: disks[1].clone(), receipts: None };
-    let result = take::take(disks, nearly_full_chain(), SIZES, &mut peers, &mut ask);
+    let result = take::take(disks, nearly_full_chain(), SIZES, patience, &mut peers, &mut ask);
     (result, asked)
 }
 
@@ -471,6 +485,29 @@ fn a_giver_may_say_that_it_is_enough_for_now() {
     let (mut giver, disks) = (nearly_full_giver(), three(6));
     let (result, asked) = taken_from(&mut giver, &[Way::Limited], &disks, 2);
     assert_eq!((result, asked[0] % 4), (Ok(()), 0));
+}
+
+/// However long the others take, the honest one is asked too. It is the last, as it gave the pages.
+#[test]
+fn slow_peers_dont_shut_out_an_honest_one() {
+    let mut giver = nearly_full_giver();
+    let patience = Patience { limited: Duration::from_millis(100), ..Patience::USUAL };
+    for slow in [Way::Slow { is_empty: true }, Way::Closed] {
+        assert_eq!(taken_within(&mut giver, &[slow, slow, Way::Honest], &three(9), 2, patience).0, Ok(()), "{slow:?}");
+    }
+    // One that never gives anything is given up in the end.
+    assert!(taken_within(&mut giver, &[Way::Closed], &three(9), 2, patience).0.is_err());
+}
+
+/// Each of its answers is good, and still they may not go on for ever.
+#[test]
+fn pages_have_a_time_together() {
+    let mut giver = nearly_full_giver();
+    let slow = Way::Slow { is_empty: false };
+    // The offer, the headers and the first of two pages take 180 ms at least.
+    let patience = Patience { alone: Duration::from_millis(150), ..Patience::USUAL };
+    assert!(taken_within(&mut giver, &[slow], &three(10), 2, patience).0.is_err());
+    assert_eq!(taken_from(&mut giver, &[slow], &three(10), 2).0, Ok(()));
 }
 
 /// Without an honest peer it tries again in each round, and nothing on the disk counts.
