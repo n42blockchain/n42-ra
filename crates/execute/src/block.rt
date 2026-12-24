@@ -3,7 +3,10 @@
 //! What this can't run yet is refused as not supported. That isn't a verdict on the block, and a caller must stop
 //! there.
 
-use evm::{run_system, End, NotSupported, Source};
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+
+use evm::{run_system, End, NotSupported, Source, Word};
 use profile::number::U256;
 use profile::twigs::Change;
 use profile::{Address, Hash};
@@ -164,9 +167,15 @@ fn run(world: &mut World, block: &Block<'_>) -> Result<Ran, Refusal> {
     let mut gas = BlockGas::default();
     // A batch is read when all before it is good, so a bad transaction at the start doesn't make this read a large block.
     for batch in block.transactions.chunks(BATCH) {
-        for transaction in read_all(batch, block.chain) {
-            let at = receipts.len();
-            receipts.push(transact(world, block, &head, &mut gas, at, transaction)?);
+        let reads = read_all(batch, block.chain);
+        let mut written = Places::default();
+        for (transaction, tried) in reads.iter().zip(try_all(world, block, &head, &reads)) {
+            let done = match tried {
+                Some(tried) if has_room(block, &gas, tried.gas) && !written.has_any(&tried.read) => tried.done,
+                _ => run_one(world, block, &head, &gas, receipts.len(), transaction.clone())?,
+            };
+            written.add(block.maker, &done);
+            receipts.push(settle(world, block, &mut gas, done)?);
         }
     }
 
@@ -235,6 +244,73 @@ pub fn in_parts<T: Sync, R: Send>(things: &[T], each: impl Fn(&T) -> R + Sync) -
     })
 }
 
+/// Accounts and slots.
+#[derive(Default)]
+struct Places {
+    accounts: BTreeSet<Address>,
+    slots: BTreeSet<(Address, Hash)>,
+}
+
+impl Places {
+    fn add(&mut self, maker: Address, done: &evm::Done) {
+        self.accounts.insert(maker);
+        self.accounts.extend(done.changes.accounts.iter().map(|(address, _)| *address));
+        self.slots.extend(done.changes.slots.iter().map(|(address, slot, _)| (*address, *slot)));
+    }
+
+    fn has_any(&self, read: &Places) -> bool {
+        read.accounts.iter().any(|address| self.accounts.contains(address)) || read.slots.iter().any(|place| self.slots.contains(place))
+    }
+}
+
+/// The state, and what a transaction has read of it.
+struct Watched<'a> {
+    world: &'a World,
+    read: RefCell<Places>,
+}
+
+impl Source for Watched<'_> {
+    fn account(&self, address: &Address) -> evm::Account {
+        self.read.borrow_mut().accounts.insert(*address);
+        Source::account(self.world, address)
+    }
+
+    fn code(&self, hash: &Hash) -> Vec<u8> {
+        Source::code(self.world, hash)
+    }
+
+    fn slot(&self, address: &Address, slot: &Hash) -> Word {
+        self.read.borrow_mut().slots.insert((*address, *slot));
+        Source::slot(self.world, address, slot)
+    }
+
+    fn block_hash(&self, number: u64) -> Option<Hash> {
+        Source::block_hash(self.world, number)
+    }
+}
+
+/// What a transaction does on the state before its batch. It does the same in its turn if nothing that it read has been written until then.
+struct Tried {
+    done: evm::Done,
+    gas: u64,
+    read: Places,
+}
+
+/// Runs the transactions of a batch side by side, and changes nothing. `None` says that one has to run in its turn, whatever the reason.
+fn try_all(world: &World, block: &Block<'_>, head: &evm::Block, reads: &[Read]) -> Vec<Option<Tried>> {
+    // All together may not use more than a block, or a bad one could take much longer than any good one.
+    let gas = reads.iter().filter_map(|read| read.as_ref().ok()).fold(0u64, |sum, transaction| sum.saturating_add(transaction.gas));
+    if reads.len() < FEW || gas > block.gas_limit {
+        return reads.iter().map(|_| None).collect();
+    }
+    in_parts(reads, |read| {
+        let transaction = check(world, block, &BlockGas::default(), read.clone()).ok()?;
+        let watched = Watched { world, read: RefCell::new(Places::default()) };
+        let done = evm::run(&watched, head, &transaction).ok()?;
+        Some(Tried { done, gas: transaction.gas, read: watched.read.into_inner() })
+    })
+}
+
 /// The gas of the block so far.
 #[derive(Default)]
 pub struct BlockGas {
@@ -254,26 +330,43 @@ pub fn transact(
     at: usize,
     transaction: Read,
 ) -> Result<Receipt, Refusal> {
+    let done = run_one(world, block, head, gas, at, transaction)?;
+    settle(world, block, gas, done)
+}
+
+fn run_one(world: &World, block: &Block<'_>, head: &evm::Block, gas: &BlockGas, at: usize, transaction: Read) -> Result<evm::Done, Refusal> {
     let transaction = check(world, block, gas, transaction).map_err(|reason| Refusal::Transaction(at, reason))?;
-    let done = evm::run(world, head, &transaction)?;
+    Ok(evm::run(world, head, &transaction)?)
+}
+
+/// Writes what a transaction did.
+fn settle(world: &mut World, block: &Block<'_>, gas: &mut BlockGas, done: evm::Done) -> Result<Receipt, Refusal> {
     gas.paid += done.paid;
     gas.regular += done.regular;
     gas.state += done.state;
     let logs = done.changes.logs.clone();
     world.apply(done.changes);
+    if !done.reward.is_zero() {
+        let mut maker = world.account(&block.maker);
+        maker.balance = maker.balance.add(from_word(done.reward)).unwrap_or(U256::MOST);
+        world.set_account(block.maker, maker);
+    }
     if logs.iter().any(|log| log.address == DEPOSITS) {
         return Err(Refusal::NotSupported("a deposit"));
     }
     Ok(Receipt { is_good: done.end == End::Good, gas_used: gas.paid, logs })
 }
 
+/// Whether the rest of the block has room for a transaction with this much gas.
+fn has_room(block: &Block<'_>, gas: &BlockGas, wanted: u64) -> bool {
+    wanted.min(gas::MOST_REGULAR) <= block.gas_limit.saturating_sub(gas.regular) && wanted <= block.gas_limit.saturating_sub(gas.state)
+}
+
 /// Checks all that must hold before it runs.
 fn check(world: &World, block: &Block<'_>, gas: &BlockGas, transaction: Read) -> Result<evm::Transaction, Invalid> {
     let transaction = transaction.map_err(Invalid::Alone)?;
     transaction.check(block.base_fee, block.gas_limit).map_err(Invalid::Alone)?;
-    let has_room = transaction.gas.min(gas::MOST_REGULAR) <= block.gas_limit.saturating_sub(gas.regular)
-        && transaction.gas <= block.gas_limit.saturating_sub(gas.state);
-    if !has_room {
+    if !has_room(block, gas, transaction.gas) {
         return Err(Invalid::BlockGas);
     }
     let sender = world.account(&transaction.sender);
