@@ -48,7 +48,7 @@ With `KEEP=1` the folder stays, with the genesis file, the keys and a log for ea
 started by hand.
 
 With `--http PORT`, `n42` shows how it is at `/metrics`. Raise an alarm if `n42_report_time_seconds` is more than 60 seconds old, if `n42_final_block` doesn't
-move, or if `n42_disk_free_bytes` is under 4 GiB.
+move, if `n42_disk_free_bytes` is under 4 GiB, or if `n42_equivocations_total` grows: then a member signed two things in one view.
 
 ## What is here
 

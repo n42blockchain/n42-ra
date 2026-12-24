@@ -15,6 +15,7 @@ use execute::transaction::TransactionError;
 use host::batch;
 use host::clock::Clock;
 use host::core::{work, Core, Done, Job, Order};
+use host::equivocations::{self, Equivocations};
 use host::fetch::{Fetcher, Want};
 use host::queue::{Queue, MOST_OF_ONE};
 use host::start::{start, Disks, Ready};
@@ -156,6 +157,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
         Folder::open(&path).map_err(|error| format!("{path}: {error:?}"))
     };
     let disks = Disks { record: open("record")?, blocks: open("blocks")?, archive: open("archive")?, state: open("state")?, receipts: settings.http.map(|_| open("receipts")).transpose()? };
+    let equivocations = Arc::new(Mutex::new(Equivocations::open(open(".")?).map_err(|error| format!("the file of equivocations: {error:?}"))?));
     let (owner, floor) = (Owner { genesis, key: key.unwrap_or([0; 48]) }, if settings.is_new { Some(0) } else { settings.floor });
     let ready = start(disks, chain, Sizes { keep: settings.keep, ..Sizes::USUAL }, config, keys, owner, floor)?;
     let Ready { core, worker, file, first, lost, is_repaired, moved } = ready;
@@ -265,7 +267,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
     let (its_node, its_engine, tasks) = (node.clone(), input.clone(), to_worker.clone());
     spawn("blocks", move || work_on(worker, &tasks, &its_node, &its_engine, seal_key.as_ref()));
     if let Some(port) = settings.http {
-        let address = rpc::http::listen(port, Programs { is_member: me.is_some(), tasks: to_worker.clone(), node: node.clone(), filters: rpc::Filters::default(), turn: Mutex::new(None), metrics: metrics.clone() }).unwrap_or_else(|error| again(&format!("the RPC: {error}")));
+        let address = rpc::http::listen(port, Programs { is_member: me.is_some(), tasks: to_worker.clone(), node: node.clone(), filters: rpc::Filters::default(), turn: Mutex::new(None), metrics: metrics.clone(), equivocations: equivocations.clone() }).unwrap_or_else(|error| again(&format!("the RPC: {error}")));
         println!("answers JSON-RPC on {address}");
     }
     let its_engine = input.clone();
@@ -304,6 +306,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
         folder,
         least,
         metrics,
+        equivocations,
     };
     for event in first {
         engine.step(event)?;
@@ -424,6 +427,7 @@ struct Programs {
     filters: rpc::Filters,
     turn: Mutex<Option<Instant>>,
     metrics: Arc<Mutex<String>>,
+    equivocations: Arc<Mutex<Equivocations<Folder>>>,
 }
 
 impl Programs {
@@ -438,7 +442,8 @@ impl rpc::http::Service for Programs {
     }
 
     fn metrics(&self) -> String {
-        self.metrics.lock().unwrap().clone()
+        let total = self.equivocations.lock().unwrap().total();
+        format!("{}# TYPE n42_equivocations_total gauge\nn42_equivocations_total {total}\n", self.metrics.lock().unwrap())
     }
 
     fn news(&self, subscriptions: &mut rpc::Subscriptions) -> Vec<String> {
@@ -457,6 +462,10 @@ impl rpc::Outside for Programs {
 
     fn publish(&self, message: Vec<u8>) {
         self.node.publish(Topic::Transactions, message);
+    }
+
+    fn equivocations(&self) -> String {
+        self.equivocations.lock().unwrap().answer()
     }
 
     fn most_gas(&self) -> u64 {
@@ -557,6 +566,8 @@ struct Engine {
     least: u64,
     /// What the last report said, for programs that watch this one.
     metrics: Arc<Mutex<String>>,
+    /// Only for the worker's thread, which adds to it. Nothing here may wait for its disk.
+    equivocations: Arc<Mutex<Equivocations<Folder>>>,
 }
 
 impl Engine {
@@ -766,8 +777,13 @@ impl Engine {
                 Order::FetchRange { from } => self.seek(Want::From(from))?,
                 Order::Undecided { proof } => println!("odd: view {} made a block final that isn't known here", proof.view()),
                 Order::Accuse { member, phase, view, first, second } => {
-                    let line = format!("member {member} signed {} and {} as {phase:?} of view {view}", text(&first.0), text(&second.0));
-                    println!("odd: {line}: {} {}", text(&first.1), text(&second.1));
+                    let Some(line) = equivocations::line(&self.committee, member, phase, view, [first, second], now() / 1000) else { continue };
+                    let all = self.equivocations.clone();
+                    self.to_worker.own(Task::Errand(Box::new(move |_| match all.lock().unwrap().add(line.clone()) {
+                        Ok(true) => println!("odd: a member signed two things: {line}"),
+                        Ok(false) => {}
+                        Err(error) => println!("ERROR: this can't be kept: {error:?}: {line}"),
+                    })));
                 }
                 Order::Halt { reason } => println!("odd: this member has stopped for good: {reason:?}"),
             }
