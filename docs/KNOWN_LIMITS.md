@@ -27,7 +27,7 @@
   name it. It checks all votes that it hears, though it needs only blocks and commits.
 - **JSON-RPC is there in part, and only with `--http PORT`, on 127.0.0.1.** The state is there after each of the last 256
   final blocks, and after none before the last start: a question about an older one gets the error 4444, which says
-  which ones there are. What those blocks replaced is in memory, up to about a million values or 200 MiB: full blocks of 480 million
+  which ones there are. What those blocks replaced is in memory, up to about a million values or 80 MiB: full blocks of 480 million
   gas with the cheapest writes leave only about 8 states. Receipts and logs are kept only while `--http` is on, and not of a block with
   more than 8 MiB of them, which needs over 60 million gas. The others are missing, and a question about them gets an error too, or `null` if it names a transaction. They are never
   removed, all their places are in memory, and a start reads them all. On disk they take about 160 bytes a transaction, by 3232 small ones
