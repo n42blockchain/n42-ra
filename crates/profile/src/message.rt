@@ -5,7 +5,7 @@
 
 use prim::{DecodeError, Reader, Writer};
 
-use crate::certificate::{sized, Certificate, Committee, Joined, Phase, Relayed, TimeoutCertificate, LONGEST_CERTIFICATE, NO_VIEW};
+use crate::certificate::{sized, Certificate, Committee, Joined, Phase, TimeoutCertificate, LONGEST_CERTIFICATE, NO_VIEW};
 use crate::Hash;
 
 const MARK: &[u8] = b"N42H2V4";
@@ -28,7 +28,7 @@ pub struct Vote {
     pub voter: u32,
     pub signature: [u8; 96],
     /// How the voter got into its view, for a leader that is behind.
-    pub timeout: Option<Relayed>,
+    pub timeout: Option<TimeoutCertificate>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -54,7 +54,7 @@ pub enum Message {
         highest: Certificate,
         sender: u32,
         signature: [u8; 96],
-        timeout: Option<Relayed>,
+        timeout: Option<TimeoutCertificate>,
     },
     NewView { view: u64, timeout: TimeoutCertificate, leader: u32, signature: [u8; 96] },
     /// The certificate of the second round, by which the block is final.
@@ -79,18 +79,32 @@ impl Message {
         Some(committee.has_signed(*member as usize, phase, *view, block, signature))
     }
 
+    /// Whether the certificates that it needs are right. One beside it, which only tells how the sender got into its view, isn't looked at.
+    pub fn is_certified(&self, committee: &Committee) -> bool {
+        // What a lock or a parent rests on is of the first round, and may be of the second if that is what the sender had. The start has no
+        // signatures.
+        let is_right = |certificate: &Certificate| {
+            *certificate == Certificate::Start || certificate.is_valid(Phase::Vote, committee) || certificate.is_valid(Phase::Commit, committee)
+        };
+        match self {
+            Message::Proposal { justify, prepared, .. } => {
+                is_right(justify) && prepared.as_ref().is_none_or(|prepared| prepared.is_valid(Phase::Vote, committee))
+            }
+            Message::Vote(_) | Message::Commit(_) => true,
+            Message::Prepared { certificate, .. } => certificate.is_valid(Phase::Vote, committee),
+            Message::Timeout { highest, .. } => is_right(highest),
+            Message::NewView { timeout, .. } => timeout.is_valid(committee) && is_right(&timeout.highest),
+            Message::Decide { certificate, .. } => certificate.is_valid(Phase::Commit, committee),
+        }
+    }
+
     /// Checks what needs neither a signature nor any state (AM36): the views, that a certificate is about what the
     /// message says, the signer's number, and the width of the lists of signers. `open` does this too.
     ///
     /// It doesn't check that a new view is the one that follows the timeout (rule A22). That depends on how long a
     /// leader stays and where epochs begin, and the members' state machine has to check it.
     pub fn is_in_range(&self, committee: &Committee) -> bool {
-        self.fits(Some(committee.len()))
-    }
-
-    /// The same without what depends on how many members there are, if that is `None`.
-    fn fits(&self, members: Option<usize>) -> bool {
-        let fits = |joined: &Joined| members.is_none_or(|members| joined.members() == members);
+        let fits = |joined: &Joined| joined.members() == committee.len();
         let is_good = |certificate: &Certificate| match certificate {
             Certificate::Start => true,
             Certificate::Of { view, joined, .. } => *view != NO_VIEW && fits(joined),
@@ -98,11 +112,7 @@ impl Message {
         let is_about = |certificate: &Certificate, of: u64, what: &Hash| {
             matches!(certificate, Certificate::Of { view, block, .. } if *view == of && block == what) && is_good(certificate)
         };
-        let is_relayed = |timeout: &Option<Relayed>| match timeout {
-            Some(timeout) => !timeout.views().contains(&NO_VIEW),
-            None => true,
-        };
-        let is_member = |member: u32| members.is_none_or(|members| (member as usize) < members);
+        let is_member = |member: u32| (member as usize) < committee.len();
         match self {
             Message::Proposal { view, justify, proposer, prepared, .. } => {
                 let prepared = match prepared {
@@ -112,13 +122,13 @@ impl Message {
                 *view != NO_VIEW && justify.view() < *view && is_good(justify) && is_member(*proposer) && prepared
             }
             Message::Vote(vote) | Message::Commit(vote) => {
-                vote.view != NO_VIEW && is_member(vote.voter) && is_relayed(&vote.timeout)
+                vote.view != NO_VIEW && is_member(vote.voter)
             }
             Message::Prepared { view, block, certificate } | Message::Decide { view, block, certificate } => {
                 is_about(certificate, *view, block)
             }
-            Message::Timeout { view, highest, sender, timeout, .. } => {
-                *view != NO_VIEW && is_good(highest) && is_member(*sender) && is_relayed(timeout)
+            Message::Timeout { view, highest, sender, .. } => {
+                *view != NO_VIEW && is_good(highest) && is_member(*sender)
             }
             Message::NewView { view, timeout, leader, .. } => {
                 *view != NO_VIEW
@@ -252,7 +262,7 @@ impl Message {
         if message.is_in_range(committee) { Ok(message) } else { Err(OpenError::Malformed) }
     }
 
-    /// The same, but without the checks that need the members.
+    /// The same without those checks.
     pub fn open_alone(bytes: &[u8], committee: &Committee) -> Result<Message, OpenError> {
         let head = envelope(committee).finish();
         if bytes.len() < head.len() || !bytes.starts_with(MARK) {
@@ -265,18 +275,10 @@ impl Message {
         // The message's own kind and length come on top.
         let message = bytes.bytes(LONGEST + 5).and_then(Message::decode);
         match (message, bytes.finish()) {
-            (Ok(message), Ok(())) if message.fits(None) => Ok(message),
+            (Ok(message), Ok(())) => Ok(message),
             _ => Err(OpenError::Malformed),
         }
     }
-}
-
-/// The kind and the view that a sealed message names, before anything is checked. `None` if it is too short for that.
-pub fn glance(bytes: &[u8]) -> Option<(u8, u64)> {
-    // The mark, the chain, its genesis block, a change of members, and the length of all that follows.
-    let mut bytes = Reader::new(bytes.get(MARK.len() + 8 + 32 + 32 + 4..)?);
-    let (kind, _) = (bytes.u8().ok()?, bytes.u32().ok()?);
-    Some((kind, bytes.u64().ok()?))
 }
 
 fn envelope(committee: &Committee) -> Writer {
@@ -317,16 +319,13 @@ fn read_certificate(bytes: &mut Reader<'_>) -> Result<Certificate, DecodeError> 
     Certificate::decode(bytes.bytes(LONGEST_CERTIFICATE)?)
 }
 
-fn write_timeout(timeout: &Option<Relayed>, bytes: &mut Writer) {
-    bytes.bytes(match timeout {
-        Some(timeout) => timeout.encode(),
-        None => &[],
-    });
+fn write_timeout(timeout: &Option<TimeoutCertificate>, bytes: &mut Writer) {
+    bytes.bytes(&timeout.as_ref().map(TimeoutCertificate::encode).unwrap_or_default());
 }
 
-fn read_timeout(bytes: &mut Reader<'_>) -> Result<Option<Relayed>, DecodeError> {
-    match bytes.bytes(LONGEST)? {
-        [] => Ok(None),
-        timeout => Ok(Some(Relayed::decode(timeout)?)),
-    }
+/// No signature covers it, and whoever passes the message on can replace it. So one that can't be right is left out, and the
+/// message counts all the same.
+fn read_timeout(bytes: &mut Reader<'_>) -> Result<Option<TimeoutCertificate>, DecodeError> {
+    let timeout = TimeoutCertificate::decode(bytes.bytes(LONGEST)?).ok();
+    Ok(timeout.filter(|timeout| timeout.view != NO_VIEW && timeout.highest.view() != NO_VIEW))
 }
