@@ -1,0 +1,76 @@
+//! Runs a block again that ran before, on the state before it, to see what its transactions did. The state stays as it is.
+
+use std::collections::BTreeMap;
+
+use evm::{run_system, Changes, Source, Trace, Word};
+use profile::{Address, Hash};
+
+use crate::block::{head_of, read_all, ready, Block, Invalid, Refusal, BEACON_ROOTS, HISTORY};
+use crate::world::Then;
+
+/// The state, and what was written since.
+struct Written<'a> {
+    then: Then<'a>,
+    accounts: BTreeMap<Address, evm::Account>,
+    codes: BTreeMap<Hash, Vec<u8>>,
+    slots: BTreeMap<(Address, Hash), Word>,
+}
+
+impl Written<'_> {
+    fn apply(&mut self, changes: Changes) {
+        self.accounts.extend(changes.accounts);
+        self.codes.extend(changes.codes);
+        self.slots.extend(changes.slots.into_iter().map(|(address, slot, value)| ((address, slot), value)));
+    }
+}
+
+impl Source for Written<'_> {
+    fn account(&self, address: &Address) -> evm::Account {
+        self.accounts.get(address).cloned().unwrap_or_else(|| Source::account(&self.then, address))
+    }
+
+    fn code(&self, hash: &Hash) -> Vec<u8> {
+        self.codes.get(hash).cloned().unwrap_or_else(|| self.then.code(hash))
+    }
+
+    fn slot(&self, address: &Address, slot: &Hash) -> Word {
+        self.slots.get(&(*address, *slot)).copied().unwrap_or_else(|| Source::slot(&self.then, address, slot))
+    }
+
+    fn block_hash(&self, number: u64) -> Option<Hash> {
+        self.then.block_hash(number)
+    }
+}
+
+/// One transaction: the gas that it had, what was paid for, and its calls.
+pub struct Replayed {
+    pub gas: u64,
+    pub paid: u64,
+    pub trace: Trace,
+}
+
+/// Runs a good block, or its transactions up to `only`, on the state after its parent. All traces together get `room`.
+pub fn replay(then: Then<'_>, block: &Block<'_>, only: Option<usize>, mut room: usize) -> Result<Vec<Replayed>, Refusal> {
+    let mut state = Written { then, accounts: BTreeMap::new(), codes: BTreeMap::new(), slots: BTreeMap::new() };
+    let head = head_of(block);
+    for (address, value) in [(BEACON_ROOTS, block.evidence_root), (HISTORY, block.parent)] {
+        let (_, _, changes) = run_system(&state, &head, address, value.to_vec())?;
+        state.apply(changes);
+    }
+    let mut all = Vec::new();
+    let count = only.map_or(block.transactions.len(), |only| block.transactions.len().min(only + 1));
+    for (at, transaction) in read_all(&block.transactions[..count], block.chain).into_iter().enumerate() {
+        let wrong = |reason| Refusal::Transaction(at, reason);
+        let transaction = transaction.map_err(|error| wrong(Invalid::Alone(error)))?;
+        let balance = crate::world::from_word(state.account(&transaction.sender).balance);
+        let transaction = ready(transaction, balance, block.base_fee).map_err(wrong)?;
+        let is_wanted = only.map_or(true, |only| only == at);
+        let (done, trace) = evm::run_traced(&state, &head, &transaction, is_wanted.then(|| Trace::new(room)))?;
+        state.apply(done.changes);
+        if let Some(trace) = trace {
+            room = trace.room;
+            all.push(Replayed { gas: transaction.gas, paid: done.paid, trace });
+        }
+    }
+    Ok(all)
+}

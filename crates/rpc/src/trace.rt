@@ -1,0 +1,114 @@
+//! What transactions did, call by call, as geth's `callTracer` shows it.
+
+use evm::{End, Trace, Traced};
+use execute::replay::{replay, Replayed};
+use execute::world::from_word;
+use profile::json::Json;
+use store::disk::Disk;
+use verify::read::Recorded;
+
+use crate::shape::{data, number, object, small};
+use crate::{calls, failed, input, member, then, Hands, Wrong};
+
+/// How many bytes of memory the calls in one answer may take. In hex they are twice as many.
+const ROOM: usize = 8 << 20;
+
+/// Whether only the first call of each transaction is wanted.
+fn is_short(options: Option<&Json>) -> Result<bool, Wrong> {
+    let options = options.unwrap_or(&Json::Null);
+    if member(options, "tracer") != Some(&Json::Text("callTracer".to_string())) {
+        return Err(input("only the tracer callTracer is here"));
+    }
+    let config = member(options, "tracerConfig").unwrap_or(&Json::Null);
+    if member(config, "withLog").is_some_and(|with| *with != Json::Bool(false)) {
+        return Err(input("callTracer gives no logs here"));
+    }
+    Ok(member(config, "onlyTopCall") == Some(&Json::Bool(true)))
+}
+
+/// The calls of a block's transactions, or of `only` that one.
+pub fn block<D: Disk + 'static>(hands: &Hands<'_, D>, block: Recorded, only: Option<usize>, options: Option<&Json>) -> Result<Vec<String>, Wrong> {
+    let is_short = is_short(options)?;
+    let all = hands.on(move |worker| {
+        let before = block.header.number.checked_sub(1).ok_or(failed("genesis has no transactions"))?;
+        let block = worker.checks().to_run(&block);
+        replay(then(worker, before)?, &block, only, ROOM).map_err(|refusal| failed(&format!("it can't run again: {refusal:?}")))
+    })?;
+    all.iter().map(|Replayed { gas, paid, trace }| shown(trace, *gas, *paid, is_short)).collect()
+}
+
+/// The calls of a call that is in no block. The parameters are those of `eth_call`, and the options.
+pub fn call<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<String, Wrong> {
+    let is_short = is_short(params.get(2))?;
+    let (gas, done, trace) = calls::run_traced(hands, &params[..params.len().min(2)], None, Some(Trace::new(ROOM)))?.0;
+    shown(&trace.ok_or(failed("there is no trace"))?, gas, done.paid, is_short)
+}
+
+/// The first call has the numbers of the transaction, as it paid before it.
+fn shown(trace: &Trace, gas: u64, paid: u64, is_short: bool) -> Result<String, Wrong> {
+    if trace.is_cut {
+        return Err(failed("the calls take more than 8 MiB"));
+    }
+    let mut text = String::new();
+    let calls = if is_short { &trace.calls[..1] } else { &trace.calls[..] };
+    for (at, call) in calls.iter().enumerate() {
+        let (gas, used) = if at == 0 { (gas, paid) } else { (call.gas, call.used) };
+        let one = one(call, gas, used);
+        let next = calls.get(at + 1).map_or(0, |next| next.depth);
+        if next > call.depth {
+            // Its own calls come before its end.
+            text.push_str(one.strip_suffix('}').unwrap_or(&one));
+            text.push_str(",\"calls\":[");
+            continue;
+        }
+        text.push_str(&one);
+        text.push_str(&"]}".repeat(call.depth - next));
+        if at + 1 < calls.len() {
+            text.push(',');
+        }
+    }
+    Ok(text)
+}
+
+fn one(call: &Traced, gas: u64, used: u64) -> String {
+    let (name, has_value) = match call.opcode {
+        0xf0 => ("CREATE", true),
+        0xf2 => ("CALLCODE", true),
+        0xf4 => ("DELEGATECALL", true),
+        0xf5 => ("CREATE2", true),
+        0xfa => ("STATICCALL", false),
+        0xff => ("SELFDESTRUCT", true),
+        _ => ("CALL", true),
+    };
+    let mut fields = vec![("type", format!("\"{name}\"")), ("from", data(&call.from))];
+    // Nothing is where a failed creation would have been.
+    if call.end == End::Good || !name.starts_with("CREATE") {
+        fields.push(("to", data(&call.to)));
+    }
+    if has_value {
+        fields.push(("value", number(from_word(call.value))));
+    }
+    fields.extend([("gas", small(gas)), ("gasUsed", small(used)), ("input", data(&call.input))]);
+    if !call.output.is_empty() {
+        fields.push(("output", data(&call.output)));
+    }
+    match call.end {
+        End::Good => {}
+        // The EVM here keeps no other reason than that one.
+        End::Halt => fields.push(("error", "\"execution halted\"".to_string())),
+        End::Revert => {
+            fields.push(("error", "\"execution reverted\"".to_string()));
+            fields.extend(reason(&call.output).map(|why| ("revertReason", format!("\"{why}\""))));
+        }
+    }
+    object(&fields)
+}
+
+/// The text of Solidity's `Error(string)`, if it is a plain one.
+fn reason(output: &[u8]) -> Option<String> {
+    let rest = output.strip_prefix(&[0x08, 0xc3, 0x79, 0xa0])?;
+    let length = u32::from_be_bytes(rest.get(60..64)?.try_into().ok()?) as usize;
+    let text = rest.get(64..64usize.checked_add(length)?)?;
+    let is_plain = text.iter().all(|byte| (0x20..0x7f).contains(byte) && !matches!(byte, b'"' | b'\\'));
+    is_plain.then(|| text.iter().map(|byte| *byte as char).collect())
+}

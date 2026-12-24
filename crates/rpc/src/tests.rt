@@ -538,3 +538,79 @@ fn proofs_lead_to_the_root_in_the_next_header() {
     assert_eq!(ask("", &small(FINAL as u64)), "-32001");
     assert_eq!(ask(&vec!["\"0x0\""; 101].join(","), "null"), "-32602");
 }
+
+/// The calls of an answer with their depth, each before those that it made.
+fn calls_of(answer: &str) -> Vec<(usize, Json)> {
+    let mut open = vec![(0, parse(answer).unwrap())];
+    let mut all = Vec::new();
+    while let Some((depth, call)) = open.pop() {
+        if let Some(Json::List(calls)) = member(&call, "calls") {
+            open.extend(calls.iter().rev().map(|call| (depth + 1, call.clone())));
+        }
+        all.push((depth, call));
+    }
+    all
+}
+
+#[test]
+fn a_trace_of_a_block_pays_what_the_receipts_say() {
+    let (worker, blocks) = worker();
+    let worker = RefCell::new(worker);
+    let options = "{\"tracer\":\"callTracer\"}";
+    let mut count = 0;
+    for (number, block) in blocks[..FINAL].iter().enumerate() {
+        let of = |name: &str| result(&worker, name, &format!("[{},{options}]", small(number as u64 + 1)));
+        let text = of("debug_traceBlockByNumber");
+        assert_eq!(result(&worker, "debug_traceBlockByHash", &format!("[{},{options}]", data(&block.hash))), text);
+        let Ok(Json::List(all)) = parse(&text) else { panic!("{text}") };
+        let Ok(Json::List(receipts)) = parse(&of("eth_getBlockReceipts")) else { panic!() };
+        assert_eq!((all.len(), receipts.len()), (block.transactions.len(), block.transactions.len()));
+        for (one, receipt) in all.iter().zip(&receipts) {
+            let calls = member(one, "result").unwrap();
+            assert_eq!(member(calls, "gasUsed"), member(receipt, "gasUsed"));
+            assert_eq!(member(calls, "from"), member(receipt, "from"));
+            let is_good = *member(receipt, "status").unwrap() == Json::Text("0x1".to_string());
+            assert_eq!(member(calls, "error").is_none(), is_good);
+            let Some(Json::Text(hash)) = member(one, "txHash") else { panic!() };
+            let alone = result(&worker, "debug_traceTransaction", &format!("[\"{hash}\",{options}]"));
+            assert_eq!(parse(&alone).as_ref(), Ok(calls));
+            count += 1;
+        }
+    }
+    assert!(count > 10, "{count}");
+    let hash = data(&keccak256(blocks[..FINAL].iter().flat_map(|block| &block.transactions).next().unwrap()));
+    for options in ["", ",{}", ",{\"tracer\":\"prestateTracer\"}", ",{\"tracer\":\"callTracer\",\"tracerConfig\":{\"withLog\":true}}"] {
+        assert_eq!(result(&worker, "debug_traceTransaction", &format!("[{hash}{options}]")), "-32602");
+    }
+}
+
+#[test]
+fn a_trace_shows_each_kind_of_call() {
+    let (worker, _) = worker();
+    let worker = RefCell::new(worker);
+    let ask = |code: &str, more: &str| result(&worker, "debug_traceCall", &format!("[{{\"data\":\"0x{code}\"}},\"latest\",{{\"tracer\":\"callTracer\"{more}}}]"));
+    // Each calls the identity precompile with 2 bytes of input: CALL, CALLCODE, DELEGATECALL, STATICCALL. Then CREATE of code that reverts, and
+    // CREATE2 of one that destroys itself.
+    let call = |opcode: &str, value: &str| format!("60006000600260006{value}600461ffff{opcode}50");
+    let code = [
+        call("f1", "000"), call("f2", "000"),
+        "6000600060026000600461ffff f450".replace(' ', ""), "6000600060026000600461ffff fa50".replace(' ', ""),
+        "635f5ffd00 60e01b600052 6004600060 00f050".replace(' ', ""), "615fff60f01b600052 6000 6002 6000 6000 f550".replace(' ', ""), "00".to_string(),
+    ].concat();
+    let text = ask(&code, "");
+    let calls = calls_of(&text);
+    let kinds: Vec<(usize, String)> = calls.iter().map(|(depth, call)| {
+        let Some(Json::Text(kind)) = member(call, "type") else { panic!("{text}") };
+        (*depth, kind.clone())
+    }).collect();
+    let expected = [(0, "CREATE"), (1, "CALL"), (1, "CALLCODE"), (1, "DELEGATECALL"), (1, "STATICCALL"), (1, "CREATE"), (1, "CREATE2"), (2, "SELFDESTRUCT")];
+    assert_eq!(kinds, expected.map(|(depth, kind)| (depth, kind.to_string())), "{text}");
+    for (_, call) in &calls[1..5] {
+        assert_eq!(member(call, "input"), Some(&Json::Text("0x0000".to_string())));
+        assert_eq!((member(call, "output"), member(call, "from")), (member(call, "input"), member(&calls[0].1, "to")));
+    }
+    assert_eq!((member(&calls[5].1, "error"), member(&calls[5].1, "to")), (Some(&Json::Text("execution reverted".to_string())), None));
+    assert_eq!(calls_of(&ask(&code, ",\"tracerConfig\":{\"onlyTopCall\":true}")).len(), 1);
+    // It gives all its memory of 1 MiB to 20 calls: too much to show, but no fault.
+    assert_eq!(ask(&["60006000621000006000600461fffffa50"; 20].concat(), ""), "-32000");
+}
