@@ -36,6 +36,7 @@ use verify::body;
 use verify::chain::Chain;
 use verify::read::text;
 use wire::gossip::{unpack_start, Topic};
+use wire::snappy::expand;
 
 use crate::settings::Settings;
 
@@ -67,7 +68,7 @@ enum Input {
     Network(peers::Event),
     Done(Done),
     /// What came of a block that a peer has sent unasked.
-    Brought { peer: Peer, id: Id, done: Done },
+    Brought { peer: Peer, done: Done },
     Written { ticket: u64 },
     /// A thread can't go on.
     Broken(String),
@@ -91,7 +92,7 @@ enum Source {
     Nobody,
     /// It was asked for. Nobody is at fault for it if there is no peer.
     Asked { peer: Option<Peer>, want: Want },
-    Gossip { peer: Peer, id: Id },
+    Gossip { peer: Peer },
 }
 
 fn now() -> Time {
@@ -158,7 +159,6 @@ pub fn run(settings: Settings) -> Result<(), String> {
 
     let mut net = peers::Settings::new(settings.network, genesis);
     net.topics = vec![Topic::Block, Topic::Consensus, Topic::Decisions, Topic::Transactions];
-    net.forwards = false;
     net.is_closed = !settings.is_open;
     net.listen = Some(settings.listen);
     net.targets = settings.peers.iter().map(|(address, id)| Target { address: *address, id: *id }).collect();
@@ -174,7 +174,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
     }
     let known: BTreeSet<PeerId> = settings.peers.iter().filter_map(|(_, id)| *id).filter(|id| *id != node.id()).collect();
     if known.len() + 1 < committee.len() {
-        println!("warning: {} peers have a name here, and the committee has {} other members. This one passes no messages on, so it has to know all of them", known.len(), committee.len() - 1);
+        println!("warning: {} peers have a name here, and the committee has {} other members. The others are reached only if somebody between passes messages on", known.len(), committee.len() - 1);
     }
     let (to_record, records) = channel::<(u64, Record)>();
     let held = Arc::new(AtomicUsize::new(0));
@@ -269,15 +269,22 @@ pub fn run(settings: Settings) -> Result<(), String> {
         forged: HashMap::new(),
         forged_there: HashMap::new(),
         forged_since: Instant::now(),
+        left_out: 0,
+        passed_wrong: 0,
         began: Instant::now(),
         said: Instant::now(),
         told: 0,
         has_signed: false,
+        votes: 0,
     };
     for event in first {
         engine.step(event)?;
     }
     engine.go_on()
+}
+
+fn is_whole(topic: Topic, data: &[u8], message: &Message, committee: &Committee) -> bool {
+    topic.unpack(data).is_ok_and(|bytes| bytes == if topic == Topic::Consensus { message.encode() } else { message.seal_for(committee) })
 }
 
 /// Nobody will look at this message of a peer. It counts again if somebody else brings it.
@@ -305,17 +312,16 @@ fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine:
         let (job, time) = match task {
             Task::Job { job, time } => (job, time),
             Task::Block { peer, id, data } => {
-                // Anybody can put a false body of any length behind an old header. As this program passes nothing on, it needn't say if
-                // the body is right.
+                // Anybody can put a false body of any length behind an old header.
                 let start = unpack_start(Topic::Block, &data, body::START);
-                if start.is_ok_and(|start| worker.is_final(&start)) {
+                if start.as_ref().is_ok_and(|start| worker.is_final(start)) {
                     node.judge(&id, Verdict::Ignore);
                     tasks.took(peer, began.elapsed());
                     continue;
                 }
-                from = Some((peer, id));
+                from = Some((peer, id, start.is_ok_and(|start| worker.is_known(&start))));
                 // What can't be unpacked is no block either.
-                (Job::Arrived { block: Topic::Block.unpack(&data).unwrap_or_default() }, 0)
+                (Job::Arrived { block: expand(&data, worker.longest_block()).unwrap_or_default() }, 0)
             }
             Task::Serve { peer, ticket, request } => {
                 node.answer(peer, ticket, &serve(&worker, request));
@@ -336,8 +342,10 @@ fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine:
         };
         // The engine's time never goes back, and the computer's may, by a little.
         let done = work(&mut worker, job, now().max(time), &|hash| key.sign(hash));
-        if let Some((peer, _)) = from {
+        if let Some((peer, id, was_known)) = from {
             tasks.took(peer, began.elapsed());
+            // It may go on before it ran, as its leader has sealed it.
+            node.judge(&id, if done.wrong.is_some() { Verdict::Reject } else if was_known { Verdict::Ignore } else { Verdict::Accept });
         }
         for refusal in worker.refusals.drain(..) {
             println!("odd: {refusal}");
@@ -346,7 +354,7 @@ fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine:
         // Nothing that comes of a disk that failed may count.
         let answer = match (worker.problem(), from) {
             (Some(problem), _) => Input::Broken(problem.to_string()),
-            (None, Some((peer, id))) => Input::Brought { peer, id, done },
+            (None, Some((peer, _, _))) => Input::Brought { peer, done },
             (None, None) => Input::Done(done),
         };
         engine.own(answer);
@@ -359,13 +367,16 @@ fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine:
 /// Only what can't be read is the peer's fault (AM36, items 5 and 8).
 fn take_in(worker: &mut Worker<Folder>, message: &[u8]) -> Verdict {
     let Ok(transactions) = batch::unpack(message) else { return Verdict::Reject };
+    // What brings nothing new here goes to nobody.
+    let mut verdict = Verdict::Ignore;
     for transaction in &transactions {
         match worker.add_transaction(transaction) {
             Err(PoolError::Transaction(TransactionError::Rlp(_))) => return Verdict::Reject,
-            _ => {}
+            Ok(_) => verdict = Verdict::Accept,
+            Err(_) => {}
         }
     }
-    Verdict::Accept
+    verdict
 }
 
 /// What answers programs on this computer.
@@ -476,12 +487,18 @@ struct Engine {
     forged: HashMap<Peer, u64>,
     forged_there: HashMap<IpAddr, u64>,
     forged_since: Instant,
+    /// How many messages the network had no room for, as last told.
+    left_out: u64,
+    /// The same of wrong messages that came from peers with a name.
+    passed_wrong: u64,
     /// The clock of what is asked never goes back.
     began: Instant,
     said: Instant,
     /// The last final block that a line told of.
     told: u64,
     has_signed: bool,
+    /// In how many views it has sent a vote to a leader since its start.
+    votes: u64,
 }
 
 impl Engine {
@@ -506,7 +523,7 @@ impl Engine {
                         let source = self.sources.pop_front().unwrap_or(Source::Nobody);
                         self.finish(source, done)?
                     }
-                    Input::Brought { peer, id, done } => self.finish(Source::Gossip { peer, id }, done)?,
+                    Input::Brought { peer, done } => self.finish(Source::Gossip { peer }, done)?,
                     Input::Written { ticket } => {
                         let was_silent = self.core.durable().abstains;
                         self.step(Event::Recorded { ticket })?;
@@ -546,7 +563,15 @@ impl Engine {
                 self.said = Instant::now();
                 let member = self.core.member();
                 let (last, peers) = (member.committed(), self.node.peers().len());
-                println!("view {}, final block {} of view {}, {peers} peers", member.view(), last.number, last.view);
+                println!("view {}, final block {} of view {}, {peers} peers, {} votes sent", member.view(), last.number, last.view, self.votes);
+                if self.node.left_out() > self.left_out {
+                    self.left_out = self.node.left_out();
+                    println!("odd: {} messages had no room, as peers send faster than they are checked", self.left_out);
+                }
+                if let Some((count, who)) = self.node.passed_wrong().filter(|(count, _)| *count > self.passed_wrong) {
+                    self.passed_wrong = count;
+                    println!("ERROR: {count} wrong messages came from peers that have a name here, the last from {}. They made them, or passed them on", who.to_text());
+                }
                 match self.ways.refused() {
                     0 => {}
                     count => println!("odd: {count} questions for a way out of a view came too soon"),
@@ -641,6 +666,7 @@ impl Engine {
                         self.has_signed = true;
                         println!("proposes or votes for the first time since its start, in view {}", self.core.member().view());
                     }
+                    self.votes += matches!(message, Message::Vote(_)) as u64;
                     self.publish(&message);
                 }
                 Order::Fetch { block } => self.seek(Want::Block(block))?,
@@ -713,17 +739,22 @@ impl Engine {
             _ => {}
         }
         match (&source, &wrong) {
-            (Source::Gossip { peer, id }, Some(_)) => {
-                self.judge(id, Verdict::Reject);
-                self.blame(*peer, WRONG_BLOCK);
-            }
-            (Source::Gossip { id, .. }, None) => self.judge(id, Verdict::Accept),
+            (Source::Gossip { peer }, Some(_)) => self.blame(*peer, WRONG_BLOCK),
             (Source::Asked { peer: Some(peer), .. }, Some(_)) => self.expel(*peer, "it gave a wrong block"),
             _ => {}
         }
         let now = self.now()?;
         let orders = self.core.done(now, done);
         self.obey(orders)
+    }
+
+    /// Whether gossip may pass on what this peer brought. `None` if it is false.
+    fn passes(&mut self, peer: Peer, topic: Option<Topic>, message: &Message) -> Option<bool> {
+        let (now, member) = (self.steady(), self.core.member());
+        if !member.may_go_on(message) {
+            return Some(false);
+        }
+        self.deliveries.pass(now, (member.view(), member.lock_view()), peer, topic, message, &self.committee, &*self.node)
     }
 
     fn hear(&mut self, event: peers::Event) -> Result<(), String> {
@@ -740,8 +771,13 @@ impl Engine {
         if let Some(event) = self.ways.take(steady, &event, |view| member.way_out(view), read, &*self.node) {
             self.step(event)?;
         }
-        if let Some(event) = self.deliveries.take(steady, &event, &self.committee, &*self.node) {
-            self.step(event)?;
+        if let Some(heard) = self.deliveries.take(steady, &event, &self.committee, &*self.node) {
+            if let (Event::Received { message }, peers::Event::Asked { peer, .. }) = (&heard, &event) {
+                if self.passes(*peer, None, message).is_none() {
+                    return Ok(());
+                }
+            }
+            self.step(heard)?;
         }
         match event {
             peers::Event::Came { peer, id, address, .. } => {
@@ -773,12 +809,17 @@ impl Engine {
                 }
                 Err(_) => self.judge(&id, Verdict::Reject),
             },
-            peers::Event::Check { topic, id, data, .. } => {
+            peers::Event::Check { topic, id, data, peer } => {
                 let message = topics::open(topic, &data, &self.committee);
-                // The engine checks the signatures. As this passes nothing on, no peer has to wait for that.
-                let verdict = if matches!(message, Err(OpenError::Malformed)) { Verdict::Reject } else { Verdict::Ignore };
+                // Others refuse one with a certificate beside it that can't be read, which is left out here. It may not take the place of the true one.
+                let goes_on = message.as_ref().map(|message| if is_whole(topic, &data, message, &self.committee) { self.passes(peer, Some(topic), message) } else { Some(false) });
+                let verdict = match (&message, goes_on) {
+                    (Err(OpenError::Malformed), _) => Verdict::Reject,
+                    (_, Ok(Some(true))) => Verdict::Accept,
+                    _ => Verdict::Ignore,
+                };
                 // Another peer's copy may have had its turn already.
-                if !self.node.judge(&id, verdict) {
+                if !self.node.judge(&id, verdict) || goes_on == Ok(None) {
                     return Ok(());
                 }
                 if let Ok(message) = message {

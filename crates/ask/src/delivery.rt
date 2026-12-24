@@ -1,42 +1,57 @@
 //! Timeouts that go to one peer alone (AM42). Gossip drops a message that it has seen. So a Timeout that a member sends
 //! again, or one for a view that it has given up before, would reach nobody that needs it.
 //!
-//! What comes this way counts like the same message from gossip, and is not sent on.
+//! What comes this way counts like the same message from gossip.
+//!
+//! This also says which messages of others go on, for members that aren't connected with each other: only what is proved, and each once. A
+//! Timeout that comes again goes on again, in the same way that a member sends its own again, as gossip would drop it.
+
+use std::collections::BTreeMap;
 
 use gossip::router::Peer;
-use member::member::Event;
+use member::member::{Event, KEPT_VIEWS};
 use peers::request::{Part, Request, BUSY, TAKEN, WRONG};
-use profile::certificate::Committee;
-use profile::message::{glance, Message};
+use profile::certificate::{Certificate, Committee};
+use profile::message::Message;
+use profile::Hash;
 use stream::identity::PeerId;
+use wire::gossip::Topic;
 
 use crate::network::Network;
 use crate::Time;
 
-/// How many messages one peer may give in a window. An honest one has a few: for its own view, and for lower ones.
-pub const MOST_OF_ONE: usize = 16;
+/// How many Timeouts one peer may give in a window, for each member that there is: its own, and those that it passes on.
+pub const MOST_OF_ONE: usize = 4;
 /// How many all together may give that aren't known as members. Each costs the check of a signature.
 pub const MOST_OF_STRANGERS: usize = 64;
 
+/// How often the same signed words go on, each time with a higher certificate than before.
+pub const MOST_PASSED: usize = 3;
+/// The same for a proposal, each time with another certificate.
+pub const MOST_PROPOSED: usize = 4;
+/// After this time a Timeout goes on again, also as it is.
+pub const PASSED_AGAIN: Time = 30_000;
 pub struct Deliveries {
     members: Vec<PeerId>,
-    /// In which a peer may give one message of a kind for a view.
+    /// In which a peer may give one Timeout of a member for a view.
     window: Time,
-    /// Who gave what: the kind, the view, and when. It has nothing older than the window.
-    recent: Vec<(PeerId, u8, u64, Time)>,
+    /// Who gave whose Timeout for which view, and when. It has nothing older than the window.
+    recent: Vec<(PeerId, u32, u64, Time)>,
     /// The highest view for which this member has sent its Timeout.
     highest: Option<u64>,
     /// How many messages were wrong.
     wrong: u64,
     /// With which of the unknown peers the next message begins, so that each gets one in time.
     turn: usize,
+    /// What went on: the view, the kind, who signed it, and the block. With which certificates, and when last. Only what was proved gets in here.
+    passed: BTreeMap<(u64, u8, u32, Hash), (Vec<(u64, Hash)>, Time)>,
 }
 
 impl Deliveries {
     /// `base` is the least time that a view may take, and `members` are the names of the other members' nodes, as far as
     /// they are known.
     pub fn new(base: Time, members: Vec<PeerId>) -> Deliveries {
-        Deliveries { members, window: base / 2, recent: Vec::new(), highest: None, wrong: 0, turn: 0 }
+        Deliveries { members, window: base / 2, recent: Vec::new(), highest: None, wrong: 0, turn: 0, passed: BTreeMap::new() }
     }
 
     /// How many messages were wrong until now. Each may have cost the check of a signature.
@@ -79,18 +94,71 @@ impl Deliveries {
         message.map(|message| Event::Received { message })
     }
 
-    /// In the order of the standard: the limit, the form, whether the member exists, and its signature.
-    fn judge(&mut self, now: Time, peer: Peer, bytes: &[u8], committee: &Committee, network: &impl Network) -> (u8, Option<Message>) {
-        // It is too short to say what it is.
-        let Some((kind, view)) = glance(bytes) else { return (WRONG, None) };
-        let who = network.connected().iter().find(|(other, _)| *other == peer).map(|(_, who)| *who);
-        let Some(who) = who.filter(|who| self.has_room(now, who, kind, view)) else { return (BUSY, None) };
-        self.recent.push((who, kind, view, now));
-        let Ok(message) = Message::open_alone(bytes, committee) else { return (WRONG, None) };
-        if !matches!(message, Message::Timeout { .. }) {
-            return (TAKEN, None);
+    /// Whether gossip may pass on this message of a peer, which `Member::may_go_on` has let through. It came by the topic, or directly if there
+    /// is none. `view` is this member's, and `lock` that of its lock. A Timeout that came directly, or that comes again, goes to all the others
+    /// directly, and then gossip has nothing to do. `None` stands for a false message, which nobody needs to look at again. The peer may be
+    /// honest and only not check what it passes on, so that alone is no reason to shut it out.
+    pub fn pass(&mut self, now: Time, (view, lock): (u64, u64), peer: Peer, topic: Option<Topic>, message: &Message, committee: &Committee, network: &impl Network) -> Option<bool> {
+        // No signature covers the certificate, so others can put in a true one that isn't the sender's. Only the right one makes a proposal
+        // useful, and nobody can always tell which that is. Of all others the highest is the best.
+        let none = (0, [0; 32]);
+        let (key, certificate) = match message {
+            Message::Proposal { view, block, justify, proposer, .. } => {
+                let of = match justify {
+                    Certificate::Of { view, block, .. } => (*view, *block),
+                    Certificate::Start => none,
+                };
+                ((*view, 1, *proposer, *block), of)
+            }
+            Message::Vote(vote) => ((vote.view, 2, vote.voter, vote.block), none),
+            Message::Commit(vote) => ((vote.view, 3, vote.voter, vote.block), none),
+            Message::Prepared { view, block, .. } => ((*view, 4, 0, *block), none),
+            Message::Timeout { view, highest, sender, .. } => ((*view, 5, *sender, none.1), (highest.view(), none.1)),
+            Message::NewView { view, timeout, leader, .. } => ((*view, 6, *leader, none.1), (timeout.highest.view(), none.1)),
+            // The two topics have different readers.
+            Message::Decide { view, block, .. } => ((*view, if topic == Some(Topic::Decisions) { 8 } else { 7 }, 0, *block), none),
+        };
+        self.passed = self.passed.split_off(&(view.saturating_sub(KEPT_VIEWS), 0, 0, none.1));
+        let is_again = match self.passed.get(&key) {
+            // Two are evidence, and a member that signs more of them has no use for anybody. A quorum signs only one.
+            None if self.passed.range((key.0, key.1, key.2, [0; 32])..=(key.0, key.1, key.2, [255; 32])).count() >= 2 => return Some(false),
+            None => false,
+            Some((of, _)) if key.1 == 1 && of.len() < MOST_PROPOSED && !of.contains(&certificate) => false,
+            Some((of, _)) if key.1 != 1 && of.len() < MOST_PASSED && certificate.0 >= lock && of.iter().all(|other| certificate > *other) => false,
+            Some((of, at)) if key.1 == 5 && of.iter().all(|other| certificate >= *other) && now >= at + PASSED_AGAIN => true,
+            Some(_) => return Some(false),
+        };
+        if message.is_signed(committee) == Some(false) || !message.is_certified(committee) {
+            self.wrong += 1;
+            return None;
         }
-        if !message.is_in_range(committee) || message.is_signed(committee) != Some(true) {
+        let (of, at) = self.passed.entry(key).or_insert((Vec::new(), now));
+        *at = now;
+        if !of.contains(&certificate) {
+            of.push(certificate);
+        }
+        if topic.is_some() && !is_again {
+            return Some(true);
+        }
+        let bytes = message.seal_for(committee);
+        for (other, _) in network.connected().iter().filter(|(other, _)| *other != peer) {
+            network.ask(*other, Request::Message(bytes.clone()));
+        }
+        Some(false)
+    }
+
+    /// The form comes first, as it says whose message it is. Only what costs the check of a signature uses room up.
+    fn judge(&mut self, now: Time, peer: Peer, bytes: &[u8], committee: &Committee, network: &impl Network) -> (u8, Option<Message>) {
+        let Ok(message) = Message::open_alone(bytes, committee) else { return (WRONG, None) };
+        let Message::Timeout { view, sender, .. } = &message else { return (TAKEN, None) };
+        if !message.is_in_range(committee) {
+            return (WRONG, None);
+        }
+        let (view, sender) = (*view, *sender);
+        let who = network.connected().iter().find(|(other, _)| *other == peer).map(|(_, who)| *who);
+        let Some(who) = who.filter(|who| self.has_room(now, who, sender, view, committee.len())) else { return (BUSY, None) };
+        self.recent.push((who, sender, view, now));
+        if message.is_signed(committee) != Some(true) {
             return (WRONG, None);
         }
         // The engine knows whether it has it already, and whether the other one needs help.
@@ -98,10 +166,10 @@ impl Deliveries {
     }
 
     /// A wrong message uses the room up like a right one.
-    fn has_room(&mut self, now: Time, who: &PeerId, kind: u8, view: u64) -> bool {
+    fn has_room(&mut self, now: Time, who: &PeerId, sender: u32, view: u64, members: usize) -> bool {
         self.recent.retain(|(_, _, _, at)| now < *at + self.window);
         let mut own = self.recent.iter().filter(|(other, _, _, _)| other == who);
-        if own.clone().count() >= MOST_OF_ONE || own.any(|(_, of, about, _)| (*of, *about) == (kind, view)) {
+        if own.clone().count() >= MOST_OF_ONE * members || own.any(|(_, of, about, _)| (*of, *about) == (sender, view)) {
             return false;
         }
         let strangers = self.recent.iter().filter(|(other, _, _, _)| !self.members.contains(other)).count();

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use keep::record::{Owner, RecordFile};
-use member::member::{Config, Event, Time};
+use member::member::{Config, Event, Link, Time, Verdict};
 use member::record::Record;
 use profile::certificate::{Certificate, Committee, Phase};
 use profile::header::{Header, SEAL_BYTES};
@@ -74,6 +74,8 @@ struct World {
     crashes: u32,
     ranges: u32,
     lossy: bool,
+    /// A message takes so many ms at most, if it isn't one of the slow ones.
+    way: u64,
     gossip: Option<Gossip>,
 }
 
@@ -136,6 +138,7 @@ impl World {
             crashes: 0,
             ranges: 0,
             lossy: true,
+            way: 60,
             gossip: None,
         };
         for at in 0..MEMBERS {
@@ -303,7 +306,7 @@ impl World {
         if self.lossy && self.random.below(40) == 0 {
             return;
         }
-        let slow = if self.lossy && self.random.below(30) == 0 { 4000 } else { 60 };
+        let slow = if self.lossy && self.random.below(30) == 0 { 4000 } else { self.way };
         let wait = 1 + self.random.below(slow);
         self.later(to, wait, what);
     }
@@ -497,6 +500,88 @@ fn a_member_that_was_away_for_long_comes_back() {
     world.run(world.now + 100_000);
     let heights = world.heights();
     assert!(world.ranges > 0 && heights[1] + 2 >= *heights.iter().max().unwrap(), "{heights:?}, {} ranges", world.ranges);
+}
+
+/// The member heard of no commit, but the second block shows that of the first: once it comes, and after a start.
+#[test]
+fn the_commit_that_a_block_shows_counts() {
+    let genesis = owner(0).genesis;
+    let certificate = |view: u64, block: Hash, phase: Phase| {
+        let votes = [0usize, 1, 2].map(|member| (member, keys::sign(member, phase, view, &block)));
+        Certificate::Of { view, block, joined: keys::join(MEMBERS, &votes).unwrap() }
+    };
+    for (starts_again, phase, height) in [(false, Phase::Commit, 1u64), (false, Phase::Vote, 0), (true, Phase::Commit, 1), (true, Phase::Vote, 0)] {
+        let mut world = World::new(78);
+        world.lossy = false;
+        world.run(world.now + 100);
+        let now = world.now + 100_000;
+        let Some(living) = &mut world.nodes[0].alive else { panic!("it runs") };
+        let first = living.worker.build(1, &genesis, &Certificate::Start, now, &|_| [0; SEAL_BYTES]).unwrap();
+        assert_eq!(living.worker.run(&first.hash), Verdict::Good);
+        let second = living.worker.build(2, &first.hash, &certificate(1, first.hash, phase), now + 8000, &|_| [0; SEAL_BYTES]).unwrap();
+        if starts_again {
+            assert_eq!(living.worker.run(&second.hash), Verdict::Good);
+            world.restart(0, 1);
+        } else {
+            for block in [first, second] {
+                let block = living.worker.bytes(&block.hash).unwrap();
+                let done = work(&mut living.worker, Job::Arrived { block }, now, &|_| [0; SEAL_BYTES]);
+                living.core.done(now, done);
+            }
+        }
+        world.run(world.now + 100);
+        let Some(living) = &mut world.nodes[0].alive else { panic!("it runs") };
+        assert_eq!(living.core.member().committed().number, height, "{starts_again} {phase:?}");
+        // Sent again, it costs the engine nothing once the first is in the archive, as after a start.
+        let block = living.worker.bytes(&second.hash).unwrap();
+        let done = work(&mut living.worker, Job::Arrived { block }, now, &|_| [0; SEAL_BYTES]);
+        assert!(!starts_again || done.shown.is_some() == (height == 0));
+    }
+}
+
+/// The engine may be far ahead of the archive, while the disk is slow. A commit of a block that is only final in memory is no foreign one.
+#[test]
+fn a_commit_that_is_not_in_the_archive_yet_stops_nobody() {
+    let mut world = World::new(80);
+    world.run(world.now + 100);
+    let certificate = |view: u64, block: Hash| {
+        let votes = [0usize, 1, 2].map(|member| (member, keys::sign(member, Phase::Commit, view, &block)));
+        Certificate::Of { view, block, joined: keys::join(MEMBERS, &votes).unwrap() }
+    };
+    let mut blocks: Vec<Link> = Vec::new();
+    for view in 1..=300u64 {
+        let parent = blocks.last().map_or(owner(0).genesis, |last| last.hash);
+        blocks.push(Link { hash: crypto::sha256(&view.to_le_bytes()), parent, number: view, view, time: view });
+    }
+    let Some(living) = &mut world.nodes[0].alive else { panic!("it runs") };
+    let last = blocks[299];
+    let fifth = blocks[4].hash;
+    for order in living.core.step(world.now, Event::Range { blocks, certificate: certificate(300, last.hash) }) {
+        // It enters view 301. The record names no block that hasn't run, so nothing goes into the archive.
+        if let Order::Write { ticket, .. } = order {
+            living.core.step(world.now, Event::Recorded { ticket });
+        }
+    }
+    assert_eq!(living.core.member().committed(), last);
+    for (block, is_asked) in [(fifth, false), ([5; 32], true)] {
+        let message = Message::Decide { view: 5, block, certificate: certificate(5, block) };
+        let orders = living.core.step(world.now, Event::Received { message });
+        assert_eq!(orders.iter().any(|order| matches!(order, Order::Work(Job::Compare { .. }))), is_asked);
+    }
+}
+
+/// On a new chain whose messages take no longer than 2 ms, so that certificates come back before the disk has what they are for. All
+/// blocks of the first turn become final in their own views, and nobody gives one up (ruling 60).
+#[test]
+fn quick_members_begin_a_chain() {
+    for seed in 1..=2u64 {
+        let mut world = World::new(seed);
+        (world.lossy, world.way) = (false, 2);
+        world.run(world.now + 40_000);
+        let heights = world.heights();
+        let view = world.nodes[0].alive.as_ref().unwrap().core.member().committed().view;
+        assert!(heights.iter().all(|height| *height >= 3 && *height == view), "{heights:?} {view}");
+    }
 }
 
 /// As `fleet.sh` does it: for half a minute one member after the other is killed and started again within seconds. Then nobody disturbs them.
