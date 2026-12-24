@@ -143,9 +143,8 @@ This is the crate `ask`:
   start with `Record::new`, as nobody would answer anybody after `Record::lost`.
 - Floor 0 says that the key never signed anything on this genesis block, Timeouts included. A chain whose members only
   waited isn't new any more: with new folders and floor 0 the old timeout certificate still verifies, while its signers
-  have forgotten it. If no key ever cast a vote there, only Timeouts, such a chain may start again with one floor for all
-  members, above every view that any of them reached or gave up. If one did, or nobody can prove that none did, only a
-  new genesis block is safe: new folders throw all locks away, and a floor doesn't replace a lock.
+  have forgotten it. If more than f members lost their records, stop: neither new folders nor one floor for all is safe, as the folders
+  had the locks, and a floor doesn't replace a lock.
 - With four members all three others have to answer. That is the standard's rule, and an operator can give the floor.
 - A report has no place for the lock of the member that sends it, which may be higher than what the certificate shows. So
   one who comes back this way may have too low a lock, and counts as faulty until it has a new one. With more than f such
