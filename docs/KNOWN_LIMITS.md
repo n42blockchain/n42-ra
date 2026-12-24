@@ -45,9 +45,9 @@
   and calls that take more than 8 MiB together get an error.
   Estimates may differ between clients: some give the least gas that suffices, some allow 1.5 % more, some give at least 21000.
   Calls with overrides of the state, authorizations or blobs get an error. Nothing here signs, and nothing will.
-- **A question to `--http` can hold up a member's vote.** Calls and traces run on the thread that checks proposals. A proposal goes before all that wait, but not before the one that
-  runs. Of the calls with 30 million gas that were tried, multiplications modulo a number took longest, 1.0 s, hashes of 4 KiB 0.9 s, and 240,000 small calls 0.13 s, all without a
-  trace. A call may take the gas of a whole block, so with 480 million about 16 s, and somebody can ask again and again. So only the operator's own programs should reach the port of a member.
+- **A question to `--http` can hold up a member's vote for a moment.** Calls and traces run on the thread that checks proposals. A proposal goes before all that wait, but not before the
+  one that runs. A call gets at most 2^24 gas for its work, whatever it asks for. Of those tried, hashes of 4 KiB took longest, 0.26 s, and 120,000 small calls 0.03 s, without a trace.
+  After each question the thread is free of them for four times as long as it took. A trace runs a whole block again, and its worst wasn't measured: by the same hashes 480 million gas would take 7 s.
 - **`peers` has one lock for its router.** RPCs are read and hashed, and long messages framed, outside of it. A vote
   still can't overtake a block that is already on its way on the same stream.
 - **A member that catches up gives no votes for blocks.** It votes only for what it ran itself. So it counts as one of the t members that may fail.
