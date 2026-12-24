@@ -1,6 +1,7 @@
 //! On a chain that the other clients made.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::fs::read_to_string;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -92,6 +93,21 @@ fn blocks_and_their_transactions_are_found() {
         assert_eq!(result(&worker, "eth_getRawTransactionByBlockNumberAndIndex", &place), data(bytes));
         assert_eq!(parse(&result(&worker, "eth_getTransactionByBlockNumberAndIndex", &place)).as_ref(), Ok(&transactions[at]));
     }
+    // The raw forms give the hash of the block, its length, and the root of its receipts, which the next header has.
+    for by in [format!("[{}]", small(block.header.number)), format!("[{}]", data(&block.hash))] {
+        let raw = |method: &str| result(&worker, method, &by);
+        let header = verify::read::hex(raw("debug_getRawHeader").trim_matches('"').trim_start_matches("0x")).unwrap();
+        assert_eq!(keccak256(&header), block.hash);
+        let all = raw("debug_getRawBlock");
+        assert!(all.contains(&verify::read::text(&header)));
+        assert_eq!(member(&answer, "size"), Some(&Json::Text(format!("0x{:x}", all.len() / 2 - 2))));
+        let Ok(Json::List(receipts)) = parse(&raw("debug_getRawReceipts")) else { panic!() };
+        assert_eq!(receipts.len(), block.transactions.len());
+        let all = receipts.iter().map(|one| if let Json::Text(text) = one { text.trim_start_matches("0x") } else { panic!() });
+        assert_eq!(keccak256(&verify::read::hex(&all.collect::<String>()).unwrap()), blocks[block.header.number as usize].header.receipts_root);
+    }
+    let hash = format!("[{}]", data(&keccak256(&block.transactions[0])));
+    assert_eq!(result(&worker, "debug_getRawTransaction", &hash), data(&block.transactions[0]));
     // One that isn't final here isn't there, and neither is a place after the last one.
     assert_eq!(result(&worker, "eth_getBlockByHash", &format!("[{},false]", data(&blocks[FINAL].hash))), "null");
     assert_eq!(result(&worker, "eth_getBlockByNumber", "[\"0xffffffffffffffff\",false]"), "null");
@@ -103,7 +119,7 @@ fn blocks_and_their_transactions_are_found() {
 }
 
 #[test]
-fn accounts_are_those_of_the_latest_block_only() {
+fn accounts_are_those_after_the_block_that_was_asked_for() {
     let (mut worker, blocks) = worker();
     let sender = blocks[..FINAL].iter().flat_map(|block| &block.transactions).next().unwrap();
     let chain = worker.checks().genesis.settings.chain;
@@ -123,8 +139,38 @@ fn accounts_are_those_of_the_latest_block_only() {
     for slot in ["0x", "0x05", &format!("0x{}", "0".repeat(64))] {
         assert_eq!(result(&worker, "eth_getStorageAt", &format!("[{},\"{slot}\"]", data(&sender))), data(&[0; 32]), "{slot}");
     }
-    // An old state isn't kept, so no other one may be shown for it.
-    assert_eq!(result(&worker, "eth_getBalance", &of("\"0xb\"")), "-32000");
+    // There is none after a block that isn't here.
+    assert_eq!(result(&worker, "eth_getBalance", &of("\"0xd\"")), "4444");
+    // Nor after a start for what was final before, and the answer says what there is.
+    let last = worker.borrow().last_final().number;
+    assert_eq!(worker.borrow().oldest(), 0);
+    let refusal = then(&mut worker.borrow_mut(), last + 1).err().unwrap();
+    assert_eq!(refusal.1, format!("pruned history unavailable: the state is only here after the blocks 0 to {last}"));
+
+    // Another worker is asked right after each block, before any is final.
+    let genesis = read_to_string("testdata/recorded/contracts-genesis.json").unwrap();
+    let chain = Chain::new(&genesis).unwrap().with_checks_for_tests(|_, _| Ok(None), |_, _, root| Some(*root));
+    let mut other = Worker::open(FaultyDisk::new(1), FaultyDisk::new(2), chain, Sizes { piece: 300, blocks: 3, bytes: u64::MAX }).unwrap().worker;
+    let all = blocks[..FINAL].iter().flat_map(|block| &block.transactions).map(|bytes| Transaction::read(bytes, worker.borrow().checks().genesis.settings.chain).unwrap());
+    let touched: Vec<Address> = all.flat_map(|transaction| [Some(transaction.sender), transaction.to]).flatten().collect();
+    let slots: Vec<Hash> = (0..4u8).map(|slot| U256::from_u64(slot as u64).to_bytes()).collect();
+    let mut hash = other.last_final().hash;
+    let mut values = BTreeSet::new();
+    for number in 0..=FINAL {
+        if number > 0 {
+            hash = blocks[number - 1].hash;
+            other.arrived(&body::write(&blocks[number - 1])).unwrap();
+            assert_eq!(other.run(&hash), Verdict::Good);
+        }
+        let (then, mut worker) = (other.world(&hash).unwrap(), worker.borrow_mut());
+        let past = worker.then(number as u64).unwrap();
+        for address in &touched {
+            assert_eq!(past.account(address), then.account(address), "{number}");
+            slots.iter().for_each(|slot| assert_eq!(past.slot(address, slot), then.slot(address, slot), "{number}"));
+        }
+        values.insert(format!("{:?}", past.account(&sender)));
+    }
+    assert!(values.len() > 2);
 }
 
 #[test]
@@ -472,4 +518,31 @@ fn blocks_get_most_of_the_time_of_their_thread() {
     }
     // Three times the errand, and twice the rest between them.
     assert!(began.elapsed() >= long * 11);
+}
+
+/// `profile` tests what is in a proof.
+#[test]
+fn proofs_lead_to_the_root_in_the_next_header() {
+    let (mut worker, blocks) = worker();
+    let sender = blocks[..FINAL].iter().flat_map(|block| &block.transactions).next().unwrap();
+    let sender = execute::transaction::Transaction::read(sender, worker.checks().genesis.settings.chain).unwrap().sender;
+    // The root after the last block is in none that is final.
+    let account = worker.then(FINAL as u64 - 1).unwrap().account(&sender);
+    let worker = RefCell::new(worker);
+    let ask = |slots: &str, block: &str| result(&worker, "n42_getProof", &format!("[{},[{slots}],{block}]", data(&sender)));
+    let text = ask("\"0x5\"", "\"latest\"");
+    assert!(text.contains(&format!("\"stateRoot\":{}", data(&blocks[FINAL - 1].header.state_root))), "{text}");
+    let key = profile::account::account_key(&sender);
+    let start = format!("\"account\":{{\"key\":{},\"found\":true,\"value\":{},\"proof\":\"0x02{}", data(&key), data(&account.encode()), verify::read::text(&key));
+    assert!(text.contains(&start), "{text}");
+    assert!(text.contains(&format!("\"slot\":\"0x{}5\"", "0".repeat(63))) && text.contains("\"found\":false,\"value\":null,\"proof\":null"), "{text}");
+    assert_eq!(result(&worker, "eth_getProof", "[]"), "-32004");
+    assert_eq!(ask("\"0x5\"", &small(FINAL as u64 - 1)), text);
+    for number in 0..FINAL - 1 {
+        let root = data(&blocks[number].header.state_root);
+        assert!(ask("", &small(number as u64)).contains(&format!("\"stateRoot\":{root},\"anchorNumber\":{}", small(number as u64 + 1))), "{number}");
+    }
+    // Neither what no header shows yet nor a long list.
+    assert_eq!(ask("", &small(FINAL as u64)), "-32001");
+    assert_eq!(ask(&vec!["\"0x0\""; 101].join(","), "null"), "-32602");
 }

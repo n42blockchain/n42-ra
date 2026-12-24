@@ -1,5 +1,6 @@
 //! The vectors are those that gov5 publishes; testdata/README.md says how they got here.
 
+use std::collections::BTreeMap;
 use std::fs::{read_dir, read_to_string};
 
 use bls::{PublicKey, SecretKey};
@@ -15,7 +16,7 @@ use crate::message::{Message, OpenError, Vote};
 use crate::number::{hex_digit, U256};
 use crate::rlp::{Reader, RlpError, Writer};
 use crate::trie::list_root;
-use crate::twigs::{Change, Twigs};
+use crate::twigs::{Change, Past, Twigs};
 
 pub fn hex(text: &str) -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -290,6 +291,90 @@ fn the_tree_has_the_roots_of_gov5_over_more_than_a_twig() {
     assert_eq!(tree.live_count().to_string(), vector[4]);
     assert_eq!(tree.get(&key(7)), Some(&1_000_007u64.to_le_bytes()[..]));
     assert_eq!(tree.get(&key(9)), None);
+}
+
+/// Whoever has the root alone can check a proof (`VerifyProof` of gov5).
+fn proved(proof: &[u8], root: &[u8; 32]) -> Option<([u8; 32], Vec<u8>)> {
+    let join = |left: &[u8], right: &[u8]| crypto::blake3(&[left, right].concat());
+    let (key, slot) = (&proof[1..33], u64::from_le_bytes(proof[33..41].try_into().unwrap()) as usize);
+    let (beside, bits) = (&proof[42..42 + 352], &proof[394..650]);
+    let above = &proof[651..651 + 32 * proof[650] as usize];
+    let value = &proof[655 + above.len()..];
+    let length = u32::from_le_bytes(proof[651 + above.len()..655 + above.len()].try_into().unwrap());
+    if (proof[0], proof[41], length as usize) != (2, 11, value.len()) || bits[slot % 2048 / 8] >> (slot % 8) & 1 == 0 {
+        return None;
+    }
+    let climb = |start: [u8; 32], at: usize, beside: &[u8]| {
+        beside.chunks(32).enumerate().fold(start, |node, (level, other)| if at >> level & 1 == 0 { join(&node, other) } else { join(other, &node) })
+    };
+    let twig = climb(crypto::blake3(&[&[1], key, value].concat()), slot % 2048, beside);
+    let twig = join(&twig, &crypto::blake3(&[&[3], bits].concat()));
+    (climb(twig, slot / 2048, above) == *root).then(|| (key.try_into().unwrap(), value.to_vec()))
+}
+
+#[test]
+fn each_live_key_has_a_proof_and_no_other() {
+    let mut tree = Twigs::new();
+    let key = |number: u64| crypto::blake3(&number.to_le_bytes());
+    for number in 0..5000u64 {
+        tree.set(key(number % 3000), number.to_le_bytes().to_vec());
+    }
+    tree.remove(&key(4));
+    let (root, filled) = (tree.root(), std::mem::take(&mut tree.filled));
+    assert_eq!(filled.iter().map(|(twig, leaves)| (*twig, leaves.len())).collect::<Vec<_>>(), [(0, 2048), (1, 2048)]);
+    let leaves = |twig: usize| filled.get(twig).map(|(_, leaves)| leaves.clone());
+    let prove = |key: [u8; 32], leaves: &dyn Fn(usize) -> Option<Vec<[u8; 32]>>| tree.then(&[]).prove(&[key], leaves).map(|(found, mut proofs)| {
+        assert_eq!(found, root);
+        proofs.remove(0)
+    });
+    for number in (0..3000u64).step_by(97) {
+        let proof = prove(key(number), &leaves).unwrap().unwrap();
+        let value = if number < 2000 { number + 3000 } else { number };
+        assert_eq!(proved(&proof, &root), Some((key(number), value.to_le_bytes().to_vec())));
+        // Any other root, value, slot or bit is refused.
+        assert_eq!(proved(&proof, &key(0)), None);
+        for at in [1, 33, 50, 400, 660, proof.len() - 1] {
+            let mut wrong = proof.clone();
+            wrong[at] ^= 1;
+            assert_eq!(proved(&wrong, &root), None, "{at}");
+        }
+    }
+    assert_eq!((prove(key(4), &leaves), prove(key(3000), &leaves)), (Some(None), Some(None)));
+    // A full twig's leaves have to be there, and to be its own. Key 2500 is in the second one.
+    assert_eq!(prove(key(2500), &|_| None), None);
+    assert_eq!(prove(key(2500), &|_| leaves(0)), None);
+}
+
+/// Blocks of very different length: some fill a twig to its last slot, or several, and some write nothing.
+#[test]
+fn a_tree_shows_each_earlier_block_as_it_was() {
+    let mut tree = Twigs::new();
+    let key = |number: u64| crypto::blake3(&number.to_le_bytes());
+    let keys: Vec<[u8; 32]> = (0..900).step_by(23).map(key).collect();
+    let mut random = 7u64;
+    let mut next = |below: u64| {
+        random = random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (random >> 33) % below
+    };
+    let (mut seen, mut past) = (Vec::new(), Vec::new());
+    for writes in [0usize, 5, 2043, 0, 1, 2047, 300, 5000, 7, 100, 0] {
+        let all = |tree: &Twigs, past: &[Past]| tree.then(past).prove(&keys, &|_| None).unwrap();
+        seen.push((tree.root(), all(&tree, &[]), keys.iter().map(|key| tree.get(key).map(|value| value.to_vec())).collect::<Vec<_>>()));
+        let mut changes = BTreeMap::new();
+        while changes.values().filter(|value: &&Option<Vec<u8>>| value.is_some()).count() < writes {
+            changes.insert(key(next(900.max(2 * writes as u64))), (next(5) > 0).then(|| next(1 << 30).to_le_bytes().to_vec()));
+        }
+        past.push(tree.apply_for_now(changes.into_iter().map(|(key, value)| Change { key, value }).collect()).1.into_past());
+    }
+    for (at, (root, proofs, values)) in seen.iter().enumerate() {
+        let then = tree.then(&past[at..]);
+        assert_eq!(then.prove(&keys, &|_| None).as_ref(), Some(proofs), "{at}");
+        assert_eq!(proofs.0, *root);
+        for ((key, value), proof) in keys.iter().zip(values).zip(&proofs.1) {
+            assert_eq!(then.get(key), value.as_deref());
+            assert_eq!(proof.as_ref().and_then(|proof| proved(proof, root)), value.clone().map(|value| (*key, value)));
+        }
+    }
 }
 
 /// A tree from the disk goes on as the one that was written there, whether its last twig is empty, begun or full.
