@@ -138,6 +138,8 @@ start owes-without-a-floor 's/^\(        let owes = .*\) \&\& !self\.record\.abs
 start stored-is-ignored 's/^            block\.is_stored |= is_stored;$/            let _ = block;/'
 start ran-is-not-stored '/block\.ran = block\.progress/{n;s/.*//}'
 start range-from-anywhere 's/^        if !starts_right || /        if /'
+start lock-of-another-chain 's/^                if let Ancestry::Conflict = self\.ancestry(.*$/                if false {/'
+start old-commit-in-a-timeout 's/^        if self\.is_foreign(certificate\.view(), .*$/        if false {/'
 start start-on-any-chain 's/^        if !is_halted \&\& (.*$/        if false {/'
 for job in "${jobs[@]}"; do wait "$job" || bad=1; done
 [ $bad = 0 ] || { echo "MUTANTS FAILED: something was missed" >&2; exit 1; }
