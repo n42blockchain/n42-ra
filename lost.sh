@@ -36,6 +36,12 @@ kill -KILL "${members[2]}"; wait "${members[2]}" 2> /dev/null || true
 mv "$folder/member-2/record" "$folder/record-2"
 before=$(last log-2)
 sleep 2
+# Blocks without anything of a record are no start, whatever the floor. It may have stopped for good.
+for word in "" "--floor 1000000"; do
+  start 2 log-blocks $word; status=0; wait "${members[2]}" || status=$?
+  [ $status = 1 ] && grep -q "nothing of a record" "$folder/log-blocks" && [ ! -e "$folder/member-2/record" ] || fail "it starts beside its blocks without a record"
+done
+mv "$folder/member-2" "$folder/blocks-2"; mkdir "$folder/member-2"
 # Without a word of its operator it asks nobody, and says what it needs.
 start 2 log-waits
 within 20 "it doesn't say what it needs" grep -q '^ERROR: signs nothing, as it lost its record: it needs a floor' "$folder/log-waits"
@@ -57,7 +63,7 @@ awk '/^the reports of the others give the floor/ { given = NR; floor = $NF }
 # The same happens to another one, which first starts without a floor, and then its operator gives one. Its record of the first
 # start knows nothing, so the operator is heard.
 kill -KILL "${members[1]}"; wait "${members[1]}" 2> /dev/null || true
-mv "$folder/member-1/record" "$folder/record-1"
+mv "$folder/member-1/record/record" "$folder/record-1"
 # It knows nobody, and nobody finds it, so that no reports give it a floor before it is stopped.
 OTHERS='' AT=$((base + 4)) start 1 log-silent
 within 10 "it doesn't say that its record is gone" grep -q '^odd: this member goes on without its record' "$folder/log-silent"
