@@ -19,7 +19,7 @@ mapfile -t names < "$folder/names"
 start() {
   local me=$1 log=$2 others=() at; shift 2
   for at in ${OTHERS-0 1 2 3}; do [ "$at" = "$me" ] || others+=("127.0.0.1:$((base + at))/${names[at]}"); done
-  "$program" "$folder/genesis.json" "$folder/member-$me" "$folder/keys-$me" "127.0.0.1:${AT:-$((base + me))}" "$@" "${others[@]}" \
+  "$program" "$folder/genesis.json" "$folder/${IN:-member-$me}" "$folder/keys-$me" "127.0.0.1:${AT:-$((base + me))}" "$@" "${others[@]}" \
     > "$folder/$log" 2>&1 & members[me]=$!
 }
 last() { awk '$1 == "final" { n = $2 } END { print n + 0 }' "$folder/$1"; }
@@ -36,6 +36,12 @@ kill -KILL "${members[2]}"; wait "${members[2]}" 2> /dev/null || true
 mv "$folder/member-2/record" "$folder/record-2"
 before=$(last log-2)
 sleep 2
+# Blocks without anything of a record are no start, whatever the floor. It may have stopped for good.
+for word in "" "--floor 1000000"; do
+  start 2 log-blocks $word; status=0; wait "${members[2]}" || status=$?
+  [ $status = 1 ] && grep -q "nothing of a record" "$folder/log-blocks" && [ ! -e "$folder/member-2/record" ] || fail "it starts beside its blocks without a record"
+done
+mv "$folder/member-2" "$folder/blocks-2"; mkdir "$folder/member-2"
 # Without a word of its operator it asks nobody, and says what it needs.
 start 2 log-waits
 within 20 "it doesn't say what it needs" grep -q '^ERROR: signs nothing, as it lost its record: it needs a floor' "$folder/log-waits"
@@ -54,10 +60,23 @@ awk '/^the reports of the others give the floor/ { given = NR; floor = $NF }
        print "floor " floor ", commit of view " commit ", first signature in view " view " and not up to " above
        exit !(given && given < free && free < signed && commit > floor && above >= commit && view > above)
      }' "$folder/log-again" || fail "it signed too early"
+# A second process with the key of member 2 begins with nothing, and the first one ends. It hears what its key signed, and signs only
+# above that, once there is a commit above.
+first=${members[2]}; mkdir "$folder/second"
+IN=second AT=$((base + 4)) start 2 log-second-key --new; members+=("$first")
+sleep 2; kill -0 "$first" || fail "the first process ended"
+kill -KILL "$first"; wait "$first" 2> /dev/null || true
+within 60 "it doesn't hear its own key" grep -q "^ERROR: this key has signed elsewhere, in view" "$folder/log-second-key"
+within 60 "it never signs again" grep -q "^may sign above view" "$folder/log-second-key"
+sleep 5; kill -KILL "${members[2]}"; wait "${members[2]}" 2> /dev/null || true
+awk '/^ERROR: this key has signed elsewhere/ { split($9, part, ":"); heard = part[1] + 0 }
+     /^own signature/ && heard { split($4, part, "="); if (part[2] <= heard) wrong = 1; signed++ }
+     END { print "heard its key in view " heard ", and signed " signed + 0 " times above"; exit wrong || !signed }' "$folder/log-second-key" || fail "it signed too early"
+IN=second start 2 log-second-on
 # The same happens to another one, which first starts without a floor, and then its operator gives one. Its record of the first
 # start knows nothing, so the operator is heard.
 kill -KILL "${members[1]}"; wait "${members[1]}" 2> /dev/null || true
-mv "$folder/member-1/record" "$folder/record-1"
+mv "$folder/member-1/record/record" "$folder/record-1"
 # It knows nobody, and nobody finds it, so that no reports give it a floor before it is stopped.
 OTHERS='' AT=$((base + 4)) start 1 log-silent
 within 10 "it doesn't say that its record is gone" grep -q '^odd: this member goes on without its record' "$folder/log-silent"
@@ -100,14 +119,6 @@ grep -q "STOPPED: disk space" "$folder/member-3/stop_reason.txt" || fail "it doe
 start 3 log-room; sleep 5; kill -0 "${members[3]}" || fail "it doesn't start again"
 grep "own signature" "$folder/log-0" | sort | uniq -d | grep . && fail "it says a signature twice"
 grep -q "own signature kind=commit_vote view=[0-9]* block=0x" "$folder/log-0" || fail "it doesn't say what it signs"
-
-# A second process with the key of member 2 begins with nothing, while the first one goes on.
-mkdir "$folder/second"; mv "$folder/member-2" "$folder/first"; mv "$folder/second" "$folder/member-2"; first=${members[2]}
-AT=$((base + 4)) start 2 log-second-key --new; second=${members[2]}; members+=("$first"); members[2]=$first
-within 40 "it doesn't hear its own key" grep -q "^ERROR: this key has signed elsewhere, in view" "$folder/log-second-key"
-sleep 20
-! grep "own signature" "$folder/log-second-key" || fail "two processes sign with one key"
-kill -KILL "$second"; wait "$second" 2> /dev/null || true; rm -r "$folder/member-2"; mv "$folder/first" "$folder/member-2"
 
 # The same number with two hashes is a fork.
 [ -z "$(awk '$1 == "final" { print $2, $3 }' "$folder"/log-* | sort -u | awk '{ print $1 }' | uniq -d)" ] || fail "FORK"
