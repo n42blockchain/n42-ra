@@ -30,7 +30,9 @@
   Questions run on the thread that runs the blocks: one of them can hold it for a call of a block's gas, and all together for a
   fifth of the time. There are at most 32 callers, 1 MiB in a question, 100,000 blocks, 10,000 logs and about 16 MiB in an answer.
   Pages in a browser get none. `pending` is the same as `latest`, except for a nonce, which counts the pool.
-  `eth_syncing` relies on the heights that peers tell, which may be old. Not there yet: `eth_getProof`, `debug_*` and `trace_*`.
+  `eth_syncing` relies on the heights that peers tell, which may be old. Not there yet: `eth_getProof`, `trace_*`,
+  and all of `debug_*` but `getRawHeader`, `getRawBlock`, `getRawTransaction` and `getRawReceipts`. A raw receipt has the form over
+  which the next header's root is made, without a type and a bloom.
   Calls with overrides of the state, authorizations or blobs get an error. Nothing here signs, and nothing will.
 - **`peers` has one lock for its router.** RPCs are read and hashed, and long messages framed, outside of it. A vote
   still can't overtake a block that is already on its way on the same stream.
