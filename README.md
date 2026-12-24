@@ -96,6 +96,7 @@ a machine with benchmarks.
 
 ## Documents
 
+- [SECOND_MACHINE.md](docs/SECOND_MACHINE.md) (in Chinese): an invitation to join a test chain from a Windows computer
 - [PLAN.md](docs/PLAN.md) (in Chinese): the goals, choices and milestones
 - [PROFILE1.md](docs/PROFILE1.md): what joining the other clients takes
 - [HOTSTUFF2.md](docs/HOTSTUFF2.md): where each rule of the paper is in the code
