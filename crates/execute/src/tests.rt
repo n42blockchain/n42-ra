@@ -13,7 +13,7 @@ use profile::twigs::Fresh;
 use profile::{Address, Hash};
 
 use crate::branches::{BranchError, Branches};
-use crate::block::{execute, execute_for_now, read_all, Block, Invalid, Outcome, Refusal, WITHDRAWALS};
+use crate::block::{execute, execute_for_now, head_of, read_all, transact, try_all, Block, BlockGas, Invalid, Outcome, Read, Refusal, WITHDRAWALS};
 use crate::gas;
 use crate::receipt::{bloom, receipts_root, rewards_root, Receipt};
 use crate::transaction::{Authorization, Transaction, TransactionError};
@@ -1033,4 +1033,96 @@ fn nothing_runs_on_a_broken_state() {
         assert_eq!(branches.finalize(&block).err(), Some(BranchError::Broken));
     }
     assert_eq!(branches.run(&block_on(1, 9, genesis, &[]), &[]).err(), Some(BranchError::Broken));
+}
+
+/// A block may declare more gas than its limit, as long as it uses less. What fits runs ahead, and one that declares all of it doesn't
+/// keep the others from that.
+#[test]
+fn declared_gas_limits_what_runs_ahead() {
+    let mut world = world_with_requests(BUSY);
+    let name = |at: usize| -> Address { [at as u8 + 1; 20] };
+    for at in 0..100usize {
+        world.set_account(name(at), Account { nonce: 0, balance: number(1 << 60), code_hash: crypto::keccak256(&[]) });
+    }
+    world.finish();
+    let block = Block { gas_limit: 1_000_000, ..block_on(1, 1, [9; 32], &[]) };
+    let ahead = |gas: &dyn Fn(usize) -> u64| {
+        let transfer = |at: usize| Transaction {
+            kind: 2,
+            hash: [0; 32],
+            sender: name(at),
+            nonce: 0,
+            tip: number(0),
+            fee: number(50),
+            gas: gas(at),
+            to: Some([0xee; 20]),
+            value: number(1),
+            data: Vec::new(),
+            access: Vec::new(),
+            authorizations: Vec::new(),
+            names_chain: true,
+        };
+        let reads: Vec<Read> = (0..100usize).map(|at| Ok(transfer(at))).collect();
+        let mut left = block.gas_limit;
+        let tried = try_all(&world, &block, &head_of(&block), &reads, &mut left);
+        (tried.iter().map(|one| one.is_some() as usize).sum::<usize>(), left)
+    };
+    assert_eq!(ahead(&|_| 25_000), (40, 0));
+    assert_eq!(ahead(&|at| if at == 0 { 990_001 } else { 100_000 }), (1, 9_999));
+    assert_eq!(ahead(&|at| if at == 0 { 1_000_001 } else { 100_000 }), (10, 0));
+}
+
+/// Random transactions that often read what others in the block wrote, the maker's balance too, do the same as one after the other.
+#[test]
+fn conflicts_run_as_if_one_by_one() {
+    // They count in a slot, write down the balance of an address, or that of the maker, or end themselves.
+    let codes = ["5f35805460010190555b00", "5f35315f355500", "41315f355500", "5f35ff"];
+    let name = |at: u64| -> Address { if at == 0 { [0xaa; 20] } else { [at as u8; 20] } };
+    let mut dice = Dice(3);
+    for count in [9u64, 60, 200, 2100] {
+        let mut world = world_with_requests("00");
+        for (at, code) in codes.iter().enumerate() {
+            let code = hex(code);
+            world.add([0xc0 + at as u8; 20], Account { nonce: 1, balance: number(5), code_hash: crypto::keccak256(&code) }, code);
+        }
+        for at in 0..160u64 {
+            world.set_account(name(at), Account { nonce: 0, balance: number(1 << 60), code_hash: crypto::keccak256(&[]) });
+        }
+        world.finish();
+        let mut nonces = [0u64; 160];
+        let mut reads: Vec<Read> = Vec::new();
+        for _ in 0..count {
+            let (from, about) = (dice.below(160), name(dice.below(160)));
+            let kind = dice.below(40) as u8;
+            let to = if kind < 24 { Some([0xc0 + kind % 3; 20]) } else if kind == 24 { Some([0xc3; 20]) } else if kind < 30 { None } else { Some(about) };
+            let data = if to.is_none() { hex("60015f5360015ff3") } else { [&[0u8; 12][..], &about].concat() };
+            reads.push(Ok(Transaction {
+                kind: 2,
+                hash: [0; 32],
+                sender: name(from),
+                nonce: nonces[from as usize],
+                tip: number(dice.below(2)),
+                fee: number(50),
+                gas: 400_000,
+                to,
+                value: number(dice.below(1000)),
+                data,
+                access: Vec::new(),
+                authorizations: Vec::new(),
+                names_chain: true,
+            }));
+            nonces[from as usize] += 1;
+        }
+        let raw = vec![Vec::new(); reads.len()];
+        let empty = Block { gas_limit: 2_000_000_000, ..block_on(1, 1, [9; 32], &[]) };
+        let block = Block { transactions: &raw, ..empty };
+        let mut other = world.clone();
+        crate::block::run(&mut other, &empty, &[]).unwrap();
+        let mut gas = BlockGas::default();
+        let one_by_one: Vec<Receipt> =
+            reads.iter().enumerate().map(|(at, read)| transact(&mut other, &block, &head_of(&block), &mut gas, at, read.clone()).unwrap()).collect();
+        assert!(crate::block::run(&mut world, &block, &reads).unwrap().receipts == one_by_one, "{count}");
+        assert_eq!(world.difference(&other), None);
+        assert!(world.finish() == other.finish());
+    }
 }
