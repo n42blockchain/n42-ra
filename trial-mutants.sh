@@ -143,6 +143,8 @@ start lock-of-another-chain 's/^            if let (true, Ancestry::Conflict) = 
 start old-commit-in-a-timeout 's/^        if self\.is_foreign(certificate\.view(), .*$/        if false {/'
 start help-in-the-step-of-a-halt '/^                \/\/ A member that has just halted signs nothing more/,/^                }/d'
 start forks-shown-by-headers 's/^        if let Some(proofs) = self\.fork() {$/        if let Some(proofs) = None {/'
+start commit-of-a-range-told-late 's/^        self\.tell(certificate);$//'
+start two-commits-of-one-view 's/^            if let Some(told) = self\.told\.values().*$/            if let Some(told) = None {/'
 start start-on-any-chain 's/^        if !is_halted \&\& (.*$/        if false {/'
 for job in "${jobs[@]}"; do wait "$job" || bad=1; done
 [ $bad = 0 ] || { echo "MUTANTS FAILED: something was missed" >&2; exit 1; }
