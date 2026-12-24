@@ -52,8 +52,9 @@ done
 sleep $((seconds - SECONDS))
 wait "$load" || fail "the transfers"
 # Another program runs all blocks again from genesis, and checks every seal, result and root.
-timeout 60 "$follow" --live "$folder/genesis.json" "127.0.0.1:$((base + 1))/${names[1]}" "$(last 1)" > "$folder/log-follow" 2>&1 \
-  || fail "follow finds something else"
+height=$(last 1)
+timeout 60 "$follow" "$folder/genesis.json" "$folder/member-1/archive" > "$folder/log-follow" 2>&1 || fail "follow finds something else"
+[ "$(awk '/ transactions, all as recorded$/ { print $1 }' "$folder/log-follow")" -ge "$height" ] || fail "follow had not all blocks"
 sent=$(awk '$1 == "sent" { print $2 }' "$folder/log-load")
 grep -q "with $sent transactions" "$folder/log-follow" || { cat "$folder/log-load"; tail -n 3 "$folder/log-follow"; fail "not all transfers are final"; }
 for me in "${all[@]}"; do kill -0 "${members[me]}" 2> /dev/null || fail "member $me has ended"; done
