@@ -3,6 +3,9 @@
 use std::sync::Arc;
 
 use super::*;
+use crate::start::Disks;
+use crate::take;
+use peers::request::Request;
 use verify::archive::empty;
 use verify::state::State;
 use verify::taken::{Base, Taking};
@@ -50,10 +53,7 @@ fn pieces(giver: &mut Worker<FaultyDisk>, from: u64) -> Pieces {
 fn nearly_full_pieces() -> &'static Pieces {
     static PIECES: OnceLock<Pieces> = OnceLock::new();
     PIECES.get_or_init(|| {
-        let mut giver = open_nearly_full(&three(0)).worker;
-        giver.keep_past();
-        end_all(&mut giver, blocks_of_four()).unwrap();
-        pieces(&mut giver, 1)
+        pieces(&mut nearly_full_giver(), 1)
     })
 }
 
@@ -325,4 +325,133 @@ fn blocks_from_before_the_state_arent_missed() {
     assert!(work(&mut worker, Job::Compare { block: links[2] }, 0, &sealer(1)).event.is_none());
     drop(worker);
     assert_eq!(open(&disks).last_final().hash, old);
+}
+
+/// How a peer answers. All of them have the same state.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Way {
+    Honest,
+    /// It says nothing at all, or nothing any more after so many answers.
+    Silent { after: usize },
+    /// One bit of each answer of this kind is wrong, at this place from the end.
+    Liar { protocol: &'static str, at: usize },
+    /// Its pages name one slot more, which nothing in them shows.
+    NextSlot,
+    /// Its pages have one twig each, and may name one slot more from the second on.
+    Pages { is_wrong: bool },
+    /// It ends each answer after its first part.
+    Short,
+}
+
+fn nearly_full_giver() -> Worker<FaultyDisk> {
+    let mut giver = open_nearly_full(&three(0)).worker;
+    giver.keep_past();
+    end_all(&mut giver, blocks_of_four()).unwrap();
+    giver
+}
+
+/// What came of all these peers, and how often each was asked.
+fn taken_from(giver: &mut Worker<FaultyDisk>, ways: &[Way], disks: &Three, rounds: usize) -> (Result<(), String>, Vec<usize>) {
+    let (mut asked, mut left) = (vec![0; ways.len()], rounds);
+    let mut peers = || {
+        left = left.saturating_sub(1);
+        if left == 0 { Vec::new() } else { (0..ways.len()).collect() }
+    };
+    let mut ask = |peer: usize, request: Request| {
+        asked[peer] += 1;
+        let mut parts = match &request {
+            Request::State { protocol: STATE_PAGE, body } if matches!(ways[peer], Way::Pages { .. }) => give(giver, STATE_PAGE, &[&body[..40], &[1, 0, 0, 0], &body[44..]].concat()),
+            Request::State { protocol, body } => give(giver, protocol, body),
+            Request::Range { start, count } => (*start..start + count).map_while(|number| giver.final_bytes(number)).map(Part::Block).collect(),
+            other => panic!("{other:?}"),
+        };
+        match ways[peer] {
+            Way::Honest => {}
+            Way::Silent { after } => parts.truncate(if asked[peer] > after { 0 } else { usize::MAX }),
+            Way::Short => parts.truncate(1),
+            Way::Liar { protocol, at } if protocol == request.protocol() => {
+                for part in &mut parts {
+                    if let Part::State { code: 0, body } | Part::Block(body) = part {
+                        let place = body.len().saturating_sub(at + 1);
+                        body[place] ^= 1;
+                    }
+                }
+            }
+            Way::Liar { .. } => {}
+            Way::Pages { is_wrong: false } => {}
+            Way::NextSlot | Way::Pages { .. } => {
+                if let (STATE_PAGE, Some(Part::State { body, .. })) = (request.protocol(), parts.first_mut()) {
+                    if ways[peer] != Way::NextSlot && body[88..96] == [0; 8] {
+                        return parts;
+                    }
+                    let next = u64::from_le_bytes(body[72..80].try_into().unwrap());
+                    body[72..80].copy_from_slice(&(next + 1).to_le_bytes());
+                }
+            }
+        }
+        parts
+    };
+    let disks = Disks { record: FaultyDisk::new(7), blocks: disks[2].clone(), archive: disks[0].clone(), state: disks[1].clone(), receipts: None };
+    let result = take::take(disks, nearly_full_chain(), SIZES, &mut peers, &mut ask);
+    (result, asked)
+}
+
+/// Whoever lies, stops or says nothing is left alone, and one honest peer is enough, whoever begins.
+#[test]
+fn one_honest_peer_is_enough() {
+    let liar = |protocol, at| Way::Liar { protocol, at };
+    let others = [
+        Way::Silent { after: 0 },
+        Way::Silent { after: 3 },
+        liar(STATE_BLOCKS, 45),
+        liar(peers::request::RANGE, 0),
+        liar(STATE_PAGE, 60),
+        liar(STATE_TWIGS, 9),
+        Way::Pages { is_wrong: false },
+        Way::Pages { is_wrong: true },
+        Way::Short,
+    ];
+    let mut giver = nearly_full_giver();
+    for other in others {
+        for ways in [[other, Way::Honest], [Way::Honest, other]] {
+            let disks = three(1);
+            let (result, asked) = taken_from(&mut giver, &ways, &disks, 4);
+            assert_eq!(result, Ok(()), "{ways:?}");
+            assert!(asked.iter().all(|count| *count < 16), "{ways:?} {asked:?}");
+            assert_eq!(open_nearly_full(&disks).worker.last_final().number, 2);
+        }
+    }
+}
+
+/// The vector of the addendum: the first giver names a wrong next slot, and two others the right one. No twig fits the first page, and nobody can tell
+/// why. So another one begins, and the first is asked for a page last.
+#[test]
+fn a_wrong_next_slot_costs_one_attempt() {
+    let ways = [Way::NextSlot, Way::Honest, Way::Honest];
+    let mut giver = nearly_full_giver();
+    for at in 0..3 {
+        let mut ways = ways;
+        ways.rotate_right(at);
+        let disks = three(2);
+        // One round is enough.
+        assert_eq!(taken_from(&mut giver, &ways, &disks, 2).0, Ok(()));
+        assert_eq!(open_nearly_full(&disks).worker.last_final().number, 2);
+    }
+}
+
+/// Without an honest peer it tries again in each round, and nothing on the disk counts.
+#[test]
+fn liars_alone_give_no_state() {
+    let ways = [Way::NextSlot, Way::Liar { protocol: STATE_BLOCKS, at: 45 }, Way::Silent { after: 0 }];
+    let disks = three(3);
+    let mut giver = nearly_full_giver();
+    let (result, asked) = taken_from(&mut giver, &ways, &disks, 3);
+    assert!(result.unwrap_err().contains("no peer"));
+    assert!(asked.iter().all(|count| (2..40).contains(count)), "{asked:?}");
+    assert_eq!(open_nearly_full(&disks).worker.last_final().number, 0);
+    // A log of blocks, or a record, isn't taken over.
+    let used = three(4);
+    used[2].clone().create("something").unwrap();
+    let (result, asked) = taken_from(&mut giver, &[Way::Honest], &used, 2);
+    assert!(result.unwrap_err().contains("has a chain") && asked == [0]);
 }

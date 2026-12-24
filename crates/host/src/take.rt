@@ -1,0 +1,186 @@
+//! Takes the state after a recent final block from peers, for a node that has nothing yet and isn't a member (N42-SYNC-SPEC, 5.3). `verify::taken` checks
+//! each piece before it counts, so nobody is trusted in anything. One question is open at a time.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use peers::request::{Part, Request, STATE_BLOCKS, STATE_CODES, STATE_PAGE, STATE_TWIGS};
+use prim::{Reader, Writer};
+use profile::header::Header;
+use profile::pieces::{Page, MOST_TWIGS};
+use profile::Hash;
+use store::disk::Disk;
+use verify::archive::{empty, of_state, Sizes};
+use verify::body;
+use verify::chain::Chain;
+use verify::checks::Checks;
+use verify::state::State;
+use verify::taken::{Base, Taking};
+
+use crate::start::Disks;
+
+/// So many headers are asked for. 256 are needed, and the last of them may show no commit.
+const HEADERS: u64 = 300;
+/// In how many answers they may come. One with full blocks has about 30.
+const MOST_RANGES: usize = 64;
+/// How many twigs one answer may have, how many bytes of them, and how many codes.
+const TWIGS: u64 = 256;
+const BYTES: u32 = 16 << 20;
+const CODES: usize = 256;
+/// After so many answers in a row that were of no use a peer isn't asked again until all of it begins again.
+const MOST_FAULTS: u32 = 3;
+
+/// What a peer answers until it ends or takes too long, in its order. Nothing if it isn't there.
+pub type Ask<'a, P> = dyn FnMut(P, Request) -> Vec<Part> + 'a;
+
+/// `chain` is at genesis. `peers` gives those that are there, after a pause if it isn't the first time. This ends once it has a state, or if there are none.
+pub fn take<P: Copy + Eq, D: Disk>(disks: Disks<D>, mut chain: Chain, sizes: Sizes, peers: &mut dyn FnMut() -> Vec<P>, ask: &mut Ask<'_, P>) -> Result<(), String> {
+    for disk in [&disks.record, &disks.blocks] {
+        if !disk.list().map_err(|error| format!("{error:?}"))?.is_empty() {
+            return Err("this folder has a chain already".to_string());
+        }
+    }
+    let log = empty(disks.archive, sizes)?;
+    let state = Arc::new(State::open(disks.state).map_err(of_state)?);
+    let mut order: Vec<P> = Vec::new();
+    loop {
+        let here = peers();
+        if here.is_empty() {
+            return Err("no peer is there that could give a state".to_string());
+        }
+        order.retain(|peer| here.contains(peer));
+        let new: Vec<P> = here.into_iter().filter(|peer| !order.contains(peer)).collect();
+        order.splice(0..0, new);
+        for _ in 0..order.len() {
+            // A twig that nobody has as a page says doesn't show who is wrong. So whoever gave the pages is the last to do that again.
+            order.rotate_left(1);
+            match attempt(&mut chain, &state, &order, ask)? {
+                Ok(taking) => return taking.finish(chain, log),
+                Err(why) => println!("odd: it didn't get a whole state, and begins again with another peer: {why}"),
+            }
+        }
+    }
+}
+
+/// The last peer of `order` says after which block, and gives the headers and the pages. All of them help with the rest.
+fn attempt<P: Copy + Eq, D: Disk>(chain: &mut Chain, state: &Arc<State<D>>, order: &[P], ask: &mut Ask<'_, P>) -> Result<Result<Taking<D>, &'static str>, String> {
+    let first = order[order.len() - 1];
+    let Some(base) = base(chain.checks(), first, ask) else { return Ok(Err("a peer offers no state under final headers")) };
+    let block = base.tip.head.hash();
+    println!("takes the state after block {}", base.tip.head.number);
+    let mut givers: VecDeque<(P, u32)> = order.iter().map(|peer| (*peer, 0)).collect();
+    // They are short, and one peer has to stand for all of them. Nothing is written before the one that ends the state is there.
+    let mut pages: Vec<Page> = Vec::new();
+    let mut end = 0;
+    while pages.last().is_none_or(|page| end < page.count) {
+        let request = question(STATE_PAGE, |out| {
+            out.fixed(&block);
+            out.u64(end);
+            out.u32(MOST_TWIGS as u32);
+            out.u32(0);
+        });
+        let Some(page) = bodies(ask(first, request)).next().and_then(|body| base.page(&body, end)) else { return Ok(Err("a page is missing")) };
+        if pages.first().is_some_and(|other| (other.next, other.count) != (page.next, page.count)) {
+            return Ok(Err("its pages differ"));
+        }
+        end += page.twigs.len() as u64;
+        pages.push(page);
+    }
+    let mut taking = Taking::new(chain, state.clone(), base, pages)?;
+    while let Some((next, count)) = taking.left() {
+        let request = question(STATE_TWIGS, |out| {
+            out.fixed(&block);
+            out.u64(next);
+            out.u32((count - next).min(TWIGS) as u32);
+            // All records, and not only the bits.
+            out.u64(0);
+            out.u32(0);
+            out.u32(BYTES);
+        });
+        let found = ask_all(&mut givers, ask, &request, &mut |parts| {
+            for body in bodies(parts) {
+                if !taking.twig(&body)? {
+                    break;
+                }
+            }
+            Ok(taking.left().is_none_or(|(now, _)| now > next).then_some(()))
+        })?;
+        if found.is_none() {
+            return Ok(Err("a twig is missing"));
+        }
+    }
+    while !taking.lacks().is_empty() {
+        let wanted: Vec<Hash> = taking.lacks().iter().take(CODES).copied().collect();
+        let request = question(STATE_CODES, |out| {
+            out.u16(wanted.len() as u16);
+            wanted.iter().for_each(|hash| out.fixed(hash));
+        });
+        let found = ask_all(&mut givers, ask, &request, &mut |parts| {
+            let mut found = None;
+            for code in bodies(parts) {
+                if taking.code(code)? {
+                    found = Some(());
+                }
+            }
+            Ok(found)
+        })?;
+        if found.is_none() {
+            return Ok(Err("a code is missing"));
+        }
+    }
+    Ok(Ok(taking))
+}
+
+/// The newest block whose state this peer offers and whose next header is final too.
+fn base<P: Copy>(checks: &Checks, peer: P, ask: &mut Ask<'_, P>) -> Option<Base> {
+    let offer = bodies(ask(peer, question(STATE_BLOCKS, |_| {}))).next()?;
+    let mut offer = Reader::new(&offer);
+    let (first_block, oldest, newest) = (offer.u64().ok()?, offer.u64().ok()?, offer.u64().ok()?);
+    let (_, gives) = (offer.array::<32>().ok()?, offer.u8().ok()?);
+    offer.finish().ok().filter(|_| gives & 3 == 3)?;
+    let end = newest.checked_add(1)?;
+    let start = end.saturating_sub(HEADERS - 1).max(first_block).max(1);
+    let mut headers: Vec<Header> = Vec::new();
+    for _ in 0..MOST_RANGES {
+        let next = start + headers.len() as u64;
+        if next > end {
+            break;
+        }
+        let before = headers.len();
+        for part in ask(peer, Request::Range { start: next, count: end - next + 1 }) {
+            if let Part::Block(block) = part {
+                headers.push(body::header(&block).ok()?);
+            }
+        }
+        if headers.len() == before {
+            break;
+        }
+    }
+    Base::find(checks, &headers, newest).filter(|base| base.tip.head.number >= oldest)
+}
+
+/// Asks one after the other, so that a slow one holds up only its share, until an answer is of use.
+fn ask_all<P: Copy, T>(givers: &mut VecDeque<(P, u32)>, ask: &mut Ask<'_, P>, request: &Request, read: &mut dyn FnMut(Vec<Part>) -> Result<Option<T>, String>) -> Result<Option<T>, String> {
+    while let Some((peer, faults)) = givers.pop_front() {
+        let found = read(ask(peer, request.clone()))?;
+        let faults = if found.is_some() { 0 } else { faults + 1 };
+        if faults < MOST_FAULTS {
+            givers.push_back((peer, faults));
+        }
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
+fn question(protocol: &'static str, write: impl FnOnce(&mut Writer)) -> Request {
+    let mut out = Writer::new();
+    write(&mut out);
+    Request::State { protocol, body: out.finish() }
+}
+
+/// Refusals have none, and neither has the end.
+fn bodies(parts: Vec<Part>) -> impl Iterator<Item = Vec<u8>> {
+    parts.into_iter().filter_map(|part| if let Part::State { code: 0, body } = part { Some(body) } else { None })
+}
