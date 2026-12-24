@@ -53,6 +53,9 @@ pub struct Archive<D> {
     starts: Vec<u64>,
     /// Without it there is no snapshot, and a start runs all blocks.
     state: Option<Arc<State<D>>>,
+    /// What `World::dead` gave at the last snapshot, and what of it was given back already.
+    dead: Vec<u64>,
+    freed: Vec<u64>,
 }
 
 /// What a start found.
@@ -96,7 +99,7 @@ impl<D: Disk> Archive<D> {
 
     fn open_as(disk: D, state: Option<D>, mut chain: Chain, sizes: Sizes, is_proved: bool) -> Result<(Archive<D>, Chain, Found), String> {
         let (log, recovered) = Log::open(disk, SEGMENT).map_err(text)?;
-        let mut archive = Archive { log, sizes, new_blocks: 0, new_bytes: 0, proof: Certificate::Start, starts: Vec::new(), state: None };
+        let mut archive = Archive { log, sizes, new_blocks: 0, new_bytes: 0, proof: Certificate::Start, starts: Vec::new(), state: None, dead: Vec::new(), freed: Vec::new() };
         archive.state = state.map(State::open).transpose().map_err(of_state)?.map(Arc::new);
         let mut found = Found { snapshot: 0, again: 0, cut: recovered.cut, damaged: recovered.damaged_snapshots, unproved: 0 };
         let mut next = archive.log.first();
@@ -220,7 +223,7 @@ impl<D: Disk> Archive<D> {
         self.append(block)?;
         self.keep_state(&chain.world().take_fresh())?;
         if self.is_snapshot_due() {
-            self.snapshot(&chain.encode())?;
+            self.snapshot(&chain.encode(), chain.world().dead())?;
         }
         Ok(())
     }
@@ -252,13 +255,13 @@ impl<D: Disk> Archive<D> {
     }
 
     /// Makes these final blocks durable, with the certificate of the commit of the last one, which
-    /// `state` gives as `chain::encode` writes it. All blocks of the archive have to come this way, or none.
+    /// `state` gives as `chain::encode` writes it, with what `World::dead` says of it. All blocks of the archive have to come this way, or none.
     pub fn commit_with(
         &mut self,
         blocks: &[&Recorded],
         proof: &Certificate,
         fresh: &Fresh,
-        state: &mut dyn FnMut() -> Result<Vec<u8>, String>,
+        state: &mut dyn FnMut() -> Result<(Vec<u8>, Vec<u64>), String>,
     ) -> Result<(), String> {
         for block in blocks {
             self.append(block)?;
@@ -268,12 +271,13 @@ impl<D: Disk> Archive<D> {
         // Not before the certificate, as a start couldn't go back to the last block that has one.
         self.keep_state(fresh)?;
         if self.is_snapshot_due() {
-            self.snapshot(&state()?)?;
+            let (state, dead) = state()?;
+            self.snapshot(&state, dead)?;
         }
         self.commit()
     }
 
-    fn snapshot(&mut self, state: &[u8]) -> Result<(), String> {
+    fn snapshot(&mut self, state: &[u8], dead: Vec<u64>) -> Result<(), String> {
         (self.new_blocks, self.new_bytes) = (0, 0);
         self.state.as_ref().map_or(Ok(()), |state| state.sync()).map_err(of_state)?;
         let mut out = Writer::new();
@@ -284,7 +288,12 @@ impl<D: Disk> Archive<D> {
         }
         out.fixed(state);
         match self.log.snapshot(&out.finish()) {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                // Both snapshots that are kept now can do without what was dead in the older one.
+                self.state.iter().for_each(|state| state.free(&self.dead, &self.freed));
+                self.freed = std::mem::replace(&mut self.dead, dead);
+                Ok(())
+            }
             // Then a start takes longer, with an older one.
             Err(LogError::TooLarge) => {
                 println!("odd: the state is too large for a snapshot, so the next start takes longer");
