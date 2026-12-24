@@ -43,6 +43,9 @@
   `callTracer`, without logs. All of these run a block again whose state before is kept. That took at most 2 ms for blocks of 28 million
   gas that wrote many slots, with 9 to 13 calls; blocks of many small calls weren't measured. A call that halted has no reason but "execution halted",
   and calls that take more than 8 MiB together get an error.
+- **A question to `--http` can hold up a member's vote.** Calls and traces run on the thread that checks proposals. A proposal goes before all that wait, but not before the one that
+  runs. Of the calls with 30 million gas that were tried, multiplications modulo a number took longest, 1.0 s, hashes of 4 KiB 0.9 s, and 240,000 small calls 0.13 s, all without a
+  trace. A call may take the gas of a whole block, so with 480 million about 16 s, and somebody can ask again and again. So only the operator's own programs should reach the port of a member.
   Estimates may differ between clients: some give the least gas that suffices, some allow 1.5 % more, some give at least 21000.
   Calls with overrides of the state, authorizations or blobs get an error. Nothing here signs, and nothing will.
 - **`peers` has one lock for its router.** RPCs are read and hashed, and long messages framed, outside of it. A vote
