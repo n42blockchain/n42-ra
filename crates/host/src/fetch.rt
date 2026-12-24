@@ -56,6 +56,8 @@ struct Open {
     patience: Time,
     blocks: Vec<Vec<u8>>,
     bytes: usize,
+    /// The first of these blocks came with an earlier answer.
+    has_kept: bool,
 }
 
 struct Known {
@@ -85,6 +87,8 @@ pub struct Fetcher {
     open: Vec<Open>,
     sought: Vec<Sought>,
     turns: u64,
+    /// The last block of a range, and its number. A peer may give a single one, and only the next one can show that it is final.
+    kept: Option<(u64, Vec<u8>)>,
 }
 
 /// What a peer is at fault for.
@@ -92,7 +96,7 @@ pub type Fault = &'static str;
 
 impl Fetcher {
     pub fn new() -> Fetcher {
-        Fetcher { peers: Vec::new(), open: Vec::new(), sought: Vec::new(), turns: 0 }
+        Fetcher { peers: Vec::new(), open: Vec::new(), sought: Vec::new(), turns: 0, kept: None }
     }
 
     /// `is_named` says that the operator knows it, as one of the members.
@@ -184,7 +188,10 @@ impl Fetcher {
         }
         let request = match want {
             Want::Block(hash) => Request::Block(hash),
-            Want::From(start) => Request::Range { start, count: height.saturating_sub(start).min(RANGE - 1) + 1 },
+            Want::From(start) => {
+                let kept = self.kept.as_ref().is_some_and(|(number, _)| *number == start) as u64;
+                Request::Range { start: start + kept, count: height.saturating_sub(start + kept).min(RANGE - 1 - kept) + 1 }
+            }
         };
         Some((peer, request))
     }
@@ -193,7 +200,9 @@ impl Fetcher {
     pub fn asked(&mut self, now: Time, ticket: u64, peer: Peer, want: Want) {
         let silent = self.peers.iter().find(|known| known.peer == peer).map_or(0, |known| known.silent);
         let patience = PATIENCE << silent;
-        self.open.push(Open { ticket, peer, want, since: now, heard: now, patience, blocks: Vec::new(), bytes: 0 });
+        let blocks: Vec<Vec<u8>> = self.kept.take_if(|(number, _)| want == Want::From(*number)).map(|(_, block)| block).into_iter().collect();
+        let (bytes, has_kept) = (blocks.iter().map(|block| block.len()).sum(), !blocks.is_empty());
+        self.open.push(Open { ticket, peer, want, since: now, heard: now, patience, blocks, bytes, has_kept });
     }
 
     /// A part of an answer. A block that was asked for by its hash comes out at once.
@@ -222,14 +231,15 @@ impl Fetcher {
         }
     }
 
-    /// The answer is over, whole or not.
-    pub fn done(&mut self, ticket: u64) -> Option<Job> {
+    /// The answer is over, whole or not. With what came of it, and who is at fault if that is wrong: nobody, if a part is of somebody else.
+    pub fn done(&mut self, ticket: u64) -> Option<(Job, Option<Peer>)> {
         let at = self.open.iter().position(|open| open.ticket == ticket)?;
         let open = self.open.remove(at);
-        if !open.blocks.is_empty() {
+        if open.blocks.len() > open.has_kept as usize {
             self.count(open.peer, |silent| silent.saturating_sub(1));
         }
-        self.whole(open)
+        let peer = (!open.has_kept).then_some(open.peer);
+        self.whole(open).map(|job| (job, peer))
     }
 
     /// Whether another request for this may begin. A view waits for a single block, so a second peer is asked beside one that is
@@ -261,7 +271,14 @@ impl Fetcher {
 
     /// The certificate for a block is in a later one, so a single one proves nothing.
     fn whole(&mut self, open: Open) -> Option<Job> {
+        if let (Want::From(start), Some(last)) = (open.want, open.blocks.last()) {
+            self.kept = Some((start + open.blocks.len() as u64 - 1, last.clone()));
+        }
         if open.blocks.len() < 2 {
+            // The same peers may have the next one.
+            for sought in self.sought.iter_mut().filter(|sought| sought.want == open.want && !open.blocks.is_empty() && !open.has_kept) {
+                sought.asked.clear();
+            }
             return None;
         }
         self.given(open.want);
