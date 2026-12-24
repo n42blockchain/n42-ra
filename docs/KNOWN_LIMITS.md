@@ -33,6 +33,7 @@
   `eth_syncing` relies on the heights that peers tell, which may be old. Not there yet: `eth_getProof`, `trace_*`,
   and all of `debug_*` but `getRawHeader`, `getRawBlock`, `getRawTransaction` and `getRawReceipts`. A raw receipt has the form over
   which the next header's root is made, without a type and a bloom.
+  Estimates may differ between clients: some give the least gas that suffices, some allow 1.5 % more, some give at least 21000.
   Calls with overrides of the state, authorizations or blobs get an error. Nothing here signs, and nothing will.
 - **`peers` has one lock for its router.** RPCs are read and hashed, and long messages framed, outside of it. A vote
   still can't overtake a block that is already on its way on the same stream.

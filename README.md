@@ -85,6 +85,7 @@ started by hand.
 | `fleet.sh` | Runs 4 real members, or `MEMBERS`, under load, kills them at random, and compares their blocks |
 | `flood.sh` | Runs 4 real members while strangers send false messages, and checks that blocks still come fast enough |
 | `lost.sh` | Runs 4 members of Profile 1, takes the record of one away, and checks when it signs again |
+| `rpc-compare.sh` | Asks two nodes the same and compares each field; `rpc-compare-check.sh` shows that it notices a changed answer |
 
 They need `./build.sh release` first. `storm.sh` writes to `/data2/n42-build/ra` unless `STORM_FOLDER`
 names another folder, and the others to `TMPDIR`. All scripts stop while the folder that `SLOT_LOCK` names exists, since we share
