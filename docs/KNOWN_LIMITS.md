@@ -23,7 +23,9 @@
 - **`stream` ends no silent connection by itself.** `peers` does, after 40 s, but only quick tests exist: none waits for
   that time.
 - **JSON-RPC is there in part, and only with `--http PORT`, on 127.0.0.1.** The state is there after each of the last 256
-  final blocks, and after none before the last start: a question about an older one gets an error. What those blocks replaced is in memory. Receipts and logs are kept only while `--http` is on, and not of a block with
+  final blocks, and after none before the last start: a question about an older one gets the error 4444, which says
+  which ones there are. What those blocks replaced is in memory, up to about a million values or 200 MiB: at 480 million gas, 8 blocks full of
+  the cheapest writes can reach that, and then fewer states are kept. Receipts and logs are kept only while `--http` is on, and not of a block with
   more than 8 MiB of them, which needs over 60 million gas. The others are missing, and a question about them gets an error too, or `null` if it names a transaction. They are never
   removed, all their places are in memory, and a start reads them all. On disk they take about 160 bytes a transaction, by 3232 small ones
   in 237 blocks. A fault of their disk stops the member, as any other does.
