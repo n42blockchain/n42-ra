@@ -5,7 +5,9 @@
 //! two. So the root depends on the order of all writes ever made, and members must apply the same ones in the same
 //! order: those of a block together, sorted by key.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
 use crypto::blake3;
 use prim::{Reader, Writer};
@@ -13,6 +15,8 @@ use prim::{Reader, Writer};
 use crate::Hash;
 
 const SLOTS: usize = 2048;
+/// How many entries are kept in memory at least, of those that were read or written last. There are never more than twice as many, of about 200 bytes.
+const LATELY: usize = 1 << 16;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Change {
@@ -74,37 +78,131 @@ pub struct Then<'a> {
     past: &'a [Past],
 }
 
-/// What is new and goes to the disk. If a slot or a twig is there twice, the last one counts, as others may be of blocks that were taken back.
+/// What is new and goes to the disk. If a twig is there twice, the last one counts, as others may be of blocks that were taken back.
 #[derive(Clone, Default)]
 pub struct Fresh {
-    /// Slot, key and value.
-    pub entries: Vec<(usize, Hash, Vec<u8>)>,
+    /// Key and value by the slot.
+    pub entries: BTreeMap<usize, (Hash, Vec<u8>)>,
     /// The number and the leaves of each twig that has become full. Proofs need them, and the tree doesn't.
     pub filled: Vec<(usize, Vec<Hash>)>,
+}
+
+/// Where all that was fresh once can be read again. Nothing, if it can't be.
+pub trait Kept: Send + Sync {
+    fn entry(&self, slot: usize) -> Option<(Hash, Vec<u8>)>;
+    /// Of a full twig.
+    fn leaves(&self, twig: usize) -> Option<Vec<Hash>>;
+}
+
+impl Fresh {
+    /// Adds what is newer.
+    pub fn extend(&mut self, newer: Fresh) {
+        self.entries.extend(newer.entries);
+        self.filled.extend(newer.filled);
+    }
+
+    fn leaves(&self, twig: usize) -> Option<Vec<Hash>> {
+        self.filled.iter().rev().find(|(number, _)| *number == twig).map(|(_, leaves)| leaves.clone())
+    }
+}
+
+/// In place of a disk, for tests.
+impl Kept for Mutex<Fresh> {
+    fn entry(&self, slot: usize) -> Option<(Hash, Vec<u8>)> {
+        self.lock().ok()?.entries.get(&slot).cloned()
+    }
+
+    fn leaves(&self, twig: usize) -> Option<Vec<Hash>> {
+        self.lock().ok()?.leaves(twig)
+    }
+}
+
+/// The entries that were read or written last, by their slots. When there are enough new ones, those that nobody asked for since the last time go.
+#[derive(Clone)]
+struct Lately {
+    least: usize,
+    new: BTreeMap<usize, (Hash, Vec<u8>)>,
+    old: BTreeMap<usize, (Hash, Vec<u8>)>,
+}
+
+impl Lately {
+    /// Whatever was in this slot before, on another branch, is hidden by it.
+    fn put(&mut self, slot: usize, entry: (Hash, Vec<u8>)) {
+        if self.new.len() >= self.least {
+            self.old = std::mem::take(&mut self.new);
+        }
+        self.new.insert(slot, entry);
+    }
 }
 
 #[derive(Clone)]
 pub struct Twigs {
     twigs: Vec<Twig>,
-    entries: BTreeMap<Hash, Entry>,
+    /// The first 8 bytes of each live key, and its slot. The entry has the whole key, as others may begin with the same bytes.
+    table: BTreeSet<(u64, u32)>,
     next: usize,
-    pub fresh: Fresh,
+    fresh: Fresh,
+    lately: RefCell<Lately>,
+    /// Without it all entries stay in `fresh`.
+    kept: Option<Arc<dyn Kept>>,
+}
+
+fn short(key: &Hash) -> u64 {
+    u64::from_be_bytes(key[..8].try_into().unwrap())
 }
 
 impl Twigs {
     pub fn new() -> Twigs {
-        Twigs { twigs: Vec::new(), entries: BTreeMap::new(), next: 0, fresh: Fresh::default() }
+        Twigs { twigs: Vec::new(), table: BTreeSet::new(), next: 0, fresh: Fresh::default(), lately: RefCell::new(Lately { least: LATELY, new: BTreeMap::new(), old: BTreeMap::new() }), kept: None }
     }
 
-    pub fn get(&self, key: &Hash) -> Option<&[u8]> {
-        match self.entries.get(key) {
-            Some(entry) => Some(&entry.value),
-            None => None,
+    /// What `take_fresh` gives from now on is in `kept` before anything is asked again.
+    pub fn keep_in(&mut self, kept: Arc<dyn Kept>) {
+        self.kept = Some(kept);
+    }
+
+    /// Keeps other than `LATELY` entries in memory.
+    pub fn remember(&mut self, least: usize) {
+        self.lately.get_mut().least = least;
+    }
+
+    /// What is new since the last time, if there is a place for it.
+    pub fn take_fresh(&mut self) -> Fresh {
+        if self.kept.is_some() { std::mem::take(&mut self.fresh) } else { Fresh::default() }
+    }
+
+    pub fn get(&self, key: &Hash) -> Option<Vec<u8>> {
+        self.find(key).map(|entry| entry.value)
+    }
+
+    fn find(&self, key: &Hash) -> Option<Entry> {
+        for (_, slot) in self.table.range((short(key), 0)..=(short(key), u32::MAX)) {
+            let slot = *slot as usize;
+            let (other, value) = self.read(slot);
+            if other == *key {
+                return Some(Entry { slot, value });
+            }
         }
+        None
+    }
+
+    /// No state can be computed without an entry, so the program ends if there is none.
+    fn read(&self, slot: usize) -> (Hash, Vec<u8>) {
+        if let Some(entry) = self.fresh.entries.get(&slot) {
+            return entry.clone();
+        }
+        let mut lately = self.lately.borrow_mut();
+        if let Some(entry) = lately.new.get(&slot) {
+            return entry.clone();
+        }
+        let entry = lately.old.remove(&slot).or_else(|| self.kept.as_ref()?.entry(slot));
+        let entry = entry.unwrap_or_else(|| panic!("entry {slot} in the files of the state is wrong. Move their folder away, and the next start makes it again from the archive"));
+        lately.put(slot, entry.clone());
+        entry
     }
 
     pub fn live_count(&self) -> usize {
-        self.entries.len()
+        self.table.len()
     }
 
     /// The number of slots ever taken.
@@ -151,19 +249,20 @@ impl Twigs {
         Some(tree)
     }
 
-    /// Takes the live entries from where `fresh` went. Each has to be the one whose hash is in the tree, or this gives its slot.
-    pub fn load(&mut self, leaves: &dyn Fn(usize) -> Option<Vec<Hash>>, entry: &dyn Fn(usize) -> Option<(Hash, Vec<u8>)>) -> Result<(), usize> {
+    /// Finds the live entries where `fresh` went. Each has to be the one whose hash is in the tree, or this gives its slot.
+    pub fn load(&mut self, kept: Arc<dyn Kept>) -> Result<(), usize> {
         for (at, twig) in self.twigs.iter().enumerate() {
             let live: Vec<usize> = (0..SLOTS).filter(|slot| twig.live[slot / 8] >> (slot % 8) & 1 == 1).collect();
             let Some(first) = live.first() else { continue };
-            let nodes = if twig.nodes.is_empty() { leaves(at).map(|leaves| heap(&leaves)) } else { Some(twig.nodes.clone()) };
+            let nodes = if twig.nodes.is_empty() { kept.leaves(at).map(|leaves| heap(&leaves)) } else { Some(twig.nodes.clone()) };
             let nodes = nodes.filter(|nodes| nodes[1] == twig.leaves_root).ok_or(at * SLOTS + first)?;
             for within in live {
                 let slot = at * SLOTS + within;
-                let (key, value) = entry(slot).filter(|(key, value)| leaf(key, value) == nodes[SLOTS + within]).ok_or(slot)?;
-                self.entries.insert(key, Entry { slot, value });
+                let (key, _) = kept.entry(slot).filter(|(key, value)| leaf(key, value) == nodes[SLOTS + within]).ok_or(slot)?;
+                self.table.insert((short(&key), slot as u32));
             }
         }
+        self.kept = Some(kept);
         Ok(())
     }
 
@@ -182,7 +281,7 @@ impl Twigs {
     /// The same, and how to take it back.
     pub fn apply_for_now(&mut self, changes: Vec<Change>) -> (Hash, Back) {
         let last = if self.next % SLOTS == 0 { None } else { self.twigs.last().cloned() };
-        let old = changes.iter().map(|change| (change.key, self.entries.get(&change.key).cloned())).collect();
+        let old = changes.iter().map(|change| (change.key, self.find(&change.key))).collect();
         let back = Back { next: self.next, last, old };
         (self.apply(changes), back)
     }
@@ -194,10 +293,12 @@ impl Twigs {
         self.twigs.extend(back.last);
         for (key, old) in back.old {
             // Its new slot went with the twigs.
-            self.entries.remove(&key);
+            if let Some(entry) = self.find(&key) {
+                self.table.remove(&(short(&key), entry.slot as u32));
+            }
             if let Some(entry) = old {
                 self.twigs[entry.slot / SLOTS].revive(entry.slot % SLOTS);
-                self.entries.insert(key, entry);
+                self.table.insert((short(&key), entry.slot as u32));
             }
         }
     }
@@ -211,12 +312,14 @@ impl Twigs {
         }
         let leaves = self.twigs[slot / SLOTS].fill(slot % SLOTS, leaf(&key, &value));
         self.fresh.filled.extend(leaves.map(|leaves| (slot / SLOTS, leaves)));
-        self.fresh.entries.push((slot, key, value.clone()));
-        self.entries.insert(key, Entry { slot, value });
+        self.fresh.entries.insert(slot, (key, value.clone()));
+        self.lately.get_mut().put(slot, (key, value));
+        self.table.insert((short(&key), slot as u32));
     }
 
     pub fn remove(&mut self, key: &Hash) {
-        if let Some(entry) = self.entries.remove(key) {
+        if let Some(entry) = self.find(key) {
+            self.table.remove(&(short(key), entry.slot as u32));
             self.twigs[entry.slot / SLOTS].kill(entry.slot % SLOTS);
         }
     }
@@ -234,24 +337,24 @@ impl Twigs {
 }
 
 impl<'a> Then<'a> {
-    fn entry(&self, key: &Hash) -> Option<&'a Entry> {
+    fn entry(&self, key: &Hash) -> Option<Entry> {
         for block in self.past {
             if let Ok(at) = block.old.binary_search_by(|(other, _)| other.cmp(key)) {
-                return block.old[at].1.as_ref();
+                return block.old[at].1.clone();
             }
         }
-        self.tree.entries.get(key)
+        self.tree.find(key)
     }
 
-    pub fn get(&self, key: &Hash) -> Option<&'a [u8]> {
-        self.entry(key).map(|entry| &entry.value[..])
+    pub fn get(&self, key: &Hash) -> Option<Vec<u8>> {
+        self.entry(key).map(|entry| entry.value)
     }
 
     /// The root, and for each key that it has its value, in the form that all clients have (version 2 of gov5): 2, the key, its slot,
     /// 11 and the hashes beside its way up in the twig, the twig's live bits, how many hashes are beside the way from there to the root,
-    /// those, and the value behind its length. The numbers are little-endian. A key that isn't there has no proof. `leaves` gives
-    /// those of a full twig that isn't in `fresh` any more. `None` if they aren't the right ones.
-    pub fn prove(&self, keys: &[Hash], leaves: &dyn Fn(usize) -> Option<Vec<Hash>>) -> Option<(Hash, Vec<Option<Vec<u8>>>)> {
+    /// those, and the value behind its length. The numbers are little-endian. A key that isn't there has no proof.
+    /// `None` if the leaves of a full twig aren't kept, or are others.
+    pub fn prove(&self, keys: &[Hash]) -> Option<(Hash, Vec<Option<Vec<u8>>>)> {
         let next = self.past.first().map_or(self.tree.next, |block| block.next);
         // These had other live bits, and the last one other leaves too.
         let mut others = BTreeMap::new();
@@ -271,8 +374,7 @@ impl<'a> Then<'a> {
             let twig = &self.tree.twigs[at];
             let mut nodes = twig.nodes.clone();
             if nodes.is_empty() {
-                let filled = self.tree.fresh.filled.iter().rev().find(|(number, _)| *number == at);
-                nodes = heap(&filled.map(|(_, leaves)| leaves.clone()).or_else(|| leaves(at))?);
+                nodes = heap(&self.tree.fresh.leaves(at).or_else(|| self.tree.kept.as_ref()?.leaves(at))?);
             }
             if nodes[1] != twig.leaves_root {
                 return None;
