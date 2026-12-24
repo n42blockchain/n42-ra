@@ -16,6 +16,7 @@ use host::batch;
 use host::clock::Clock;
 use host::core::{work, Core, Done, Job, Order};
 use host::fetch::{Fetcher, Want};
+use host::give::give;
 use host::queue::{Queue, MOST_OF_ONE};
 use host::start::{start, Disks, Ready};
 use host::worker::Worker;
@@ -158,7 +159,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
     let disks = Disks { record: open("record")?, blocks: open("blocks")?, archive: open("archive")?, state: open("state")?, receipts: settings.http.map(|_| open("receipts")).transpose()? };
     let (owner, floor) = (Owner { genesis, key: key.unwrap_or([0; 48]) }, if settings.is_new { Some(0) } else { settings.floor });
     let ready = start(disks, chain, Sizes { keep: settings.keep, ..Sizes::USUAL }, config, keys, owner, floor)?;
-    let Ready { core, worker, file, first, lost, is_repaired, moved } = ready;
+    let Ready { core, mut worker, file, first, lost, is_repaired, moved } = ready;
     match lost {
         Some(_) if me.is_none() => {}
         Some(_) if settings.is_new => println!("this member is new on this chain"),
@@ -182,9 +183,22 @@ pub fn run(settings: Settings) -> Result<(), String> {
     net.is_closed = !settings.is_open;
     net.listen = Some(settings.listen);
     net.targets = settings.peers.iter().map(|(address, id)| Target { address: *address, id: *id }).collect();
-    const SERVED: &[&str] = &[request::BLOCK, request::RANGE, request::CERTIFICATE, request::MESSAGE, request::REPORT];
+    const SERVED: &[&str] = &[
+        request::STATE_BLOCKS,
+        request::STATE_PAGE,
+        request::STATE_TWIGS,
+        request::STATE_CODES,
+        request::BLOCK,
+        request::RANGE,
+        request::CERTIFICATE,
+        request::MESSAGE,
+        request::REPORT,
+    ];
     // A report is signed, so only a member can give one.
-    net.serves = if me.is_some() { SERVED } else { &SERVED[..SERVED.len() - 1] };
+    net.serves = &SERVED[if settings.gives_state { 0 } else { request::STATE.len() }..SERVED.len() - me.is_none() as usize];
+    if settings.gives_state {
+        worker.keep_past();
+    }
     let node = Arc::new(Node::start(net).unwrap_or_else(|error| again(&format!("the network: {error}"))));
     node.set_height(worker.last_final().number);
     println!("listens on {}, as {}", settings.listen, node.id().to_text());
@@ -361,7 +375,7 @@ fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine:
                 (Job::Arrived { block: expand(&data, worker.longest_block()).unwrap_or_default() }, 0)
             }
             Task::Serve { peer, ticket, request } => {
-                node.answer(peer, ticket, &serve(&worker, request));
+                node.answer(peer, ticket, &serve(&mut worker, request));
                 continue;
             }
             Task::Errand(errand) => {
@@ -459,7 +473,7 @@ impl rpc::Outside for Programs {
     }
 }
 
-fn serve(worker: &Worker<Folder>, request: Request) -> Vec<Part> {
+fn serve(worker: &mut Worker<Folder>, request: Request) -> Vec<Part> {
     let mut parts = Vec::new();
     match request {
         Request::Block(hash) => parts.extend(worker.bytes(&hash).map(Part::Block)),
@@ -475,6 +489,7 @@ fn serve(worker: &Worker<Folder>, request: Request) -> Vec<Part> {
                 parts.push(Part::Block(block));
             }
         }
+        Request::State { protocol, body } => return give(worker, protocol, &body),
         Request::Status(_) | Request::Report(_) | Request::Certificate(_) | Request::Message(_) => {}
     }
     if parts.is_empty() {

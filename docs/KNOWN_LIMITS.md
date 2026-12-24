@@ -47,6 +47,8 @@
   Calls with overrides of the state, authorizations or blobs get an error. Nothing here signs, and nothing will.
 - **`peers` has one lock for its router.** RPCs are read and hashed, and long messages framed, outside of it. A vote
   still can't overtake a block that is already on its way on the same stream.
+- **`n42` gives its state to others with `--give-state`, and can't take one itself yet.** It offers the last 256 final blocks at most, and only those that became final since its start.
+  An answer has about 1 MiB, as it is made on the thread that checks proposals. Peers have no quota of bytes beside their turn. No other client has read these pieces yet.
 - **A member that catches up gives no votes for blocks.** It votes only for what it ran itself. So it counts as one of the t members that may fail.
 - **`n42` and `follow` are for small states.** In memory are the hash of each contract code, and the place of each account and each storage slot, about 25 bytes for
   each, as measured with 700,000 of them. A start reads all of them from the disk: 7 seconds with these after 10 million writes, on a busy machine. If an entry turns out
