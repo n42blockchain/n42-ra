@@ -11,7 +11,7 @@
   sign twice. Never copy one, and never restore a backup of it.
 - **A failed sync of a folder's names is trusted when the process starts again.** File systems with a journal stop after
   such a failure, but nothing here checks that.
-- **`n42` only warns of a full disk.** With less than 4 GiB left it says so every 10 s. It goes on until a write fails, and then it ends. The first chain's node ended while there was still room.
+- **`n42` ends before the disk is full.** With less than 4 GiB left it says so every 10 s, and with less than 1 GiB, or what `--room` says, it signs no more and ends with 1. It looks every 10 s, so a disk that others fill faster can still make a write fail, which ends it too.
 - **Old blocks stay on the disk, unless `--keep BLOCKS` says how many of the last ones are enough.** Then files of 64 MiB with only older blocks go, and so do their receipts, at a snapshot
   every 500 blocks. Peers can't get them here any more, and a question for one gets the error 4444. If the state is damaged later, the folder is of no use, as the first blocks can't
   run again. So some members of a chain should keep all. The hash of each final block, and where it began, stay in memory in any case.
@@ -53,7 +53,7 @@
   to be damaged later, the program ends and says which folder has to go. On disk each write of an account or a slot keeps 32 bytes for good. The 128 bytes of its entry go two snapshots after a later write, once the 31 beside it are dead too; so `ls` shows more than `du`. A start
   reads all blocks that are there. If a fault of this program made a wrong state, it stays in the snapshots after the
   fault is mended, so the folder has to go then.
-- **No real power loss was tested.** Only the simulated disk has them.
+- **One real power loss was seen,** which nine members on one computer came through, as `docs/NODE_DESIGN.md` tells. All others are of the simulated disk.
 - **`member` can wait for ever for a block that nobody has.** A member that lost its record of votes signs nothing until it
   has the block of its lock, and a floor from its operator doesn't change that, as it may have helped to commit the block.
   If a quorum needs this member, the chain stands. Ruling 52 (i) gives the operator a word for a lost block, which isn't
@@ -81,7 +81,7 @@
   member that has stopped for good, as only the old record says so: keep its folder and look for the cause.
 - **An answer with blocks is unpacked up to 64 MiB a block,** though the chain's gas allows about 1 MB. `n42` has at most 16 such questions open at
   once, so peers that answer falsely can fill 1 GiB, beside the 256 MiB of whole blocks that may wait.
-- **`n42` ends if the computer's clock goes back by more than a second.** Its deadlines would be too far away. A start with the right time
+- **`n42` ends if the computer's clock goes back by more than a second,** with 75, so a service starts it again. Its deadlines would be too far away. A start with the right time
   goes on. If it jumps forward, the member gives up its view once.
 - **The same message can't go out twice by gossip within 30 s,** as the standard has it. A member that connects
   meanwhile doesn't get it, unless nobody at all was there to get it. `n42` gives Timeouts that it repeats to each peer directly. With a client that doesn't take those, the way out of a
