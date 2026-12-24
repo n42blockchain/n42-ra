@@ -46,6 +46,8 @@ const LONGEST_ANSWER: usize = 16 << 20;
 const BEHIND: u64 = 8;
 /// How many slots one question may want proved. Each may need the 2047 hashes of a full twig.
 const MOST_SLOTS: usize = 100;
+/// How many slots one question may read, as in geth.
+const MOST_VALUES: usize = 1024;
 /// What a maker gets at least by the pool's rule, in wei per gas.
 const TIP: u64 = 1_000_000_000;
 
@@ -204,15 +206,17 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
             }
         }
         "eth_accounts" => "[]".to_string(),
+        // The console of geth asks for it first.
+        "rpc_modules" => object(&["debug", "eth", "n42", "net", "rpc", "trace", "txpool", "web3"].map(|name| (name, "\"1.0\"".to_string()))),
         "eth_blockNumber" => small(hands.on(|worker| Ok(worker.last_final().number))?),
         "eth_maxPriorityFeePerGas" => small(TIP),
         "eth_blobBaseFee" => small(1),
-        "eth_gasPrice" => {
+        "eth_gasPrice" | "eth_baseFee" => {
             let head = hands.on(|worker| block_at(worker, worker.last_final().number))?.header;
-            let price = head.next_base_fee().and_then(|fee| fee.add(U256::from_u64(TIP)));
+            let price = head.next_base_fee().and_then(|fee| fee.add(U256::from_u64(if method == "eth_baseFee" { 0 } else { TIP })));
             number(price.ok_or(failed("the price is too high"))?)
         }
-        "eth_getBalance" | "eth_getTransactionCount" | "eth_getCode" => {
+        "eth_getBalance" | "eth_getTransactionCount" | "eth_getCode" | "eth_getAccountInfo" => {
             let (address, block) = (address(&params, 0)?, at(1));
             let is_pending = block == Some(Json::Text("pending".to_string()));
             let (account, code, next) = hands.on(move |worker| {
@@ -226,12 +230,45 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
             match method {
                 "eth_getBalance" => number(account.balance),
                 "eth_getCode" => data(&code),
+                "eth_getAccountInfo" => object(&[("balance", number(account.balance)), ("nonce", small(account.nonce)), ("code", data(&code))]),
                 _ => small(next.unwrap_or(0).max(account.nonce)),
             }
         }
         "eth_getStorageAt" => {
             let (address, slot, block) = (address(&params, 0)?, word(&params, 1)?, at(2));
             data(&hands.on(move |worker| Ok(world(worker, block.as_ref())?.slot(&address, &slot).to_bytes()))?)
+        }
+        "eth_getStorageValues" => {
+            let (Some(Json::Object(wanted)), block) = (params.first(), at(1)) else { return Err(input("no addresses with slots")) };
+            let mut slots: Vec<(Address, Hash)> = Vec::new();
+            for (name, keys) in wanted {
+                let (address, Json::List(keys)) = (address(&[Json::Text(name.clone())], 0)?, keys) else { return Err(input("slots that are no list")) };
+                for at in 0..keys.len() {
+                    slots.push((address, word(keys, at)?));
+                }
+            }
+            if slots.is_empty() || slots.len() > MOST_VALUES {
+                return Err(input("no slots, or more than 1024"));
+            }
+            let mut values = hands.on(move |worker| {
+                let world = world(worker, block.as_ref())?;
+                Ok(slots.iter().map(|(address, slot)| world.slot(address, slot).to_bytes()).collect::<Vec<Hash>>())
+            })?.into_iter();
+            let own = |(name, keys): &(String, Json)| {
+                let count = if let Json::List(keys) = keys { keys.len() } else { 0 };
+                format!("\"{name}\":{}", list(values.by_ref().take(count).map(|value| data(&value))))
+            };
+            format!("{{{}}}", wanted.iter().map(own).collect::<Vec<String>>().join(","))
+        }
+        "n42_proofWindow" => {
+            let window = hands.on(|worker| {
+                let (oldest, last) = (worker.oldest(), worker.last_final().number);
+                // No final header has the root after the last block.
+                Ok((oldest, last.checked_sub(1).filter(|latest| *latest >= oldest && worker.prove(*latest, &[]).is_some())))
+            })?;
+            let kept = |number: u64| if window.1.is_some() { small(number) } else { null() };
+            let mode = if window.1.is_some() { "\"256\"" } else { "\"off\"" };
+            object(&[("history", window.1.is_some().to_string()), ("mode", mode.to_string()), ("earliest", kept(window.0)), ("latest", kept(window.1.unwrap_or(0))), ("broken", null())])
         }
         "n42_getProof" => prove(hands, &params)?,
         "eth_getProof" => return Err(Wrong(-32004, "this chain's state is a binary tree: use n42_getProof".to_string())),
@@ -291,6 +328,7 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
         "debug_traceCall" => trace::call(hands, &params)?,
         "debug_getRawHeader" => data(&block()?.ok_or(failed("this block isn't here"))?.header.encode()),
         "debug_getRawBlock" => data(&shape::encoded(&block()?.ok_or(failed("this block isn't here"))?)),
+        "debug_getRawTransactions" => list(block()?.ok_or(failed("this block isn't here"))?.transactions.iter().map(|bytes| data(bytes))),
         "debug_getRawReceipts" => {
             let first = params.first().cloned();
             let (block, receipts) = hands.on(move |worker| with_receipts(worker, here(worker, first.as_ref())?))?;
