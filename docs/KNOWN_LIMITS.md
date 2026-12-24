@@ -52,6 +52,8 @@
 - **A node that began with `--take-state` relies on the committee for all before that.** It checks that the state is the one under the root in a header with a commit, and never ran the blocks that led there.
   It has no blocks up to that one. If its state is damaged later, it has to be fetched again into a new folder. It doesn't notice a commit in conflict with its blocks if that comes late, as it may be of a block from before.
   A header may show the commit of a block more than 255 blocks before the state. Then this node waits until a header here, or its record, shows the commit of the block itself. It asks one question at a time, and all of the state has to come while the givers still offer it after the same block, which is for their next 256 blocks at most; else it begins again.
+  A giver has 15 minutes for its headers and pages together, which is enough with 400 KiB in a second. Without a peer that gives a whole state it tries for ever, and says so.
+  JSON-RPC gives the error 4444 for `latest` until the first final block after the state. Others can't take a state from it first until it has 256 blocks or more of its own, as they need that many headers.
   What it has checked doesn't stay over a restart. The headers come with their whole blocks, up to 300 of them, as `commit_qc/1` isn't there yet. It was tried over TCP only with small states of ra's own.
 - **A member that catches up gives no votes for blocks.** It votes only for what it ran itself. So it counts as one of the t members that may fail.
 - **`n42` and `follow` are for small states.** In memory are the hash of each contract code, and the place of each account and each storage slot, about 25 bytes for
