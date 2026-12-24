@@ -40,6 +40,8 @@ It runs only on throwaway chains with throwaway keys. Whether it ever joins a re
    `crates/keep`. It also refuses a record that takes back anything.
 2. **Blocks** go into a log when `Check` or `Run` finds them good, before the answer. A final one stays. Others go once
    the engine says `Forget`.
+   Each is written under its own name at once, so a crash can leave a part of one, which counts as damaged. A start writes the whole ones
+   again, as a sync may have failed before it.
    This is also a rule of safety, as a member that lost its record takes the views of these headers for views where it may
    have voted (rule 5e). The maker of a block chooses the view in its header, so nothing may get into this log by another
    road, such as a block that just arrived. The engine asks for `Check` and `Run` only if a certificate, or the views that
