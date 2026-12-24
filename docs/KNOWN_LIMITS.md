@@ -22,6 +22,9 @@
   smaller default is 256 KiB. The other clients let theirs grow.
 - **`stream` ends no silent connection by itself.** `peers` does, after 40 s, but only quick tests exist: none waits for
   that time.
+- **A node without a member's key needs somebody who lets it in.** Without the line `bls` in its file with keys, `n42` follows the
+  chain and answers questions, and signs nothing. Members let in only the peers that they name, so one of them, or another such node, has to
+  name it. It checks all votes that it hears, though it needs only blocks and commits.
 - **JSON-RPC is there in part, and only with `--http PORT`, on 127.0.0.1.** The state is that of the latest final block:
   a question about an older one gets an error. Receipts and logs are kept only while `--http` is on, and not of a block with
   more than 8 MiB of them, which needs over 60 million gas. The others are missing, and a question about them gets an error too, or `null` if it names a transaction. They are never
