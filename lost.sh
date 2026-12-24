@@ -63,6 +63,11 @@ within 20 "it follows no more" has log-floor $(($(last log-0) + 3))
 ! grep -q '^proposes or votes for the first time' "$folder/log-floor" || fail "it voted below the floor"
 
 for me in 0 1 2 3; do kill -0 "${members[me]}" 2> /dev/null || fail "member $me has ended"; done
+# A service may start a member again after 75 and not after 1. No second process gets a folder, and a port that is taken is no fault of the member's.
+code() { local status=0; wait "$1" || status=$?; [ $status = "$2" ] || fail "it ended with $status, and not $2"; }
+first=${members[3]}; AT=$((base + 4)) start 3 log-second; code "${members[3]}" 1
+kill -KILL "$first"; wait "$first" 2> /dev/null || true; AT=$base start 3 log-port; code "${members[3]}" 75; unset 'members[3]'
+
 # The same number with two hashes is a fork.
 [ -z "$(awk '$1 == "final" { print $2, $3 }' "$folder"/log-* | sort -u | awk '{ print $1 }' | uniq -d)" ] || fail "FORK"
 echo "final blocks: $(last log-0) $(last log-floor) $(last log-again) $(last log-3); member 2 lost its record after $before"

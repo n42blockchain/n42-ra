@@ -97,6 +97,26 @@ would take about 0.2 s to put again, but none was measured. While nothing become
 
 A record that says that the member has halted starts nothing but the answers to requests for blocks.
 
+## An end
+
+`n42` never ends by itself unless something is wrong. Its exit code says whether a service may start it again. `n42.service` is one for systemd.
+
+| End | Why | Again |
+|---|---|---|
+| 1 | The record of votes can't be written, or was refused | No |
+| 1 | The disk of the blocks, the archive, the state or the receipts fails, or what it has is wrong | No |
+| 1 | A block needs what this program can't do, or its result isn't what it was | No |
+| 1 | Another process has the folder, or the arguments, the keys or the genesis are wrong | No |
+| 75 | A port is taken, the network can't start, or the system gives no thread | Yes |
+| 75 | The clock went back by more than a second | Yes |
+| A signal | A kill, too little memory, or a panic, which is a fault of this program | Yes, five times an hour |
+
+Everything that isn't named gets 1. An end at any moment leaves the record whole, as it has two copies, and a start judges it by itself: a member that finds it lost
+or older than its blocks signs nothing. So a start after the computer went down needs nobody either.
+
+A member that has stopped for good, or that abstains, doesn't end. It says so in its log. Every 10 s it says that it stands still, once no block has become final
+for 60 s, and `n42_seconds_without_final_block` has the same for programs that watch.
+
 ## Actions and their work
 
 - `Send`, `Broadcast`: gossip goes to all, also for `Send`, as in the other clients.
