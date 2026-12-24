@@ -85,6 +85,8 @@ pub struct Fresh {
     pub entries: BTreeMap<usize, (Hash, Vec<u8>)>,
     /// The number and the leaves of each twig that has become full. Proofs need them, and the tree doesn't.
     pub filled: Vec<(usize, Vec<Hash>)>,
+    /// Of contracts, by where they begin. The tree has only their hashes.
+    pub codes: BTreeMap<u64, Vec<u8>>,
 }
 
 /// Where all that was fresh once can be read again. Nothing, if it can't be.
@@ -92,6 +94,7 @@ pub trait Kept: Send + Sync {
     fn entry(&self, slot: usize) -> Option<(Hash, Vec<u8>)>;
     /// Of a full twig.
     fn leaves(&self, twig: usize) -> Option<Vec<Hash>>;
+    fn code(&self, at: u64, length: usize) -> Option<Vec<u8>>;
 }
 
 impl Fresh {
@@ -99,6 +102,7 @@ impl Fresh {
     pub fn extend(&mut self, newer: Fresh) {
         self.entries.extend(newer.entries);
         self.filled.extend(newer.filled);
+        self.codes.extend(newer.codes);
     }
 
     fn leaves(&self, twig: usize) -> Option<Vec<Hash>> {
@@ -115,23 +119,43 @@ impl Kept for Mutex<Fresh> {
     fn leaves(&self, twig: usize) -> Option<Vec<Hash>> {
         self.lock().ok()?.leaves(twig)
     }
+
+    fn code(&self, at: u64, length: usize) -> Option<Vec<u8>> {
+        self.lock().ok()?.codes.get(&at).filter(|code| code.len() == length).cloned()
+    }
 }
 
-/// The entries that were read or written last, by their slots. When there are enough new ones, those that nobody asked for since the last time go.
+/// What was read or written last. When there is enough of it that is new, all goes that nobody asked for since the last time.
 #[derive(Clone)]
-struct Lately {
+pub struct Lately<K: Ord, V> {
     least: usize,
-    new: BTreeMap<usize, (Hash, Vec<u8>)>,
-    old: BTreeMap<usize, (Hash, Vec<u8>)>,
+    size: usize,
+    new: BTreeMap<K, V>,
+    old: BTreeMap<K, V>,
 }
 
-impl Lately {
-    /// Whatever was in this slot before, on another branch, is hidden by it.
-    fn put(&mut self, slot: usize, entry: (Hash, Vec<u8>)) {
-        if self.new.len() >= self.least {
-            self.old = std::mem::take(&mut self.new);
+impl<K: Ord + Copy, V: Clone> Lately<K, V> {
+    /// Of all sizes together it keeps `least`, and never more than twice as much and one.
+    pub fn new(least: usize) -> Lately<K, V> {
+        Lately { least, size: 0, new: BTreeMap::new(), old: BTreeMap::new() }
+    }
+
+    /// Whatever had this key before is hidden by it.
+    fn put(&mut self, key: K, size: usize, value: V) {
+        if self.size >= self.least {
+            (self.old, self.size) = (std::mem::take(&mut self.new), 0);
         }
-        self.new.insert(slot, entry);
+        self.new.insert(key, value);
+        self.size += size;
+    }
+
+    pub fn get(&mut self, key: &K, size: usize, read: impl FnOnce() -> Option<V>) -> Option<V> {
+        if let Some(value) = self.new.get(key) {
+            return Some(value.clone());
+        }
+        let value = self.old.remove(key).or_else(read)?;
+        self.put(*key, size, value.clone());
+        Some(value)
     }
 }
 
@@ -142,7 +166,7 @@ pub struct Twigs {
     table: BTreeSet<(u64, u32)>,
     next: usize,
     fresh: Fresh,
-    lately: RefCell<Lately>,
+    lately: RefCell<Lately<usize, (Hash, Vec<u8>)>>,
     /// Without it all entries stay in `fresh`.
     kept: Option<Arc<dyn Kept>>,
 }
@@ -153,7 +177,7 @@ fn short(key: &Hash) -> u64 {
 
 impl Twigs {
     pub fn new() -> Twigs {
-        Twigs { twigs: Vec::new(), table: BTreeSet::new(), next: 0, fresh: Fresh::default(), lately: RefCell::new(Lately { least: LATELY, new: BTreeMap::new(), old: BTreeMap::new() }), kept: None }
+        Twigs { twigs: Vec::new(), table: BTreeSet::new(), next: 0, fresh: Fresh::default(), lately: RefCell::new(Lately::new(LATELY)), kept: None }
     }
 
     /// What `take_fresh` gives from now on is in `kept` before anything is asked again.
@@ -191,14 +215,8 @@ impl Twigs {
         if let Some(entry) = self.fresh.entries.get(&slot) {
             return entry.clone();
         }
-        let mut lately = self.lately.borrow_mut();
-        if let Some(entry) = lately.new.get(&slot) {
-            return entry.clone();
-        }
-        let entry = lately.old.remove(&slot).or_else(|| self.kept.as_ref()?.entry(slot));
-        let entry = entry.unwrap_or_else(|| panic!("entry {slot} in the files of the state is wrong. Move their folder away, and the next start makes it again from the archive"));
-        lately.put(slot, entry.clone());
-        entry
+        let entry = self.lately.borrow_mut().get(&slot, 1, || self.kept.as_ref()?.entry(slot));
+        entry.unwrap_or_else(|| panic!("entry {slot} in the files of the state is wrong. Move their folder away, and the next start makes it again from the archive"))
     }
 
     pub fn live_count(&self) -> usize {
@@ -313,7 +331,7 @@ impl Twigs {
         let leaves = self.twigs[slot / SLOTS].fill(slot % SLOTS, leaf(&key, &value));
         self.fresh.filled.extend(leaves.map(|leaves| (slot / SLOTS, leaves)));
         self.fresh.entries.insert(slot, (key, value.clone()));
-        self.lately.get_mut().put(slot, (key, value));
+        self.lately.get_mut().put(slot, 1, (key, value));
         self.table.insert((short(&key), slot as u32));
     }
 

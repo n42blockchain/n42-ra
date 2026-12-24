@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crypto::keccak256;
 use evm::{Changes, Source, Word};
 use prim::{Reader, Writer};
 use profile::account::{account_key, slot_key, Account, NO_CODE};
@@ -11,6 +10,8 @@ use profile::genesis::Genesis;
 use profile::number::U256;
 use profile::twigs::{self, Back, Change, Fresh, Kept, Past, Twigs};
 use profile::{Address, Hash};
+
+use crate::codes::Codes;
 
 /// What a block changed: enough to take it back, and to put it there again without running it.
 pub struct Step {
@@ -87,8 +88,8 @@ pub struct World {
     /// What the block that is running has set. All else is in the tree.
     accounts: BTreeMap<Address, Option<Account>>,
     slots: BTreeMap<(Address, Hash), U256>,
-    /// By their hash. None is ever removed, but for those of a block that is taken back.
-    codes: BTreeMap<Hash, Vec<u8>>,
+    /// None is ever removed, but for those of a block that is taken back.
+    codes: Codes,
     /// Of the last blocks, by their number.
     hashes: BTreeMap<u64, Hash>,
     tree: Twigs,
@@ -106,7 +107,7 @@ impl World {
         World {
             accounts: BTreeMap::new(),
             slots: BTreeMap::new(),
-            codes: BTreeMap::new(),
+            codes: Codes::new(),
             hashes: BTreeMap::new(),
             tree: Twigs::new(),
             old_hashes: Vec::new(),
@@ -117,17 +118,14 @@ impl World {
     pub fn new(genesis: &Genesis) -> World {
         let mut world = World { tree: genesis.state(), ..World::empty() };
         for funded in genesis.accounts.values() {
-            world.codes.insert(funded.account.code_hash, funded.code.clone());
+            world.codes.add(funded.account.code_hash, funded.code.clone());
         }
         world
     }
 
     /// All of it between two blocks, for the disk.
     pub fn encode(&self, out: &mut Writer) {
-        out.count(self.codes.len());
-        for code in self.codes.values() {
-            out.bytes(code);
-        }
+        self.codes.encode(out);
         out.count(self.hashes.len());
         for (number, hash) in &self.hashes {
             out.u64(*number);
@@ -139,11 +137,7 @@ impl World {
     /// The other way round, if it has this root. `load` has to come next.
     pub fn decode(input: &mut Reader, root: &Hash) -> Option<World> {
         const MOST: usize = u32::MAX as usize;
-        let mut world = World::empty();
-        for _ in 0..input.count(MOST, 4).ok()? {
-            let code = input.bytes(MOST).ok()?.to_vec();
-            world.codes.insert(keccak256(&code), code);
-        }
+        let mut world = World { codes: Codes::decode(input)?, ..World::empty() };
         for _ in 0..input.count(MOST, 40).ok()? {
             world.hashes.insert(input.u64().ok()?, input.array::<32>().ok()?);
         }
@@ -158,11 +152,13 @@ impl World {
 
     /// Takes the entries of the tree, as `Twigs::load` does.
     pub fn load(&mut self, kept: Arc<dyn Kept>) -> Result<(), usize> {
+        self.codes.kept = Some(kept.clone());
         self.tree.load(kept)
     }
 
     /// As `Twigs::keep_in` does.
     pub fn keep_in(&mut self, kept: Arc<dyn Kept>) {
+        self.codes.kept = Some(kept.clone());
         self.tree.keep_in(kept);
     }
 
@@ -173,7 +169,11 @@ impl World {
 
     /// What is new in the tree since the last time.
     pub fn take_fresh(&mut self) -> Fresh {
-        self.tree.take_fresh()
+        Fresh { codes: self.codes.take_fresh(), ..self.tree.take_fresh() }
+    }
+
+    pub fn codes(&self) -> &Codes {
+        &self.codes
     }
 
     /// An account that doesn't exist is an empty one.
@@ -189,7 +189,7 @@ impl World {
 
     /// Whether a code only names the account whose code runs instead (EIP-7702).
     pub fn is_delegated(&self, code: &Hash) -> bool {
-        self.codes.get(code).map_or(false, |code| code.len() == 23 && code[..3] == [0xef, 0x01, 0x00])
+        self.codes.length(code) == Some(23) && self.codes.get(code)[..3] == [0xef, 0x01, 0x00]
     }
 
     pub fn slot(&self, address: &Address, slot: &Hash) -> U256 {
@@ -203,7 +203,7 @@ impl World {
 
     #[cfg(test)]
     pub fn add(&mut self, address: Address, account: Account, code: Vec<u8>) {
-        self.codes.insert(account.code_hash, code);
+        self.codes.add(account.code_hash, code);
         self.set_account(address, account);
     }
 
@@ -236,7 +236,7 @@ impl World {
 
     pub fn apply(&mut self, changes: Changes) {
         for (hash, code) in changes.codes {
-            if self.codes.insert(hash, code).is_none() {
+            if self.codes.add(hash, code) {
                 self.new_codes.push(hash);
             }
         }
@@ -270,7 +270,7 @@ impl World {
                 hashes.push((number, old, self.hashes.get(&number).copied()));
             }
         }
-        let codes = std::mem::take(&mut self.new_codes).into_iter().map(|hash| (hash, self.codes[&hash].clone())).collect();
+        let codes = std::mem::take(&mut self.new_codes).into_iter().map(|hash| (hash, self.codes.get(&hash))).collect();
         let tree = self.changes();
         let (root, back) = self.tree.apply_for_now(tree.clone());
         Step { hashes, codes, tree, root, back: Some(back) }
@@ -296,7 +296,7 @@ impl World {
             return false;
         }
         for (hash, code) in &step.codes {
-            self.codes.insert(*hash, code.clone());
+            self.codes.add(*hash, code.clone());
         }
         for (number, _, new) in &step.hashes {
             put(&mut self.hashes, *number, *new);
@@ -369,7 +369,7 @@ impl Source for World {
     }
 
     fn code(&self, hash: &Hash) -> Vec<u8> {
-        self.codes.get(hash).cloned().expect("every account's code came with it")
+        self.codes.get(hash)
     }
 
     fn slot(&self, address: &Address, slot: &Hash) -> Word {
