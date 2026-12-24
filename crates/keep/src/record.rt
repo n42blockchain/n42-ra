@@ -26,6 +26,9 @@ use store::disk::{Disk, DiskError};
 
 const NAME: &str = "record";
 const TEMPORARY: &str = "record.tmp";
+/// Why the member stopped for good. It is durable before the record says so, and counts at every start whatever became of the record.
+const HALTED: &str = "halted";
+const HALTED_MAGIC: [u8; 8] = *b"n42halt1";
 /// What the name of the empty file begins with. The number follows.
 const NUMBER: &str = "number-";
 /// The first form didn't say whether a member with a given floor still has to abstain, so nobody may sign with one.
@@ -92,7 +95,7 @@ pub struct Opened<D> {
 
 fn encode(owner: &Owner, number: &[u8; 32], change: u64, record: &Record) -> Result<Vec<u8>, RecordError> {
     // Each field by its name, so that a new one can't be forgotten here.
-    let Record { view, marks, sealed, lock, highest, committed, unplaced, timeout, timeouts, refused, abstains, is_given, halted } = record;
+    let Record { view, marks, sealed, lock, highest, committed, unplaced, timeout, timeouts, refused, abstains, is_given, halted, proofs: _ } = record;
     let Marks { voted, committed: second, timed_out, floor } = marks;
     let mut out = Writer::new();
     out.fixed(&MAGIC);
@@ -128,11 +131,7 @@ fn encode(owner: &Owner, number: &[u8; 32], change: u64, record: &Record) -> Res
     }
     out.bool(*abstains);
     out.bool(*is_given);
-    out.u8(match halted {
-        None => 0,
-        Some(Halt::Conflict) => 1,
-        Some(Halt::Refused) => 2,
-    });
+    out.u8(halt_number(*halted));
     let mut bytes = out.finish();
     if bytes.len() + 32 > SLOT_BYTES {
         return Err(RecordError::TooLong);
@@ -141,6 +140,55 @@ fn encode(owner: &Owner, number: &[u8; 32], change: u64, record: &Record) -> Res
     bytes.extend_from_slice(&checksum);
     bytes.resize(SLOT_BYTES, 0);
     Ok(bytes)
+}
+
+fn halt_number(halted: Option<Halt>) -> u8 {
+    match halted {
+        None => 0,
+        Some(Halt::Conflict) => 1,
+        Some(Halt::Refused) => 2,
+    }
+}
+
+fn decode_halted(bytes: &[u8]) -> Option<(Halt, Vec<Certificate>)> {
+    let (body, checksum) = bytes.split_at_checked(bytes.len().checked_sub(32)?)?;
+    let mut input = Reader::new(body);
+    if sha256(body) != *checksum || input.array::<8>().ok()? != HALTED_MAGIC {
+        return None;
+    }
+    let reason = if input.u8().ok()? == halt_number(Some(Halt::Refused)) { Halt::Refused } else { Halt::Conflict };
+    let mut proofs = Vec::new();
+    while input.remaining() > 0 {
+        proofs.push(certificate(&mut input)?);
+    }
+    Some((reason, proofs))
+}
+
+/// What was kept when the member stopped for good. A file that can't be understood means the same, but not one that can't be read.
+pub fn halted<D: Disk>(disk: &D) -> Result<Option<(Halt, Vec<Certificate>)>, RecordError> {
+    let read = || {
+        if !disk.list()?.contains(&HALTED.to_string()) {
+            return Ok(None);
+        }
+        disk.read_at(HALTED, 0, disk.length(HALTED)? as usize).map(Some)
+    };
+    let bytes = read().map_err(RecordError::Disk)?;
+    Ok(bytes.map(|bytes| decode_halted(&bytes).unwrap_or((Halt::Conflict, Vec::new()))))
+}
+
+/// Makes a file, and then gives it its name.
+fn put<D: Disk>(disk: &mut D, name: &str, parts: &[(u64, &[u8])]) -> Result<(), DiskError> {
+    // Left from a crash before it had its name, so nobody acted on it.
+    if disk.list()?.contains(&TEMPORARY.to_string()) {
+        disk.remove(TEMPORARY)?;
+    }
+    disk.create(TEMPORARY)?;
+    for (offset, bytes) in parts {
+        disk.write_at(TEMPORARY, *offset, bytes)?;
+    }
+    disk.sync(TEMPORARY)?;
+    disk.rename(TEMPORARY, name)?;
+    disk.sync_names()
 }
 
 struct Copy {
@@ -196,7 +244,7 @@ fn decode(bytes: &[u8]) -> Option<Copy> {
     }
     let marks = Marks { voted, committed: second, timed_out, floor };
     let record =
-        Record { view, marks, sealed, lock, highest, committed, unplaced, timeout, timeouts, refused, abstains, is_given, halted };
+        Record { view, marks, sealed, lock, highest, committed, unplaced, timeout, timeouts, refused, abstains, is_given, halted, proofs: Vec::new() };
     Some(Copy { owner, number, change, record })
 }
 
@@ -355,22 +403,9 @@ impl<D: Disk> RecordFile<D> {
         Ok(file)
     }
 
-    /// Makes a file with both copies, and then gives it its name.
     fn write_file(&mut self) -> Result<(), RecordError> {
         let bytes = encode(&self.owner, &self.number, self.change, &self.record)?;
-        let write = |disk: &mut D| {
-            // Left from a crash before it had its name, so nobody acted on it.
-            if disk.list()?.contains(&TEMPORARY.to_string()) {
-                disk.remove(TEMPORARY)?;
-            }
-            disk.create(TEMPORARY)?;
-            disk.write_at(TEMPORARY, 0, &bytes)?;
-            disk.write_at(TEMPORARY, COPY_BYTES, &bytes)?;
-            disk.sync(TEMPORARY)?;
-            disk.rename(TEMPORARY, NAME)?;
-            disk.sync_names()
-        };
-        write(&mut self.disk).map_err(RecordError::Disk)
+        put(&mut self.disk, NAME, &[(0, &bytes), (COPY_BYTES, &bytes)]).map_err(RecordError::Disk)
     }
 
     /// Makes this record durable in both copies. If the disk fails, this process may write nothing more.
@@ -386,6 +421,18 @@ impl<D: Disk> RecordFile<D> {
         }
         let bytes = encode(&self.owner, &self.number, self.change + 1, record)?;
         self.stopped = true;
+        if record.halted.is_some() && !self.disk.list().map_err(RecordError::Disk)?.contains(&HALTED.to_string()) {
+            let mut out = Writer::new();
+            out.fixed(&HALTED_MAGIC);
+            out.u8(halt_number(record.halted));
+            for proof in &record.proofs {
+                out.bytes(&proof.encode());
+            }
+            let mut kept = out.finish();
+            let checksum = sha256(&kept);
+            kept.extend_from_slice(&checksum);
+            put(&mut self.disk, HALTED, &[(0, &kept)]).map_err(RecordError::Disk)?;
+        }
         for offset in [0, COPY_BYTES] {
             self.disk.write_at(NAME, offset, &bytes).map_err(RecordError::Disk)?;
             self.disk.sync(NAME).map_err(RecordError::Disk)?;

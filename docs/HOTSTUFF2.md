@@ -12,7 +12,7 @@ it in places. `table.sh` checks that each function below is at the line given, a
 | (3) Take the valid proposal of the leader | member/member.rt:1568 `take_proposal` |
 | (3) Vote if its certificate ranks no lower than the lock, or its block extends the lock's | member/member.rt:1991 `may_vote_for`, member/member.rt:2026 `vote_first` |
 | (3) Raise the lock to the proposal's certificate | member/member.rt:1212 `adopt`, member/member.rt:1154 `raise` |
-| (3) Commit the block with a certificate of the second round, and its ancestors | member/member.rt:2109 `settle`, member/member.rt:2129 `finalize` |
+| (3) Commit the block with a certificate of the second round, and its ancestors | member/member.rt:2109 `settle`, member/member.rt:2153 `finalize` |
 | (4) Form `C_v(B_k)` from 2t+1 votes and send it to all | member/member.rt:1661 `count_vote` |
 | (5) Raise the lock to `C_v(B_k)`, then send the second vote | member/member.rt:2048 `vote_second`, member/member.rt:859 `release`, member/member.rt:919 `send_vote` |
 

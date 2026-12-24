@@ -107,7 +107,7 @@ pub enum Event {
     /// Another member's report was checked by `read_report`. Its proof counts like any other certificate.
     Reported { proof: Proof },
     /// The answer to `Action::Compare` if the block isn't final here.
-    Foreign,
+    Foreign { proof: Certificate },
     /// In no later view may this member have signed before it lost its record. This one ends the abstaining without a commit, so only tests send it.
     /// The word of an operator comes as `Collected`.
     Floor { view: u64 },
@@ -143,7 +143,7 @@ pub enum Action {
     /// A quorum committed a block of which it isn't known here whether it extends the last commit. For the operator.
     Undecided { proof: Certificate },
     /// Whether this block, which a quorum committed, is among all final blocks here. The member remembers only the last of them.
-    Compare { block: Hash },
+    Compare { block: Hash, proof: Certificate },
     /// These blocks aren't needed any more, and aren't final. One that is on the disk is only among them if it can't
     /// become final any more, because it doesn't build on the last final block.
     Forget { blocks: Vec<Hash> },
@@ -629,7 +629,7 @@ impl<K: Keys> Member<K> {
             }
             Event::Range { blocks, certificate } => self.take_range(&blocks, &certificate, &mut out),
             Event::Reported { proof } => self.take_report(proof, &mut out),
-            Event::Foreign => self.halt(Halt::Conflict, &mut out),
+            Event::Foreign { proof } => self.halt(Halt::Conflict, vec![proof, self.proof.clone()], &mut out),
             Event::Floor { view } => self.floor = Some(self.floor.unwrap_or(0).max(view)),
             Event::Collected { view } => self.collected = Some(self.collected.unwrap_or(0).max(view)),
             Event::Built { view, block } => self.built(view, block, &mut out),
@@ -1188,22 +1188,22 @@ impl<K: Keys> Member<K> {
         self.finals.front().is_some_and(|(oldest, _)| view < *oldest)
     }
 
-    fn is_rival_of_lock(&self, certificate: &Certificate) -> bool {
+    fn rival_lock(&self, certificate: &Certificate) -> Option<Certificate> {
         let next = self.entering.as_ref().and_then(|entering| entering.lock.as_ref()).map(|(lock, _)| lock);
-        [Some(&self.lock), next].into_iter().flatten().any(|lock| is_rival(certificate, lock))
+        [Some(&self.lock), next].into_iter().flatten().find(|lock| is_rival(certificate, lock)).cloned()
     }
 
     /// Keeps a certificate that was verified in case it makes a block final. No view has two blocks with one.
     fn note_commit(&mut self, certificate: &Certificate, phase: Phase, out: &mut Vec<Action>) {
-        if self.is_rival_of_lock(certificate) {
-            self.halt(Halt::Conflict, out);
+        if let Some(lock) = self.rival_lock(certificate) {
+            self.halt(Halt::Conflict, vec![certificate.clone(), lock], out);
         }
         if phase == Phase::Commit {
             let is_last = certificate.view() > self.last_commit();
             self.tell(certificate);
             // One of another chain is evidence only. If its block isn't here, `settle` finds that later.
             if let (true, Ancestry::Conflict) = (is_last, self.ancestry(&self.block_of(certificate))) {
-                self.halt(Halt::Conflict, out);
+                self.halt(Halt::Conflict, vec![certificate.clone(), self.proof.clone()], out);
             }
         }
     }
@@ -1486,7 +1486,7 @@ impl<K: Keys> Member<K> {
                 let is_old = self.is_too_old(view);
                 if (is_news || is_old) && self.proves_itself(&certificate, Phase::Commit) {
                     if is_old {
-                        out.push(Action::Compare { block });
+                        out.push(Action::Compare { block, proof: certificate });
                     } else {
                         self.adopt(&certificate, Phase::Commit, view, out);
                     }
@@ -1967,7 +1967,7 @@ impl<K: Keys> Member<K> {
                 }
                 if block.ran == Progress::Bad {
                     if block.is_final {
-                        self.halt(Halt::Refused, out);
+                        self.halt(Halt::Refused, vec![self.proof.clone()], out);
                     }
                     break;
                 }
@@ -2108,12 +2108,15 @@ impl<K: Keys> Member<K> {
 
     fn settle(&mut self, out: &mut Vec<Action>) {
         while self.told.keys().next().is_some_and(|(view, _)| *view <= self.proof.view()) {
-            let Some(((view, block), _)) = self.told.pop_first() else { return };
+            let Some(((view, block), proof)) = self.told.pop_first() else { return };
             if self.is_foreign(view, &block) {
-                self.halt(Halt::Conflict, out);
+                self.halt(Halt::Conflict, vec![proof, self.proof.clone()], out);
             } else if self.is_too_old(view) {
-                out.push(Action::Compare { block });
+                out.push(Action::Compare { block, proof });
             }
+        }
+        if let Some(proofs) = self.fork() {
+            self.halt(Halt::Conflict, proofs, out);
         }
         // All known commits are compared before one is carried out.
         if let Some(proof) = self.undecided().cloned().filter(|_| self.halted.is_none()) {
@@ -2124,13 +2127,34 @@ impl<K: Keys> Member<K> {
         }
     }
 
+    /// Two certificates of which the later one isn't for a block above the committed one of the earlier, as the headers alone show.
+    fn fork(&self) -> Option<Vec<Certificate>> {
+        let commits = [&self.proof].into_iter().chain(self.told.values());
+        let mut known: Vec<(&Certificate, Link, bool)> = commits.map(|commit| (commit, true)).chain([(&self.lock, false)])
+            .filter_map(|(proof, is_commit)| Some((proof, self.blocks.get(&self.block_of(proof))?.link, is_commit))).collect();
+        known.sort_by_key(|(proof, _, _)| proof.view());
+        let mut top: Option<(&Certificate, Link)> = None;
+        for (proof, link, is_commit) in known {
+            if let Some((below, last)) = top {
+                let above = last.number.saturating_add(1);
+                if link.hash != last.hash && (link.number < above || link.number == above && link.parent != last.hash) {
+                    return Some(vec![proof.clone(), below.clone()]);
+                }
+            }
+            if is_commit {
+                top = Some((proof, link));
+            }
+        }
+        None
+    }
+
     /// Makes a block final by a certificate that was verified, and its ancestors with it. False if it isn't known whether
     /// it extends the last commit, or if the member stopped.
     fn finalize(&mut self, proof: &Certificate, out: &mut Vec<Action>) -> bool {
         let goal = self.block_of(proof);
         // A quorum found good what is invalid here, or that something can be built on it.
         if self.down(&goal).any(|block| block.ran == Progress::Bad) {
-            self.halt(Halt::Refused, out);
+            self.halt(Halt::Refused, vec![proof.clone()], out);
             return false;
         }
         if proof.view() <= self.proof.view() {
@@ -2139,7 +2163,7 @@ impl<K: Keys> Member<K> {
         match self.ancestry(&goal) {
             Ancestry::Missing => return false,
             Ancestry::Conflict => {
-                self.halt(Halt::Conflict, out);
+                self.halt(Halt::Conflict, vec![proof.clone(), self.proof.clone()], out);
                 return false;
             }
             Ancestry::Whole => {}
@@ -2152,8 +2176,9 @@ impl<K: Keys> Member<K> {
             hash = block.link.parent;
         }
         let is_on_the_way = |block: &Hash| path.contains(block) || self.finals.iter().any(|(_, known)| known == block);
-        if self.is_rival_of_lock(proof) || self.told.keys().any(|(view, block)| *view <= proof.view() && !is_on_the_way(block)) {
-            self.halt(Halt::Conflict, out);
+        let aside = self.told.iter().find(|((view, block), _)| *view <= proof.view() && !is_on_the_way(block));
+        if let Some(other) = self.rival_lock(proof).or(aside.map(|(_, told)| told.clone())) {
+            self.halt(Halt::Conflict, vec![proof.clone(), other], out);
             return false;
         }
         for hash in &path {
@@ -2205,12 +2230,13 @@ impl<K: Keys> Member<K> {
     }
 
     /// Stops for good. Nothing that waits for the record will be signed any more.
-    fn halt(&mut self, reason: Halt, out: &mut Vec<Action>) {
+    fn halt(&mut self, reason: Halt, proofs: Vec<Certificate>, out: &mut Vec<Action>) {
         if self.halted.is_some() {
             return;
         }
         self.halted = Some(reason);
         self.record.halted = Some(reason);
+        self.record.proofs = proofs;
         self.after.clear();
         self.write(out);
         out.push(Action::Halt { reason });
