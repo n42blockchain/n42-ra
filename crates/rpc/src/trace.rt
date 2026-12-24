@@ -1,14 +1,16 @@
-//! What transactions did, call by call, as geth's `callTracer` shows it.
+//! What transactions did, call by call, as geth's `callTracer` and Parity's `trace_block` show it.
 
-use evm::{End, Trace, Traced};
+use crypto::keccak256;
+use evm::{precompile, End, Trace, Traced};
 use execute::replay::{replay, Replayed};
 use execute::world::from_word;
 use profile::json::Json;
+use profile::Hash;
 use store::disk::Disk;
 use verify::read::Recorded;
 
-use crate::shape::{data, number, object, small};
-use crate::{calls, failed, input, member, then, Hands, Wrong};
+use crate::shape::{data, list, number, object, small};
+use crate::{calls, failed, input, member, then, Hands, Wrong, LONGEST_ANSWER};
 
 /// How many bytes of memory the calls in one answer may take. In hex they are twice as many.
 const ROOM: usize = 8 << 20;
@@ -29,12 +31,101 @@ fn is_short(options: Option<&Json>) -> Result<bool, Wrong> {
 /// The calls of a block's transactions, or of `only` that one.
 pub fn block<D: Disk + 'static>(hands: &Hands<'_, D>, block: Recorded, only: Option<usize>, options: Option<&Json>) -> Result<Vec<String>, Wrong> {
     let is_short = is_short(options)?;
-    let all = hands.on(move |worker| {
+    replayed(hands, block, only)?.iter().map(|Replayed { gas, paid, trace }| shown(trace, *gas, *paid, is_short)).collect()
+}
+
+fn replayed<D: Disk + 'static>(hands: &Hands<'_, D>, block: Recorded, only: Option<usize>) -> Result<Vec<Replayed>, Wrong> {
+    hands.on(move |worker| {
         let before = block.header.number.checked_sub(1).ok_or(failed("genesis has no transactions"))?;
         let block = worker.checks().to_run(&block);
         replay(then(worker, before)?, &block, only, ROOM).map_err(|refusal| failed(&format!("it can't run again: {refusal:?}")))
-    })?;
-    all.iter().map(|Replayed { gas, paid, trace }| shown(trace, *gas, *paid, is_short)).collect()
+    })
+}
+
+/// The same as Parity shows them: one after the other, each with its place. Calls of precompiles aren't there unless ether moves.
+pub fn flat<D: Disk + 'static>(hands: &Hands<'_, D>, block: Recorded, only: Option<usize>) -> Result<Vec<String>, Wrong> {
+    let (number, hash) = (block.header.number, block.hash);
+    let hashes: Vec<Hash> = block.transactions.iter().map(|bytes| keccak256(bytes)).collect();
+    let (mut all, mut length) = (Vec::new(), 0);
+    for (at, Replayed { trace, .. }) in replayed(hands, block, only)?.iter().enumerate() {
+        whole(trace)?;
+        let at = only.unwrap_or(at);
+        let calls: Vec<&Traced> = trace.calls.iter().filter(|call| call.depth == 0 || !call.value.is_zero() || precompile(&call.to).is_none()).collect();
+        let mut result = Ok(());
+        in_place(&calls.iter().map(|call| call.depth).collect::<Vec<usize>>(), |one, made, place| {
+            if length > LONGEST_ANSWER {
+                result = Err(failed("the calls take more than 16 MiB"));
+                return;
+            }
+            let mut fields = action(calls[one]);
+            fields.extend([
+                ("subtraces", made.to_string()),
+                ("traceAddress", list(place.iter().map(|part| part.to_string()))),
+                ("blockHash", data(&hash)),
+                ("blockNumber", number.to_string()),
+                ("transactionHash", data(&hashes[at])),
+                ("transactionPosition", at.to_string()),
+            ]);
+            all.push(object(&fields));
+            length += all.last().map_or(0, |one| one.len());
+        });
+        result?;
+    }
+    Ok(all)
+}
+
+/// Gives for each call its number, how many calls it made, and its place: which call of its caller it is, after the place of that one.
+pub fn in_place(depths: &[usize], mut each: impl FnMut(usize, u64, &[u64])) {
+    let (mut made, mut below) = (vec![0u64; depths.len()], Vec::new());
+    for (depth, made) in depths.iter().zip(&mut made).rev() {
+        below.resize(depth + 2, 0);
+        *made = std::mem::take(&mut below[depth + 1]);
+        below[*depth] += 1;
+    }
+    let mut place: Vec<u64> = Vec::new();
+    for (at, depth) in depths.iter().enumerate() {
+        if place.len() < *depth {
+            place.push(0);
+        } else if *depth > 0 {
+            place.truncate(*depth);
+            place[depth - 1] += 1;
+        }
+        each(at, made[at], &place);
+    }
+}
+
+fn action(call: &Traced) -> Vec<(&'static str, String)> {
+    let (gas, value, null) = (small(call.gas), number(from_word(call.value)), "null".to_string());
+    let (from, input, output, used) = (data(&call.from), data(&call.input), data(&call.output), small(call.used));
+    let kind = match call.opcode {
+        0xff => {
+            let action = object(&[("address", from), ("balance", value), ("refundAddress", data(&call.to))]);
+            return vec![("type", "\"suicide\"".to_string()), ("action", action), ("result", null)];
+        }
+        0xf0 => "create",
+        0xf2 => "callcode",
+        0xf4 => "delegatecall",
+        0xf5 => "create2",
+        0xfa => "staticcall",
+        _ => "call",
+    };
+    let is_new = kind.starts_with("create");
+    let quoted = |text: &str| format!("\"{text}\"");
+    let action = if is_new {
+        object(&[("from", from), ("gas", gas), ("init", input), ("value", value), ("creationMethod", quoted(kind))])
+    } else {
+        object(&[("callType", quoted(kind)), ("from", from), ("to", data(&call.to)), ("gas", gas), ("input", input), ("value", value)])
+    };
+    let mut fields = vec![("type", quoted(if is_new { "create" } else { "call" })), ("action", action)];
+    match call.end {
+        End::Good if is_new => fields.push(("result", object(&[("address", data(&call.to)), ("code", output), ("gasUsed", used)]))),
+        End::Halt => fields.extend([("error", quoted("execution halted")), ("result", null)]),
+        end => {
+            fields.push(("result", object(&[("gasUsed", used), ("output", output)])));
+            fields.extend((end == End::Revert).then(|| ("error", quoted("Reverted"))));
+        }
+    }
+    fields
 }
 
 /// The calls of a call that is in no block. The parameters are those of `eth_call`, and the options.
@@ -44,11 +135,13 @@ pub fn call<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<
     shown(&trace.ok_or(failed("there is no trace"))?, gas, done.paid, is_short)
 }
 
+fn whole(trace: &Trace) -> Result<(), Wrong> {
+    if trace.is_cut { Err(failed("the calls take more than 8 MiB")) } else { Ok(()) }
+}
+
 /// The first call has the numbers of the transaction, as it paid before it.
 fn shown(trace: &Trace, gas: u64, paid: u64, is_short: bool) -> Result<String, Wrong> {
-    if trace.is_cut {
-        return Err(failed("the calls take more than 8 MiB"));
-    }
+    whole(trace)?;
     let mut text = String::new();
     let calls = if is_short { &trace.calls[..1] } else { &trace.calls[..] };
     for (at, call) in calls.iter().enumerate() {
