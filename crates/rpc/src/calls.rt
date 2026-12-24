@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crypto::keccak256;
-use evm::{Done, End, Source, Trace, Word};
+use evm::{Changes, Done, End, Source, Trace, Word};
 use execute::block::{call, head_of, Invalid, Refusal};
 use execute::transaction::{Authorization, Transaction, TransactionError};
 use execute::world::Then;
@@ -20,11 +20,50 @@ use crate::{address, block_at, bytes, failed, input, here, member, small_number,
 
 type Access = Vec<(Address, Vec<Hash>)>;
 
-/// What a caller wants to be otherwise for one call.
+/// What a caller wants to be otherwise for one call, or what simulated blocks changed.
 #[derive(Default)]
-struct Changed {
+pub struct Changed {
     accounts: BTreeMap<Address, Other>,
     codes: BTreeMap<Hash, Vec<u8>>,
+    /// Of simulated blocks, and of the one before them.
+    pub hashes: BTreeMap<u64, Hash>,
+}
+
+impl Changed {
+    pub fn longest_code(&self) -> usize {
+        self.codes.values().map(|code| code.len()).max().unwrap_or(0)
+    }
+
+    pub fn has_code(&self, address: &Address) -> bool {
+        self.accounts.get(address).is_some_and(|other| other.code_hash.is_some())
+    }
+
+    /// What a caller wants to be otherwise later.
+    pub fn add(&mut self, later: Changed) {
+        self.codes.extend(later.codes);
+        for (address, other) in later.accounts {
+            let own = self.accounts.entry(address).or_default();
+            own.nonce = other.nonce.or(own.nonce);
+            own.balance = other.balance.or(own.balance);
+            own.code_hash = other.code_hash.or(own.code_hash);
+            if other.is_all == Some(true) {
+                (own.is_all, own.slots) = (other.is_all, BTreeMap::new());
+            }
+            own.slots.extend(other.slots);
+        }
+    }
+
+    /// What a transaction did.
+    pub fn apply(&mut self, changes: Changes) {
+        self.codes.extend(changes.codes);
+        for (address, account) in changes.accounts {
+            let own = self.accounts.entry(address).or_default();
+            (own.nonce, own.balance, own.code_hash) = (Some(account.nonce), Some(account.balance), Some(account.code_hash));
+        }
+        for (address, slot, value) in changes.slots {
+            self.accounts.entry(address).or_default().slots.insert(slot, value);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -38,7 +77,7 @@ struct Other {
 }
 
 /// As geth's `StateOverride` has it. What isn't known here is refused, as the answer would be to another question.
-fn changed(all: Option<&Json>) -> Result<Changed, Wrong> {
+pub fn changed(all: Option<&Json>) -> Result<Changed, Wrong> {
     let mut changed = Changed::default();
     let accounts = match all {
         None | Some(Json::Null) => return Ok(changed),
@@ -80,10 +119,16 @@ fn changed(all: Option<&Json>) -> Result<Changed, Wrong> {
 }
 
 /// The state with those changes, and what was read of it.
-struct Watched<'a> {
+pub struct Watched<'a> {
     world: Then<'a>,
-    changed: Changed,
+    pub changed: Changed,
     read: RefCell<BTreeMap<Address, BTreeSet<Hash>>>,
+}
+
+impl<'a> Watched<'a> {
+    pub fn new(world: Then<'a>, changed: Changed) -> Watched<'a> {
+        Watched { world, changed, read: RefCell::new(BTreeMap::new()) }
+    }
 }
 
 impl Source for Watched<'_> {
@@ -111,12 +156,12 @@ impl Source for Watched<'_> {
     }
 
     fn block_hash(&self, number: u64) -> Option<Hash> {
-        self.world.block_hash(number)
+        self.changed.hashes.get(&number).copied().or_else(|| self.world.block_hash(number))
     }
 }
 
 /// What the first parameter says. Without a word on the gas it has all that a block has.
-fn read(call: &Json, gas_limit: u64) -> Result<Transaction, Wrong> {
+pub fn read(call: &Json, gas_limit: u64) -> Result<Transaction, Wrong> {
     if !matches!(call, Json::Object(_)) {
         return Err(input("no call"));
     }
@@ -183,7 +228,7 @@ fn read(call: &Json, gas_limit: u64) -> Result<Transaction, Wrong> {
 }
 
 /// Puts a call into another block, as geth's `BlockOverrides` has it.
-fn moved(head: &mut evm::Block, changes: Option<&Json>) -> Result<(), Wrong> {
+pub fn moved(head: &mut evm::Block, changes: Option<&Json>) -> Result<(), Wrong> {
     let fields = match changes {
         None | Some(Json::Null) => return Ok(()),
         Some(Json::Object(fields)) => fields,
@@ -225,28 +270,39 @@ pub fn run<D: Disk + 'static>(
         if let Some((gas, access)) = other {
             (transaction.gas, transaction.access) = (gas, access);
         }
-        let world = then(worker, number)?;
-        let watched = Watched { world, changed, read: RefCell::new(BTreeMap::new()) };
+        let watched = Watched::new(then(worker, number)?, changed);
         transaction.nonce = watched.account(&transaction.sender).nonce;
         let (maker, sender) = (head.maker, transaction.sender);
         let target = transaction.to.unwrap_or_else(|| made(&transaction));
         let new = transaction.to.is_none().then_some(target);
-        let mut done = call(&watched, &head, transaction, trace).map_err(|refusal| match refusal {
-            Refusal::Transaction(_, Invalid::Balance) => failed("insufficient funds for gas * price + value"),
-            Refusal::Transaction(_, Invalid::Alone(TransactionError::TooLittleGas)) => failed("intrinsic gas too low"),
-            Refusal::Transaction(_, Invalid::Alone(TransactionError::Fee)) => failed("max fee per gas less than block base fee"),
-            other => failed(&format!("it can't run: {other:?}")),
-        })?;
-        // Of a creation the answer is the code that it leaves.
-        if let Some((_, account)) = done.changes.accounts.iter().find(|(address, _)| done.end == End::Good && Some(*address) == new) {
-            done.output = done.changes.codes.iter().find(|(hash, _)| *hash == account.code_hash).map_or(Vec::new(), |(_, code)| code.clone());
-        }
+        let done = with_code(call(&watched, &head, transaction, trace).map_err(|refusal| failed(&refused(refusal).1))?, new);
         let mut read = watched.read.into_inner();
         // These cost nothing more without slots.
         let is_known = |address: &Address| [maker, sender, target].contains(address) || evm::precompile(address).is_some();
         read.retain(|address, slots| !slots.is_empty() || !is_known(address));
         Ok((done, read.into_iter().map(|(address, slots)| (address, slots.into_iter().collect())).collect()))
     })
+}
+
+/// Why a call can't run, with the number that `eth_simulateV1` has for it.
+pub fn refused(refusal: Refusal) -> Wrong {
+    let (code, what) = match refusal {
+        Refusal::Transaction(_, Invalid::Balance) => (-38014, "insufficient funds for gas * price + value"),
+        Refusal::Transaction(_, Invalid::Alone(TransactionError::TooLittleGas)) => (-38013, "intrinsic gas too low"),
+        Refusal::Transaction(_, Invalid::Alone(TransactionError::Fee)) => (-38012, "max fee per gas less than block base fee"),
+        Refusal::Transaction(_, Invalid::Alone(TransactionError::CodeTooLong)) => (-38025, "max initcode size exceeded"),
+        Refusal::Transaction(_, Invalid::Alone(TransactionError::Nonce)) => (-32603, "nonce has max value"),
+        other => return failed(&format!("it can't run: {other:?}")),
+    };
+    Wrong(code, what.to_string())
+}
+
+/// If it created `new`, its output is the code that this has now.
+pub fn with_code(mut done: Done, new: Option<Address>) -> Done {
+    if let Some((_, account)) = done.changes.accounts.iter().find(|(address, _)| done.end == End::Good && Some(*address) == new) {
+        done.output = done.changes.codes.iter().find(|(hash, _)| *hash == account.code_hash).map_or(Vec::new(), |(_, code)| code.clone());
+    }
+    done
 }
 
 pub fn output(done: &Done) -> Result<String, Wrong> {

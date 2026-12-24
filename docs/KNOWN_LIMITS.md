@@ -52,10 +52,14 @@
   - `eth_capabilities` counts a transaction as gone if its receipt is, as nobody finds it by its hash then. The state is there for 256 blocks, or for fewer if these changed much, as `oldestBlock` shows.
   - `eth_config` gives the genesis file's numbers for blobs, though no block may have any, and leaves out the contract for deposits, as nobody can deposit here.
   - `eth_sendRawTransactionSync` waits 20 s at most, and takes one of the 32 places for callers as long. A nonce with a gap before it waits too, and has no error of its own.
+  - `eth_simulateV1` shows blocks as this chain has them, so `stateRoot`, `gasUsed`, `receiptsRoot`, `logsBloom` and `requestsHash` of each are those after the block before it. The state's root after a
+    simulated block isn't computed, so from the second one on `stateRoot` is zero, and `hash` is that of such a header. `mixHash` stays zero, also with another `prevRandao`, `parentBeaconBlockRoot` is zero, and
+    there are no rewards. All calls together may use the gas of one `eth_call`, 2^24 for their work, and get the error -38026 beyond that. No more than 256 blocks, 8 MiB of outputs and logs, and 64 KiB
+    in a code are allowed. `withdrawals`, `blobBaseFee`, a moved or replaced precompile, and another code for the four contracts that each block calls are refused.
   - Whoever subscribes to whole pending transactions misses some if more than 16 MiB of them came since its last turn, of which there are five a second.
   - A hash or a block that nobody knows is `null` for `debug_getRawTransaction`, and an error for the other `debug_getRaw*`.
-  - Not there: `eth_coinbase`, `eth_simulateV1`, `eth_getBlockAccessList` and `debug_getRawBlockAccessList`,
-    `debug_getBadBlocks`, `trace_filter`, and all that signs.
+  - Not there: `eth_coinbase`, `eth_getBlockAccessList` and `debug_getRawBlockAccessList`,
+    `debug_getBadBlocks`, `trace_filter`, `eth_callMany`, and all that signs.
 - **A question to `--http` can hold up a member's vote for a moment.** Calls and traces run on the thread that checks proposals. A proposal goes before all that wait, but not before the
   one that runs. A call gets at most 2^24 gas for its work, whatever it asks for. Of those tried, hashes of 4 KiB took longest, 0.26 s, and 120,000 small calls 0.03 s, without a trace.
   After each question the thread is free of them for four times as long as it took. A trace runs a whole block again, so a member refuses one that may take more than 30 million gas. A node without a key doesn't.

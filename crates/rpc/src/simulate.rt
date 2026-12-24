@@ -1,0 +1,252 @@
+//! `eth_simulateV1`: blocks that never were, after one of the last ones. All of them together may use the gas of one call of `eth_call`.
+
+use crypto::keccak256;
+use evm::{run_system, End, Log, Source};
+use execute::block::{call, BEACON_ROOTS, CONSOLIDATIONS, HISTORY, WITHDRAWALS};
+use execute::gas::MOST_REGULAR;
+use execute::receipt::{bloom, receipts_root, requests_hash, rewards_root, Receipt};
+use execute::transaction::Transaction;
+use execute::world::{from_word, to_word};
+use host::worker::Worker;
+use profile::header::Header;
+use profile::json::Json;
+use profile::number::U256;
+use profile::trie::list_root;
+use profile::Hash;
+use store::disk::Disk;
+use verify::checks::Results;
+use verify::read::Recorded;
+
+use crate::calls::{changed, moved, read, refused, with_code, Changed, Watched};
+use crate::shape::{self, data, list, made, object, small};
+use crate::trace::{reason, ROOM};
+use crate::{block_at, failed, here, input, member, small_number, then, Hands, Wrong};
+
+/// Also counts those that only fill a gap between two numbers. As the standard has it.
+const MOST_BLOCKS: u64 = 256;
+
+/// EIP-7954: the longest that a contract can have.
+const LONGEST_CODE: usize = 65_536;
+
+/// What is wanted of one block: the changes of the state, those of the block, and its calls.
+type Wanted = (Changed, Option<Json>, Vec<Json>);
+
+struct Ran {
+    transaction: Transaction,
+    end: End,
+    output: Vec<u8>,
+    paid: u64,
+    logs: Vec<Log>,
+}
+
+/// What is left for all blocks.
+struct Left {
+    /// The gas for work, and all gas.
+    work: u64,
+    gas: u64,
+    /// The bytes of the answer.
+    room: usize,
+}
+
+fn given<'a>(object: &'a Json, name: &str) -> Option<&'a Json> {
+    member(object, name).filter(|value| **value != Json::Null)
+}
+
+pub fn simulate<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<String, Wrong> {
+    let payload = params.first().ok_or(input("no blocks"))?;
+    let is_set = |name: &str| given(payload, name) == Some(&Json::Bool(true));
+    let (is_strict, is_whole) = (is_set("validation"), is_set("returnFullTransactions"));
+    let wanted = match member(payload, "blockStateCalls") {
+        Some(Json::List(all)) if !all.is_empty() => all.iter().map(wanted).collect::<Result<Vec<Wanted>, Wrong>>()?,
+        _ => return Err(input("empty input")),
+    };
+    let base = params.get(1).cloned();
+    let blocks = hands.on(move |worker| run(worker, base.as_ref(), wanted, is_strict))?;
+    Ok(list(blocks.iter().map(|(block, all)| shown(block, all, is_whole))))
+}
+
+fn wanted(block: &Json) -> Result<Wanted, Wrong> {
+    let changed = changed(given(block, "stateOverrides"))?;
+    // Each call looks through the codes that it runs, for which the gas is that of a real one.
+    if changed.longest_code() > LONGEST_CODE {
+        return Err(Wrong(-38026, format!("a code of more than {LONGEST_CODE} bytes")));
+    }
+    // It has much gas that nobody counts.
+    if [BEACON_ROOTS, HISTORY, WITHDRAWALS, CONSOLIDATIONS].iter().any(|address| changed.has_code(address)) {
+        return Err(input("a contract that each block calls can't have another code"));
+    }
+    let calls = match given(block, "calls") {
+        None => Vec::new(),
+        Some(Json::List(calls)) => calls.clone(),
+        Some(_) => return Err(input("calls that are no list")),
+    };
+    Ok((changed, given(block, "blockOverrides").cloned(), calls))
+}
+
+fn run<D: Disk>(worker: &mut Worker<D>, base: Option<&Json>, wanted: Vec<Wanted>, is_strict: bool) -> Result<Vec<(Recorded, Vec<Ran>)>, Wrong> {
+    let number = here(worker, base)?;
+    let base = block_at(worker, number)?;
+    // The header after a block has what came of it.
+    let mut results = match worker.tip(&base.hash) {
+        Some(tip) => tip.results.clone(),
+        None => Results::in_header(&block_at(worker, number + 1)?.header),
+    };
+    let settings = &worker.checks().genesis.settings;
+    let (chain, step) = (settings.chain, settings.interval_ms.div_ceil(1000).max(1));
+    let mut state = Watched::new(then(worker, number)?, Changed::default());
+    state.changed.hashes.insert(number, base.hash);
+    let mut left = Left { work: MOST_REGULAR, gas: base.header.gas_limit, room: ROOM };
+    let (mut before, mut parent) = (base.header, base.hash);
+    let mut all = Vec::new();
+    for (mut changed, mut changes, mut calls) in wanted {
+        let next = before.number.checked_add(1).ok_or(Wrong(-38020, "there is no next number".to_string()))?;
+        let target = changes.as_ref().and_then(|changes| given(changes, "number")).map_or(Ok(next), small_number)?;
+        if target < next {
+            return Err(Wrong(-38020, format!("block numbers must be in order: {target} <= {}", before.number)));
+        }
+        if target - number > MOST_BLOCKS {
+            return Err(Wrong(-38026, format!("more than {MOST_BLOCKS} blocks")));
+        }
+        for at in next..=target {
+            let base_fee = if is_strict { before.next_base_fee().ok_or(failed("the price is too high"))? } else { U256::ZERO };
+            let mut head = evm::Block {
+                chain,
+                number: at,
+                time: before.time.saturating_add(step),
+                maker: before.maker,
+                gas_limit: before.gas_limit,
+                base_fee: to_word(base_fee),
+                random: [0; 32],
+                slot: at,
+            };
+            // Those before the target only fill the gap.
+            let is_target = at == target;
+            if is_target {
+                moved(&mut head, changes.take().as_ref())?;
+                state.changed.add(std::mem::take(&mut changed));
+            }
+            if head.time <= before.time {
+                return Err(Wrong(-38021, format!("block timestamps must be in order: {} <= {}", head.time, before.time)));
+            }
+            let calls = if is_target { std::mem::take(&mut calls) } else { Vec::new() };
+            let (ran, after) = run_block(&mut state, &head, parent, &calls, is_strict, &mut left)?;
+            let transactions: Vec<Vec<u8>> = ran.iter().map(|one| one.transaction.unsigned(chain)).collect();
+            let header = Header {
+                parent,
+                maker: head.maker,
+                state_root: results.state_root,
+                transactions_root: list_root(&transactions),
+                receipts_root: results.receipts_root,
+                bloom: results.bloom,
+                number: at,
+                gas_limit: head.gas_limit,
+                gas_used: results.gas_used,
+                time: head.time,
+                extra: Vec::new(),
+                base_fee: from_word(head.base_fee),
+                rewards_root: rewards_root(&[]),
+                evidence_root: [0; 32],
+                requests_hash: results.requests_hash,
+                registry_root: before.registry_root,
+            };
+            results = after;
+            parent = header.hash();
+            state.changed.hashes.insert(at, parent);
+            before = header.clone();
+            all.push((Recorded { hash: parent, header, transactions, rewards: Vec::new() }, ran));
+        }
+    }
+    Ok(all)
+}
+
+fn run_block(state: &mut Watched<'_>, head: &evm::Block, parent: Hash, calls: &[Json], is_strict: bool, left: &mut Left) -> Result<(Vec<Ran>, Results), Wrong> {
+    let unsupported = |what: evm::NotSupported| failed(&format!("it needs {}", what.0));
+    for (address, value) in [(BEACON_ROOTS, [0; 32]), (HISTORY, parent)] {
+        let (_, _, changes) = run_system(&*state, head, address, value.to_vec()).map_err(unsupported)?;
+        state.changed.apply(changes);
+    }
+    let (mut all, mut receipts) = (Vec::new(), Vec::new());
+    let (mut paid, mut regular, mut fresh) = (0, 0, 0);
+    for wanted in calls {
+        let mut transaction = read(wanted, u64::MAX)?;
+        let (work_room, state_room) = (head.gas_limit.saturating_sub(regular), head.gas_limit.saturating_sub(fresh));
+        let room = if is_strict && work_room >= MOST_REGULAR { state_room } else { work_room.min(state_room) };
+        if given(wanted, "gas").is_none() {
+            transaction.gas = room;
+        } else if transaction.gas > room {
+            return Err(Wrong(-38015, format!("block gas limit reached: {} > {room}", transaction.gas)));
+        }
+        // The first call may have as much for new state as in `eth_call`, and later ones share what it left for work.
+        let is_first = left.work == MOST_REGULAR;
+        let most = if is_first { left.gas } else { left.work.min(left.gas) };
+        let is_cut = !is_first && most < transaction.gas;
+        transaction.gas = transaction.gas.min(most);
+        let too_much = || Wrong(-38026, "all calls together may use no more gas than one of eth_call".to_string());
+        let nonce = state.account(&transaction.sender).nonce;
+        transaction.nonce = given(wanted, "nonce").map_or(Ok(nonce), small_number)?;
+        if is_strict && transaction.nonce != nonce {
+            let (code, what) = if transaction.nonce < nonce { (-38010, "low") } else { (-38011, "high") };
+            return Err(Wrong(code, format!("nonce too {what}: {} instead of {nonce}", transaction.nonce)));
+        }
+        if is_strict && transaction.fee.subtract(from_word(head.base_fee)).is_none() {
+            return Err(Wrong(-38012, "max fee per gas less than block base fee".to_string()));
+        }
+        transaction.hash = keccak256(&transaction.unsigned(head.chain));
+        // As in geth, a contract gets its address by the nonce of the state.
+        let to_run = Transaction { nonce, ..transaction.clone() };
+        let new = to_run.to.is_none().then(|| made(&to_run));
+        let done = call(&*state, head, to_run, None).map_err(|refusal| match refused(refusal) {
+            Wrong(-38013, _) if is_cut => too_much(),
+            wrong => wrong,
+        })?;
+        if is_cut && done.end == End::Halt("out of gas") {
+            return Err(too_much());
+        }
+        let mut done = with_code(done, new);
+        let logs = std::mem::take(&mut done.changes.logs);
+        let length = done.output.len() + logs.iter().map(|log| log.data.len() + 256).sum::<usize>() + 256;
+        left.room = left.room.checked_sub(length).ok_or(Wrong(-38026, "the answer takes more than 8 MiB".to_string()))?;
+        left.work = left.work.saturating_sub(done.regular);
+        left.gas = left.gas.saturating_sub(done.regular + done.state);
+        (paid, regular, fresh) = (paid + done.paid, regular + done.regular, fresh + done.state);
+        state.changed.apply(done.changes);
+        receipts.push(Receipt { is_good: done.end == End::Good, gas_used: paid, logs: logs.clone() });
+        all.push(Ran { transaction, end: done.end, output: done.output, paid: done.paid, logs });
+    }
+    let mut requests = Vec::new();
+    for (kind, address) in [(1u8, WITHDRAWALS), (2, CONSOLIDATIONS)] {
+        let (_, output, changes) = run_system(&*state, head, address, Vec::new()).map_err(unsupported)?;
+        state.changed.apply(changes);
+        if !output.is_empty() {
+            requests.push([&[kind][..], &output].concat());
+        }
+    }
+    // The root would need a copy of the whole tree. Zeros can't be one.
+    let results = Results { state_root: [0; 32], receipts_root: receipts_root(&receipts), requests_hash: requests_hash(&requests), bloom: bloom(&receipts), gas_used: regular.max(fresh) };
+    Ok((all, results))
+}
+
+fn shown(block: &Recorded, all: &[Ran], is_whole: bool) -> String {
+    let transactions = all.iter().zip(&block.transactions).enumerate().map(|(at, (one, bytes))| {
+        let transaction = &one.transaction;
+        // Whoever offers nothing pays nothing.
+        let price = transaction.price(block.header.base_fee).map_or(transaction.fee, |(price, _)| price);
+        let whole = is_whole.then(|| shape::waiting(bytes, transaction, price, Some((block, at as u64)))).flatten();
+        whole.unwrap_or_else(|| data(&transaction.hash))
+    });
+    let mut first_log = 0;
+    let calls = all.iter().enumerate().map(|(at, one)| {
+        let logs = list(one.logs.iter().enumerate().map(|(place, log)| shape::log(block, &one.transaction.hash, at, first_log + place, log)));
+        first_log += one.logs.len();
+        let is_good = one.end == End::Good;
+        let mut fields = vec![("returnData", data(&one.output)), ("logs", logs), ("gasUsed", small(one.paid)), ("status", small(is_good as u64))];
+        fields.extend(one.end.error().map(|why| ("error", if one.end == End::Revert {
+            let why = reason(&one.output).map_or(String::new(), |why| format!(": {why}"));
+            object(&[("code", "3".to_string()), ("message", format!("\"execution reverted{why}\"")), ("data", data(&one.output))])
+        } else {
+            object(&[("code", "-32015".to_string()), ("message", format!("\"{why}\""))])
+        })));
+        object(&fields)
+    });
+    shape::with(block, Some(list(transactions)), Some(list(calls)))
+}
