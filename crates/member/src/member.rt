@@ -7,7 +7,7 @@
 //! - `release`: the only place that signs. It runs only once the record is durable.
 //! - `settle`: only a certificate of the second round commits, and only what extends the last commit.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 use profile::certificate::{Certificate, Phase, TimeoutCertificate};
 use profile::message::{Message, Vote};
@@ -290,10 +290,8 @@ pub struct Member<K> {
     proof: Certificate,
     /// The one that the member started from.
     first: Hash,
-    /// The certificate of a commit whose block isn't known to extend the last one yet.
-    undecided: Option<Certificate>,
-    /// The commits that were verified and not yet compared with the final blocks, by their views.
-    told: BTreeSet<(u64, Hash)>,
+    /// The commits that were verified and not yet compared with the final blocks, by their views and blocks.
+    told: BTreeMap<(u64, Hash), Certificate>,
     /// The last final blocks, each with the view of the commit that made it final.
     finals: VecDeque<(u64, Hash)>,
     /// The highest certificate that the record had at the start. If all members lost their power, its block may be gone
@@ -328,8 +326,9 @@ pub struct Member<K> {
     signed: BTreeMap<(u8, u64, usize), (Hash, Signature)>,
     /// The commit of the last record.
     recorded: u64,
-    /// The view of the highest certificate that any record names, and the first ticket of one that does.
-    noted: (u64, u64),
+    /// Whether it learned a commit that no record has yet, and the ticket of the record that has the last one.
+    is_news: bool,
+    noted: u64,
     /// The last ticket that is durable.
     durable: u64,
     now: Time,
@@ -392,7 +391,18 @@ impl<K: Keys> Member<K> {
         }
         let mut lock = record.lock.clone();
         let mut lock_phase = if keys.is_valid(&lock, Phase::Commit) { Phase::Commit } else { Phase::Vote };
-        let (mut undecided, mut withheld) = (None, None);
+        // A commit that was known stays known, also if its block never came and another certificate took its place.
+        let mut told = BTreeMap::new();
+        for commit in &record.unplaced {
+            if !is_halted && (!holds(commit, &[Phase::Commit]) || is_rival(commit, &lock)) {
+                return Err(Refused::Certificate);
+            }
+            told.extend(named(commit).map(|name| (name, commit.clone())));
+            if commit.view() >= lock.view() {
+                (lock, lock_phase) = (commit.clone(), Phase::Commit);
+            }
+        }
+        let mut withheld = None;
         if record.highest != lock && record.highest.view() >= lock.view() {
             let phase = phase_of(&record.highest);
             // Of two for the same view, the one of the commit says more.
@@ -400,12 +410,11 @@ impl<K: Keys> Member<K> {
                 // At least f + 1 sound members had its block on their disks when they signed, so it can always be fetched.
                 // The record names it as the lock only once it is on this disk too (ruling 49 b).
                 (lock, lock_phase) = (record.highest.clone(), Phase::Commit);
-                undecided = Some(lock.clone());
+                told.extend(named(&lock).map(|name| (name, lock.clone())));
             } else if phase.is_some() && record.highest.view() > lock.view() && record.highest.view() <= entry.view {
                 withheld = Some((record.highest.clone(), Phase::Vote));
             }
         }
-        let mut told: BTreeSet<(u64, Hash)> = undecided.iter().filter_map(named).collect();
         // The certificate in it may be for a lost block too. It can't be left out, as nobody signed that it belongs there:
         // the next leader would miss a lock, and nobody could notice. One that isn't above the lock does no harm, as this
         // member has the block of its lock, and tells of that too.
@@ -415,7 +424,7 @@ impl<K: Keys> Member<K> {
             Some(timeout) if timeout.highest.view() > lock.view() => match phase_of(&timeout.highest) {
                 Some(Phase::Commit) => {
                     (lock, lock_phase) = (timeout.highest.clone(), Phase::Commit);
-                    undecided = Some(lock.clone());
+                    told.extend(named(&lock).map(|name| (name, lock.clone())));
                     (Some(timeout), None)
                 }
                 Some(_) => (None, Some(timeout)),
@@ -423,7 +432,6 @@ impl<K: Keys> Member<K> {
             },
             other => (other, None),
         };
-        told.extend(undecided.iter().filter_map(named));
         // No member is in a view whose certificate, or a later one, it has as its lock.
         let entry = match lock.view().checked_add(1) {
             Some(after) if lock_phase == Phase::Commit && after > entry.view => Entry { view: after, is_progress: true },
@@ -433,7 +441,7 @@ impl<K: Keys> Member<K> {
         if entry.is_progress {
             record.timeouts = 0;
         }
-        let (record_commit, highest) = (record.committed.view(), record.highest.view());
+        let record_commit = record.committed.view();
         let mut blocks = BTreeMap::new();
         let mut block = Block::new(head);
         block.checked = Progress::Good;
@@ -470,7 +478,6 @@ impl<K: Keys> Member<K> {
             committed: head,
             first: head.hash,
             told,
-            undecided,
             finals: VecDeque::from([(record_commit, head.hash)]),
             blocks,
             missing: BTreeMap::new(),
@@ -483,7 +490,8 @@ impl<K: Keys> Member<K> {
             prepared: false,
             ballots: vec![Ballot { given_up: None, given_up_here: None }; members],
             signed: BTreeMap::new(),
-            noted: (highest, 0),
+            is_news: false,
+            noted: 0,
             durable: 0,
             recorded: record_commit,
             now: 0,
@@ -742,8 +750,7 @@ impl<K: Keys> Member<K> {
         }
         // The chain has a commit as soon as it is told. The record soon has to agree.
         self.update_record();
-        let is_new = self.lock_phase == Phase::Commit && self.record.highest.view() > self.noted.0;
-        if now >= self.record_again || self.record.committed.view() > self.recorded || is_new {
+        if now >= self.record_again || self.record.committed.view() > self.recorded || self.is_news {
             self.write(out);
         }
     }
@@ -790,8 +797,8 @@ impl<K: Keys> Member<K> {
         self.update_record();
         self.recorded = self.record.committed.view();
         self.tickets += 1;
-        if self.record.highest.view() > self.noted.0 {
-            self.noted = (self.record.highest.view(), self.tickets);
+        if std::mem::take(&mut self.is_news) {
+            self.noted = self.tickets;
         }
         out.push(Action::Record { ticket: self.tickets, record: self.record.clone() });
     }
@@ -805,6 +812,9 @@ impl<K: Keys> Member<K> {
                 }
             }
         }
+        let mut waiting = self.told.values().filter(|commit| commit.view() > self.proof.view());
+        let known = [Some(&self.proof), waiting.next(), waiting.next_back()].into_iter().flatten();
+        self.record.unplaced = known.filter(|commit| commit.view() > self.record.committed.view()).cloned().collect();
         self.record.highest = match &self.entering {
             // The one that leads to the next view is the lock only there.
             Some(Entering { lock: Some((lock, _)), .. }) if lock.view() > self.lock.view() => lock.clone(),
@@ -827,13 +837,9 @@ impl<K: Keys> Member<K> {
         }
     }
 
-    /// Whether the highest certificate here is durable, or none of a commit. Nothing is signed before.
+    /// Whether each commit that it learned is durable. Nothing is signed before.
     fn has_noted(&self) -> bool {
-        let (view, phase) = match &self.entering {
-            Some(Entering { lock: Some((lock, phase)), .. }) if lock.view() > self.lock.view() => (lock.view(), *phase),
-            _ => (self.lock.view(), self.lock_phase),
-        };
-        phase != Phase::Commit || view <= self.noted.0 && self.durable >= self.noted.1
+        !self.is_news && self.durable >= self.noted
     }
 
     /// Each record has all of those before it.
@@ -890,7 +896,8 @@ impl<K: Keys> Member<K> {
             }
             // The member may be about to leave the view, or to give it up. That is signed only after this.
             Then::Commit { view, block } => {
-                if self.view == view && self.record.marks.floor < view {
+                let is_placed = self.undecided().is_none() && matches!(self.ancestry(&block), Ancestry::Whole);
+                if self.view == view && self.record.marks.floor < view && is_placed {
                     self.send_vote(now, Phase::Commit, view, block, out);
                 }
             }
@@ -1162,28 +1169,41 @@ impl<K: Keys> Member<K> {
     /// A certificate that moves nothing can still be the commit of another chain. `settle` stops the member then.
     fn compare(&mut self, certificate: &Certificate) {
         if self.is_foreign(certificate.view(), &self.block_of(certificate)) && self.checked_phase(certificate) == Some(Phase::Commit) {
-            self.told.extend(named(certificate));
+            self.tell(certificate);
         }
+    }
+
+    fn tell(&mut self, certificate: &Certificate) {
+        let is_known = |known: &Certificate| known.view() == certificate.view();
+        self.is_news |= certificate.view() > self.record.committed.view() && !self.record.unplaced.iter().any(is_known);
+        self.told.extend(named(certificate).map(|name| (name, certificate.clone())));
+    }
+
+    /// The highest commit whose block isn't known to extend the last one yet.
+    fn undecided(&self) -> Option<&Certificate> {
+        self.told.values().next_back().filter(|commit| commit.view() > self.proof.view())
     }
 
     fn is_too_old(&self, view: u64) -> bool {
         self.finals.front().is_some_and(|(oldest, _)| view < *oldest)
     }
 
+    fn is_rival_of_lock(&self, certificate: &Certificate) -> bool {
+        let next = self.entering.as_ref().and_then(|entering| entering.lock.as_ref()).map(|(lock, _)| lock);
+        [Some(&self.lock), next].into_iter().flatten().any(|lock| is_rival(certificate, lock))
+    }
+
     /// Keeps a certificate that was verified in case it makes a block final. No view has two blocks with one.
     fn note_commit(&mut self, certificate: &Certificate, phase: Phase, out: &mut Vec<Action>) {
-        let next = self.entering.as_ref().and_then(|entering| entering.lock.as_ref()).map(|(lock, _)| lock);
-        if [Some(&self.lock), next].into_iter().flatten().any(|lock| is_rival(certificate, lock)) {
+        if self.is_rival_of_lock(certificate) {
             self.halt(Halt::Conflict, out);
         }
         if phase == Phase::Commit {
-            self.told.extend(named(certificate));
-            if certificate.view() > self.last_commit() {
-                // One of another chain is evidence only. If its block isn't here, `settle` finds that later.
-                if let Ancestry::Conflict = self.ancestry(&self.block_of(certificate)) {
-                    self.halt(Halt::Conflict, out);
-                }
-                self.undecided = Some(certificate.clone());
+            let is_last = certificate.view() > self.last_commit();
+            self.tell(certificate);
+            // One of another chain is evidence only. If its block isn't here, `settle` finds that later.
+            if let (true, Ancestry::Conflict) = (is_last, self.ancestry(&self.block_of(certificate))) {
+                self.halt(Halt::Conflict, out);
             }
         }
     }
@@ -1236,7 +1256,7 @@ impl<K: Keys> Member<K> {
 
     /// The view of the highest certificate of a commit.
     fn last_commit(&self) -> u64 {
-        self.undecided.as_ref().map(|other| other.view()).unwrap_or(0).max(self.proof.view())
+        self.undecided().unwrap_or(&self.proof).view()
     }
 
     /// Takes a timeout certificate, whose quorum was verified.
@@ -1461,7 +1481,7 @@ impl<K: Keys> Member<K> {
             }
             Message::Decide { view, certificate, .. } => {
                 let block = self.block_of(&certificate);
-                let is_news = view > self.proof.view() && !self.told.contains(&(view, block)) || self.is_foreign(view, &block);
+                let is_news = view > self.proof.view() && !self.told.contains_key(&(view, block)) || self.is_foreign(view, &block);
                 // Who sends a false one pays for the check, also if it is old.
                 let is_old = self.is_too_old(view);
                 if (is_news || is_old) && self.proves_itself(&certificate, Phase::Commit) {
@@ -1714,7 +1734,7 @@ impl<K: Keys> Member<K> {
         // A block has a later view than its parent, so an older one can't build on the last commit.
         let is_over = link.number <= self.committed.number || link.view <= self.committed.view;
         // On the way down from a commit it shows then that the commit is of another chain.
-        let is_told = self.undecided.as_ref().is_some_and(|proof| self.missing_below(&self.block_of(proof)) == Some(link.hash));
+        let is_told = self.undecided().is_some_and(|proof| self.missing_below(&self.block_of(proof)) == Some(link.hash));
         if (is_over && !is_told) || self.blocks.contains_key(&link.hash) {
             return;
         }
@@ -1770,7 +1790,7 @@ impl<K: Keys> Member<K> {
     fn needed(&self) -> Vec<Hash> {
         let mut goals = vec![self.block_of(&self.lock), self.block_of(&self.record.lock)];
         goals.extend(self.withheld_blocks());
-        goals.extend(self.undecided.iter().map(|proof| self.block_of(proof)));
+        goals.extend(self.undecided().iter().map(|proof| self.block_of(proof)));
         let mut alone = Vec::new();
         for proposal in self.proposal.iter().chain(self.later.values()) {
             if self.is_parent_named(proposal) { goals.push(proposal.block) } else { alone.push(proposal.block) }
@@ -1881,13 +1901,13 @@ impl<K: Keys> Member<K> {
     fn fetch(&mut self, now: Time, out: &mut Vec<Action>) {
         let mut goals = vec![self.block_of(&self.lock)];
         goals.extend(self.withheld_blocks());
-        goals.extend(self.undecided.iter().map(|proof| self.block_of(proof)));
+        goals.extend(self.undecided().iter().map(|proof| self.block_of(proof)));
         if let Some(proposal) = self.proposal.as_ref().filter(|proposal| !self.blocks.contains_key(&proposal.block) || self.is_parent_named(proposal)) {
             goals.push(proposal.block);
         }
         let mut missing: Vec<Hash> = goals.iter().filter_map(|goal| self.missing_below(goal)).collect();
-        let of_commit = self.undecided.as_ref().and_then(|proof| self.missing_below(&self.block_of(proof)));
-        let is_far = match self.undecided.as_ref().and_then(|proof| self.blocks.get(&self.block_of(proof))) {
+        let of_commit = self.undecided().and_then(|proof| self.missing_below(&self.block_of(proof)));
+        let is_far = match self.undecided().and_then(|proof| self.blocks.get(&self.block_of(proof))) {
             Some(block) => block.link.number > self.committed.number.saturating_add(NARROW_GAP),
             None => false,
         };
@@ -1983,7 +2003,7 @@ impl<K: Keys> Member<K> {
         let is_safe = justify.view() >= self.lock.view() || self.extends_lock(block.link.hash);
         // A commit whose block isn't here is of another branch than any block that could be checked.
         is_safe
-            && self.undecided.is_none()
+            && self.undecided().is_none()
             && *view == self.view
             && self.config.schedule.is_in_order(justify.view(), block.link.view, *view)
             && block.checked != Progress::Bad
@@ -2028,7 +2048,7 @@ impl<K: Keys> Member<K> {
     fn vote_second(&mut self, out: &mut Vec<Action>) {
         let view = self.view;
         let may_commit = self.record.marks.may_commit(view, view) && !self.record.abstains;
-        if self.entering.is_some() || self.lock.view() != view || !may_commit || self.undecided.is_some() {
+        if self.entering.is_some() || self.lock.view() != view || !may_commit || self.undecided().is_some() {
             return;
         }
         let block = self.block_of(&self.lock);
@@ -2047,7 +2067,7 @@ impl<K: Keys> Member<K> {
         let is_time = self.propose_at.is_some_and(|at| now >= at);
         let parent = self.block_of(&self.lock);
         // Beside a commit whose block isn't known here, no block is proposed either.
-        if !is_time || self.building || self.entering.is_some() || self.undecided.is_some() {
+        if !is_time || self.building || self.entering.is_some() || self.undecided().is_some() {
             return;
         }
         if !self.has_run(&parent) {
@@ -2080,15 +2100,15 @@ impl<K: Keys> Member<K> {
     fn may_propose_block(&self, block: &Hash) -> bool {
         let Some(block) = self.blocks.get(block) else { return false };
         block.link.parent == self.block_of(&self.lock)
-            && self.undecided.is_none()
+            && self.undecided().is_none()
             && self.config.schedule.is_in_order(self.lock.view(), block.link.view, self.view)
     }
 
     // Commits.
 
     fn settle(&mut self, out: &mut Vec<Action>) {
-        while self.told.first().is_some_and(|(view, _)| *view <= self.proof.view()) {
-            let Some((view, block)) = self.told.pop_first() else { return };
+        while self.told.keys().next().is_some_and(|(view, _)| *view <= self.proof.view()) {
+            let Some(((view, block), _)) = self.told.pop_first() else { return };
             if self.is_foreign(view, &block) {
                 self.halt(Halt::Conflict, out);
             } else if self.is_too_old(view) {
@@ -2096,10 +2116,8 @@ impl<K: Keys> Member<K> {
             }
         }
         // All known commits are compared before one is carried out.
-        if let Some(proof) = self.undecided.clone().filter(|_| self.halted.is_none()) {
-            if self.finalize(&proof, out) {
-                self.undecided = None;
-            } else if self.halted.is_none() && proof.view() > self.reported {
+        if let Some(proof) = self.undecided().cloned().filter(|_| self.halted.is_none()) {
+            if !self.finalize(&proof, out) && self.halted.is_none() && proof.view() > self.reported {
                 self.reported = proof.view();
                 out.push(Action::Undecided { proof });
             }
@@ -2134,7 +2152,7 @@ impl<K: Keys> Member<K> {
             hash = block.link.parent;
         }
         let is_on_the_way = |block: &Hash| path.contains(block) || self.finals.iter().any(|(_, known)| known == block);
-        if self.told.iter().any(|(view, block)| *view <= proof.view() && !is_on_the_way(block)) {
+        if self.is_rival_of_lock(proof) || self.told.keys().any(|(view, block)| *view <= proof.view() && !is_on_the_way(block)) {
             self.halt(Halt::Conflict, out);
             return false;
         }
