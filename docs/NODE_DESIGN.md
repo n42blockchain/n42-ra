@@ -157,8 +157,7 @@ Each step ends with tests, broken rules that the tests must notice, and a review
    Two things are missing in `execute` for it, found by reading. A transaction that ends with `NotSupported` may have changed
    the state already, and there is no way to undo a single one. And the pool has to hear which accounts a final block
    changed, but `Outcome` has only the hashes of their keys.
-6. **A mixed fleet** with throwaway keys, by the plan in [FIRST_SESSION.md](FIRST_SESSION.md), only once all of the above has
-   been reviewed and on the word of those who run the other clients. The first steps of that session need only `follow`,
-   which is on main, so they don't wait for steps 4 and 5.
+6. **A mixed fleet** with throwaway keys, only once all of the above has been reviewed and on the word of those who run the
+   other clients.
 
 Left for after that: blobs, the service for phones, forwarding in `follow`, and the proofs (M6 of [PLAN.md](PLAN.md)).
