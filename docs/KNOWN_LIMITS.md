@@ -81,9 +81,10 @@
 - **Strangers can still cost a member of `n42` some time.** Its answers to questions for certificates and reports cost signatures, and
   only their number is limited. How much that is hasn't been measured. Members have to be named in the command line, or false
   messages from their address, also of others there, shut them out for up to a minute.
-- **A record that an earlier version of `n42` made isn't taken, and none whose lock or last commit doesn't verify, or whose lock is older than its last vote to commit.** The member doesn't start then. The version that made it can go on with
+- **A record of the first form (`n42reco1`) isn't taken, and none whose lock or last commit doesn't verify, or whose lock is older than its last vote to commit.** The member doesn't start then. The version that made it can go on with
   one that is sound. There is no way yet to take it over: a throwaway chain that needs the new version begins anew. Never move a record away, and never put an older one back.
   With a member that has stopped for good, keep its folder as it is and look for the cause.
+  A record of the second form is taken over at the first start. After that there is no way back for the folder: an earlier version can't read the new form, and takes the record for a damaged one.
 - **An answer with blocks is unpacked up to 64 MiB a block,** though the chain's gas allows about 1 MB. `n42` has at most 16 such questions open at
   once, so peers that answer falsely can fill 1 GiB, beside the 256 MiB of whole blocks that may wait.
 - **`n42` ends if the computer's clock goes back by more than a second,** with 75, so a service starts it again. Its deadlines would be too far away. A start with the right time
