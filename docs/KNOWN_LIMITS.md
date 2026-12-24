@@ -49,6 +49,7 @@
   - A block shows its header's own fields, so that anybody can compute its hash: `sha3Uncles` is zero, `mobileRegistryRoot` is one more, and `withdrawals` are rewards in wei.
   - `eth_createAccessList` doesn't name the block's maker unless its slots are read, as every call reads that account to pay it.
   - `debug_trace*` without a tracer is refused. Ethereum's default there is the log of all opcodes.
+  - Whoever subscribes to whole pending transactions misses some if more than 16 MiB of them came since its last turn, of which there are five a second.
   - A hash or a block that nobody knows is `null` for `debug_getRawTransaction`, and an error for the other `debug_getRaw*`.
   - Not there: `eth_coinbase`, `eth_config`, `eth_capabilities`, `eth_simulateV1`, `eth_fillTransaction`, `eth_getBlockAccessList` and `debug_getRawBlockAccessList`,
     `debug_getBadBlocks`, `trace_filter`, and all that signs.

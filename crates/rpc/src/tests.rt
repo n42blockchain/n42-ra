@@ -7,10 +7,12 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
+use host::transfer::Account;
 use member::member::Verdict;
 use profile::certificate::{Certificate, Committee};
 use profile::header::Header;
 use profile::json::parse;
+use secp::SecretKey;
 use store::faulty::FaultyDisk;
 use verify::archive::Sizes;
 use verify::chain::Chain;
@@ -47,13 +49,8 @@ fn worker() -> (Worker<FaultyDisk>, Vec<Recorded>) {
 }
 
 fn worker_with(sizes: Sizes) -> (Worker<FaultyDisk>, Vec<Recorded>) {
-    let genesis = read_to_string("testdata/recorded/contracts-genesis.json").unwrap();
     let blocks = blocks(&read_to_string("testdata/recorded/contracts.txt").unwrap()).unwrap();
-    // Other tests check signatures and evidence.
-    let signatures = |header: &Header, _: &Committee| Ok(Certificate::decode(header.extra()?.certificate).ok());
-    let chain = Chain::new(&genesis).unwrap().with_checks_for_tests(signatures, |_, _, root| Some(*root));
-    let mut worker = Worker::open(FaultyDisk::new(1), FaultyDisk::new(5), FaultyDisk::new(2), chain, sizes).unwrap().worker;
-    worker.keep_receipts(FaultyDisk::new(3)).unwrap();
+    let mut worker = at_genesis(&read_to_string("testdata/recorded/contracts-genesis.json").unwrap(), sizes);
     for block in &blocks[..FINAL] {
         worker.arrived(&body::write(block)).unwrap();
         assert_eq!(worker.run(&block.hash), Verdict::Good);
@@ -71,6 +68,15 @@ fn worker_with(sizes: Sizes) -> (Worker<FaultyDisk>, Vec<Recorded>) {
     }
     assert_eq!(done, FINAL);
     (worker, blocks)
+}
+
+fn at_genesis(genesis: &str, sizes: Sizes) -> Worker<FaultyDisk> {
+    // Other tests check signatures and evidence.
+    let signatures = |header: &Header, _: &Committee| Ok(Certificate::decode(header.extra()?.certificate).ok());
+    let chain = Chain::new(genesis).unwrap().with_checks_for_tests(signatures, |_, _, root| Some(*root));
+    let mut worker = Worker::open(FaultyDisk::new(1), FaultyDisk::new(5), FaultyDisk::new(2), chain, sizes).unwrap().worker;
+    worker.keep_receipts(FaultyDisk::new(3)).unwrap();
+    worker
 }
 
 fn ask(worker: &RefCell<Worker<FaultyDisk>>, outside: &Nobody, text: &str) -> String {
@@ -243,6 +249,29 @@ fn a_transaction_goes_to_the_pool_and_to_the_others() {
     assert_eq!(batch::unpack(&outside.0.borrow()[0]).ok(), Some(vec![next.clone()]));
     assert!(ask(&worker, &outside, &question).contains("already known"));
     assert_eq!(outside.0.borrow().len(), 1);
+}
+
+/// The words are geth's, by which libraries know what to do.
+#[test]
+fn the_pool_refuses_in_geths_words() {
+    let account = || Account::new(SecretKey::from_bytes(&[7; 32]).unwrap()).unwrap();
+    let send = |worker: &RefCell<Worker<FaultyDisk>>, bytes: &[u8]| {
+        ask(worker, &Nobody(RefCell::new(Vec::new()), crate::MOST_GAS), &format!("{{\"id\":1,\"method\":\"eth_sendRawTransaction\",\"params\":[{}]}}", data(bytes)))
+    };
+    let refused = |answer: String, why: &str| assert!(answer.contains(&format!("{{\"code\":-32000,\"message\":\"{why}\"}}")), "{answer}");
+    let (worker, blocks) = worker();
+    let (chain, worker) = (worker.checks().genesis.settings.chain, RefCell::new(worker));
+    refused(send(&worker, blocks[..FINAL].iter().find_map(|block| block.transactions.first()).unwrap()), "nonce too low");
+    refused(send(&worker, &account().transfer(chain, &[1; 20]).unwrap()), "insufficient funds for gas * price + value");
+    // Here the account has the ether of the only one that has any.
+    let genesis = read_to_string("testdata/recorded/contracts-genesis.json").unwrap();
+    let genesis = genesis.replace("\"0x42e9819036f61bF665D5f727E8C03121f12f586e\": {", &format!("{}: {{", data(&account().address)));
+    let worker = RefCell::new(at_genesis(&genesis, Sizes::USUAL));
+    assert!(send(&worker, &account().transfer(chain, &[1; 20]).unwrap()).contains("\"result\""));
+    refused(send(&worker, &account().transfer(chain, &[2; 20]).unwrap()), "replacement transaction underpriced");
+    // It offers 100 gwei, and the base fee is 1000.
+    let dear = genesis.replace("\"baseFeePerGas\": \"0x3b9aca00\"", "\"baseFeePerGas\": \"0xe8d4a51000\"");
+    refused(send(&RefCell::new(at_genesis(&dear, Sizes::USUAL)), &account().transfer(chain, &[1; 20]).unwrap()), "transaction underpriced");
 }
 
 /// The cases of `eth_getStorageValues` in Ethereum's execution-apis.
@@ -639,7 +668,9 @@ fn subscriptions_bring_each_new_block() {
     let send = |errand: Errand<FaultyDisk>| errand(&mut *worker.borrow_mut());
     let hands = Hands { send: &send, outside: &nobody, filters: &filters, turn: &Mutex::new(None) };
     let mut own = Subscriptions::default();
-    for what in ["\"newHeads\"", "\"logs\",{}", "\"newPendingTransactions\"", "\"transactionReceipts\""] {
+    let last_one = data(&keccak256(blocks[FINAL..].iter().find(|block| block.transactions.len() > 1).unwrap().transactions.last().unwrap()));
+    let of_one = format!("\"transactionReceipts\",{{\"transactionHashes\":[{last_one}]}}");
+    for what in ["\"newHeads\"", "\"logs\",{}", "\"newPendingTransactions\"", "\"transactionReceipts\"", &of_one] {
         assert!(answer(&format!("{{\"id\":1,\"method\":\"eth_subscribe\",\"params\":[{what}]}}"), &hands, Some(&mut own)).contains("\"result\":\"0x"));
     }
     // One that can't hear them can't have any.
@@ -657,8 +688,15 @@ fn subscriptions_bring_each_new_block() {
     let hashes: Vec<Hash> = blocks[FINAL..=last].iter().map(|block| block.hash).collect();
     worker.borrow_mut().commit(&hashes, &proof(blocks[last].hash).unwrap()).unwrap();
     // One block at a time, and its logs in the same turn.
+    let mut told = 0;
     for block in &blocks[FINAL..=last] {
-        let news = own.news(&hands);
+        let mut news = own.news(&hands);
+        // The last one wants one transaction alone, though its block has others.
+        if block.transactions.iter().any(|bytes| data(&keccak256(bytes)) == last_one) {
+            let receipt = result(&worker, "eth_getTransactionReceipt", &format!("[{last_one}]"));
+            assert!(news.pop().unwrap().contains(&format!("\"subscription\":\"0x5\",\"result\":[{receipt}]}}")));
+            told += 1;
+        }
         let logs: usize = worker.borrow().receipts().unwrap().of(block.header.number).unwrap().iter().map(|receipt| receipt.logs.len()).sum();
         let has_receipts = !block.transactions.is_empty();
         assert_eq!(news.len(), 1 + logs + has_receipts as usize);
@@ -668,6 +706,7 @@ fn subscriptions_bring_each_new_block() {
         }
         assert!(news[0].contains(&format!("\"subscription\":\"0x1\",\"result\":{{\"number\":{},\"hash\":{}", small(block.header.number), data(&block.hash))));
     }
+    assert_eq!(told, 1);
     assert_eq!(own.news(&hands), Vec::<String>::new());
     assert!(answer("{\"id\":1,\"method\":\"eth_unsubscribe\",\"params\":[\"0x1\"]}", &hands, Some(&mut own)).contains("true"));
 }
