@@ -55,6 +55,8 @@ const MOST_BROKEN_OFF: usize = 1024;
 const PROGRAMS: Peer = Peer::MAX;
 /// How often the program says how it is.
 const REPORT: Duration = Duration::from_secs(10);
+/// With less room than this on its disk, the program says so with each report. It goes on until a write fails.
+const LITTLE_ROOM: u64 = 4 << 30;
 
 /// How much false a peer may bring in a minute. Whoever passes messages on has to check them first.
 const MOST_FORGED: u64 = 16;
@@ -95,6 +97,17 @@ enum Source {
     Gossip { peer: Peer },
 }
 
+/// How many bytes this program may still write to the disk with this folder.
+fn room(folder: &str) -> Option<u64> {
+    let mut answer = [0u8; 120];
+    if std::os::linux::statfs(format!("{folder}\0").as_bytes(), &mut answer) != 0 {
+        return None;
+    }
+    // The size of a block, and how many are free for everybody.
+    let word = |at: usize| answer[at..at + 8].iter().rev().fold(0u64, |sum, byte| sum << 8 | *byte as u64);
+    Some(word(8).saturating_mul(word(32)))
+}
+
 fn now() -> Time {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as u64)
 }
@@ -113,6 +126,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
         timers: Timers::new(&settings.genesis.settings, settings.genesis.header.time),
     };
     let base = config.timers.base;
+    let (folder, metrics) = (settings.folder.clone(), Arc::new(Mutex::new(String::new())));
     // What can fail for another reason comes before the folder is made, as a second try with --new is refused then.
     let signer = ask::Bls { committee: committee()?, schedule: Schedule::new(&settings.genesis.settings), me, key: secret()? };
     let keys = Bls { committee: committee()?, key: secret()? };
@@ -242,7 +256,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
     let (its_node, its_engine, tasks) = (node.clone(), input.clone(), to_worker.clone());
     spawn("blocks", move || work_on(worker, &tasks, &its_node, &its_engine, &seal_key))?;
     if let Some(port) = settings.http {
-        let address = rpc::http::listen(port, Programs { tasks: to_worker.clone(), node: node.clone(), filters: rpc::Filters::default(), turn: Mutex::new(None) }).map_err(|error| format!("the RPC: {error}"))?;
+        let address = rpc::http::listen(port, Programs { tasks: to_worker.clone(), node: node.clone(), filters: rpc::Filters::default(), turn: Mutex::new(None), metrics: metrics.clone() }).map_err(|error| format!("the RPC: {error}"))?;
         println!("answers JSON-RPC on {address}");
     }
     let its_engine = input.clone();
@@ -276,6 +290,8 @@ pub fn run(settings: Settings) -> Result<(), String> {
         told: 0,
         has_signed: false,
         votes: 0,
+        folder,
+        metrics,
     };
     for event in first {
         engine.step(event)?;
@@ -385,6 +401,7 @@ struct Programs {
     node: Arc<Node>,
     filters: rpc::Filters,
     turn: Mutex<Option<Instant>>,
+    metrics: Arc<Mutex<String>>,
 }
 
 impl Programs {
@@ -396,6 +413,10 @@ impl Programs {
 impl rpc::http::Service for Programs {
     fn answer(&self, text: &str, subscriptions: Option<&mut rpc::Subscriptions>) -> String {
         rpc::answer(text, &rpc::Hands { send: &|errand| self.send(errand), outside: self, filters: &self.filters, turn: &self.turn }, subscriptions)
+    }
+
+    fn metrics(&self) -> String {
+        self.metrics.lock().unwrap().clone()
     }
 
     fn news(&self, subscriptions: &mut rpc::Subscriptions) -> Vec<String> {
@@ -499,6 +520,9 @@ struct Engine {
     has_signed: bool,
     /// In how many views it has sent a vote to a leader since its start.
     votes: u64,
+    folder: String,
+    /// What the last report said, for programs that watch this one.
+    metrics: Arc<Mutex<String>>,
 }
 
 impl Engine {
@@ -564,6 +588,18 @@ impl Engine {
                 let member = self.core.member();
                 let (last, peers) = (member.committed(), self.node.peers().len());
                 println!("view {}, final block {} of view {}, {peers} peers, {} votes sent", member.view(), last.number, last.view, self.votes);
+                let room = room(&self.folder);
+                if let Some(room) = room.filter(|room| *room < LITTLE_ROOM) {
+                    println!("ERROR: only {} MiB are left on the disk of {}", room >> 20, self.folder);
+                }
+                // Whoever watches sees by the time if this thread stands still.
+                let gauges = [
+                    ("report_time_seconds", now() / 1000), ("view", member.view()), ("final_block", last.number), ("final_view", last.view),
+                    ("peers", peers as u64), ("votes_sent", self.votes), ("messages_without_room", self.node.left_out()),
+                    ("wrong_messages_from_named_peers", self.node.passed_wrong().map_or(0, |(count, _)| count)),
+                ];
+                let gauges = gauges.into_iter().chain(room.map(|room| ("disk_free_bytes", room)));
+                *self.metrics.lock().unwrap() = gauges.map(|(name, value)| format!("# TYPE n42_{name} gauge\nn42_{name} {value}\n")).collect();
                 if self.node.left_out() > self.left_out {
                     self.left_out = self.node.left_out();
                     println!("odd: {} messages had no room, as peers send faster than they are checked", self.left_out);
