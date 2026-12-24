@@ -13,9 +13,7 @@ use profile::{Address, Hash};
 
 /// What a block changed: enough to take it back, and to put it there again without running it.
 pub struct Step {
-    /// Each with the value before and after.
-    accounts: Vec<(Address, Option<Account>, Option<Account>)>,
-    slots: Vec<(Address, Hash, U256, U256)>,
+    /// Each with the one before and after.
     hashes: Vec<(u64, Option<Hash>, Option<Hash>)>,
     /// Those that weren't there before.
     codes: Vec<(Hash, Vec<u8>)>,
@@ -84,16 +82,14 @@ fn plain(account: Account) -> evm::Account {
 }
 
 pub struct World {
-    accounts: BTreeMap<Address, Account>,
+    /// What the block that is running has set. All else is in the tree.
+    accounts: BTreeMap<Address, Option<Account>>,
     slots: BTreeMap<(Address, Hash), U256>,
     /// By their hash. None is ever removed, but for those of a block that is taken back.
     codes: BTreeMap<Hash, Vec<u8>>,
     /// Of the last blocks, by their number.
     hashes: BTreeMap<u64, Hash>,
     tree: Twigs,
-    /// What the block that is running has touched, as it was before.
-    old_accounts: BTreeMap<Address, Option<Account>>,
-    old_slots: BTreeMap<(Address, Hash), U256>,
     old_hashes: Vec<(u64, Option<Hash>)>,
     /// The codes that weren't there before.
     new_codes: Vec<Hash>,
@@ -111,8 +107,6 @@ impl World {
             codes: BTreeMap::new(),
             hashes: BTreeMap::new(),
             tree: Twigs::new(),
-            old_accounts: BTreeMap::new(),
-            old_slots: BTreeMap::new(),
             old_hashes: Vec::new(),
             new_codes: Vec::new(),
         }
@@ -120,20 +114,14 @@ impl World {
 
     pub fn new(genesis: &Genesis) -> World {
         let mut world = World { tree: genesis.state(), ..World::empty() };
-        for (address, funded) in &genesis.accounts {
-            world.accounts.insert(*address, funded.account.clone());
+        for funded in genesis.accounts.values() {
             world.codes.insert(funded.account.code_hash, funded.code.clone());
-            for (slot, value) in &funded.storage {
-                world.slots.insert((*address, *slot), *value);
-            }
         }
         world
     }
 
     /// All of it between two blocks, for the disk.
     pub fn encode(&self, out: &mut Writer) {
-        // No key of the tree is missing after a block. If one were, the root would show it later.
-        let slot_of = |key: Hash| self.tree.slot_of(&key).map_or(u64::MAX, |slot| slot as u64);
         out.count(self.codes.len());
         for code in self.codes.values() {
             out.bytes(code);
@@ -142,21 +130,6 @@ impl World {
         for (number, hash) in &self.hashes {
             out.u64(*number);
             out.fixed(hash);
-        }
-        out.count(self.accounts.len());
-        for (address, account) in &self.accounts {
-            out.fixed(address);
-            out.u64(account.nonce);
-            out.fixed(&account.balance.to_bytes());
-            out.fixed(&account.code_hash);
-            out.u64(slot_of(account_key(address)));
-        }
-        out.count(self.slots.len());
-        for ((address, slot), value) in &self.slots {
-            out.fixed(address);
-            out.fixed(slot);
-            out.fixed(&value.to_bytes());
-            out.u64(slot_of(slot_key(address, slot)));
         }
         self.tree.encode(out);
     }
@@ -172,25 +145,12 @@ impl World {
         for _ in 0..input.count(MOST, 40).ok()? {
             world.hashes.insert(input.u64().ok()?, input.array::<32>().ok()?);
         }
-        let mut entries = Vec::new();
-        for _ in 0..input.count(MOST, 100).ok()? {
-            let address = input.array::<20>().ok()?;
-            let nonce = input.u64().ok()?;
-            let balance = U256::from_bytes(input.take(32).ok()?)?;
-            let account = Account { nonce, balance, code_hash: input.array::<32>().ok()? };
-            if account.code_hash != keccak256(&[]) && !world.codes.contains_key(&account.code_hash) {
-                return None;
-            }
-            entries.push((account_key(&address), input.u64().ok()?, account.encode()));
-            world.accounts.insert(address, account);
+        world.tree = Twigs::decode(input)?;
+        // The root covers the hash of a code, but not that the code is here.
+        let has_code = |value: &[u8]| value.len() == 32 || Account::decode(value).is_some_and(|account| account.code_hash == keccak256(&[]) || world.codes.contains_key(&account.code_hash));
+        if !world.tree.values().all(has_code) {
+            return None;
         }
-        for _ in 0..input.count(MOST, 92).ok()? {
-            let (address, slot) = (input.array::<20>().ok()?, input.array::<32>().ok()?);
-            let value = U256::from_bytes(input.take(32).ok()?)?;
-            entries.push((slot_key(&address, &slot), input.u64().ok()?, value.to_bytes().to_vec()));
-            world.slots.insert((address, slot), value);
-        }
-        world.tree = Twigs::decode(input, entries)?;
         (world.tree.root() == *root).then_some(world)
     }
 
@@ -211,17 +171,13 @@ impl World {
 
     /// An account that doesn't exist is an empty one.
     pub fn account(&self, address: &Address) -> Account {
-        self.accounts.get(address).cloned().unwrap_or_else(no_account)
+        let set = self.accounts.get(address).cloned();
+        set.unwrap_or_else(|| self.tree.get(&account_key(address)).and_then(Account::decode)).unwrap_or_else(no_account)
     }
 
     /// EIP-161: this removes an account that is empty.
     pub fn set_account(&mut self, address: Address, account: Account) {
-        let old = if account.is_empty() {
-            self.accounts.remove(&address)
-        } else {
-            self.accounts.insert(address, account)
-        };
-        self.old_accounts.entry(address).or_insert(old);
+        self.accounts.insert(address, (!account.is_empty()).then_some(account));
     }
 
     /// Whether a code only names the account whose code runs instead (EIP-7702).
@@ -230,16 +186,12 @@ impl World {
     }
 
     pub fn slot(&self, address: &Address, slot: &Hash) -> U256 {
-        self.slots.get(&(*address, *slot)).copied().unwrap_or(U256::from_u64(0))
+        let set = self.slots.get(&(*address, *slot)).copied();
+        set.or_else(|| self.tree.get(&slot_key(address, slot)).and_then(U256::from_bytes)).unwrap_or(U256::from_u64(0))
     }
 
     pub fn set_slot(&mut self, address: Address, slot: Hash, value: U256) {
-        let old = if value.is_zero() {
-            self.slots.remove(&(address, slot))
-        } else {
-            self.slots.insert((address, slot), value)
-        };
-        self.old_slots.entry((address, slot)).or_insert(old.unwrap_or(U256::from_u64(0)));
+        self.slots.insert((address, slot), value);
     }
 
     #[cfg(test)]
@@ -248,7 +200,7 @@ impl World {
         self.set_account(address, account);
     }
 
-    /// The first account or slot that isn't the same in both.
+    /// The first account or slot that isn't the same in both, of those that a block has set which is running.
     #[cfg(test)]
     pub fn difference(&self, other: &World) -> Option<String> {
         for address in self.accounts.keys().chain(other.accounts.keys()) {
@@ -314,35 +266,15 @@ impl World {
             }
         }
         let codes = std::mem::take(&mut self.new_codes).into_iter().map(|hash| (hash, self.codes[&hash].clone())).collect();
-        let mut accounts = Vec::new();
-        for (address, old) in &self.old_accounts {
-            let new = self.accounts.get(address);
-            if new != old.as_ref() {
-                accounts.push((*address, old.clone(), new.cloned()));
-            }
-        }
-        let mut slots = Vec::new();
-        for ((address, slot), old) in &self.old_slots {
-            let new = World::slot(self, address, slot);
-            if new != *old {
-                slots.push((*address, *slot, *old, new));
-            }
-        }
         let tree = self.changes();
         let (root, back) = self.tree.apply_for_now(tree.clone());
-        Step { accounts, slots, hashes, codes, tree, root, back: Some(back) }
+        Step { hashes, codes, tree, root, back: Some(back) }
     }
 
     /// Takes back the last block that is in the state. No other may be running. `false`, and nothing done, if it isn't there.
     pub fn take_back(&mut self, step: &mut Step) -> bool {
         let Some(back) = step.back.take() else { return false };
         self.tree.take_back(back);
-        for (address, old, _) in &step.accounts {
-            put(&mut self.accounts, *address, old.clone());
-        }
-        for (address, slot, old, _) in &step.slots {
-            put(&mut self.slots, (*address, *slot), Some(*old).filter(|value| !value.is_zero()));
-        }
         for (number, old, _) in &step.hashes {
             put(&mut self.hashes, *number, *old);
         }
@@ -364,12 +296,6 @@ impl World {
         for (number, _, new) in &step.hashes {
             put(&mut self.hashes, *number, *new);
         }
-        for (address, _, new) in &step.accounts {
-            put(&mut self.accounts, *address, new.clone());
-        }
-        for (address, slot, _, new) in &step.slots {
-            put(&mut self.slots, (*address, *slot), Some(*new).filter(|value| !value.is_zero()));
-        }
         let (root, back) = self.tree.apply_for_now(step.tree.clone());
         step.back = Some(back);
         root == step.root
@@ -379,41 +305,31 @@ impl World {
     fn changes(&mut self) -> Vec<Change> {
         let mut changes = Vec::new();
         let mut written: BTreeMap<Address, ()> = BTreeMap::new();
-        for ((address, slot), old) in std::mem::take(&mut self.old_slots) {
-            let value = self.slot(&address, &slot);
-            if value != old {
-                let value = if value.is_zero() { None } else { Some(value.to_bytes().to_vec()) };
-                changes.push(Change { key: slot_key(&address, &slot), value });
+        for ((address, slot), value) in std::mem::take(&mut self.slots) {
+            let (key, value) = (slot_key(&address, &slot), (!value.is_zero()).then(|| value.to_bytes().to_vec()));
+            if self.tree.get(&key) != value.as_deref() {
+                changes.push(Change { key, value });
                 written.insert(address, ());
             }
         }
-        for (address, old) in std::mem::take(&mut self.old_accounts) {
-            if self.accounts.get(&address) != old.as_ref() {
-                written.insert(address, ());
+        for (address, account) in std::mem::take(&mut self.accounts) {
+            let (key, value) = (account_key(&address), account.map(|account| account.encode()));
+            if written.remove(&address).is_some() || self.tree.get(&key) != value.as_deref() {
+                changes.push(Change { key, value });
             }
         }
+        // Those of which only the storage changed.
         for address in written.keys() {
-            let value = self.accounts.get(address).map(|account| account.encode());
-            changes.push(Change { key: account_key(address), value });
+            let key = account_key(address);
+            changes.push(Change { value: self.tree.get(&key).map(|value| value.to_vec()), key });
         }
         changes
     }
 
     /// Takes the block back, as if it had not begun.
     pub fn undo(&mut self) {
-        for (address, old) in std::mem::take(&mut self.old_accounts) {
-            match old {
-                Some(account) => self.accounts.insert(address, account),
-                None => self.accounts.remove(&address),
-            };
-        }
-        for (place, old) in std::mem::take(&mut self.old_slots) {
-            if old.is_zero() {
-                self.slots.remove(&place);
-            } else {
-                self.slots.insert(place, old);
-            }
-        }
+        self.accounts.clear();
+        self.slots.clear();
         // The last change goes first, as a number can be there twice.
         while let Some((number, old)) = self.old_hashes.pop() {
             match old {
