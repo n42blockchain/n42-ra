@@ -365,8 +365,7 @@ impl Twigs {
         if slot / SLOTS == self.twigs.len() {
             self.twigs.push(Twig::new());
         }
-        let leaves = self.twigs[slot / SLOTS].fill(slot % SLOTS, leaf);
-        self.fresh.filled.extend(leaves.map(|leaves| (slot / SLOTS, leaves)));
+        self.twigs[slot / SLOTS].fill(slot % SLOTS, leaf);
         self.fresh.entries.insert(slot, (key, value.clone()));
         self.lately.0.get_mut().unwrap().put(slot, 1, (key, value));
         self.table.insert((short(&key), slot as u32));
@@ -385,12 +384,19 @@ impl Twigs {
     }
 
     pub fn root(&mut self) -> Hash {
-        if let Some(last) = self.twigs.last_mut() {
-            last.climb(self.next % SLOTS);
-        }
-        for twig in self.twigs.iter_mut() {
+        let next = self.next;
+        let changed: Vec<(usize, Mutex<&mut Twig>)> =
+            self.twigs.iter_mut().enumerate().filter(|(_, twig)| twig.is_changed).map(|(at, twig)| (at, Mutex::new(twig))).collect();
+        let leaves: usize = changed.iter().map(|(at, twig)| twig.lock().unwrap().wait_for(next - at * SLOTS)).sum();
+        let least = if leaves + changed.len() < 1024 { changed.len().max(1) } else { 1 };
+        let filled = in_parts(&changed, least, |(at, twig)| {
+            let twig = &mut *twig.lock().unwrap();
+            let leaves = twig.climb(next - at * SLOTS);
             (twig.root, twig.is_changed) = (twig.root(), false);
-        }
+            leaves.map(|leaves| (*at, leaves))
+        });
+        drop(changed);
+        self.fresh.filled.extend(filled.into_iter().flatten());
         top(&levels(self.twigs.iter().map(|twig| twig.root).collect()))
     }
 
@@ -507,23 +513,24 @@ impl Twig {
         Twig { leaves_root: nodes[1], nodes, hashed: 0, live: [0; SLOTS / 8], root: [0; 32], is_changed: true }
     }
 
-    /// Slots are filled in order, each once. The last one returns all leaves.
-    fn fill(&mut self, slot: usize, leaf: Hash) -> Option<Vec<Hash>> {
+    /// Slots are filled in order, each once.
+    fn fill(&mut self, slot: usize, leaf: Hash) {
         self.nodes[SLOTS + slot] = leaf;
         self.live[slot / 8] |= 1 << (slot % 8);
         self.is_changed = true;
-        if slot < SLOTS - 1 {
-            return None;
-        }
-        self.climb(SLOTS);
-        Some(std::mem::take(&mut self.nodes).split_off(SLOTS))
     }
 
-    /// Hashes what is above the leaves that came since the last time, up to this number of them.
-    fn climb(&mut self, taken: usize) {
-        if self.hashed >= taken {
-            return;
+    /// How many leaves came since `climb`, if this number of them is taken or all are.
+    fn wait_for(&self, taken: usize) -> usize {
+        if self.nodes.is_empty() { 0 } else { taken.min(SLOTS).saturating_sub(self.hashed) }
+    }
+
+    /// Hashes what is above the leaves that came since the last time. If all are taken now, it returns them.
+    fn climb(&mut self, taken: usize) -> Option<Vec<Hash>> {
+        if self.wait_for(taken) == 0 {
+            return None;
         }
+        let taken = taken.min(SLOTS);
         let (mut from, mut to) = (SLOTS + self.hashed, SLOTS + taken - 1);
         while to > 1 {
             (from, to) = (from / 2, to / 2);
@@ -532,6 +539,7 @@ impl Twig {
             }
         }
         (self.leaves_root, self.hashed) = (self.nodes[1], taken);
+        (taken == SLOTS).then(|| std::mem::take(&mut self.nodes).split_off(SLOTS))
     }
 
     fn kill(&mut self, slot: usize) {
