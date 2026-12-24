@@ -40,8 +40,7 @@
   2048 writes, so a member has to have it from its first start. `eth_getProof` isn't there, as Ethereum's form can't show this tree. Not there yet: `trace_*` but `trace_transaction` and `trace_block`,
   and all of `debug_*` but the four `getRaw...` and `traceTransaction`, `traceBlockByNumber`, `traceBlockByHash` and `traceCall`. The four know only the
   `callTracer`, without logs. All of these run a block again whose state before is kept. A call that halted has no reason but "execution halted",
-  and calls that take more than 8 MiB together get an error. A raw receipt has the form over
-  which the next header's root is made, without a type and a bloom.
+  and calls that take more than 8 MiB together get an error.
   Estimates may differ between clients: some give the least gas that suffices, some allow 1.5 % more, some give at least 21000.
   Calls with overrides of the state, authorizations or blobs get an error. Nothing here signs, and nothing will.
 - **`peers` has one lock for its router.** RPCs are read and hashed, and long messages framed, outside of it. A vote
