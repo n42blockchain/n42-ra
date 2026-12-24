@@ -45,10 +45,8 @@
 - **`peers` has one lock for its router.** RPCs are read and hashed, and long messages framed, outside of it. A vote
   still can't overtake a block that is already on its way on the same stream.
 - **A member that catches up gives no votes for blocks.** It votes only for what it ran itself. So it counts as one of the t members that may fail.
-- **A snapshot holds up a member's work with blocks.** `n42` writes the whole state after every 500 final blocks, on the thread that checks, runs
-  and builds blocks. With many accounts that can cost a view.
 - **`n42` and `follow` are for small states.** The whole state is in memory, about 275 bytes for each account and each storage slot, as measured with
-  64,000 of them. So 3.9 million take 1 GB, without the snapshot after every 500 blocks (`follow` makes them with `--keep`), which needs several copies of the encoded state for a moment. A state of more than 256 MiB gets no snapshot, so a start takes longer and longer. Nothing removes old
+  64,000 of them. So 3.9 million take 1 GB. On disk each account or slot that was ever written keeps 160 bytes, also when it has changed since. Nothing removes old
   blocks, and a start reads all of them. If a fault of this program made a wrong state, it stays in the snapshots after the
   fault is mended, so the folder has to go then.
 - **No real power loss was tested.** Only the simulated disk has them.
