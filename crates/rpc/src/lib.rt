@@ -25,6 +25,7 @@ use host::batch;
 use host::receipts::Receipts;
 use host::worker::Worker;
 use pool::PoolError;
+use profile::account::{account_key, slot_key};
 use profile::json::{parse, Json};
 use profile::number::U256;
 use profile::{Address, Hash};
@@ -42,6 +43,8 @@ const MOST_TOGETHER: usize = 1000;
 const LONGEST_ANSWER: usize = 16 << 20;
 /// A node that lacks no more blocks than this isn't catching up. Peers tell their height only now and then.
 const BEHIND: u64 = 8;
+/// How many slots one question may want proved. Each may need the 2047 hashes of a full twig.
+const MOST_SLOTS: usize = 100;
 /// What a maker gets at least by the pool's rule, in wei per gas.
 const TIP: u64 = 1_000_000_000;
 
@@ -226,6 +229,8 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
             let (address, slot, block) = (address(&params, 0)?, word(&params, 1)?, at(2));
             data(&hands.on(move |worker| Ok(world(worker, block.as_ref())?.slot(&address, &slot).to_bytes()))?)
         }
+        "n42_getProof" => prove(hands, &params)?,
+        "eth_getProof" => return Err(Wrong(-32004, "this chain's state is a binary tree: use n42_getProof".to_string())),
         "eth_getBlockByNumber" | "eth_getBlockByHash" | "eth_getHeaderByNumber" | "eth_getHeaderByHash" => {
             let (is_whole, has_body) = (params.get(1) == Some(&Json::Bool(true)), method.starts_with("eth_getBlock"));
             let chain = chain()?;
@@ -508,6 +513,45 @@ fn find<D: Disk>(worker: &Worker<D>, block: &Json, wants_hash: bool) -> Result<O
 }
 
 /// The state after a block.
+/// The proofs of an account and of slots in it, as n42-rs answers this. They lead to the root in the header after the block, which
+/// has no hash here, as it may not be final. What isn't there can't be proved.
+fn prove<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<String, Wrong> {
+    let address = address(params, 0)?;
+    let slots = match params.get(1) {
+        Some(Json::List(slots)) if slots.len() <= MOST_SLOTS => (0..slots.len()).map(|at| word(slots, at)).collect::<Result<Vec<Hash>, Wrong>>()?,
+        _ => return Err(input("a list of at most 100 slots is missing")),
+    };
+    let keys: Vec<Hash> = [account_key(&address)].into_iter().chain(slots.iter().map(|slot| slot_key(&address, slot))).collect();
+    let (block, asked) = (params.get(2).cloned(), keys.clone());
+    let (last, root, found) = hands.on(move |worker| {
+        let root = world(worker, block.as_ref())?.root();
+        Ok((worker.last_final(), root, worker.prove(&asked).ok_or(failed("the state isn't there"))?))
+    })?;
+    let mut proofs = Vec::new();
+    for (key, found) in keys.iter().zip(found) {
+        let (value, proof) = match found {
+            None => (None, None),
+            Some((value, Some(proof))) => (Some(value), Some(proof)),
+            Some((_, None)) => return Err(failed("the hashes beside a key aren't kept: they are only from the start of a chain with --http on")),
+        };
+        let text = |bytes: Option<Vec<u8>>| bytes.map_or("null".to_string(), |bytes| data(&bytes));
+        proofs.push(vec![("key", data(key)), ("found", value.is_some().to_string()), ("value", text(value)), ("proof", text(proof))]);
+    }
+    let account = object(&proofs.remove(0));
+    let slots = slots.iter().zip(proofs).map(|(slot, proof)| object(&[vec![("slot", data(slot))], proof].concat()));
+    Ok(object(&[
+        ("blockNumber", small(last.number)),
+        ("blockHash", data(&last.hash)),
+        ("stateRoot", data(&root)),
+        ("anchorNumber", small(last.number + 1)),
+        ("anchorHash", "null".to_string()),
+        ("address", data(&address)),
+        ("account", account),
+        ("storageProof", list(slots)),
+        ("proofFormat", "\"gov5-qmdb-v2\"".to_string()),
+    ]))
+}
+
 fn world<'a, D: Disk>(worker: &'a mut Worker<D>, block: Option<&Json>) -> Result<&'a World, Wrong> {
     let last = worker.last_final();
     if number_of(worker, block)? != Some(last.number) {

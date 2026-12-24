@@ -30,7 +30,9 @@
   Questions run on the thread that runs the blocks: one of them can hold it for a call of a block's gas, and all together for a
   fifth of the time. There are at most 32 callers, 1 MiB in a question, 100,000 blocks, 10,000 logs and about 16 MiB in an answer.
   Pages in a browser get none. `pending` is the same as `latest`, except for a nonce, which counts the pool.
-  `eth_syncing` relies on the heights that peers tell, which may be old. Not there yet: `eth_getProof`, `trace_*`,
+  `eth_syncing` relies on the heights that peers tell, which may be old. `n42_getProof` gives the proofs of the state's binary tree, as n42-rs does, only
+  after the latest final block, and not of a key that isn't there. The hashes that it needs are kept only while `--http` is on, 64 KiB for
+  2048 writes, so a member has to have it from its first start. `eth_getProof` isn't there, as Ethereum's form can't show this tree. Not there yet: `trace_*`,
   and all of `debug_*` but `getRawHeader`, `getRawBlock`, `getRawTransaction` and `getRawReceipts`. A raw receipt has the form over
   which the next header's root is made, without a type and a bloom.
   Calls with overrides of the state, authorizations or blobs get an error. Nothing here signs, and nothing will.
