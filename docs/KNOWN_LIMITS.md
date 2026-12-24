@@ -22,6 +22,9 @@
   smaller default is 256 KiB. The other clients let theirs grow.
 - **`stream` ends no silent connection by itself.** `peers` does, after 40 s, but only quick tests exist: none waits for
   that time.
+- **A node without a member's key needs somebody who lets it in.** Without the line `bls` in its file with keys, `n42` follows the
+  chain and answers questions, and signs nothing. Members let in only the peers that they name, so one of them, or another such node, has to
+  name it. It checks all votes that it hears, though it needs only blocks and commits.
 - **JSON-RPC is there in part, and only with `--http PORT`, on 127.0.0.1.** The state is that of the latest final block:
   a question about an older one gets an error. Receipts and logs are kept only while `--http` is on, and not of a block with
   more than 8 MiB of them, which needs over 60 million gas. The others are missing, and a question about them gets an error too, or `null` if it names a transaction. They are never
@@ -36,14 +39,11 @@
   still can't overtake a block that is already on its way on the same stream.
 - **A member that catches up gives no votes for blocks.** It votes only for what it ran itself. So it counts as one of the t members that may fail.
 - **A snapshot holds up a member's work with blocks.** `n42` writes the whole state after every 500 final blocks, on the thread that checks, runs
-  and builds blocks. With many accounts that can cost a view. What the next line says of the size of the state is so for `n42` too.
-- **`follow` holds the whole state in memory.** With `--keep` it writes all of it to the disk after every 500 blocks, and
-  waits for that. A state of more than 256 MiB gets no snapshot, so a start takes longer and longer. Nothing removes old
+  and builds blocks. With many accounts that can cost a view.
+- **`n42` and `follow` are for small states.** The whole state is in memory, about 275 bytes for each account and each storage slot, as measured with
+  64,000 of them. So 3.9 million take 1 GB, without the snapshot after every 500 blocks (`follow` makes them with `--keep`), which needs several copies of the encoded state for a moment. A state of more than 256 MiB gets no snapshot, so a start takes longer and longer. Nothing removes old
   blocks, and a start reads all of them. If a fault of this program made a wrong state, it stays in the snapshots after the
   fault is mended, so the folder has to go then.
-- **`follow --live` runs a block only when a certificate makes it final,** so it is behind by that much. It gets no
-  further if 1 GiB of blocks follow each other of which none shows a certificate. If its own line is slow, it may ask up
-  to four peers for the same blocks.
 - **No real power loss was tested.** Only the simulated disk has them.
 - **`member` can wait for ever for a block that nobody has.** A member that lost its record of votes signs nothing until it
   has the block of its lock, and a floor from its operator doesn't change that, as it may have helped to commit the block.

@@ -23,7 +23,7 @@ use member::keys::{Bls, Keys};
 use member::member::{Config, Event, Time};
 use member::record::Record;
 use pool::PoolError;
-use peers::request::{Part, Request, BUSY, UNAVAILABLE};
+use peers::request::{self, Part, Request, BUSY, UNAVAILABLE};
 use peers::{Node, Target};
 use profile::certificate::{Certificate, Committee};
 use profile::message::{Message, OpenError};
@@ -114,11 +114,12 @@ fn now() -> Time {
 
 pub fn run(settings: Settings) -> Result<(), String> {
     let genesis = settings.genesis.header.hash();
-    let secret = || bls::SecretKey::from_bytes(&settings.bls).ok_or("the key for bls isn't one");
+    let secret = || settings.bls.map(|bytes| bls::SecretKey::from_bytes(&bytes).ok_or("the key for bls isn't one")).transpose();
     let committee = || Committee::new(&settings.genesis).ok_or("a member's key isn't a point of the group");
-    let (seal_key, key) = (secret()?, secret()?.public_key().to_bytes());
+    let seal_key = secret()?;
+    let key = seal_key.as_ref().map(|key| key.public_key().to_bytes());
     let mut members = settings.genesis.settings.members.iter();
-    let me = members.position(|member| member.key == key).ok_or("the key isn't that of a member")?;
+    let me = key.map(|key| members.position(|member| member.key == key).ok_or("the key isn't that of a member")).transpose()?;
     let config = Config {
         me,
         genesis,
@@ -128,7 +129,10 @@ pub fn run(settings: Settings) -> Result<(), String> {
     let base = config.timers.base;
     let (folder, metrics) = (settings.folder.clone(), Arc::new(Mutex::new(String::new())));
     // What can fail for another reason comes before the folder is made, as a second try with --new is refused then.
-    let signer = ask::Bls { committee: committee()?, schedule: Schedule::new(&settings.genesis.settings), me, key: secret()? };
+    let signer = match (me, secret()?) {
+        (Some(me), Some(key)) => Some(ask::Bls { committee: committee()?, schedule: Schedule::new(&settings.genesis.settings), me, key }),
+        _ => None,
+    };
     let keys = Bls { committee: committee()?, key: secret()? };
     let committee = committee()?;
     let chain = Chain::start(settings.genesis)?;
@@ -136,7 +140,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
     let make = |path: &str| Folder::create(path).map_err(|error| format!("{path}: {error:?}"));
     match (std::path::Path::new(&settings.folder).exists(), settings.is_new) {
         (true, true) => return Err(format!("{} is there, so this member isn't new: start it without --new. Only if no start ever got as far as to say that it is new, remove the folder and try again", settings.folder)),
-        (false, false) if settings.floor.is_none() => {
+        (false, false) if me.is_some() && settings.floor.is_none() => {
             return Err(format!("there is no {}. If this key never signed anything on this chain, start with --new. If the folder is lost, make an empty one", settings.folder));
         }
         (false, _) => make(&settings.folder)?,
@@ -150,10 +154,11 @@ pub fn run(settings: Settings) -> Result<(), String> {
         Folder::open(&path).map_err(|error| format!("{path}: {error:?}"))
     };
     let disks = Disks { record: open("record")?, blocks: open("blocks")?, archive: open("archive")?, receipts: settings.http.map(|_| open("receipts")).transpose()? };
-    let (owner, floor) = (Owner { genesis, key }, if settings.is_new { Some(0) } else { settings.floor });
+    let (owner, floor) = (Owner { genesis, key: key.unwrap_or([0; 48]) }, if settings.is_new { Some(0) } else { settings.floor });
     let ready = start(disks, chain, Sizes::USUAL, config, keys, owner, floor)?;
     let Ready { core, worker, file, first, lost, is_repaired, moved } = ready;
     match lost {
+        Some(_) if me.is_none() => {}
         Some(_) if settings.is_new => println!("this member is new on this chain"),
         Some(lost) => println!("odd: this member goes on without its record: {lost:?}"),
         // One that lost its record and has no floor yet has a record again, but it knows nothing.
@@ -169,14 +174,17 @@ pub fn run(settings: Settings) -> Result<(), String> {
     if is_repaired {
         println!("odd: one of the two copies of the record was damaged");
     }
-    println!("member {me} starts after block {}, and {moved} blocks went into the archive now", worker.last_final().number);
+    let who = me.map_or("a node that is no member".to_string(), |me| format!("member {me}"));
+    println!("{who} starts after block {}, and {moved} blocks went into the archive now", worker.last_final().number);
 
     let mut net = peers::Settings::new(settings.network, genesis);
     net.topics = vec![Topic::Block, Topic::Consensus, Topic::Decisions, Topic::Transactions];
     net.is_closed = !settings.is_open;
     net.listen = Some(settings.listen);
     net.targets = settings.peers.iter().map(|(address, id)| Target { address: *address, id: *id }).collect();
-    (net.serves_blocks, net.serves_reports, net.serves_certificates, net.takes_messages) = (true, true, true, true);
+    const SERVED: &[&str] = &[request::BLOCK, request::RANGE, request::CERTIFICATE, request::MESSAGE, request::REPORT];
+    // A report is signed, so only a member can give one.
+    net.serves = if me.is_some() { SERVED } else { &SERVED[..SERVED.len() - 1] };
     let node = Arc::new(Node::start(net).map_err(|error| format!("the network: {error}"))?);
     node.set_height(worker.last_final().number);
     println!("listens on {}, as {}", settings.listen, node.id().to_text());
@@ -187,8 +195,9 @@ pub fn run(settings: Settings) -> Result<(), String> {
         println!("warning: anybody may be a peer, which is only for test chains");
     }
     let known: BTreeSet<PeerId> = settings.peers.iter().filter_map(|(_, id)| *id).filter(|id| *id != node.id()).collect();
-    if known.len() + 1 < committee.len() {
-        println!("warning: {} peers have a name here, and the committee has {} other members. The others are reached only if somebody between passes messages on", known.len(), committee.len() - 1);
+    let others = committee.len() - me.is_some() as usize;
+    if known.len() < others {
+        println!("warning: {} peers have a name here, and the committee has {} other members. The others are reached only if somebody between passes messages on", known.len(), others);
     }
     let (to_record, records) = channel::<(u64, Record)>();
     let held = Arc::new(AtomicUsize::new(0));
@@ -254,7 +263,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
         }
     })?;
     let (its_node, its_engine, tasks) = (node.clone(), input.clone(), to_worker.clone());
-    spawn("blocks", move || work_on(worker, &tasks, &its_node, &its_engine, &seal_key))?;
+    spawn("blocks", move || work_on(worker, &tasks, &its_node, &its_engine, seal_key.as_ref()))?;
     if let Some(port) = settings.http {
         let address = rpc::http::listen(port, Programs { tasks: to_worker.clone(), node: node.clone(), filters: rpc::Filters::default(), turn: Mutex::new(None), metrics: metrics.clone() }).map_err(|error| format!("the RPC: {error}"))?;
         println!("answers JSON-RPC on {address}");
@@ -264,7 +273,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
 
     let mut engine = Engine {
         core,
-        reports: Reports::new(signer, names.clone()),
+        reports: signer.map(|signer| Reports::new(signer, names.clone())),
         ways: Ways::new(committee.len(), names.clone()),
         deliveries: Deliveries::new(base, names.clone()),
         fetcher: Fetcher::new(),
@@ -320,7 +329,7 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> Result<(), String>
 /// Does what has to be done with blocks, one after the other. The engine's jobs come first, and the most that one of them waits
 /// for is one block of a peer, one message with transactions, or one answer of up to `RANGE_BYTES` from the disk. Then come
 /// blocks that peers send, and then transactions. Each peer gets its share of the time that is left.
-fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine: &Queue<Input>, key: &bls::SecretKey) {
+fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine: &Queue<Input>, key: Option<&bls::SecretKey>) {
     loop {
         let Some((peer, task)) = tasks.next(Duration::from_secs(3600), true) else { continue };
         let began = Instant::now();
@@ -357,7 +366,7 @@ fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine:
             }
         };
         // The engine's time never goes back, and the computer's may, by a little.
-        let done = work(&mut worker, job, now().max(time), &|hash| key.sign(hash));
+        let done = work(&mut worker, job, now().max(time), &|hash| key.expect("only a member seals").sign(hash));
         if let Some((peer, id, was_known)) = from {
             tasks.took(peer, began.elapsed());
             // It may go on before it ran, as its leader has sealed it.
@@ -482,7 +491,8 @@ fn write_down(mut file: RecordFile<Folder>, records: &Receiver<(u64, Record)>, e
 
 struct Engine {
     core: Core<Bls>,
-    reports: Reports<ask::Bls>,
+    /// Only a member asks for a floor, and tells its view.
+    reports: Option<Reports<ask::Bls>>,
     ways: Ways,
     deliveries: Deliveries,
     fetcher: Fetcher,
@@ -531,10 +541,13 @@ impl Engine {
         loop {
             let member = self.core.member();
             let is_over = self.core.durable().halted.is_some();
-            self.reports.tick(self.steady(), self.core.durable(), &*self.node);
+            let steady = self.steady();
+            if let Some(reports) = &mut self.reports {
+                reports.tick(steady, self.core.durable(), &*self.node);
+            }
             self.ways.tick(self.steady(), if is_over { None } else { Some(member.view()) }, &*self.node);
             let wait = self.core.member().next_deadline().saturating_sub(self.now()?);
-            let asks = self.reports.next_deadline().min(self.ways.next_deadline());
+            let asks = self.reports.as_ref().map_or(u64::MAX, |reports| reports.next_deadline()).min(self.ways.next_deadline());
             let wait = wait.min(asks.saturating_sub(self.steady())).min(1000);
             // What comes while the member enters a view stays with its peer. The member can't use it before its record is there.
             // One that has stopped for good may stay in that state, and still answers others.
@@ -795,8 +808,8 @@ impl Engine {
 
     fn hear(&mut self, event: peers::Event) -> Result<(), String> {
         let (steady, member, durable) = (self.steady(), self.core.member(), self.core.durable());
-        let learned = self.reports.take(steady, &event, durable, || member.report(), &*self.node);
-        for event in learned {
+        let learned = self.reports.as_mut().map(|reports| reports.take(steady, &event, durable, || member.report(), &*self.node));
+        for event in learned.unwrap_or_default() {
             if let Event::Collected { view } = &event {
                 println!("the reports of the others give the floor {view}");
             }
@@ -880,7 +893,6 @@ impl Engine {
                 }
             }
             peers::Event::Asked { request: Request::Report(_) | Request::Certificate(_) | Request::Message(_), .. } => {}
-            peers::Event::Note { .. } => {}
             peers::Event::Asked { ticket, peer, request } => {
                 self.to_worker.notice(Task::Serve { peer, ticket, request });
             }

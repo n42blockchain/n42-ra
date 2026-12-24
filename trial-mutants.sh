@@ -86,7 +86,7 @@ start no-announcement 's/^        if is_start \&\& (self\.saved\.view > 0 .*$/  
 start timeout-certificate-not-in-the-record 's/^            (None, timeout) => timeout\.clone(),$/            (None, _) => None,/'
 start forget-refusals 's/^                        self\.record\.refused\.push(hash);$//'
 start vote-for-a-refused-block 's/^            && block\.ran != Progress::Bad$//'
-start no-stop-after-a-refusal 's/^                self\.halt(Halt::Refused, out);$//'
+start no-stop-after-a-refusal 's/^            self\.halt(Halt::Refused, out);$//'
 start undecided-is-forgotten 's/^            Ancestry::Missing => return false,$/            Ancestry::Missing => return true,/'
 start check-before-the-results 's/block\.ran = if has_results { Progress::Good } else { Progress::New };/block.ran = Progress::Good; let _ = has_results;/'
 start drop-the-locked-block 's/ \&\& !needed\.contains(hash) {$/ {/'
