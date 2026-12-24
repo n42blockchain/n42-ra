@@ -16,7 +16,8 @@ It uses no library but Rattle's own: cryptography, storage, consensus and networ
   kills and restarts, and catch up when they fall behind.
 - **It makes blocks together with the other N42 clients.** gov5 (Go), n42-rs and n42-26 (Rust) share a standard, Profile 1. In
   test chains with seven members of all four kinds, ra proposes and votes, and all get the same blocks and states. The longest
-  such run had 7,049 blocks and 101,133 transactions. All this was on one machine, with throwaway keys.
+  such run had 7,049 blocks and 101,133 transactions. All members were on one machine, with throwaway keys. A node
+  that doesn't vote has followed such a chain from a second one, over a local network.
 - **It is a normal node that answers questions.** With `--http` it has a part of Ethereum's JSON-RPC, with the state after each of the last 256
   final blocks, and `n42_getProof` with proofs of the binary state tree, the same bytes as those of gov5 and n42-rs. A node without a
   member's key follows the chain and answers too.
