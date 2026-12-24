@@ -93,7 +93,7 @@ cc -O3 -Wall -Wextra -Werror -c crates/secp/src/eight.c -o "$out/eight.o"
 # link NAME OUTPUT OBJECT...
 link() {
   run imports --crate-name "$1" --output "$2.imports.o" "${@:3}"
-  cc -static "$2.imports.o" "$out/eight.o" -o "$2.image"
+  cc -static -s "$2.imports.o" "$out/eight.o" -o "$2.image"
   run link --unproved --crate-name "$1" --output "$2" --image "$2.image" "${@:3}"
 }
 
