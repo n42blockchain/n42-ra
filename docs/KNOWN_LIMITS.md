@@ -11,7 +11,7 @@
   sign twice. Never copy one, and never restore a backup of it.
 - **A failed sync of a folder's names is trusted when the process starts again.** File systems with a journal stop after
   such a failure, but nothing here checks that.
-- **`n42` only warns of a full disk.** With less than 4 GiB left it says so every 10 s. It goes on until a write fails, and then it ends. The first chain's node ended while there was still room.
+- **`n42` ends before the disk is full.** With less than 4 GiB left it says so every 10 s, and with less than 1 GiB, or what `--room` says, it signs no more and ends with 1. It looks every 10 s, so a disk that others fill faster can still make a write fail, which ends it too.
 - **Nothing removes old blocks from the disk,** and the hash of each final block stays in memory.
 - **Evidence of double votes is incomplete.** A message with a false certificate isn't looked at, though its signature may be true. Only the member that receives both votes can see them, it compares
   them only if the first came in time and the view is one of the last twelve, and it keeps what it finds in a file, once for each member. Nothing acts
@@ -55,7 +55,7 @@
   to be damaged later, the program ends and says which folder has to go. On disk each account or slot that was ever written keeps 160 bytes, also when it has changed since. Nothing removes old
   blocks, and a start reads all of them. If a fault of this program made a wrong state, it stays in the snapshots after the
   fault is mended, so the folder has to go then.
-- **No real power loss was tested.** Only the simulated disk has them.
+- **One real power loss was seen,** which nine members on one computer came through, as `docs/NODE_DESIGN.md` tells. All others are of the simulated disk.
 - **`member` can wait for ever for a block that nobody has.** A member that lost its record of votes signs nothing until it
   has the block of its lock, and a floor from its operator doesn't change that, as it may have helped to commit the block.
   If a quorum needs this member, the chain stands. Ruling 52 (i) gives the operator a word for a lost block, which isn't
@@ -85,7 +85,7 @@
   once, so peers that answer falsely can fill 1 GiB, beside the 256 MiB of whole blocks that may wait.
 - **A block whose transactions all depend on each other gains nothing from several threads.** With 2000 calls that write the same slot, one
   took about 4.3 microseconds on a busy computer, against about 2 for calls that don't meet. The gas limit bounds this as before.
-- **`n42` ends if the computer's clock goes back by more than a second.** Its deadlines would be too far away. A start with the right time
+- **`n42` ends if the computer's clock goes back by more than a second,** with 75, so a service starts it again. Its deadlines would be too far away. A start with the right time
   goes on. If it jumps forward, the member gives up its view once.
 - **The same message can't go out twice by gossip within 30 s,** as the standard has it. A member that connects
   meanwhile doesn't get it, unless nobody at all was there to get it. `n42` gives Timeouts that it repeats to each peer directly. With a client that doesn't take those, the way out of a

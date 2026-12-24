@@ -129,7 +129,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
         timers: Timers::new(&settings.genesis.settings, settings.genesis.header.time),
     };
     let base = config.timers.base;
-    let (folder, metrics) = (settings.folder.clone(), Arc::new(Mutex::new(String::new())));
+    let (folder, least, metrics) = (settings.folder.clone(), settings.room, Arc::new(Mutex::new(String::new())));
     // What can fail for another reason comes before the folder is made, as a second try with --new is refused then.
     let signer = match (me, secret()?) {
         (Some(me), Some(key)) => Some(ask::Bls { committee: committee()?, schedule: Schedule::new(&settings.genesis.settings), me, key }),
@@ -185,7 +185,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
     const SERVED: &[&str] = &[request::BLOCK, request::RANGE, request::CERTIFICATE, request::MESSAGE, request::REPORT];
     // A report is signed, so only a member can give one.
     net.serves = if me.is_some() { SERVED } else { &SERVED[..SERVED.len() - 1] };
-    let node = Arc::new(Node::start(net).map_err(|error| format!("the network: {error}"))?);
+    let node = Arc::new(Node::start(net).unwrap_or_else(|error| again(&format!("the network: {error}"))));
     node.set_height(worker.last_final().number);
     println!("listens on {}, as {}", settings.listen, node.id().to_text());
 
@@ -261,15 +261,15 @@ pub fn run(settings: Settings) -> Result<(), String> {
                 }
             }
         }
-    })?;
+    });
     let (its_node, its_engine, tasks) = (node.clone(), input.clone(), to_worker.clone());
-    spawn("blocks", move || work_on(worker, &tasks, &its_node, &its_engine, seal_key.as_ref()))?;
+    spawn("blocks", move || work_on(worker, &tasks, &its_node, &its_engine, seal_key.as_ref()));
     if let Some(port) = settings.http {
-        let address = rpc::http::listen(port, Programs { is_member: me.is_some(), tasks: to_worker.clone(), node: node.clone(), filters: rpc::Filters::default(), turn: Mutex::new(None), metrics: metrics.clone() }).map_err(|error| format!("the RPC: {error}"))?;
+        let address = rpc::http::listen(port, Programs { is_member: me.is_some(), tasks: to_worker.clone(), node: node.clone(), filters: rpc::Filters::default(), turn: Mutex::new(None), metrics: metrics.clone() }).unwrap_or_else(|error| again(&format!("the RPC: {error}")));
         println!("answers JSON-RPC on {address}");
     }
     let its_engine = input.clone();
-    spawn("record", move || write_down(file, &records, &its_engine))?;
+    spawn("record", move || write_down(file, &records, &its_engine));
 
     let mut engine = Engine {
         core,
@@ -297,10 +297,12 @@ pub fn run(settings: Settings) -> Result<(), String> {
         began: Instant::now(),
         said: Instant::now(),
         told: 0,
+        told_at: Instant::now(),
         has_signed: false,
         votes: 0,
         proposed: None,
         folder,
+        least,
         metrics,
     };
     for event in first {
@@ -322,9 +324,18 @@ fn pass_by(node: &Node, message: Input) {
     }
 }
 
-fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> Result<(), String> {
+/// Ends the program for a reason that has nothing to do with what this member signed or what is on its disk, so that a service may start it
+/// again. All other errors are for its operator, as `main` has it.
+fn again(what: &str) -> ! {
+    eprintln!("error: {what}");
+    std::process::exit(75);
+}
+
+fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
     let thread = std::thread::Builder::new().name(name.to_string()).spawn(work);
-    thread.map(|_| ()).map_err(|error| format!("a thread: {error}"))
+    if let Err(error) = thread {
+        again(&format!("a thread: {error}"));
+    }
 }
 
 /// Does what has to be done with blocks, one after the other. The engine's jobs come first, and the most that one of them waits
@@ -534,12 +545,16 @@ struct Engine {
     said: Instant,
     /// The last final block that a line told of.
     told: u64,
+    told_at: Instant,
     has_signed: bool,
     /// In how many views it has sent a vote to a leader since its start.
     votes: u64,
     /// The block of the last proposal that came, when that was, and after how many milliseconds the block was checked.
+    /// It may be one that the engine refuses. So after a second proposal in a view the line about the vote can be missing, or count from a later start.
     proposed: Option<(profile::Hash, Instant, u128)>,
     folder: String,
+    /// How many bytes have to stay free there.
+    least: u64,
     /// What the last report said, for programs that watch this one.
     metrics: Arc<Mutex<String>>,
 }
@@ -555,7 +570,7 @@ impl Engine {
                 reports.tick(steady, self.core.durable(), &*self.node);
             }
             self.ways.tick(self.steady(), if is_over { None } else { Some(member.view()) }, &*self.node);
-            let wait = self.core.member().next_deadline().saturating_sub(self.now()?);
+            let wait = self.core.member().next_deadline().saturating_sub(self.now());
             let asks = self.reports.as_ref().map_or(u64::MAX, |reports| reports.next_deadline()).min(self.ways.next_deadline());
             let wait = wait.min(asks.saturating_sub(self.steady())).min(1000);
             // What comes while the member enters a view stays with its peer. The member can't use it before its record is there.
@@ -588,7 +603,7 @@ impl Engine {
                     }
                 }
             }
-            if self.now()? >= self.core.member().next_deadline() {
+            if self.now() >= self.core.member().next_deadline() {
                 self.step(Event::Tick)?;
             }
             for want in self.fetcher.due(self.steady()) {
@@ -597,6 +612,7 @@ impl Engine {
             let last = self.core.member().committed();
             if last.number > self.told {
                 self.told = last.number;
+                self.told_at = Instant::now();
                 println!("final {} {}", last.number, text(&last.hash));
             }
             if self.forged_since.elapsed() >= Duration::from_secs(60) {
@@ -611,12 +627,20 @@ impl Engine {
                 let (last, peers) = (member.committed(), self.node.peers().len());
                 println!("view {}, final block {} of view {}, {peers} peers, {} votes sent", member.view(), last.number, last.view, self.votes);
                 let room = room(&self.folder);
-                if let Some(room) = room.filter(|room| *room < LITTLE_ROOM) {
+                if let Some(room) = room.filter(|room| *room < LITTLE_ROOM.max(self.least)) {
                     println!("ERROR: only {} MiB are left on the disk of {}", room >> 20, self.folder);
+                    // While there is room, all that it wrote is whole. The record itself needs no more room than it has.
+                    if room < self.least {
+                        return Err("it ends before the disk is full: make room, and start again".to_string());
+                    }
+                }
+                let still = self.told_at.elapsed().as_secs();
+                if still >= 60 {
+                    println!("ERROR: stands still, as no block became final for {still} s");
                 }
                 // Whoever watches sees by the time if this thread stands still.
                 let gauges = [
-                    ("report_time_seconds", now() / 1000), ("view", member.view()), ("final_block", last.number), ("final_view", last.view),
+                    ("report_time_seconds", now() / 1000), ("view", member.view()), ("final_block", last.number), ("final_view", last.view), ("seconds_without_final_block", still),
                     ("peers", peers as u64), ("votes_sent", self.votes), ("messages_without_room", self.node.left_out()),
                     ("wrong_messages_from_named_peers", self.node.passed_wrong().map_or(0, |(count, _)| count)),
                 ];
@@ -696,8 +720,8 @@ impl Engine {
     }
 
     /// The time for the engine.
-    fn now(&mut self) -> Result<Time, String> {
-        self.clock.read(now()).map_err(|back| format!("the clock of this computer went back by {back} ms: set it right, and start again"))
+    fn now(&mut self) -> Time {
+        self.clock.read(now()).unwrap_or_else(|back| again(&format!("the clock of this computer went back by {back} ms")))
     }
 
     fn step(&mut self, event: Event) -> Result<(), String> {
@@ -706,7 +730,7 @@ impl Engine {
                 self.proposed = Some((*block, Instant::now(), 0));
             }
         }
-        let now = self.now()?;
+        let now = self.now();
         let orders = self.core.step(now, event);
         self.obey(orders)
     }
@@ -752,7 +776,7 @@ impl Engine {
     }
 
     fn give(&mut self, job: Job, source: Source) -> Result<(), String> {
-        let time = self.now()?;
+        let time = self.now();
         self.sources.push_back(source);
         self.to_worker.own(Task::Job { job, time });
         Ok(())
@@ -817,7 +841,7 @@ impl Engine {
                 *after = since.elapsed().as_millis();
             }
         }
-        let now = self.now()?;
+        let now = self.now();
         let orders = self.core.done(now, done);
         self.obey(orders)
     }
