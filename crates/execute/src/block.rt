@@ -164,19 +164,20 @@ fn run(world: &mut World, block: &Block<'_>, known: &[Read]) -> Result<Ran, Refu
     }
 
     let mut receipts = Vec::new();
-    let mut gas = BlockGas::default();
+    let (mut gas, mut to_try) = (BlockGas::default(), block.gas_limit);
     // A batch is read when all before it is good, so a bad transaction at the start doesn't make this read a large block.
     let is_known = known.len() == block.transactions.len();
     for (number, batch) in block.transactions.chunks(BATCH).enumerate() {
         let new = if is_known { Vec::new() } else { read_all(batch, block.chain) };
         let reads = if is_known { &known[number * BATCH..][..batch.len()] } else { &new[..] };
-        let mut written = Places::default();
-        for (transaction, tried) in reads.iter().zip(try_all(world, block, &head, reads)) {
+        let mut written = BTreeSet::from([(block.maker, None)]);
+        for (transaction, tried) in reads.iter().zip(try_all(world, block, &head, reads, &mut to_try)) {
             let done = match tried {
-                Some(tried) if has_room(block, &gas, tried.gas) && !written.has_any(&tried.read) => tried.done,
+                Some(tried) if has_room(block, &gas, tried.gas) && !tried.read.iter().any(|place| written.contains(place)) => tried.done,
                 _ => run_one(world, block, &head, &gas, receipts.len(), transaction.clone())?,
             };
-            written.add(block.maker, &done);
+            written.extend(done.changes.accounts.iter().map(|(address, _)| (*address, None)));
+            written.extend(done.changes.slots.iter().map(|(address, slot, _)| (*address, Some(*slot))));
             receipts.push(settle(world, block, &mut gas, done)?);
         }
     }
@@ -246,34 +247,18 @@ pub fn in_parts<T: Sync, R: Send>(things: &[T], each: impl Fn(&T) -> R + Sync) -
     })
 }
 
-/// Accounts and slots.
-#[derive(Default)]
-struct Places {
-    accounts: BTreeSet<Address>,
-    slots: BTreeSet<(Address, Hash)>,
-}
-
-impl Places {
-    fn add(&mut self, maker: Address, done: &evm::Done) {
-        self.accounts.insert(maker);
-        self.accounts.extend(done.changes.accounts.iter().map(|(address, _)| *address));
-        self.slots.extend(done.changes.slots.iter().map(|(address, slot, _)| (*address, *slot)));
-    }
-
-    fn has_any(&self, read: &Places) -> bool {
-        read.accounts.iter().any(|address| self.accounts.contains(address)) || read.slots.iter().any(|place| self.slots.contains(place))
-    }
-}
+/// An account, or one of its slots.
+type Place = (Address, Option<Hash>);
 
 /// The state, and what a transaction has read of it.
 struct Watched<'a> {
     world: &'a World,
-    read: RefCell<Places>,
+    read: RefCell<BTreeSet<Place>>,
 }
 
 impl Source for Watched<'_> {
     fn account(&self, address: &Address) -> evm::Account {
-        self.read.borrow_mut().accounts.insert(*address);
+        self.read.borrow_mut().insert((*address, None));
         Source::account(self.world, address)
     }
 
@@ -282,7 +267,7 @@ impl Source for Watched<'_> {
     }
 
     fn slot(&self, address: &Address, slot: &Hash) -> Word {
-        self.read.borrow_mut().slots.insert((*address, *slot));
+        self.read.borrow_mut().insert((*address, Some(*slot)));
         Source::slot(self.world, address, slot)
     }
 
@@ -295,20 +280,23 @@ impl Source for Watched<'_> {
 struct Tried {
     done: evm::Done,
     gas: u64,
-    read: Places,
+    read: BTreeSet<Place>,
 }
 
 /// Runs the transactions of a batch side by side, and changes nothing. `None` says that one has to run in its turn, whatever the reason.
-fn try_all(world: &World, block: &Block<'_>, head: &evm::Block, reads: &[Read]) -> Vec<Option<Tried>> {
-    // All together may not use more than a block, or a bad one could take much longer than any good one.
+/// `left` is the gas for this of the whole block. A block that members vote for declares no more, and a bad one could take much longer without it.
+fn try_all(world: &World, block: &Block<'_>, head: &evm::Block, reads: &[Read], left: &mut u64) -> Vec<Option<Tried>> {
     let gas = reads.iter().filter_map(|read| read.as_ref().ok()).fold(0u64, |sum, transaction| sum.saturating_add(transaction.gas));
-    if reads.len() < FEW || gas > block.gas_limit {
+    if reads.len() < FEW || gas > *left {
         return reads.iter().map(|_| None).collect();
     }
+    *left -= gas;
     in_parts(reads, |read| {
         let transaction = check(world, block, &BlockGas::default(), read.clone()).ok()?;
-        let watched = Watched { world, read: RefCell::new(Places::default()) };
-        let done = evm::run(&watched, head, &transaction).ok()?;
+        let watched = Watched { world, read: RefCell::new(BTreeSet::new()) };
+        let mut done = evm::run(&watched, head, &transaction).ok()?;
+        // Nobody asks for it, and a batch of them can be long.
+        done.output = Vec::new();
         Some(Tried { done, gas: transaction.gas, read: watched.read.into_inner() })
     })
 }
