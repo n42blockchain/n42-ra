@@ -6,9 +6,10 @@
 //! order: those of a block together, sorted by key.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crypto::blake3;
+use prim::parts::in_parts;
 use prim::{Reader, Writer};
 
 use crate::Hash;
@@ -161,15 +162,19 @@ impl<K: Ord + Copy, V: Clone> Lately<K, V> {
 }
 
 /// A lock that is copied with what is in it.
-pub struct Shared<T>(pub Mutex<T>);
+pub struct Shared<T>(pub RwLock<T>);
 
 impl<K: Ord + Copy, V: Clone> Shared<Lately<K, V>> {
     /// Others needn't wait while this one reads. If two read the same, both put the same value there.
     pub fn get(&self, key: &K, size: usize, read: impl FnOnce() -> Option<V>) -> Option<V> {
-        let known = self.0.lock().unwrap().get(key, size);
+        // Most are here, and several can look at the same time.
+        if let Some(value) = self.0.read().unwrap().new.get(key) {
+            return Some(value.clone());
+        }
+        let known = self.0.write().unwrap().get(key, size);
         known.or_else(|| {
             let value = read()?;
-            self.0.lock().unwrap().put(*key, size, value.clone());
+            self.0.write().unwrap().put(*key, size, value.clone());
             Some(value)
         })
     }
@@ -177,7 +182,7 @@ impl<K: Ord + Copy, V: Clone> Shared<Lately<K, V>> {
 
 impl<T: Clone> Clone for Shared<T> {
     fn clone(&self) -> Shared<T> {
-        Shared(Mutex::new(self.0.lock().unwrap().clone()))
+        Shared(RwLock::new(self.0.read().unwrap().clone()))
     }
 }
 
@@ -199,7 +204,7 @@ fn short(key: &Hash) -> u64 {
 
 impl Twigs {
     pub fn new() -> Twigs {
-        Twigs { twigs: Vec::new(), table: BTreeSet::new(), next: 0, fresh: Fresh::default(), lately: Shared(Mutex::new(Lately::new(LATELY))), kept: None }
+        Twigs { twigs: Vec::new(), table: BTreeSet::new(), next: 0, fresh: Fresh::default(), lately: Shared(RwLock::new(Lately::new(LATELY))), kept: None }
     }
 
     /// What `take_fresh` gives from now on is in `kept` before anything is asked again.
@@ -316,10 +321,15 @@ impl Twigs {
         let last = if self.next % SLOTS == 0 { None } else { self.twigs.last().cloned() };
         let mut back = Back { next: self.next, last, old: Vec::new() };
         changes.sort_by(|left, right| left.key.cmp(&right.key));
-        for change in changes {
-            back.old.push((change.key, self.remove(&change.key)));
-            if let Some(value) = change.value {
-                self.add(change.key, value);
+        // Each key comes once, so what it had is the same before all of them.
+        let found = in_parts(&changes, 256, |change| (self.find(&change.key), change.value.as_ref().map(|value| leaf(&change.key, value))));
+        for (change, (old, leaf)) in changes.into_iter().zip(found) {
+            if let Some(entry) = &old {
+                self.end(&change.key, entry.slot);
+            }
+            back.old.push((change.key, old));
+            if let (Some(value), Some(leaf)) = (change.value, leaf) {
+                self.add(change.key, value, leaf);
             }
         }
         (self.root(), back)
@@ -344,18 +354,19 @@ impl Twigs {
 
     pub fn set(&mut self, key: Hash, value: Vec<u8>) {
         self.remove(&key);
-        self.add(key, value);
+        let leaf = leaf(&key, &value);
+        self.add(key, value, leaf);
     }
 
     /// It has to be gone before.
-    fn add(&mut self, key: Hash, value: Vec<u8>) {
+    fn add(&mut self, key: Hash, value: Vec<u8>, leaf: Hash) {
         let slot = self.next;
         assert!(slot < u32::MAX as usize, "the table has no room for slot {slot}");
         self.next += 1;
         if slot / SLOTS == self.twigs.len() {
             self.twigs.push(Twig::new());
         }
-        let leaves = self.twigs[slot / SLOTS].fill(slot % SLOTS, leaf(&key, &value));
+        let leaves = self.twigs[slot / SLOTS].fill(slot % SLOTS, leaf);
         self.fresh.filled.extend(leaves.map(|leaves| (slot / SLOTS, leaves)));
         self.fresh.entries.insert(slot, (key, value.clone()));
         self.lately.0.get_mut().unwrap().put(slot, 1, (key, value));
@@ -365,9 +376,13 @@ impl Twigs {
     /// Gives what was there.
     pub(crate) fn remove(&mut self, key: &Hash) -> Option<Entry> {
         let entry = self.find(key)?;
-        self.table.remove(&(short(key), entry.slot as u32));
-        self.twigs[entry.slot / SLOTS].kill(entry.slot % SLOTS);
+        self.end(key, entry.slot);
         Some(entry)
+    }
+
+    fn end(&mut self, key: &Hash, slot: usize) {
+        self.table.remove(&(short(key), slot as u32));
+        self.twigs[slot / SLOTS].kill(slot % SLOTS);
     }
 
     pub fn root(&mut self) -> Hash {

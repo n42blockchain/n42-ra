@@ -1,0 +1,65 @@
+//! Recovery of up to eight keys at once, where `eight.c` does the work on the curve.
+
+use crate::curve::Point;
+use crate::number::{words_of, Number};
+use crate::split::split;
+use crate::{joined, Koblitz, KoblitzOrder, Signature};
+use std::sync::OnceLock;
+
+type Order = Number<KoblitzOrder>;
+/// x and y of 1, 2, 3 and so on times the generator.
+type Fixed = [[u64; 8]; 512];
+
+unsafe extern "C" {
+    /// `eight.c` says what the rows are. It reads and writes just these, and takes any numbers.
+    safe fn n42_recover_eight(fixed: &Fixed, input: &[[u64; 8]; 17], out: &mut [[u64; 8]; 12]) -> bool;
+}
+
+fn fixed() -> Fixed {
+    let mut points = vec![Point::<Koblitz>::generator()];
+    for at in 1..512usize {
+        points.push(points[at - 1].add(&points[0]));
+    }
+    let mut fixed = [[0u64; 8]; 512];
+    for (row, point) in fixed.iter_mut().zip(Point::affine_all(&points)) {
+        let (x, y) = point.expect("a small multiple isn't at infinity");
+        row[..4].copy_from_slice(&x.to_words());
+        row[4..].copy_from_slice(&y.to_words());
+    }
+    fixed
+}
+
+/// The keys of up to eight signatures. `None` stands for one that `recover` has to look at: it is wrong, or the sum came
+/// upon a rare case. All are, if the processor can't do this.
+pub fn recover_eight(signatures: &[Signature]) -> Vec<Option<[u8; 64]>> {
+    static FIXED: OnceLock<Fixed> = OnceLock::new();
+    // Both are 0 if one is out of range. Then the sum is empty.
+    let numbers = |one: &Signature| match (Order::from_bytes(&one.r), Order::from_bytes(&one.s)) {
+        (Some(r), Some(s)) if !r.is_zero() && !s.is_zero() => (r, s),
+        _ => (Order::zero(), Order::zero()),
+    };
+    let (r, s): (Vec<Order>, Vec<Order>) = signatures.iter().map(numbers).unzip();
+    let inverses = Number::invert_all(&r);
+    let mut input = [[0u64; 8]; 17];
+    for (lane, one) in signatures.iter().enumerate() {
+        for (at, word) in words_of(&one.r).into_iter().enumerate() {
+            input[at][lane] = word;
+        }
+        input[4][lane] = one.is_odd as u64;
+        // As in `recover`.
+        let of_generator = Order::from_words(words_of(&one.hash)).multiply(inverses[lane]).negate();
+        let halves = [split(of_generator), split(s[lane].multiply(inverses[lane]))];
+        for (at, (words, is_negative)) in halves.into_iter().flatten().enumerate() {
+            input[5 + 2 * at][lane] = words[0];
+            input[6 + 2 * at][lane] = words[1];
+            input[13 + at][lane] = is_negative as u64;
+        }
+    }
+    let mut out = [[0u64; 8]; 12];
+    if !n42_recover_eight(FIXED.get_or_init(fixed), &input, &mut out) {
+        return vec![None; signatures.len()];
+    }
+    let number = |from: usize, lane: usize| [out[from][lane], out[from + 1][lane], out[from + 2][lane], out[from + 3][lane]];
+    let points: Vec<Point<Koblitz>> = (0..signatures.len()).map(|lane| Point::of([0, 4, 8].map(|from| number(from, lane)))).collect();
+    Point::affine_all(&points).into_iter().map(|point| point.map(|(x, y)| joined(&x.to_bytes(), &y.to_bytes()))).collect()
+}

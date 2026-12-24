@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use evm::{Changes, Source, Word};
+use prim::parts::in_parts;
 use prim::{Reader, Writer};
 use profile::account::{account_key, slot_key, Account, NO_CODE};
 use profile::genesis::Genesis;
@@ -11,7 +12,6 @@ use profile::number::U256;
 use profile::twigs::{self, Back, Change, Fresh, Kept, Past, Twigs};
 use profile::{Address, Hash};
 
-use crate::block::in_parts;
 use crate::codes::Codes;
 
 /// What a block changed: enough to take it back, and to put it there again without running it.
@@ -86,9 +86,10 @@ fn plain(account: Account) -> evm::Account {
 
 #[derive(Clone)]
 pub struct World {
-    /// What the block that is running has set. All else is in the tree.
-    accounts: BTreeMap<Address, Option<Account>>,
-    slots: BTreeMap<(Address, Hash), U256>,
+    /// What the block that is running has set, each with the batch of transactions that did it last. All else is in the tree.
+    accounts: BTreeMap<Address, (u64, Option<Account>)>,
+    slots: BTreeMap<(Address, Hash), (u64, U256)>,
+    batch: u64,
     /// None is ever removed, but for those of a block that is taken back.
     codes: Codes,
     /// Of the last blocks, by their number.
@@ -108,6 +109,7 @@ impl World {
         World {
             accounts: BTreeMap::new(),
             slots: BTreeMap::new(),
+            batch: 0,
             codes: Codes::new(),
             hashes: BTreeMap::new(),
             tree: Twigs::new(),
@@ -179,13 +181,13 @@ impl World {
 
     /// An account that doesn't exist is an empty one.
     pub fn account(&self, address: &Address) -> Account {
-        let set = self.accounts.get(address).cloned();
+        let set = self.accounts.get(address).map(|(_, account)| account.clone());
         set.unwrap_or_else(|| self.tree.get(&account_key(address)).and_then(|bytes| Account::decode(&bytes))).unwrap_or_else(no_account)
     }
 
     /// EIP-161: this removes an account that is empty.
     pub fn set_account(&mut self, address: Address, account: Account) {
-        self.accounts.insert(address, (!account.is_empty()).then_some(account));
+        self.accounts.insert(address, (self.batch, (!account.is_empty()).then_some(account)));
     }
 
     /// Whether a code only names the account whose code runs instead (EIP-7702).
@@ -194,12 +196,26 @@ impl World {
     }
 
     pub fn slot(&self, address: &Address, slot: &Hash) -> U256 {
-        let set = self.slots.get(&(*address, *slot)).copied();
+        let set = self.slots.get(&(*address, *slot)).map(|(_, value)| *value);
         set.or_else(|| self.tree.get(&slot_key(address, slot)).and_then(|bytes| U256::from_bytes(&bytes))).unwrap_or(U256::from_u64(0))
     }
 
     pub fn set_slot(&mut self, address: Address, slot: Hash, value: U256) {
-        self.slots.insert((address, slot), value);
+        self.slots.insert((address, slot), (self.batch, value));
+    }
+
+    /// Another batch of transactions begins.
+    pub fn begin_batch(&mut self) {
+        self.batch += 1;
+    }
+
+    /// Whether this batch has set an account, or one of its slots.
+    pub fn is_new(&self, address: &Address, slot: &Option<Hash>) -> bool {
+        let batch = match slot {
+            Some(slot) => self.slots.get(&(*address, *slot)).map(|(batch, _)| *batch),
+            None => self.accounts.get(address).map(|(batch, _)| *batch),
+        };
+        batch == Some(self.batch)
     }
 
     #[cfg(test)]
@@ -311,16 +327,16 @@ impl World {
     fn changes(&mut self) -> Vec<Change> {
         let mut changes = Vec::new();
         let mut written: BTreeMap<Address, ()> = BTreeMap::new();
-        for ((address, slot), value) in std::mem::take(&mut self.slots) {
+        for ((address, slot), (_, value)) in std::mem::take(&mut self.slots) {
             let (key, value) = (slot_key(&address, &slot), (!value.is_zero()).then(|| value.to_bytes().to_vec()));
             if self.tree.get(&key) != value {
                 changes.push(Change { key, value });
                 written.insert(address, ());
             }
         }
-        let accounts: Vec<(Address, Option<Account>)> = std::mem::take(&mut self.accounts).into_iter().collect();
+        let accounts: Vec<(Address, (u64, Option<Account>))> = std::mem::take(&mut self.accounts).into_iter().collect();
         let tree = &self.tree;
-        let compared = in_parts(&accounts, |(address, account)| {
+        let compared = in_parts(&accounts, 64, |(address, (_, account))| {
             let change = Change { key: account_key(address), value: account.as_ref().map(|account| account.encode()) };
             (tree.get(&change.key) != change.value, change)
         });

@@ -5,6 +5,7 @@ use crypto::keccak256;
 use profile::number::U256;
 use profile::rlp::{Reader, RlpError, Writer};
 use profile::{Address, Hash};
+use secp::Signature;
 
 use crate::gas;
 
@@ -60,7 +61,8 @@ impl Authorization {
         let mut signed = Writer::new();
         signed.list(fields);
         let bytes = [&[5u8][..], &signed.finish()].concat();
-        sender(&keccak256(&bytes), self.r, self.s, self.parity == 1).ok()
+        let one = signature(&bytes, self.r, self.s, self.parity == 1).ok()?;
+        secp::recover(&one.hash, &one.r, &one.s, one.is_odd).map(|key| address_of(&key))
     }
 }
 
@@ -87,6 +89,33 @@ pub struct Transaction {
 impl Transaction {
     /// Reads the bytes as a block has them, and recovers the sender.
     pub fn read(bytes: &[u8], chain: u64) -> Result<Transaction, TransactionError> {
+        Transaction::read_some(&[bytes], chain).remove(0)
+    }
+
+    /// The same for many, which is faster than one by one.
+    pub fn read_some(all: &[impl AsRef<[u8]>], chain: u64) -> Vec<Result<Transaction, TransactionError>> {
+        let mut signatures = Vec::with_capacity(all.len());
+        let mut reads: Vec<Result<Transaction, TransactionError>> = Vec::with_capacity(all.len());
+        for bytes in all {
+            reads.push(Transaction::read_signed(bytes.as_ref(), chain).map(|(transaction, signature)| {
+                signatures.push(signature);
+                transaction
+            }));
+        }
+        let mut keys = secp::recover_all(&signatures).into_iter();
+        for read in &mut reads {
+            if let Ok(transaction) = read {
+                match keys.next().flatten() {
+                    Some(key) => transaction.sender = address_of(&key),
+                    None => *read = Err(TransactionError::Signature),
+                }
+            }
+        }
+        reads
+    }
+
+    /// Leaves the sender open.
+    fn read_signed(bytes: &[u8], chain: u64) -> Result<(Transaction, Signature), TransactionError> {
         let first = *bytes.first().ok_or(TransactionError::Rlp(RlpError::Truncated))?;
         if first >= 0xc0 {
             return Transaction::read_legacy(bytes, chain);
@@ -116,7 +145,7 @@ impl Transaction {
             return Err(TransactionError::Signature);
         }
 
-        let mut transaction = Transaction {
+        let transaction = Transaction {
             kind: first,
             hash: keccak256(bytes),
             sender: [0; 20],
@@ -135,11 +164,11 @@ impl Transaction {
         let mut list = Writer::new();
         list.list(transaction.typed_fields(chain));
         signed.extend_from_slice(&list.finish());
-        transaction.sender = sender(&keccak256(&signed), r, s, parity == 1)?;
-        Ok(transaction)
+        let signature = signature(&signed, r, s, parity == 1)?;
+        Ok((transaction, signature))
     }
 
-    fn read_legacy(bytes: &[u8], chain: u64) -> Result<Transaction, TransactionError> {
+    fn read_legacy(bytes: &[u8], chain: u64) -> Result<(Transaction, Signature), TransactionError> {
         let mut whole = Reader::new(bytes);
         let mut fields = whole.list()?;
         whole.finish()?;
@@ -175,10 +204,11 @@ impl Transaction {
         };
         let mut signed = Writer::new();
         signed.list(list);
-        Ok(Transaction {
+        let signature = signature(&signed.finish(), r, s, is_odd)?;
+        let transaction = Transaction {
             kind: 0,
             hash: keccak256(bytes),
-            sender: sender(&keccak256(&signed.finish()), r, s, is_odd)?,
+            sender: [0; 20],
             nonce,
             tip: price,
             fee: price,
@@ -189,7 +219,8 @@ impl Transaction {
             access: Vec::new(),
             authorizations: Vec::new(),
             names_chain,
-        })
+        };
+        Ok((transaction, signature))
     }
 
     /// What the signature of the types 1, 2 and 4 covers.
@@ -267,15 +298,16 @@ impl Transaction {
     }
 }
 
-fn sender(hash: &Hash, r: U256, s: U256, is_odd: bool) -> Result<Address, TransactionError> {
+/// The signature of these bytes, whose s has to be low.
+fn signature(signed: &[u8], r: U256, s: U256, is_odd: bool) -> Result<Signature, TransactionError> {
     let s = s.to_bytes();
-    if !secp::is_low(&s) {
-        return Err(TransactionError::Signature);
-    }
-    let key = secp::recover(hash, &r.to_bytes(), &s, is_odd).ok_or(TransactionError::Signature)?;
+    if secp::is_low(&s) { Ok(Signature { hash: keccak256(signed), r: r.to_bytes(), s, is_odd }) } else { Err(TransactionError::Signature) }
+}
+
+fn address_of(key: &[u8; 64]) -> Address {
     let mut address = [0u8; 20];
-    address.copy_from_slice(&keccak256(&key)[12..]);
-    Ok(address)
+    address.copy_from_slice(&keccak256(key)[12..]);
+    address
 }
 
 /// The other clients read prices as numbers of 128 bits, and refuse larger ones.

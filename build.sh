@@ -41,7 +41,7 @@ if grep -rnE 'dialect\((Rattle|[^R])' crates --include='*.rt'; then die "a modul
 # A chain without real checks of signatures is for tests alone.
 if grep -rn 'with_checks_for_tests' crates --include='*.rt' | grep -v '/tests\(/[a-z]*\)\?\.rt:\|/verify/src/chain\.rt:'; then die "a check is left out"; fi
 
-out=build/$mode; lib=build/library-$(sha256sum "$RATTLE" | cut -c1-16)
+out=build/$mode; lib=build/library-with-bodies-$(sha256sum "$RATTLE" | cut -c1-16)
 mkdir -p "$out"
 
 # Everything that a crate needs of those below it, even indirectly.
@@ -58,26 +58,15 @@ run() { "$RATTLE" "$1" --library-crates "$(IFS=,; echo "${library[*]}")" "${@:2}
 
 # compile FOLDER NAME ROOT OPTION...
 compile() {
-  local step
-  for step in interface:rti codegen-interface:rtc 'object --baseline:rto'; do
+  local step steps=(interface:rti codegen-interface:rtc)
+  # A release is made of the bodies of all crates. The library has both.
+  [ "$1" != "$lib" ] && [ "$mode" = release ] || steps+=('object --baseline:rto')
+  [ "$1" != "$lib" ] && [ "$mode" != release ] || steps+=(bodies:rtb)
+  for step in "${steps[@]}"; do
     # The step's words are split on purpose.
     run ${step%:*} --crate-name "$2" --output "$1/$2.${step##*:}" "${@:4}" "$3"
   done
 }
-
-if [ "$mode" = release ]; then
-  for name in "${names[@]}"; do
-    [ "${kind[$name]}" = bin ] || continue
-    sources=(); below=
-    for it in "${library[@]}"; do sources+=("$it=$SOURCE/library/$it/src/lib.rt$below"); below+=,$it; done
-    for it in $(closure "$name" | awk '!seen[$0]++') "$name"; do
-      sources+=("$it=$(root "$it"),core,std$(printf ',%s' ${deps[$it]:-} | grep -v '^,$' || true)")
-    done
-    run build --unproved -O3 --whole-program --threads "$JOBS" --crate-name "$name" --output "$out/$name" "${sources[@]}"
-    echo "built $out/$name"
-  done
-  exit
-fi
 
 if [ ! -e "$lib/done" ]; then
   mkdir -p "$lib"; below=()
@@ -88,19 +77,35 @@ if [ ! -e "$lib/done" ]; then
   touch "$lib/done"
 fi
 
-tests=(); [ "$mode" = build ] || tests=(--tests)
+tests=(); [ "$mode" != test ] || tests=(--tests)
 for name in "${names[@]}"; do compile "$out" "$name" "$(root "$name")" "${tests[@]}" $(interfaces "$name"); done
 
-objects() {
-  printf "$lib/%s.rto " "${library[@]}"
-  closure "$1" | awk -v out="$out" '!seen[$0]++ { printf "%s/%s.rto ", out, $0 }'
-  echo "$out/$1.rto"
+# files EXTENSION NAME: those of the library, of all that the crate needs, and its own.
+files() {
+  printf "$lib/%s.$1 " "${library[@]}"
+  closure "$2" | awk -v out="$out" -v end="$1" '!seen[$0]++ { printf "%s/%s.%s ", out, $0, end }'
+  echo "$out/$2.$1"
 }
 
-if [ "$mode" = build ]; then
+# The only C, for instructions that Rattle doesn't have. A program with it begins in libc.
+cc -O3 -Wall -Wextra -Werror -c crates/secp/src/eight.c -o "$out/eight.o"
+
+# link NAME OUTPUT OBJECT...
+link() {
+  run imports --crate-name "$1" --output "$2.imports.o" "${@:3}"
+  cc -static -s "$2.imports.o" "$out/eight.o" -o "$2.image"
+  run link --unproved --crate-name "$1" --output "$2" --image "$2.image" "${@:3}"
+}
+
+if [ "$mode" != test ]; then
   for name in "${names[@]}"; do
     [ "${kind[$name]}" = bin ] || continue
-    run link --unproved --crate-name "$name" --output "$out/$name" $(objects "$name")
+    objects=($(files rto "$name"))
+    if [ "$mode" = release ]; then
+      objects=("$out/$name.rts")
+      run object -O3 --whole-program --threads "$JOBS" --crate-name "$name" --output "${objects[0]}" $(files rtb "$name")
+    fi
+    link "$name" "$out/$name" "${objects[@]}"
     echo "built $out/$name"
   done
   exit
@@ -116,8 +121,7 @@ test_crate() {
   for harness in plain with_io; do
     run object --baseline --crate-name harness --output "$out/$name.harness/$harness.rto" $(interfaces "$name") \
       --interface "$out/$name.rti" --codegen-interface "$out/$name.rtc" "$SOURCE/bazel/harness/$harness.rt"
-    run link --unproved --crate-name harness --output "$out/$name.harness/$harness" \
-      $(objects "$name") "$out/$name.harness/$harness.rto"
+    link harness "$out/$name.harness/$harness" $(files rto "$name") "$out/$name.harness/$harness.rto"
   done
   echo "== $name"
   # The tests of these two crates use the same ports, so one crate waits for the other.
