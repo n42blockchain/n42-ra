@@ -2,7 +2,7 @@
 
 //! JSON-RPC, as wallets, explorers and scripts use it. The worker's thread gives what it takes, as it has the state and the blocks.
 //!
-//! "latest", "safe", "finalized" and "pending" all are the last final block. The state is there only after that one.
+//! "latest", "safe", "finalized" and "pending" all are the last final block. The state is there after that one and up to 256 before it.
 
 pub mod http;
 mod calls;
@@ -20,7 +20,7 @@ use crypto::keccak256;
 use evm::Source;
 use execute::receipt::Receipt;
 use execute::transaction::Transaction;
-use execute::world::{no_account, World};
+use execute::world::{no_account, Then};
 use host::batch;
 use host::receipts::Receipts;
 use host::worker::Worker;
@@ -513,8 +513,8 @@ fn find<D: Disk>(worker: &Worker<D>, block: &Json, wants_hash: bool) -> Result<O
 }
 
 /// The state after a block.
-/// The proofs of an account and of slots in it, as n42-rs answers this. They lead to the root in the header after the block, which
-/// has no hash here, as it may not be final. What isn't there can't be proved.
+/// The proofs of an account and of slots in it, as n42-rs answers this. They lead to the root in the header after the block. What isn't
+/// there can't be proved.
 fn prove<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<String, Wrong> {
     let address = address(params, 0)?;
     let slots = match params.get(1) {
@@ -523,28 +523,34 @@ fn prove<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<Str
     };
     let keys: Vec<Hash> = [account_key(&address)].into_iter().chain(slots.iter().map(|slot| slot_key(&address, slot))).collect();
     let (block, asked) = (params.get(2).cloned(), keys.clone());
-    let (last, root, found) = hands.on(move |worker| {
-        let root = world(worker, block.as_ref())?.root();
-        Ok((worker.last_final(), root, worker.prove(&asked).ok_or(failed("the state isn't there"))?))
+    let (block, next, values, proofs) = hands.on(move |worker| {
+        let last = worker.last_final().number;
+        let is_named = matches!(&block, Some(Json::Object(_))) || matches!(&block, Some(Json::Text(word)) if word.starts_with("0x"));
+        let number = if is_named { number_of(worker, block.as_ref())?.ok_or(failed("this block isn't here"))? } else { last.saturating_sub(1) };
+        if number >= last {
+            return Err(Wrong(-32001, "the header with the root after this block isn't final yet".to_string()));
+        }
+        let then = then(worker, number)?;
+        let values: Vec<Option<Vec<u8>>> = asked.iter().map(|key| then.tree.get(key).map(|value| value.to_vec())).collect();
+        let (root, proofs) = worker.prove(number, &asked).ok_or(failed("the hashes beside a key aren't kept: they are only from the start of a chain with --http on"))?;
+        let next = block_at(worker, number + 1)?;
+        if next.header.state_root != root {
+            return Err(failed("the next header has another root"));
+        }
+        Ok((block_at(worker, number)?, next, values, proofs))
     })?;
-    let mut proofs = Vec::new();
-    for (key, found) in keys.iter().zip(found) {
-        let (value, proof) = match found {
-            None => (None, None),
-            Some((value, Some(proof))) => (Some(value), Some(proof)),
-            Some((_, None)) => return Err(failed("the hashes beside a key aren't kept: they are only from the start of a chain with --http on")),
-        };
-        let text = |bytes: Option<Vec<u8>>| bytes.map_or("null".to_string(), |bytes| data(&bytes));
-        proofs.push(vec![("key", data(key)), ("found", value.is_some().to_string()), ("value", text(value)), ("proof", text(proof))]);
-    }
-    let account = object(&proofs.remove(0));
-    let slots = slots.iter().zip(proofs).map(|(slot, proof)| object(&[vec![("slot", data(slot))], proof].concat()));
+    let text = |bytes: Option<Vec<u8>>| bytes.map_or("null".to_string(), |bytes| data(&bytes));
+    let mut answers = keys.iter().zip(values).zip(proofs).map(|((key, value), proof)| {
+        vec![("key", data(key)), ("found", value.is_some().to_string()), ("value", text(value)), ("proof", text(proof))]
+    });
+    let account = object(&answers.next().unwrap_or_default());
+    let slots = slots.iter().zip(answers).map(|(slot, answer)| object(&[vec![("slot", data(slot))], answer].concat()));
     Ok(object(&[
-        ("blockNumber", small(last.number)),
-        ("blockHash", data(&last.hash)),
-        ("stateRoot", data(&root)),
-        ("anchorNumber", small(last.number + 1)),
-        ("anchorHash", "null".to_string()),
+        ("blockNumber", small(block.header.number)),
+        ("blockHash", data(&block.hash)),
+        ("stateRoot", data(&next.header.state_root)),
+        ("anchorNumber", small(next.header.number)),
+        ("anchorHash", data(&next.hash)),
         ("address", data(&address)),
         ("account", account),
         ("storageProof", list(slots)),
@@ -552,10 +558,11 @@ fn prove<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<Str
     ]))
 }
 
-fn world<'a, D: Disk>(worker: &'a mut Worker<D>, block: Option<&Json>) -> Result<&'a World, Wrong> {
-    let last = worker.last_final();
-    if number_of(worker, block)? != Some(last.number) {
-        return Err(failed("only the state of the latest block is kept"));
-    }
-    worker.world(&last.hash).ok_or(failed("the state isn't there"))
+fn world<'a, D: Disk>(worker: &'a mut Worker<D>, block: Option<&Json>) -> Result<Then<'a>, Wrong> {
+    let number = number_of(worker, block)?.ok_or(failed("this block isn't here"))?;
+    then(worker, number)
+}
+
+fn then<D: Disk>(worker: &mut Worker<D>, number: u64) -> Result<Then<'_>, Wrong> {
+    worker.then(number).ok_or(failed("only the state after each of the last 256 blocks is kept, and after none before the last start"))
 }

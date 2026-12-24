@@ -1,5 +1,6 @@
 //! The vectors are those that gov5 publishes; testdata/README.md says how they got here.
 
+use std::collections::BTreeMap;
 use std::fs::{read_dir, read_to_string};
 
 use bls::{PublicKey, SecretKey};
@@ -15,7 +16,7 @@ use crate::message::{Message, OpenError, Vote};
 use crate::number::{hex_digit, U256};
 use crate::rlp::{Reader, RlpError, Writer};
 use crate::trie::list_root;
-use crate::twigs::{Change, Twigs};
+use crate::twigs::{Change, Past, Twigs};
 
 pub fn hex(text: &str) -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -322,8 +323,12 @@ fn each_live_key_has_a_proof_and_no_other() {
     let (root, filled) = (tree.root(), std::mem::take(&mut tree.filled));
     assert_eq!(filled.iter().map(|(twig, leaves)| (*twig, leaves.len())).collect::<Vec<_>>(), [(0, 2048), (1, 2048)]);
     let leaves = |twig: usize| filled.get(twig).map(|(_, leaves)| leaves.clone());
+    let prove = |key: [u8; 32], leaves: &dyn Fn(usize) -> Option<Vec<[u8; 32]>>| tree.then(&[]).prove(&[key], leaves).map(|(found, mut proofs)| {
+        assert_eq!(found, root);
+        proofs.remove(0)
+    });
     for number in (0..3000u64).step_by(97) {
-        let proof = tree.prove(&key(number), leaves).unwrap();
+        let proof = prove(key(number), &leaves).unwrap().unwrap();
         let value = if number < 2000 { number + 3000 } else { number };
         assert_eq!(proved(&proof, &root), Some((key(number), value.to_le_bytes().to_vec())));
         // Any other root, value, slot or bit is refused.
@@ -334,11 +339,42 @@ fn each_live_key_has_a_proof_and_no_other() {
             assert_eq!(proved(&wrong, &root), None, "{at}");
         }
     }
-    assert_eq!(tree.prove(&key(4), leaves), None);
-    assert_eq!(tree.prove(&key(3000), leaves), None);
+    assert_eq!((prove(key(4), &leaves), prove(key(3000), &leaves)), (Some(None), Some(None)));
     // A full twig's leaves have to be there, and to be its own. Key 2500 is in the second one.
-    assert_eq!(tree.prove(&key(2500), |_| None), None);
-    assert_eq!(tree.prove(&key(2500), |_| leaves(0)), None);
+    assert_eq!(prove(key(2500), &|_| None), None);
+    assert_eq!(prove(key(2500), &|_| leaves(0)), None);
+}
+
+/// Blocks of very different length: some fill a twig to its last slot, or several, and some write nothing.
+#[test]
+fn a_tree_shows_each_earlier_block_as_it_was() {
+    let mut tree = Twigs::new();
+    let key = |number: u64| crypto::blake3(&number.to_le_bytes());
+    let keys: Vec<[u8; 32]> = (0..900).step_by(23).map(key).collect();
+    let mut random = 7u64;
+    let mut next = |below: u64| {
+        random = random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (random >> 33) % below
+    };
+    let (mut seen, mut past) = (Vec::new(), Vec::new());
+    for writes in [0usize, 5, 2043, 0, 1, 2047, 300, 5000, 7, 100, 0] {
+        let all = |tree: &Twigs, past: &[Past]| tree.then(past).prove(&keys, &|_| None).unwrap();
+        seen.push((tree.root(), all(&tree, &[]), keys.iter().map(|key| tree.get(key).map(|value| value.to_vec())).collect::<Vec<_>>()));
+        let mut changes = BTreeMap::new();
+        while changes.values().filter(|value: &&Option<Vec<u8>>| value.is_some()).count() < writes {
+            changes.insert(key(next(900.max(2 * writes as u64))), (next(5) > 0).then(|| next(1 << 30).to_le_bytes().to_vec()));
+        }
+        past.push(tree.apply_for_now(changes.into_iter().map(|(key, value)| Change { key, value }).collect()).1.into_past());
+    }
+    for (at, (root, proofs, values)) in seen.iter().enumerate() {
+        let then = tree.then(&past[at..]);
+        assert_eq!(then.prove(&keys, &|_| None).as_ref(), Some(proofs), "{at}");
+        assert_eq!(proofs.0, *root);
+        for ((key, value), proof) in keys.iter().zip(values).zip(&proofs.1) {
+            assert_eq!(then.get(key), value.as_deref());
+            assert_eq!(proof.as_ref().and_then(|proof| proved(proof, root)), value.clone().map(|value| (*key, value)));
+        }
+    }
 }
 
 /// A tree from the disk goes on as the one that was written there, whether its last twig is empty, begun or full.
