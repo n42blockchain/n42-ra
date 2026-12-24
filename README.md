@@ -13,14 +13,15 @@ It uses no library but Rattle's own: cryptography, storage, consensus and networ
 ## Where it stands
 
 - **Seven members make a chain.** They agree on blocks with HotStuff-2 by the rules of Profile 1, run them on an EVM, survive
-  kills and restarts, and catch up when they fall behind. So far that is only among members of ra, on one machine.
-- **Joining the other N42 clients is under way.** gov5 (Go), n42-rs and n42-26 (Rust) share a standard, Profile 1. ra
-  reads its genesis files and headers, signs with BLS12-381, and runs its blocks with an EVM of its own. `follow` has run
-  recorded chains of the other clients, the longest with 973 blocks and 12,853 transactions, and got every result that
-  they have. On 2026-12-23 it met a running gov5 for the first time: they greeted each other, ra fetched blocks and got
-  gov5's results, and gov5 refused ra with another genesis. Following gov5's chain for an hour comes next.
-- **ra has not voted with other clients.** `n42` is for throwaway chains with throwaway keys. [PROFILE1.md](docs/PROFILE1.md) has
-  the steps, and [NODE_DESIGN.md](docs/NODE_DESIGN.md) the design of the node.
+  kills and restarts, and catch up when they fall behind.
+- **It makes blocks together with the other N42 clients.** gov5 (Go), n42-rs and n42-26 (Rust) share a standard, Profile 1. In
+  test chains with seven members of all four kinds, ra proposes and votes, and all get the same blocks and states. The longest
+  such run had 7,049 blocks and 101,133 transactions. All this was on one machine, with throwaway keys.
+- **It is a normal node that answers questions.** With `--http` it has a part of Ethereum's JSON-RPC, with the state after each of the last 256
+  final blocks, and `n42_getProof` with proofs of the binary state tree, the same bytes as those of gov5 and n42-rs. A node without a
+  member's key follows the chain and answers too.
+- **`n42` is only for throwaway chains.** [PROFILE1.md](docs/PROFILE1.md) has the steps to more, and [NODE_DESIGN.md](docs/NODE_DESIGN.md) the design
+  of the node.
 
 ## Building
 
@@ -92,6 +93,7 @@ a machine with benchmarks.
 
 ## Documents
 
+- [SECOND_MACHINE.md](docs/SECOND_MACHINE.md) (in Chinese): an invitation to join a test chain from a Windows computer
 - [PLAN.md](docs/PLAN.md) (in Chinese): the goals, choices and milestones
 - [PROFILE1.md](docs/PROFILE1.md): what joining the other clients takes
 - [HOTSTUFF2.md](docs/HOTSTUFF2.md): where each rule of the paper is in the code
