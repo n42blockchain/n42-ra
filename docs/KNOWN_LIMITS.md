@@ -44,6 +44,9 @@
   and calls that take more than 8 MiB together get an error.
   Estimates may differ between clients: some give the least gas that suffices, some allow 1.5 % more, some give at least 21000.
   Calls in a changed block (`blockOverrides`), with a moved or replaced precompile, authorizations or blobs get an error. Nothing here signs, and nothing will.
+- **A question to `--http` can hold up a member's vote for a moment.** Calls and traces run on the thread that checks proposals. A proposal goes before all that wait, but not before the
+  one that runs. A call gets at most 2^24 gas for its work, whatever it asks for. Of those tried, hashes of 4 KiB took longest, 0.26 s, and 120,000 small calls 0.03 s, without a trace.
+  After each question the thread is free of them for four times as long as it took. A trace runs a whole block again, so a member refuses one that may take more than 30 million gas. A node without a key doesn't.
 - **`peers` has one lock for its router.** RPCs are read and hashed, and long messages framed, outside of it. A vote
   still can't overtake a block that is already on its way on the same stream.
 - **A member that catches up gives no votes for blocks.** It votes only for what it ran itself. So it counts as one of the t members that may fail.
