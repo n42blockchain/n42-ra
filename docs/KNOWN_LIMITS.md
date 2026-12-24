@@ -43,7 +43,7 @@
   `callTracer`, without logs. All of these run a block again whose state before is kept. A call that halted has no reason but "execution halted",
   and calls that take more than 8 MiB together get an error.
   Estimates may differ between clients: some give the least gas that suffices, some allow 1.5 % more, some give at least 21000.
-  Calls with overrides of the state, authorizations or blobs get an error. Nothing here signs, and nothing will.
+  Calls in a changed block (`blockOverrides`), with a moved or replaced precompile, authorizations or blobs get an error. Nothing here signs, and nothing will.
 - **`peers` has one lock for its router.** RPCs are read and hashed, and long messages framed, outside of it. A vote
   still can't overtake a block that is already on its way on the same stream.
 - **A member that catches up gives no votes for blocks.** It votes only for what it ran itself. So it counts as one of the t members that may fail.

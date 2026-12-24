@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use crypto::keccak256;
 use evm::{Done, End, Source, Trace, Word};
 use execute::block::{call, head_of, Invalid, Refusal};
 use execute::transaction::{Transaction, TransactionError};
@@ -18,25 +19,94 @@ use crate::{address, block_at, bytes, failed, input, member, number_of, small_nu
 
 type Access = Vec<(Address, Vec<Hash>)>;
 
-/// The state, and what was read of it.
+/// What a caller wants to be otherwise for one call.
+#[derive(Default)]
+struct Changed {
+    accounts: BTreeMap<Address, Other>,
+    codes: BTreeMap<Hash, Vec<u8>>,
+}
+
+#[derive(Default)]
+struct Other {
+    nonce: Option<u64>,
+    balance: Option<Word>,
+    code_hash: Option<Hash>,
+    slots: BTreeMap<Hash, Word>,
+    /// Whether all slots that aren't named are empty, if it names any.
+    is_all: Option<bool>,
+}
+
+/// As geth's `StateOverride` has it. What isn't known here is refused, as the answer would be to another question.
+fn changed(all: Option<&Json>) -> Result<Changed, Wrong> {
+    let mut changed = Changed::default();
+    let accounts = match all {
+        None | Some(Json::Null) => return Ok(changed),
+        Some(Json::Object(accounts)) => accounts,
+        Some(_) => return Err(input("the changes of the state are no object")),
+    };
+    for (name, fields) in accounts {
+        let Json::Object(fields) = fields else { return Err(input("the changes of an account are no object")) };
+        let address = address(&[Json::Text(name.clone())], 0)?;
+        let mut other = Other::default();
+        for (field, value) in fields.iter().filter(|(_, value)| *value != Json::Null) {
+            let one = std::slice::from_ref(value);
+            match field.as_str() {
+                "nonce" => other.nonce = Some(small_number(value)?),
+                "balance" => other.balance = Some(Word::from_bytes(&word(one, 0)?)),
+                // Its address would still run the precompile.
+                "code" if evm::precompile(&address).is_some() => return Err(input("a precompile can't have another code")),
+                "code" => {
+                    let code = bytes(one, 0)?;
+                    let hash = keccak256(&code);
+                    other.code_hash = Some(hash);
+                    changed.codes.insert(hash, code);
+                }
+                "state" | "stateDiff" => {
+                    let Json::Object(slots) = value else { return Err(input("the slots of an account are no object")) };
+                    if other.is_all.replace(field == "state").is_some() {
+                        return Err(input("an account has both state and stateDiff"));
+                    }
+                    for (slot, value) in slots {
+                        other.slots.insert(word(&[Json::Text(slot.clone())], 0)?, Word::from_bytes(&word(std::slice::from_ref(value), 0)?));
+                    }
+                }
+                _ => return Err(input("only nonce, balance, code, state and stateDiff can be changed")),
+            }
+        }
+        changed.accounts.insert(address, other);
+    }
+    Ok(changed)
+}
+
+/// The state with those changes, and what was read of it.
 struct Watched<'a> {
     world: Then<'a>,
+    changed: Changed,
     read: RefCell<BTreeMap<Address, BTreeSet<Hash>>>,
 }
 
 impl Source for Watched<'_> {
     fn account(&self, address: &Address) -> evm::Account {
         self.read.borrow_mut().entry(*address).or_default();
-        Source::account(&self.world, address)
+        let account = Source::account(&self.world, address);
+        let Some(other) = self.changed.accounts.get(address) else { return account };
+        evm::Account {
+            nonce: other.nonce.unwrap_or(account.nonce),
+            balance: other.balance.unwrap_or(account.balance),
+            code_hash: other.code_hash.unwrap_or(account.code_hash),
+        }
     }
 
     fn code(&self, hash: &Hash) -> Vec<u8> {
-        self.world.code(hash)
+        self.changed.codes.get(hash).cloned().unwrap_or_else(|| self.world.code(hash))
     }
 
     fn slot(&self, address: &Address, slot: &Hash) -> Word {
         self.read.borrow_mut().entry(*address).or_default().insert(*slot);
-        Source::slot(&self.world, address, slot)
+        match self.changed.accounts.get(address) {
+            Some(other) if other.is_all == Some(true) || other.slots.contains_key(slot) => other.slots.get(slot).copied().unwrap_or(Word::ZERO),
+            _ => Source::slot(&self.world, address, slot),
+        }
     }
 
     fn block_hash(&self, number: u64) -> Option<Hash> {
@@ -87,7 +157,7 @@ fn read(call: &Json, gas_limit: u64) -> Result<Transaction, Wrong> {
     })
 }
 
-/// Runs the call of the first two parameters, perhaps with other gas or another access list, and gives what it read too.
+/// Runs the call of the first parameter after the block of the second, with the changes of the third, perhaps with other gas or another access list, and gives what it read too.
 pub fn run<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json], other: Option<(u64, Access)>) -> Result<(Done, Access), Wrong> {
     run_traced(hands, params, other, None).map(|((_, done, _), read)| (done, read))
 }
@@ -100,8 +170,9 @@ pub fn run_traced<D: Disk + 'static>(
     trace: Option<Trace>,
 ) -> Result<((u64, Done, Option<Trace>), Access), Wrong> {
     let (wanted, block) = (params.first().cloned().ok_or(input("no call"))?, params.get(1).cloned());
-    if params.get(2).is_some_and(|more| *more != Json::Null) {
-        return Err(input("a call on a changed state isn't supported"));
+    let changed = changed(params.get(2))?;
+    if params.get(3).is_some_and(|more| *more != Json::Null) {
+        return Err(input("a call in a changed block isn't supported"));
     }
     hands.on(move |worker| {
         let number = number_of(worker, block.as_ref())?.ok_or(failed("this block isn't here"))?;
@@ -113,10 +184,10 @@ pub fn run_traced<D: Disk + 'static>(
             (transaction.gas, transaction.access) = (gas, access);
         }
         let world = then(worker, number)?;
-        transaction.nonce = world.account(&transaction.sender).nonce;
+        let watched = Watched { world, changed, read: RefCell::new(BTreeMap::new()) };
+        transaction.nonce = watched.account(&transaction.sender).nonce;
         let (maker, sender) = (head.maker, transaction.sender);
         let new = transaction.to.is_none().then(|| made(&transaction));
-        let watched = Watched { world, read: RefCell::new(BTreeMap::new()) };
         let gas = transaction.gas;
         let (mut done, trace) = call(&watched, &head, transaction, trace).map_err(|refusal| match refusal {
             Refusal::Transaction(_, Invalid::Balance) => failed("insufficient funds for gas * price + value"),
