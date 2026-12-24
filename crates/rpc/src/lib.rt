@@ -16,7 +16,7 @@ mod trace;
 
 use std::sync::mpsc::channel;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crypto::keccak256;
 use evm::Source;
@@ -120,6 +120,10 @@ pub fn answer<D: Disk + 'static>(text: &str, hands: &Hands<'_, D>, mut subscript
         Err(what) => reply("null", Err(Wrong(-32700, what))),
         Ok(Json::List(all)) if all.is_empty() || all.len() > MOST_TOGETHER => {
             reply("null", Err(Wrong(-32600, "none or too many questions".to_string())))
+        }
+        // One after the other they could wait for hours.
+        Ok(Json::List(all)) if all.iter().filter(|one| member(one, "method") == Some(&Json::Text("eth_sendRawTransactionSync".to_string()))).count() > 1 => {
+            reply("null", Err(Wrong(-32600, "only one question may wait".to_string())))
         }
         Ok(Json::List(all)) => {
             let mut length = 0;
@@ -360,7 +364,7 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
             })
         }
         "eth_call" => calls::output(&calls::run(hands, &params, None, None)?.0)?,
-        "eth_estimateGas" => calls::least_gas(hands, &params)?,
+        "eth_estimateGas" => small(calls::least_gas(hands, &params)?),
         "eth_createAccessList" => calls::access_list(hands, &params)?,
         "eth_feeHistory" => fees(hands, &params)?,
         "txpool_status" => {
@@ -379,25 +383,55 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
         "eth_getFilterChanges" => hands.filters.changes(hands, params.first())?,
         "eth_getFilterLogs" => logs::find(hands, &*hands.filters.wanted(params.first())?)?,
         "eth_getLogs" => logs::find(hands, &logs::Filter::read(params.first().ok_or(input("no filter"))?)?)?,
-        "eth_sendRawTransaction" => {
-            let bytes = bytes(&params, 0)?;
-            let message = batch::pack(&[bytes.clone()]);
-            let hash = hands.on(move |worker| {
-                worker.add_transaction(&bytes).map_err(|error| match error {
-                    PoolError::Known => failed("already known"),
-                    PoolError::Nonce => failed("nonce too low"),
-                    // Libraries know these by geth's words.
-                    PoolError::Balance => failed("insufficient funds for gas * price + value"),
-                    PoolError::NotRaised => failed("replacement transaction underpriced"),
-                    PoolError::TooCheap => failed("transaction underpriced"),
-                    other => failed(&format!("the pool doesn't take it: {other:?}")),
-                })
-            })?;
-            message.into_iter().filter_map(|message| Topic::Transactions.pack(&message)).for_each(|data| hands.outside.publish(data));
-            data(&hash)
+        "eth_fillTransaction" => calls::filled(hands, &params)?,
+        "eth_sendRawTransaction" => send(hands, &params)?,
+        "eth_sendRawTransactionSync" => {
+            let wait = match params.get(1) {
+                Some(Json::Number(wait)) => *wait,
+                Some(Json::Text(_)) => small_number(&params[1])?,
+                _ => 0,
+            };
+            let wait = Duration::from_millis(wait).min(LONGEST_WAIT);
+            let until = Instant::now() + if wait.is_zero() { LONGEST_WAIT } else { wait };
+            let hash = send(hands, &params)?;
+            loop {
+                // It is in the pool now, whatever keeps this from an answer.
+                let receipt = call(hands, "eth_getTransactionReceipt", vec![Json::Text(hash.trim_matches('"').to_string())]).unwrap_or_else(|_| null());
+                if receipt != "null" {
+                    return Ok(receipt);
+                }
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    // As in EIP-7966.
+                    return Err(Wrong(4, format!("the transaction {hash} waits, but was in no final block in time")));
+                }
+                std::thread::sleep(left.min(Duration::from_millis(200)));
+            }
         }
         _ => return Err(Wrong(-32601, format!("no method {method}"))),
     })
+}
+
+/// How long the thread of a caller waits for a receipt, as in geth.
+const LONGEST_WAIT: Duration = Duration::from_secs(20);
+
+/// Gives a transaction to the pool and to the others, and its hash to the caller.
+fn send<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<String, Wrong> {
+    let bytes = bytes(params, 0)?;
+    let message = batch::pack(&[bytes.clone()]);
+    let hash = hands.on(move |worker| {
+        worker.add_transaction(&bytes).map_err(|error| match error {
+            PoolError::Known => failed("already known"),
+            PoolError::Nonce => failed("nonce too low"),
+            // Libraries know these by geth's words.
+            PoolError::Balance => failed("insufficient funds for gas * price + value"),
+            PoolError::NotRaised => failed("replacement transaction underpriced"),
+            PoolError::TooCheap => failed("transaction underpriced"),
+            other => failed(&format!("the pool doesn't take it: {other:?}")),
+        })
+    })?;
+    message.into_iter().filter_map(|message| Topic::Transactions.pack(&message)).for_each(|data| hands.outside.publish(data));
+    Ok(data(&hash))
 }
 
 /// How far it is, if this node is catching up.

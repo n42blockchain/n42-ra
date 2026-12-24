@@ -14,9 +14,9 @@ use profile::number::U256;
 use profile::{Address, Hash};
 use store::disk::Disk;
 
-use crate::shape::{data, list, made, object, small};
+use crate::shape::{data, list, made, object, small, waiting};
 use crate::trace::reason;
-use crate::{address, block_at, bytes, failed, input, here, member, small_number, then, word, Hands, Wrong, REVERTED};
+use crate::{address, block_at, bytes, failed, input, here, member, small_number, then, word, Hands, Wrong, REVERTED, TIP};
 
 type Access = Vec<(Address, Vec<Hash>)>;
 
@@ -157,8 +157,14 @@ fn read(call: &Json, gas_limit: u64) -> Result<Transaction, Wrong> {
         }
     }
     let data = field("input").or(field("data"));
+    let kind = match (allowed, field("gasPrice"), field("accessList")) {
+        (Some(_), ..) => 4,
+        (None, Some(_), None) => 0,
+        (None, Some(_), Some(_)) => 1,
+        _ => 2,
+    };
     Ok(Transaction {
-        kind: if allowed.is_some() { 4 } else { 2 },
+        kind,
         hash: [0; 32],
         sender: who("from")?.unwrap_or([0; 20]),
         // The state says it.
@@ -171,7 +177,8 @@ fn read(call: &Json, gas_limit: u64) -> Result<Transaction, Wrong> {
         data: data.map_or(Ok(Vec::new()), |data| bytes(&data, 0))?,
         access,
         authorizations,
-        names_chain: true,
+        // Without a signature nothing of type 0 does.
+        names_chain: kind != 0,
     })
 }
 
@@ -254,7 +261,7 @@ pub fn output(done: &Done) -> Result<String, Wrong> {
 }
 
 /// The least gas with which it succeeds, or a little more than that.
-pub fn least_gas<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<String, Wrong> {
+pub fn least_gas<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<u64, Wrong> {
     let (done, _) = run(hands, params, None, None)?;
     output(&done)?;
     let wanted = wanted(hands, params)?;
@@ -266,7 +273,7 @@ pub fn least_gas<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Re
     };
     // Many need just what they pay. Others need more for a while, or get some back.
     if is_enough(done.paid)? {
-        return Ok(small(done.paid));
+        return Ok(done.paid);
     }
     let (mut few, mut enough) = (done.paid, wanted.gas);
     while enough - few > enough / 64 {
@@ -277,7 +284,47 @@ pub fn least_gas<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Re
             few = middle;
         }
     }
-    Ok(small(enough))
+    Ok(enough)
+}
+
+/// The call as a transaction, with what it leaves out as geth fills it in, for whoever signs it elsewhere.
+pub fn filled<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<String, Wrong> {
+    let call = params.first().ok_or(input("no call"))?;
+    let given = |name: &str| member(call, name).filter(|value| **value != Json::Null);
+    let mut transaction = read(call, u64::MAX)?;
+    let sender = transaction.sender;
+    let (chain, nonce, base_fee) = hands.on(move |worker| {
+        let last = worker.last_final().number;
+        let nonce = then(worker, last)?.account(&sender).nonce.max(worker.pool().next_nonce(&sender).unwrap_or(0));
+        Ok((worker.checks().genesis.settings.chain, nonce, block_at(worker, last)?.header.base_fee))
+    })?;
+    for (name, own) in [("chainId", chain), ("type", transaction.kind as u64)] {
+        if given(name).map_or(Ok(own), small_number)? != own {
+            return Err(input(&format!("{name} has to be {own} here")));
+        }
+    }
+    transaction.nonce = given("nonce").map_or(Ok(nonce), small_number)?;
+    if given("gas").is_none() {
+        // With a price the sender would have to pay for the gas of a whole block.
+        let mut free = call.clone();
+        if let Json::Object(fields) = &mut free {
+            fields.retain(|(name, _)| !name.contains("Price") && !name.contains("Fee"));
+        }
+        transaction.gas = least_gas(hands, &[free])?;
+    }
+    if given("gasPrice").is_none() && given("maxPriorityFeePerGas").is_none() {
+        transaction.tip = U256::from_u64(TIP);
+    }
+    if given("gasPrice").is_none() && given("maxFeePerGas").is_none() {
+        transaction.fee = base_fee.multiply(2).and_then(|fee| fee.add(transaction.tip)).ok_or(failed("the price is too high"))?;
+    }
+    if transaction.fee.subtract(transaction.tip).is_none() {
+        return Err(input("maxFeePerGas is less than maxPriorityFeePerGas"));
+    }
+    let bytes = transaction.unsigned(chain);
+    transaction.hash = keccak256(&bytes);
+    let shown = waiting(&bytes, &transaction, transaction.fee, None).ok_or(failed("it can't be shown"))?;
+    Ok(object(&[("raw", data(&bytes)), ("tx", shown)]))
 }
 
 fn wanted<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<Transaction, Wrong> {

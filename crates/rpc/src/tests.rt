@@ -70,6 +70,22 @@ fn worker_with(sizes: Sizes) -> (Worker<FaultyDisk>, Vec<Recorded>) {
     (worker, blocks)
 }
 
+/// Makes the next blocks final, up to the one that it gives.
+fn go_on(worker: &mut Worker<FaultyDisk>, blocks: &[Recorded]) -> usize {
+    let proof = |hash: Hash| blocks.iter().find_map(|block| {
+        let certificate = Certificate::decode(block.header.extra().unwrap().certificate).ok()?;
+        matches!(certificate, Certificate::Of { block, .. } if block == hash).then_some(certificate)
+    });
+    let last = (FINAL..blocks.len()).find(|at| proof(blocks[*at].hash).is_some()).unwrap();
+    for block in &blocks[FINAL..=last] {
+        worker.arrived(&body::write(block)).unwrap();
+        assert_eq!(worker.run(&block.hash), Verdict::Good);
+    }
+    let hashes: Vec<Hash> = blocks[FINAL..=last].iter().map(|block| block.hash).collect();
+    worker.commit(&hashes, &proof(blocks[last].hash).unwrap()).unwrap();
+    last
+}
+
 fn at_genesis(genesis: &str, sizes: Sizes) -> Worker<FaultyDisk> {
     // Other tests check signatures and evidence.
     let signatures = |header: &Header, _: &Committee| Ok(Certificate::decode(header.extra()?.certificate).ok());
@@ -323,6 +339,65 @@ fn the_pool_refuses_in_geths_words() {
     // It offers 100 gwei, and the base fee is 1000.
     let dear = genesis.replace("\"baseFeePerGas\": \"0x3b9aca00\"", "\"baseFeePerGas\": \"0xe8d4a51000\"");
     refused(send(&RefCell::new(at_genesis(&dear, Sizes::USUAL)), &account().transfer(chain, &[1; 20]).unwrap()), "transaction underpriced");
+}
+
+#[test]
+fn a_sender_can_wait_for_the_receipt() {
+    let (worker, blocks) = worker();
+    let next = blocks[FINAL..].iter().find_map(|block| block.transactions.first()).unwrap();
+    let worker = RefCell::new(worker);
+    let nobody = Nobody(RefCell::new(Vec::new()), crate::MOST_GAS);
+    let one = |wait: &str| format!("{{\"id\":1,\"method\":\"eth_sendRawTransactionSync\",\"params\":[{}{wait}]}}", data(next));
+    assert!(ask(&worker, &nobody, &format!("[{},{}]", one(""), one(""))).contains("-32600"));
+    let late = ask(&worker, &nobody, &one(",1"));
+    assert!(late.contains("{\"code\":4,") && late.contains(&verify::read::text(&keccak256(next))), "{late}");
+    assert!(ask(&worker, &nobody, &one("")).contains("already known"));
+    // The blocks come after the third errand, which finds none yet.
+    let (worker, blocks) = super::tests::worker();
+    let (worker, count) = (RefCell::new(worker), RefCell::new(0));
+    let send = |errand: Errand<FaultyDisk>| {
+        errand(&mut *worker.borrow_mut());
+        *count.borrow_mut() += 1;
+        if *count.borrow() == 3 {
+            go_on(&mut worker.borrow_mut(), &blocks);
+        }
+    };
+    let receipt = answer(&one(""), &Hands { send: &send, outside: &nobody, filters: &Filters::default(), turn: &Mutex::new(None) }, None);
+    assert_eq!(receipt, format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}}", result(&worker, "eth_getTransactionReceipt", &format!("[{}]", data(&keccak256(next))))));
+    assert!(receipt.contains("\"status\":\"0x"), "{receipt}");
+}
+
+#[test]
+fn a_transaction_is_filled_in_for_its_signer() {
+    let mut account = Account::new(SecretKey::from_bytes(&[7; 32]).unwrap()).unwrap();
+    let (mut worker, blocks) = worker();
+    let chain = worker.checks().genesis.settings.chain;
+    let next = blocks[FINAL..].iter().find_map(|block| block.transactions.first()).unwrap();
+    worker.add_transaction(next).unwrap();
+    let (sender, worker) = (Transaction::read(next, chain).unwrap(), RefCell::new(worker));
+    let fill = |fields: &str| result(&worker, "eth_fillTransaction", &format!("[{{{fields}}}]"));
+    let raw = |filled: &str| hex(filled.strip_prefix("{\"raw\":\"0x").unwrap().split_once('"').unwrap().0).unwrap();
+    // The signature covers the same fields, but for the three zeros in its place.
+    let to = data(&[1; 20]);
+    let bytes = raw(&fill(&format!("\"from\":{},\"to\":{to},\"value\":\"0x1\",\"gas\":\"0xc350\",\"maxFeePerGas\":\"0x174876e800\"", data(&account.address))));
+    let signed = account.transfer(chain, &[1; 20]).unwrap();
+    assert!(bytes[0] == 2 && bytes.ends_with(&[0x80; 3]) && signed.windows(bytes.len() - 5).any(|part| *part == bytes[2..bytes.len() - 3]));
+    // The example of EIP-155, which has the chain 1 in the first of these places.
+    let old = fill("\"nonce\":\"0x9\",\"gasPrice\":\"0x4a817c800\",\"gas\":\"0x5208\",\"to\":\"0x3535353535353535353535353535353535353535\",\"value\":\"0xde0b6b3a7640000\"");
+    assert!(old.starts_with("{\"raw\":\"0xec098504a817c800825208943535353535353535353535353535353535353535880de0b6b3a764000080808080\",\"tx\":{") && old.contains("\"type\":\"0x0\""), "{old}");
+    // The nonce counts the pool, and the price is geth's: twice the base fee, and the tip.
+    let call = format!("\"from\":{},\"to\":{to}", data(&sender.sender));
+    let Ok(filled) = parse(&fill(&call)) else { panic!() };
+    let tx = member(&filled, "tx").unwrap();
+    let has = |name: &str, value: String| assert_eq!(member(tx, name), Some(&Json::Text(value.trim_matches('"').to_string())), "{name}");
+    has("nonce", small(sender.nonce + 1));
+    has("maxPriorityFeePerGas", small(1_000_000_000));
+    has("maxFeePerGas", number(blocks[FINAL - 1].header.base_fee.multiply(2).unwrap().add(U256::from_u64(1_000_000_000)).unwrap()));
+    has("gas", result(&worker, "eth_estimateGas", &format!("[{{{call}}}]")));
+    has("chainId", small(chain));
+    for wrong in ["\"chainId\":\"0x1\"", "\"type\":\"0x1\"", "\"maxFeePerGas\":\"0x1\""] {
+        assert_eq!(fill(&format!("{call},{wrong}")), "-32602", "{wrong}");
+    }
 }
 
 /// The cases of `eth_getStorageValues` in Ethereum's execution-apis.
@@ -727,17 +802,7 @@ fn subscriptions_bring_each_new_block() {
     // One that can't hear them can't have any.
     assert!(answer("{\"id\":1,\"method\":\"eth_subscribe\",\"params\":[\"newHeads\"]}", &hands, None).contains("-32601"));
     assert_eq!(own.news(&hands), Vec::<String>::new());
-    let proof = |hash: Hash| blocks.iter().find_map(|block| {
-        let certificate = Certificate::decode(block.header.extra().unwrap().certificate).ok()?;
-        matches!(certificate, Certificate::Of { block, .. } if block == hash).then_some(certificate)
-    });
-    let last = (FINAL..blocks.len()).find(|at| proof(blocks[*at].hash).is_some()).unwrap();
-    for block in &blocks[FINAL..=last] {
-        worker.borrow_mut().arrived(&body::write(block)).unwrap();
-        assert_eq!(worker.borrow_mut().run(&block.hash), Verdict::Good);
-    }
-    let hashes: Vec<Hash> = blocks[FINAL..=last].iter().map(|block| block.hash).collect();
-    worker.borrow_mut().commit(&hashes, &proof(blocks[last].hash).unwrap()).unwrap();
+    let last = go_on(&mut worker.borrow_mut(), &blocks);
     // One block at a time, and its logs in the same turn.
     let mut told = 0;
     for block in &blocks[FINAL..=last] {
