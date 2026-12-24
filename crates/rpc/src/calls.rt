@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crypto::keccak256;
 use evm::{Done, End, Source, Trace, Word};
 use execute::block::{call, head_of, Invalid, Refusal};
-use execute::transaction::{Transaction, TransactionError};
+use execute::transaction::{Authorization, Transaction, TransactionError};
 use execute::world::Then;
 use profile::json::Json;
 use profile::number::U256;
@@ -120,8 +120,8 @@ fn read(call: &Json, gas_limit: u64) -> Result<Transaction, Wrong> {
     if !matches!(call, Json::Object(_)) {
         return Err(input("no call"));
     }
-    if ["authorizationList", "blobVersionedHashes", "maxFeePerBlobGas"].iter().any(|name| member(call, name).is_some()) {
-        return Err(failed("calls with authorizations or blobs aren't supported"));
+    if ["blobVersionedHashes", "maxFeePerBlobGas"].iter().any(|name| member(call, name).is_some()) {
+        return Err(failed("this chain has no blobs"));
     }
     let field = |name: &str| member(call, name).filter(|value| **value != Json::Null).map(|value| [value.clone()]);
     let value = |name: &str| field(name).map_or(Ok(U256::from_u64(0)), |value| word(&value, 0).map(|word| U256::from_bytes(&word).unwrap_or(U256::from_u64(0))));
@@ -139,9 +139,26 @@ fn read(call: &Json, gas_limit: u64) -> Result<Transaction, Wrong> {
             access.push((address, (0..keys.len()).map(|at| word(keys, at)).collect::<Result<_, _>>()?));
         }
     }
+    let mut authorizations = Vec::new();
+    let allowed = field("authorizationList");
+    if let Some([all]) = &allowed {
+        let Json::List(all) = all else { return Err(input("authorizations that are no list")) };
+        for one in all {
+            let field = |name: &str| [member(one, name).cloned().unwrap_or(Json::Null)];
+            let number = |name: &str| word(&field(name), 0).map(|word| U256::from_bytes(&word).unwrap_or(U256::from_u64(0)));
+            authorizations.push(Authorization {
+                chain: number("chainId")?,
+                address: address(&field("address"), 0)?,
+                nonce: small_number(&field("nonce")[0])?,
+                parity: small_number(&field("yParity")[0])?.try_into().map_err(|_| input("a parity is 0 or 1"))?,
+                r: number("r")?,
+                s: number("s")?,
+            });
+        }
+    }
     let data = field("input").or(field("data"));
     Ok(Transaction {
-        kind: 2,
+        kind: if allowed.is_some() { 4 } else { 2 },
         hash: [0; 32],
         sender: who("from")?.unwrap_or([0; 20]),
         // The state says it.
@@ -153,12 +170,34 @@ fn read(call: &Json, gas_limit: u64) -> Result<Transaction, Wrong> {
         value: value("value")?,
         data: data.map_or(Ok(Vec::new()), |data| bytes(&data, 0))?,
         access,
-        authorizations: Vec::new(),
+        authorizations,
         names_chain: true,
     })
 }
 
-/// Runs the call of the first parameter after the block of the second, with the changes of the third, perhaps with other gas or another access list, and gives what it read too. If there is a trace, its calls are in that.
+/// Puts a call into another block, as geth's `BlockOverrides` has it.
+fn moved(head: &mut evm::Block, changes: Option<&Json>) -> Result<(), Wrong> {
+    let fields = match changes {
+        None | Some(Json::Null) => return Ok(()),
+        Some(Json::Object(fields)) => fields,
+        Some(_) => return Err(input("the changes of the block are no object")),
+    };
+    for (name, value) in fields.iter().filter(|(_, value)| *value != Json::Null) {
+        let one = std::slice::from_ref(value);
+        match name.as_str() {
+            "number" => head.number = small_number(value)?,
+            "time" => head.time = small_number(value)?,
+            "gasLimit" => head.gas_limit = small_number(value)?,
+            "feeRecipient" => head.maker = address(one, 0)?,
+            "prevRandao" => head.random = word(one, 0)?,
+            "baseFeePerGas" => head.base_fee = Word::from_bytes(&word(one, 0)?),
+            _ => return Err(input("only number, time, gasLimit, feeRecipient, prevRandao and baseFeePerGas of the block can be changed")),
+        }
+    }
+    Ok(())
+}
+
+/// Runs the call of the first parameter after the block of the second, with the changes of the third, in the block of the fourth, perhaps with other gas or another access list, and gives what it read too. If there is a trace, its calls are in that.
 pub fn run<D: Disk + 'static>(
     hands: &Hands<'_, D>,
     params: &[Json],
@@ -166,16 +205,16 @@ pub fn run<D: Disk + 'static>(
     trace: Option<Trace>,
 ) -> Result<(Done, Access), Wrong> {
     let (wanted, block) = (params.first().cloned().ok_or(input("no call"))?, params.get(1).cloned());
-    let changed = changed(params.get(2))?;
-    if params.get(3).is_some_and(|more| *more != Json::Null) {
-        return Err(input("a call in a changed block isn't supported"));
-    }
+    let (changed, other_block) = (changed(params.get(2))?, params.get(3).cloned());
     hands.on(move |worker| {
         let number = here(worker, block.as_ref())?;
         then(worker, number)?;
         let ran = block_at(worker, number)?;
-        let head = head_of(&worker.checks().to_run(&ran));
-        let mut transaction = read(&wanted, head.gas_limit)?;
+        let mut head = head_of(&worker.checks().to_run(&ran));
+        let most = head.gas_limit;
+        moved(&mut head, other_block.as_ref())?;
+        // No change lets a call take more than a block of this chain.
+        let mut transaction = read(&wanted, most.min(head.gas_limit))?;
         if let Some((gas, access)) = other {
             (transaction.gas, transaction.access) = (gas, access);
         }
