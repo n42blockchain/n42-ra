@@ -111,7 +111,7 @@ INLINE void to_words(F a, uint64_t out[4][8]) {
     }
 }
 
-// No y is 0, so z only becomes 0 if it was. x and y are at most 10, and z 2.
+// No y is 0, so z only becomes 0 if it was. Of the result, x and y are at most 10, and z 2.
 IFMA static __attribute__((noinline)) P doubled(P a) {
     F yy = times(a.y, a.y), four = shifted(times(a.x, yy), 2), xx = times(a.x, a.x), slope = plus(xx, shifted(xx, 1));
     P sum;
@@ -122,7 +122,7 @@ IFMA static __attribute__((noinline)) P doubled(P a) {
 }
 
 // z becomes 0 if both have the same x, and stays 0 if it was. Then the sum is wrong, and so is all that follows.
-// x and y are at most 5, and z 1. With `is_plain` the z of b is taken for 1.
+// Of a and b, x and y are at most 11. Of the sum they are at most 5, and z 1. With `is_plain` the z of b is taken for 1.
 INLINE P added(P a, P b, bool is_plain) {
     F aa = times(a.z, a.z), x = a.x, y = a.y, z = a.z;
     if (!is_plain) {
@@ -179,10 +179,7 @@ INLINE void add_digit(P *sum, __mmask8 *is_empty, P multiple, V digit, bool is_t
 // (a + b L) G + (c + d L) R, where L turns x by the root above. `out` gets its x, y and z as X/Z^2 and Y/Z^3. If z is 0,
 // this says nothing: there is no such R, or the sum came upon two points with the same x. Returns false, and does
 // nothing, on a processor without the instructions.
-IFMA bool n42_recover_eight(const uint64_t fixed[FIXED][8], const uint64_t in[17][8], uint64_t out[12][8]) {
-    __builtin_cpu_init();
-    if (!__builtin_cpu_supports("avx512f") || !__builtin_cpu_supports("avx512ifma")) return false;
-
+IFMA static __attribute__((noinline)) void recover_eight(const uint64_t fixed[FIXED][8], const uint64_t in[17][8], uint64_t out[12][8]) {
     V words[4];
     FOR(i, 4) words[i] = _mm512_loadu_si512(in[i]);
     F x = of_words(words), one = {{ALL(1), ALL(0), ALL(0), ALL(0), ALL(0)}}, seven = {{ALL(7), ALL(0), ALL(0), ALL(0), ALL(0)}};
@@ -232,5 +229,12 @@ IFMA bool n42_recover_eight(const uint64_t fixed[FIXED][8], const uint64_t in[17
     }
     FOR(i, 5) sum.z.at[i] = _mm512_maskz_mov_epi64((__mmask8)~(is_wrong | is_empty), sum.z.at[i]);
     to_words(sum.x, out), to_words(sum.y, out + 4), to_words(sum.z, out + 8);
+}
+
+// Apart from the rest, as the compiler may use the instructions anywhere in a function that may have them.
+bool n42_recover_eight(const uint64_t fixed[FIXED][8], const uint64_t in[17][8], uint64_t out[12][8]) {
+    __builtin_cpu_init();
+    if (!__builtin_cpu_supports("avx512f") || !__builtin_cpu_supports("avx512ifma")) return false;
+    recover_eight(fixed, in, out);
     return true;
 }
