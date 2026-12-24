@@ -76,7 +76,8 @@ replaces a lost record has to be durable before the member votes again.
   its second vote, or a leader that collects them. A `Decide` does, and then no second vote is given.
 - A timeout certificate that is old moves nobody, but the certificate in it can.
 - The certificate in a timeout whose own signature is wrong still counts, and so does that of a refused proposal.
-- A proposal that is sent again with another certificate keeps the first one, as no signature covers it.
+- A proposal that is sent again with another certificate keeps both, one for each view, as no signature covers them. The
+  block's parent decides.
 - A certificate that wins against its timeout certificate resets the count of timeouts. On a tie it doesn't.
 - f + 1 timeouts for the current view make a member give up at once, however it came into the view.
 - The leader checks the views of a block that it proposes again when it sends it, and not when it chooses it.
@@ -117,7 +118,7 @@ replaces a lost record has to be durable before the member votes again.
 
 ## A member that lost its record
 
-`Record::lost` votes and proposes nothing, and says so to nobody. It gives up views, which is always safe. The node asks
+`Record::lost` votes and proposes nothing, and says so to nobody. It gives up views only for itself, and sends no Timeout. The node asks
 all other members with a new nonce every two seconds (`profile::report`). Once 2f + 1 of them have answered the same nonce,
 `Collection` gives the floor, and the member votes in later views only. The certificates in the reports count at once.
 This is the crate `ask`:

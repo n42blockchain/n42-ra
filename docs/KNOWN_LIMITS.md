@@ -15,9 +15,9 @@
 - **Old blocks stay on the disk, unless `--keep BLOCKS` says how many of the last ones are enough.** Then files of 64 MiB with only older blocks go, and so do their receipts, at a snapshot
   every 500 blocks. Peers can't get them here any more, and a question for one gets the error 4444. If the state is damaged later, the folder is of no use, as the first blocks can't
   run again. So some members of a chain should keep all. The hash of each final block, and where it began, stay in memory in any case.
-- **Evidence of double votes is incomplete.** A message with a false certificate isn't looked at, though its signature may be true. Only the member that receives both votes can see them, it compares
-  them only if the first came in time and the view is one of the last twelve, and it keeps what it finds in a file, once for each member. Nothing acts
-  on that.
+- **Evidence of double votes is incomplete.** A message with a false certificate isn't looked at, though its signature may be true. A member compares
+  the votes that it passes on or collects, only if the view is one of the last twelve, and as a leader only if the first came in time. It keeps at most 16 cases of each member
+  in `equivocations.jsonl`. Nothing acts on that.
 - **Profile 1's genesis files don't prove that members hold their BLS keys.** Without that one member can forge joined
   signatures. The standard's draft 2 of `blsPop` fixes it; `bls` can make and check such proofs, `profile` can't read them.
 - **`stream` has fixed windows.** A stream gets at most a window for each round trip. `peers` takes 16 MiB, and the

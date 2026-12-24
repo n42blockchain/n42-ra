@@ -1,7 +1,7 @@
 # A node for Profile 1
 
 Step 7 of [ENGINE_DESIGN.md](ENGINE_DESIGN.md): the engine with the network, the execution and the disk. The program is
-`n42`. *It has run only among members of ra.*
+`n42`. *It has run among members of ra, and in test chains of seven members with gov5, n42-rs and n42-26.*
 
 It runs only on throwaway chains with throwaway keys. Whether it ever joins a real network is the owner's decision.
 
@@ -128,7 +128,8 @@ for 60 s, and `n42_seconds_without_final_block` has the same for programs that w
 - `Send`, `Broadcast`: gossip goes to all, also for `Send`, as in the other clients.
 - `Publish`: the topic of blocks. The node publishes nothing else that it didn't get from the engine.
 - `Fetch`, `FetchRange`: a request to one peer, and to another one after a failure.
-- `Undecided`, `Accuse`, `Halt`: into a file, and a line for the operator. The proof goes into no
+- `Undecided`, `Halt`: a line for the operator.
+- `Accuse`: a line for the operator, and one in `equivocations.jsonl`, at most 16 of each member. `n42_equivocations` answers them. The proof goes into no
   block yet. Two sealed headers of one view aren't kept, as nothing that a member signs is in them.
 
 ## Limits
