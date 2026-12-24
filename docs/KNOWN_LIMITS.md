@@ -51,7 +51,7 @@
   to be damaged later, the program ends and says which folder has to go. On disk each account or slot that was ever written keeps 160 bytes, also when it has changed since. Nothing removes old
   blocks, and a start reads all of them. If a fault of this program made a wrong state, it stays in the snapshots after the
   fault is mended, so the folder has to go then.
-- **No real power loss was tested.** Only the simulated disk has them.
+- **One real power loss was seen,** which nine members on one computer came through, as `docs/NODE_DESIGN.md` tells. All others are of the simulated disk.
 - **`member` can wait for ever for a block that nobody has.** A member that lost its record of votes signs nothing until it
   has the block of its lock, and a floor from its operator doesn't change that, as it may have helped to commit the block.
   If a quorum needs this member, the chain stands. Ruling 52 (i) gives the operator a word for a lost block, which isn't
