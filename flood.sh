@@ -22,7 +22,7 @@ names=(); [ ! -e "$folder/c/names" ] || mapfile -t names < "$folder/c/names"; gr
 for me in 0 1 2 3; do
   others=()
   for at in 0 1 2 3; do [ $at = $me ] || others+=("127.0.0.1:$((BASE + at))${names[at]:+/${names[at]}}"); done
-  "$N42" "$folder/c/genesis.json" "$folder/m$me" "$folder/c/keys-$me" "127.0.0.1:$((BASE + me))" $first "${others[@]}" > "$folder/log-$me" 2>&1 &
+  "$N42" "$folder/c/genesis.json" "$folder/c/member-$me" "$folder/c/keys-$me" "127.0.0.1:$((BASE + me))" $first "${others[@]}" > "$folder/log-$me" 2>&1 &
   started+=($!)
 done
 # The last final block of the member that is furthest behind.

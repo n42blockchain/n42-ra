@@ -167,7 +167,7 @@ Each step ends with tests, broken rules that the tests must notice, and a review
    record shows the same if a new record was made since then. An older state of the same record is often not noticed, for
    example if the member voted again for a block with an old header. If the whole folder is put back, nobody can notice
    it. So **the operator must never put back a copy, of a file or of the folder.** A member whose record is gone starts
-   without one: it abstains until the others' reports give it a floor.
+   without one: it abstains until its operator, or with `--collect` the others' reports, give it a floor.
    The engine gets its first events only from `Started::first_events`, which has each `Stored` before the floor.
    A floor goes in as `Collected`, from reports or from the operator (ruling 52 h). After that the member
    signs nothing until it holds a commit of a view above the floor, with its block and all before it, as the reports may not

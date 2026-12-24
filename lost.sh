@@ -36,18 +36,23 @@ kill -KILL "${members[2]}"; wait "${members[2]}" 2> /dev/null || true
 mv "$folder/member-2/record" "$folder/record-2"
 before=$(last log-2)
 sleep 2
-start 2 log-again
+# Without a word of its operator it asks nobody, and says what it needs.
+start 2 log-waits
+within 20 "it doesn't say what it needs" grep -q '^ERROR: signs nothing, as it lost its record: it needs a floor' "$folder/log-waits"
+! grep -q '^the reports of the others\|^proposes or votes' "$folder/log-waits" || fail "it signs without a floor"
+kill -KILL "${members[2]}"; wait "${members[2]}" 2> /dev/null || true
+start 2 log-again --collect
 within 60 "it never signs again" grep -q '^proposes or votes for the first time' "$folder/log-again"
 within 20 "it makes no blocks with the others" has log-again $((before + 6))
 
 # What it said, in this order: that its record is lost, the floor, the commit above that, and its first signature.
-awk '/^odd: this member goes on without its record/ { lost = NR }
-     /^the reports of the others give the floor/ { given = NR; floor = $NF }
+grep -q '^odd: this member goes on without its record' "$folder/log-waits" || fail "it doesn't say that its record is gone"
+awk '/^the reports of the others give the floor/ { given = NR; floor = $NF }
      /^may sign above view/ { free = NR; above = $5 + 0; commit = $NF }
      /^proposes or votes for the first time/ { signed = NR; view = $NF }
      END {
        print "floor " floor ", commit of view " commit ", first signature in view " view " and not up to " above
-       exit !(lost && lost < given && given < free && free < signed && commit > floor && above >= commit && view > above)
+       exit !(given && given < free && free < signed && commit > floor && above >= commit && view > above)
      }' "$folder/log-again" || fail "it signed too early"
 # The same happens to another one, which first starts without a floor, and then its operator gives one. Its record of the first
 # start knows nothing, so the operator is heard.
@@ -67,6 +72,10 @@ for me in 0 1 2 3; do kill -0 "${members[me]}" 2> /dev/null || fail "member $me 
 code() { local status=0; wait "$1" || status=$?; [ $status = "$2" ] || fail "it ended with $status, and not $2"; }
 first=${members[3]}; AT=$((base + 4)) start 3 log-second; code "${members[3]}" 1
 kill -KILL "$first"; wait "$first" 2> /dev/null || true; AT=$base start 3 log-port; code "${members[3]}" 75
+# No start makes the folder of a member that is lost.
+kill -KILL "${members[1]}"; wait "${members[1]}" 2> /dev/null || true
+mv "$folder/member-1" "$folder/away"
+for word in "" "--new" "--floor 1000000"; do start 1 log-none $word; code "${members[1]}" 1; [ ! -e "$folder/member-1" ] || fail "it made a folder"; done; unset 'members[1]'
 # It ends in good order before the disk is full.
 start 3 log-full --room 1000000000; code "${members[3]}" 1; grep -q "before the disk is full" "$folder/log-full" || fail "it ended for another reason"; unset 'members[3]'
 

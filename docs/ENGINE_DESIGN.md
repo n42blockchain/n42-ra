@@ -118,7 +118,8 @@ replaces a lost record has to be durable before the member votes again.
 
 ## A member that lost its record
 
-`Record::lost` votes and proposes nothing, and says so to nobody. It gives up views only for itself, and sends no Timeout. The node asks
+`Record::lost` votes and proposes nothing, and says so to nobody. It gives up views only for itself, and sends no Timeout. It waits for a floor of its
+operator, who finds it as `n42` says at `--floor`. Only on a test chain, with `--collect`, the node asks
 all other members with a new nonce every two seconds (`profile::report`). Once 2f + 1 of them have answered the same nonce,
 `Collection` gives the floor, and the member votes in later views only. The certificates in the reports count at once.
 This is the crate `ask`:
