@@ -109,7 +109,7 @@ A record that says that the member has halted starts nothing but the answers to 
 | 1 | A block needs what this program can't do, or its result isn't what it was | No |
 | 1 | Another process has the folder, or the arguments, the keys or the genesis are wrong | No |
 | 75 | A port is taken, the network can't start, or the system gives no thread | Yes |
-| 75 | The clock went back by more than a second | Yes |
+| 75 | The clock went back by more than a second | Yes, as soon as it runs forward again |
 | A signal | A kill, too little memory, or a panic, which is a fault of this program | Yes, five times an hour |
 
 Everything that isn't named gets 1. An end at any moment leaves the record whole, as it has two copies, and a start judges it by itself: a member that finds it lost
