@@ -76,6 +76,20 @@ kill -KILL "$first"; wait "$first" 2> /dev/null || true; AT=$base start 3 log-po
 kill -KILL "${members[1]}"; wait "${members[1]}" 2> /dev/null || true
 mv "$folder/member-1" "$folder/away"
 for word in "" "--new" "--floor 1000000"; do start 1 log-none $word; code "${members[1]}" 1; [ ! -e "$folder/member-1" ] || fail "it made a folder"; done; unset 'members[1]'
+# A record without the blocks that belong to it is no start.
+for part in blocks archive; do
+  mv "$folder/member-3/$part" "$folder/part"; start 3 "log-no-$part"; code "${members[3]}" 1
+  grep -q "$part is lost" "$folder/log-no-$part" && [ ! -e "$folder/member-3/$part" ] || fail "it goes on without its $part"; mv "$folder/part" "$folder/member-3/$part"
+done
+# What stopped a member for good holds, also without its record, and says why at each start.
+mkdir "$folder/kept"; cp -r "$folder/member-3" "$folder/kept/"; : > "$folder/member-3/record/halted"
+start 3 log-halted; sleep 5; kill -KILL "${members[3]}"; wait "${members[3]}" 2> /dev/null || true
+rm -r "$folder/member-3/record/record"; start 3 log-halted-again; sleep 8; kill -KILL "${members[3]}"; wait "${members[3]}" 2> /dev/null || true
+for log in log-halted log-halted-again; do
+  grep -q "^ERROR: this member has stopped for good" "$folder/$log" || fail "it doesn't say that it stopped"
+  ! grep -q "own signature" "$folder/$log" || fail "a member that stopped for good signs"
+done
+rm -r "$folder/member-3"; mv "$folder/kept/member-3" "$folder/member-3"
 # It ends in good order before the disk is full.
 start 3 log-full --room 1000000000; code "${members[3]}" 1; grep -q "STOPPED: disk space" "$folder/log-full" && [ ! -e "$folder/member-3/stop_reason.txt" ] || fail "it ended for another reason, or left something"
 free() { df -BM --output=avail "$folder" | tail -n 1 | tr -dc 0-9; }
