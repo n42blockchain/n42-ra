@@ -49,9 +49,11 @@
   - A block shows its header's own fields, so that anybody can compute its hash: `sha3Uncles` is zero, `mobileRegistryRoot` is one more, and `withdrawals` are rewards in wei.
   - `eth_createAccessList` doesn't name the block's maker unless its slots are read, as every call reads that account to pay it.
   - `debug_trace*` without a tracer is refused. Ethereum's default there is the log of all opcodes.
+  - `eth_capabilities` counts a transaction as gone if its receipt is, as nobody finds it by its hash then. The state is there for 256 blocks, or for fewer if these changed much, as `oldestBlock` shows.
+  - `eth_config` gives the genesis file's numbers for blobs, though no block may have any, and leaves out the contract for deposits, as nobody can deposit here.
   - Whoever subscribes to whole pending transactions misses some if more than 16 MiB of them came since its last turn, of which there are five a second.
   - A hash or a block that nobody knows is `null` for `debug_getRawTransaction`, and an error for the other `debug_getRaw*`.
-  - Not there: `eth_coinbase`, `eth_config`, `eth_capabilities`, `eth_simulateV1`, `eth_fillTransaction`, `eth_getBlockAccessList` and `debug_getRawBlockAccessList`,
+  - Not there: `eth_coinbase`, `eth_simulateV1`, `eth_fillTransaction`, `eth_getBlockAccessList` and `debug_getRawBlockAccessList`,
     `debug_getBadBlocks`, `trace_filter`, and all that signs.
 - **A question to `--http` can hold up a member's vote for a moment.** Calls and traces run on the thread that checks proposals. A proposal goes before all that wait, but not before the
   one that runs. A call gets at most 2^24 gas for its work, whatever it asks for. Of those tried, hashes of 4 KiB took longest, 0.26 s, and 120,000 small calls 0.03 s, without a trace.
