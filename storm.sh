@@ -20,13 +20,13 @@ kill_often() {
   for ((round = 0; round < kills / workers; round++)); do
     status=0
     # Every fourth life is ended from outside by SIGKILL, and the others end themselves at each operation in turn.
+    # `timeout` of GNU does not wait for the process that it kills, so the next life would find its lock.
     if ((round % 4 == 3)); then
-      { timeout -s KILL 0.0$((RANDOM % 90 + 10)) "$storm" real "$here" $((seed + $1 * 1000003 + round)) 1000000; } > "$here/out" 2>&1 || status=$?
+      { "$storm" real "$here" $((seed + $1 * 1000003 + round)) 1000000 & sleep 0.0$((RANDOM % 90 + 10)); kill -KILL $!; wait $!; } > "$here/out" 2>&1 || status=$?
     else
       { "$storm" real "$here" $((seed + $1 * 1000003 + round)) $(((round + $1) % 40)); } > "$here/out" 2>&1 || status=$?
     fi
-    # 124 is how the uutils `timeout` reports its SIGKILL.
-    [ $status = 137 ] || [ $status = 124 ] || { echo "status $status in round $round: $(cat "$here/out")"; return 1; }
+    [ $status = 137 ] || { echo "status $status in round $round: $(cat "$here/out")"; return 1; }
   done 2> /dev/null
   echo "$round lives, $(wc -l < "$here/ledger") promises"
 }
