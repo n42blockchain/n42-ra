@@ -170,9 +170,7 @@ impl Request {
     pub fn read(protocol: &str, bytes: &[u8]) -> Result<Option<Request>, Error> {
         if protocol == BLOCK {
             let Some(start) = bytes.get(..32) else { return Ok(None) };
-            let mut hash = [0u8; 32];
-            hash.copy_from_slice(start);
-            return Ok(Some(Request::Block(hash)));
+            return Ok(Some(Request::Block(start.try_into().map_err(|_| Error::Form)?)));
         }
         let longest = if protocol == MESSAGE { LONGEST_MESSAGE + LONGEST_REQUEST } else { LONGEST_REQUEST };
         if bytes.len() > longest {
@@ -196,25 +194,19 @@ impl Request {
             return Ok(None);
         }
         let ssz = frames.finish();
-        if protocol == STATUS {
-            return Ok(Some(Request::Status(Status::decode(&ssz)?)));
-        }
-        if protocol == REPORT {
-            let mut nonce = [0u8; 32];
-            nonce.copy_from_slice(&ssz);
-            return Ok(Some(Request::Report(nonce)));
-        }
-        if protocol == MESSAGE {
-            return Ok(Some(Request::Message(ssz)));
-        }
-        if protocol == CERTIFICATE {
-            return Ok(Some(Request::Certificate(number(&ssz))));
-        }
-        let (count, step, start) = (number(&ssz[4..12]), number(&ssz[12..20]), narrow(&ssz[20..])?);
-        if ssz[..4] != [20, 0, 0, 0] || count == 0 || count > MOST_BLOCKS || step != 1 {
-            return Err(Error::Form);
-        }
-        Ok(Some(Request::Range { start, count }))
+        Ok(Some(match protocol {
+            STATUS => Request::Status(Status::decode(&ssz)?),
+            REPORT => Request::Report(ssz.try_into().map_err(|_| Error::Form)?),
+            MESSAGE => Request::Message(ssz),
+            CERTIFICATE => Request::Certificate(number(&ssz)),
+            _ => {
+                let (count, step, start) = (number(&ssz[4..12]), number(&ssz[12..20]), narrow(&ssz[20..])?);
+                if ssz[..4] != [20, 0, 0, 0] || count == 0 || count > MOST_BLOCKS || step != 1 {
+                    return Err(Error::Form);
+                }
+                Request::Range { start, count }
+            }
+        }))
     }
 }
 
@@ -246,20 +238,10 @@ enum Stage {
     Done,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Status,
-    Block,
-    Range,
-    Report,
-    Certificate,
-    Message,
-}
-
 /// Reads an answer as it comes in.
 pub struct Answer {
     genesis: [u8; 32],
-    kind: Kind,
+    protocol: &'static str,
     /// How many parts may still come.
     left: u64,
     stage: Stage,
@@ -269,15 +251,8 @@ pub struct Answer {
 
 impl Answer {
     pub fn new(request: &Request, genesis: [u8; 32]) -> Answer {
-        let (kind, left) = match request {
-            Request::Status(_) => (Kind::Status, 1),
-            Request::Block(_) => (Kind::Block, 1),
-            Request::Range { count, .. } => (Kind::Range, *count),
-            Request::Report(_) => (Kind::Report, 1),
-            Request::Certificate(_) => (Kind::Certificate, 1),
-            Request::Message(_) => (Kind::Message, 1),
-        };
-        Answer { genesis, kind, left, stage: Stage::Code, waiting: Vec::new() }
+        let left = if let Request::Range { count, .. } = request { *count } else { 1 };
+        Answer { genesis, protocol: request.protocol(), left, stage: Stage::Code, waiting: Vec::new() }
     }
 
     /// Whether nothing more is expected. What comes nevertheless isn't looked at.
@@ -301,9 +276,9 @@ impl Answer {
             Stage::Code => {
                 let Some(code) = bytes.first() else { return Ok(false) };
                 // The code alone counts for these, whatever follows.
-                let only = match self.kind {
-                    Kind::Message => Some(Part::Received { code: *code }),
-                    Kind::Certificate if *code != 0 => Some(Part::Refused { code: *code, reason: String::new() }),
+                let only = match self.protocol {
+                    MESSAGE => Some(Part::Received { code: *code }),
+                    CERTIFICATE if *code != 0 => Some(Part::Refused { code: *code, reason: String::new() }),
                     _ => None,
                 };
                 if let Some(part) = only {
@@ -311,7 +286,7 @@ impl Answer {
                     self.stage = Stage::Done;
                     return Ok(true);
                 }
-                let has_chain = *code == 0 && matches!(self.kind, Kind::Block | Kind::Range);
+                let has_chain = *code == 0 && matches!(self.protocol, BLOCK | RANGE);
                 self.stage = if has_chain { Stage::Chain } else { Stage::Length { code: *code } };
                 *rest = &bytes[1..];
             }
@@ -325,10 +300,10 @@ impl Answer {
             }
             Stage::Length { code } => {
                 let Some((length, size)) = varint::read(bytes)? else { return Ok(false) };
-                let longest = match self.kind {
-                    Kind::Block | Kind::Range if *code == 0 => LONGEST,
-                    Kind::Report if *code == 0 => LONGEST_REPORT,
-                    Kind::Certificate if *code == 0 => LONGEST_CERTIFICATE,
+                let longest = match self.protocol {
+                    BLOCK | RANGE if *code == 0 => LONGEST,
+                    REPORT if *code == 0 => LONGEST_REPORT,
+                    CERTIFICATE if *code == 0 => LONGEST_CERTIFICATE,
                     _ => LONGEST_SMALL,
                 };
                 if length > longest as u64 {
@@ -353,9 +328,9 @@ impl Answer {
                     self.stage = Stage::Done;
                 }
                 parts.push(match code {
-                    0 if self.kind == Kind::Status => Part::Status(Status::decode(&data)?),
-                    0 if self.kind == Kind::Report => Part::Report(data),
-                    0 if self.kind == Kind::Certificate => Part::Certificate(data),
+                    0 if self.protocol == STATUS => Part::Status(Status::decode(&data)?),
+                    0 if self.protocol == REPORT => Part::Report(data),
+                    0 if self.protocol == CERTIFICATE => Part::Certificate(data),
                     0 => Part::Block(data),
                     _ => Part::Refused { code, reason: readable(&data) },
                 });
@@ -374,7 +349,7 @@ impl Answer {
         match std::mem::replace(&mut self.stage, Stage::Done) {
             Stage::Done => Ok(None),
             // Fewer blocks than wanted, or none, or no report, or it was asked too often.
-            Stage::Code if matches!(self.kind, Kind::Range | Kind::Report | Kind::Certificate) && self.waiting.is_empty() => {
+            Stage::Code if matches!(self.protocol, RANGE | REPORT | CERTIFICATE) && self.waiting.is_empty() => {
                 Ok(None)
             }
             Stage::Length { code } | Stage::Chunk { code, .. } if code != 0 => {
