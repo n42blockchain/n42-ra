@@ -45,8 +45,9 @@
 - **`peers` has one lock for its router.** RPCs are read and hashed, and long messages framed, outside of it. A vote
   still can't overtake a block that is already on its way on the same stream.
 - **A member that catches up gives no votes for blocks.** It votes only for what it ran itself. So it counts as one of the t members that may fail.
-- **`n42` and `follow` are for small states.** The whole state is in memory, about 275 bytes for each account and each storage slot, as measured with
-  64,000 of them. So 3.9 million take 1 GB. On disk each account or slot that was ever written keeps 160 bytes, also when it has changed since. Nothing removes old
+- **`n42` and `follow` are for small states.** In memory are all contract codes, and the place of each account and each storage slot, about 25 bytes for
+  each, as measured with 700,000 of them. A start reads all of them from the disk: 7 seconds with these after 10 million writes, on a busy machine. If an entry turns out
+  to be damaged later, the program ends and says which folder has to go. On disk each account or slot that was ever written keeps 160 bytes, also when it has changed since. Nothing removes old
   blocks, and a start reads all of them. If a fault of this program made a wrong state, it stays in the snapshots after the
   fault is mended, so the folder has to go then.
 - **No real power loss was tested.** Only the simulated disk has them.
