@@ -5,6 +5,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 use evm::{run_system, End, NotSupported, Source, Word};
 use profile::number::U256;
@@ -98,9 +99,15 @@ const fn address(high: u32, low: u128) -> Address {
 /// This is the rule for importing a block, and not enough to vote for it: before the first round a member has to check
 /// more (rule AM19). For instance, no sender may need ether that it only gets in the same block.
 pub fn execute(world: &mut World, block: &Block<'_>) -> Result<Outcome, Refusal> {
+    let count = block.transactions.len().max(1) as u128;
     let ran = run_or_undo(world, block, &[])?;
+    let start = Instant::now();
     let (state_root, changes) = world.finish();
-    Ok(outcome(ran, state_root, changes))
+    let finish = start.elapsed().as_nanos() / count;
+    let start = Instant::now();
+    let outcome = outcome(ran, state_root, changes);
+    println!("  finish {finish}  receipts {}", start.elapsed().as_nanos() / count);
+    Ok(outcome)
 }
 
 /// The same for a block that isn't final, so that it can be taken back later. `reads` has what `read_all` gives for its transactions, or nothing.
@@ -166,12 +173,19 @@ fn run(world: &mut World, block: &Block<'_>, known: &[Read]) -> Result<Ran, Refu
     let mut receipts = Vec::new();
     let (mut gas, mut to_try) = (BlockGas::default(), block.gas_limit);
     // A batch is read when all before it is good, so a bad transaction at the start doesn't make this read a large block.
+    let mut spent = [Duration::ZERO; 3];
     let is_known = known.len() == block.transactions.len();
     for (number, batch) in block.transactions.chunks(BATCH).enumerate() {
+        let start = Instant::now();
         let new = if is_known { Vec::new() } else { read_all(batch, block.chain) };
         let reads = if is_known { &known[number * BATCH..][..batch.len()] } else { &new[..] };
+        spent[0] += start.elapsed();
+        let start = Instant::now();
+        let all = try_all(world, block, &head, reads, &mut to_try);
+        spent[1] += start.elapsed();
+        let start = Instant::now();
         let mut written = BTreeSet::from([(block.maker, None)]);
-        for (transaction, tried) in reads.iter().zip(try_all(world, block, &head, reads, &mut to_try)) {
+        for (transaction, tried) in reads.iter().zip(all) {
             let done = match tried {
                 Some(tried) if has_room(block, &gas, tried.gas) && !tried.read.iter().any(|place| written.contains(place)) => tried.done,
                 _ => run_one(world, block, &head, &gas, receipts.len(), transaction.clone())?,
@@ -180,7 +194,10 @@ fn run(world: &mut World, block: &Block<'_>, known: &[Read]) -> Result<Ran, Refu
             written.extend(done.changes.slots.iter().map(|(address, slot, _)| (*address, Some(*slot))));
             receipts.push(settle(world, block, &mut gas, done)?);
         }
+        spent[2] += start.elapsed();
     }
+    let each = |at: usize| spent[at].as_nanos() / receipts.len().max(1) as u128;
+    println!("  read {}  try {}  turn {}", each(0), each(1), each(2));
 
     // EIP-7002 and EIP-7251.
     let mut requests = Vec::new();
@@ -212,7 +229,9 @@ pub type Read = Result<Transaction, TransactionError>;
 /// How many transactions are read at once.
 const BATCH: usize = 512;
 /// How many threads read a batch, unless it has fewer than `FEW`.
-const THREADS: usize = 8;
+fn threads() -> usize {
+    std::env::var("THREADS").ok().and_then(|text| text.parse().ok()).unwrap_or(8)
+}
 const FEW: usize = 32;
 
 /// Reads transactions, and recovers their senders, which takes most of the time of a simple one. No result depends on
@@ -230,7 +249,7 @@ pub fn in_parts<T: Sync, R: Send>(things: &[T], each: impl Fn(&T) -> R + Sync) -
     let do_part = &do_part;
     std::thread::scope(|scope| {
         let mut parts = Vec::new();
-        for part in things.chunks(things.len().div_ceil(THREADS)) {
+        for part in things.chunks(things.len().div_ceil(threads())) {
             parts.push((part, std::thread::Builder::new().spawn_scoped(scope, move || do_part(part))));
         }
         let mut all = Vec::with_capacity(things.len());
