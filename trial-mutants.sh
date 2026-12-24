@@ -112,8 +112,8 @@ start votes-without-a-floor 's/self\.view) \&\& !self\.record\.abstains;$/self.v
 start proposes-without-a-floor 's/ \&\& !self\.record\.abstains \&\& self\.saved/ \&\& self.saved/'
 start reports-by-view 's/^            if after > leads_to || .*{$/            if timeout.view > self.lock.view() {/'
 start reports-too-little 's/ || self\.record\.abstains || leads_to < signed / || self.record.abstains /'
-start reports-below-the-floor 's/\.max(sealed)\.max(marks\.floor);$/.max(sealed);/'
-start reports-below-its-own-block 's/^        let sealed = self\.record\.sealed\.map_or.*$/        let sealed = 0;/'
+start reports-below-the-floor 's/\.max(floor)\.max(self\.sealed/.max(self.sealed/' record.rt
+start reports-below-its-own-block 's/\.max(self\.sealed\.map_or(0, |(view, _)| view))$//' record.rt
 start starts-with-a-damaged-lock 's/^        if !is_halted \&\& !(is_sound(.*$/        if false {/'
 start reports-a-damaged-certificate 's/ \&\& self\.phase_of(known)\.is_some() {$/ {/'
 start reports-without-a-floor 's/ || self\.record\.abstains || leads_to < signed / || leads_to < signed /'
