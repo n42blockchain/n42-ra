@@ -1,7 +1,7 @@
 //! What transactions did, call by call, as geth's `callTracer` and Parity's `trace_block` show it.
 
 use crypto::keccak256;
-use evm::{precompile, End, Trace, Traced};
+use evm::{precompile, End, Log, Trace, Traced};
 use execute::block::Refusal;
 use execute::replay::{replay, Replayed};
 use execute::world::from_word;
@@ -13,26 +13,35 @@ use verify::read::Recorded;
 use crate::shape::{data, list, number, object, small};
 use crate::{calls, failed, input, member, then, Hands, Wrong, LONGEST_ANSWER};
 
-/// How many bytes of memory the calls in one answer may take. In hex they are twice as many.
+/// How many bytes of memory the calls in one answer may take, and their logs as many again. In hex they are twice as many.
 const ROOM: usize = 8 << 20;
 
-/// Whether only the first call of each transaction is wanted.
-fn is_short(options: Option<&Json>) -> Result<bool, Wrong> {
+/// What is wanted of each transaction.
+#[derive(Clone, Copy)]
+struct Wanted {
+    /// Only the first call.
+    is_short: bool,
+    has_logs: bool,
+}
+
+fn wanted(options: Option<&Json>) -> Result<Wanted, Wrong> {
     let options = options.unwrap_or(&Json::Null);
     if member(options, "tracer") != Some(&Json::Text("callTracer".to_string())) {
         return Err(input("only the tracer callTracer is here"));
     }
     let config = member(options, "tracerConfig").unwrap_or(&Json::Null);
-    if member(config, "withLog").is_some_and(|with| *with != Json::Bool(false)) {
-        return Err(input("callTracer gives no logs here"));
-    }
-    Ok(member(config, "onlyTopCall") == Some(&Json::Bool(true)))
+    let is_set = |name: &str| member(config, name) == Some(&Json::Bool(true));
+    Ok(Wanted { is_short: is_set("onlyTopCall"), has_logs: is_set("withLog") })
 }
 
 /// The calls of a block's transactions, or of `only` that one.
 pub fn block<D: Disk + 'static>(hands: &Hands<'_, D>, block: Recorded, only: Option<usize>, options: Option<&Json>) -> Result<Vec<String>, Wrong> {
-    let is_short = is_short(options)?;
-    replayed(hands, block, only)?.iter().map(|Replayed { gas, paid, trace }| shown(trace, *gas, *paid, is_short)).collect()
+    let wanted = wanted(options)?;
+    let all = replayed(hands, block, only)?;
+    if wanted.has_logs {
+        fit(all.iter().flat_map(|one| &one.logs))?;
+    }
+    all.iter().map(|one| shown(&one.trace, &one.logs, one.first_log, one.gas, one.paid, wanted)).collect()
 }
 
 fn replayed<D: Disk + 'static>(hands: &Hands<'_, D>, block: Recorded, only: Option<usize>) -> Result<Vec<Replayed>, Wrong> {
@@ -135,26 +144,39 @@ fn action(call: &Traced) -> Vec<(&'static str, String)> {
 
 /// The calls of a call that is in no block. The parameters are the first two of `eth_call`, and the options, which have the changes of the state.
 pub fn call<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<String, Wrong> {
-    let is_short = is_short(params.get(2))?;
+    let wanted = wanted(params.get(2))?;
     let from = |at: usize| params.get(at).cloned().unwrap_or(Json::Null);
     let of = |name: &str| params.get(2).and_then(|options| member(options, name)).cloned().unwrap_or(Json::Null);
     let params = [from(0), from(1), of("stateOverrides"), of("blockOverrides")];
     let (gas, done, trace) = calls::run_traced(hands, &params, None, Some(Trace::new(ROOM)))?.0;
-    shown(&trace.ok_or(failed("there is no trace"))?, gas, done.paid, is_short)
+    if wanted.has_logs {
+        fit(done.changes.logs.iter())?;
+    }
+    shown(&trace.ok_or(failed("there is no trace"))?, &done.changes.logs, 0, gas, done.paid, wanted)
 }
 
 fn whole(trace: &Trace) -> Result<(), Wrong> {
     if trace.is_cut { Err(failed("the calls take more than 8 MiB")) } else { Ok(()) }
 }
 
+fn fit<'a>(logs: impl Iterator<Item = &'a Log>) -> Result<(), Wrong> {
+    if logs.map(|log| log.data.len() + 256).sum::<usize>() > ROOM { Err(failed("the logs take more than 8 MiB")) } else { Ok(()) }
+}
+
 /// The first call has the numbers of the transaction, as it paid before it.
-fn shown(trace: &Trace, gas: u64, paid: u64, is_short: bool) -> Result<String, Wrong> {
+fn shown(trace: &Trace, logs: &[Log], first_log: usize, gas: u64, paid: u64, Wanted { is_short, has_logs }: Wanted) -> Result<String, Wrong> {
     whole(trace)?;
+    let mut logs_of = vec![Vec::new(); trace.calls.len()];
+    for (index, ((owner, begun), log)) in trace.logs.iter().zip(logs).enumerate().filter(|_| has_logs) {
+        let begun = if is_short { 0 } else { *begun as u64 };
+        let topics = list(log.topics.iter().map(|topic| data(topic)));
+        logs_of[*owner].push(object(&[("address", data(&log.address)), ("topics", topics), ("data", data(&log.data)), ("index", small((first_log + index) as u64)), ("position", small(begun))]));
+    }
     let mut text = String::new();
     let calls = if is_short { &trace.calls[..1] } else { &trace.calls[..] };
     for (at, call) in calls.iter().enumerate() {
         let (gas, used) = if at == 0 { (gas, paid) } else { (call.gas, call.used) };
-        let one = one(call, gas, used);
+        let one = one(call, &logs_of[at], gas, used);
         let next = calls.get(at + 1).map_or(0, |next| next.depth);
         if next > call.depth {
             // Its own calls come before its end.
@@ -171,7 +193,7 @@ fn shown(trace: &Trace, gas: u64, paid: u64, is_short: bool) -> Result<String, W
     Ok(text)
 }
 
-fn one(call: &Traced, gas: u64, used: u64) -> String {
+fn one(call: &Traced, logs: &[String], gas: u64, used: u64) -> String {
     let (name, has_value) = match call.opcode {
         0xf0 => ("CREATE", true),
         0xf2 => ("CALLCODE", true),
@@ -192,6 +214,9 @@ fn one(call: &Traced, gas: u64, used: u64) -> String {
     fields.extend([("gas", small(gas)), ("gasUsed", small(used)), ("input", data(&call.input))]);
     if !call.output.is_empty() {
         fields.push(("output", data(&call.output)));
+    }
+    if !logs.is_empty() {
+        fields.push(("logs", format!("[{}]", logs.join(","))));
     }
     match call.end {
         End::Good => {}

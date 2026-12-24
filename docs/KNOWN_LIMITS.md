@@ -42,7 +42,7 @@
   key that isn't there, and not after the latest final block, as no final header has that root yet. The hashes that it needs are kept only while `--http` is on, 64 KiB for
   2048 writes, so a member has to have it from its first start. `eth_getProof` isn't there, as Ethereum's form can't show this tree. Not there yet: `trace_*` but `trace_transaction` and `trace_block`,
   and all of `debug_*` but the four `getRaw...` and `traceTransaction`, `traceBlockByNumber`, `traceBlockByHash` and `traceCall`. The four know only the
-  `callTracer`, without logs. All of these run a block again whose state before is kept. That took at most 2 ms for blocks of 28 million
+  `callTracer`. All of these run a block again whose state before is kept. That took at most 2 ms for blocks of 28 million
   gas that wrote many slots, with 9 to 13 calls; blocks of many small calls weren't measured. A call that halted has no reason but "execution halted",
   and calls that take more than 8 MiB together get an error.
   Estimates may differ between clients: some give the least gas that suffices, some allow 1.5 % more, some give at least 21000.
