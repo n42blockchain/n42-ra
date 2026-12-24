@@ -12,9 +12,8 @@ use stream::identify::multiaddr;
 use stream::link::random;
 use stream::varint;
 
-use crate::diary::word;
 use crate::hub::Hub;
-use crate::{Event, Note};
+use crate::Event;
 use crate::line::{Command, Line};
 use crate::request::{Answer, Part, Request, BLOCK, BUSY, CERTIFICATE, MESSAGE, RANGE, REPORT, STATUS};
 use crate::wake::{READABLE, WRITABLE};
@@ -29,8 +28,6 @@ const MOST_SILENCE: Duration = Duration::from_secs(40);
 /// The other side has to take something in this time, if there is something for it.
 const STUCK: Duration = Duration::from_secs(40);
 const STATUS_TIME: Duration = Duration::from_secs(10);
-/// The same for a visit. gov5 asks for a status by itself only if none has come for two minutes, and each question brings one.
-const VISIT_STATUS_TIME: Duration = Duration::from_secs(300);
 /// An answer has to go on within this time. Each byte only gives as much more time as it takes at the least speed, so
 /// nobody holds a request open with a byte now and then. At this speed a block of 64 MiB takes 17 minutes.
 const ANSWER_TIME: Duration = Duration::from_secs(15);
@@ -69,7 +66,6 @@ struct Sending {
 
 struct Asked {
     ticket: u64,
-    protocol: &'static str,
     request: Vec<u8>,
     sent: usize,
     is_agreed: bool,
@@ -80,9 +76,9 @@ struct Asked {
 
 enum Served {
     Reading { protocol: &'static str, bytes: Vec<u8>, until: Instant },
-    Waiting { protocol: &'static str, ticket: u64 },
+    Waiting { ticket: u64 },
     /// The other side has to take it at the least speed too.
-    Answering { protocol: &'static str, bytes: Vec<u8>, sent: usize, until: Instant },
+    Answering { bytes: Vec<u8>, sent: usize, until: Instant },
 }
 
 /// What came on a stream for pings and hasn't gone back yet.
@@ -139,12 +135,9 @@ pub struct Session {
 /// Connects, and then does the same as `serve`.
 pub fn call(hub: &Arc<Hub>, peer: Peer, at: usize, address: SocketAddr, line: Arc<Line>) {
     let id = hub.expected(at);
-    if let Some(diary) = &hub.diary {
-        diary.tell(peer, &format!("calls {address}"));
-    }
     let socket = match TcpStream::connect_timeout(&address, CONNECT_TIME) {
         Ok(socket) => socket,
-        Err(error) => return hub.note(peer, Note::Failed(error.to_string())),
+        Err(_) => return,
     };
     let Ok(secret) = random() else { return };
     let connection = Connection::dial(hub.local.clone(), secret, id, multiaddr(&address));
@@ -253,32 +246,25 @@ impl Session {
             return Err("it doesn't take what it gets".to_string());
         }
         if now >= self.next_status && self.asked.len() < MOST_ASKED {
-            self.next_status = now + if self.hub.is_visit { VISIT_STATUS_TIME } else { STATUS_TIME };
+            self.next_status = now + STATUS_TIME;
             self.ask(OWN, Request::Status(self.hub.status()), now);
         }
-        let late = self.asked.iter().filter(|(_, asked)| now >= asked.until);
-        for stream in late.map(|(stream, _)| *stream).collect::<Vec<u32>>() {
+        for stream in which(&self.asked, |asked| now >= asked.until) {
             self.connection.reset(stream);
             self.end_asked(stream, Err("the answer took too long".to_string()));
         }
-        let late = self.answered.iter().filter(|(_, until)| now >= **until);
-        for stream in late.map(|(stream, _)| *stream).collect::<Vec<u32>>() {
-            self.connection.reset(stream);
-            self.answered.remove(&stream);
-        }
-        let late = self.served.iter().filter(|(_, served)| match served {
+        let is_late = |served: &Served| match served {
             Served::Reading { until, .. } | Served::Answering { until, .. } => now >= *until,
             Served::Waiting { .. } => false,
-        });
-        for stream in late.map(|(stream, _)| *stream).collect::<Vec<u32>>() {
+        };
+        let mut late = which(&self.answered, |until| now >= *until);
+        late.extend(which(&self.served, is_late));
+        late.extend(which(&self.pings, |pongs| now >= pongs.moved + ANSWER_TIME && !pongs.bytes.is_empty()));
+        for stream in late {
             self.connection.reset(stream);
             self.ready.remove(&stream);
+            self.answered.remove(&stream);
             self.served.remove(&stream);
-        }
-        let late = self.pings.iter().filter(|(_, pongs)| now >= pongs.moved + ANSWER_TIME);
-        for stream in late.filter(|(_, pongs)| !pongs.bytes.is_empty()).map(|(stream, _)| *stream).collect::<Vec<u32>>() {
-            self.connection.reset(stream);
-            self.ready.remove(&stream);
             self.pings.remove(&stream);
         }
         Ok(())
@@ -297,9 +283,9 @@ impl Session {
             }
             Command::Answer { ticket, bytes } => {
                 for served in self.served.values_mut() {
-                    let Served::Waiting { protocol, ticket: other } = served else { continue };
+                    let Served::Waiting { ticket: other } = served else { continue };
                     if *other == ticket {
-                        *served = Served::Answering { protocol: *protocol, bytes, sent: 0, until: now + ANSWER_TIME };
+                        *served = Served::Answering { bytes, sent: 0, until: now + ANSWER_TIME };
                         return;
                     }
                 }
@@ -315,7 +301,6 @@ impl Session {
         };
         let asked = Asked {
             ticket,
-            protocol: request.protocol(),
             request: request.encode(),
             sent: 0,
             is_agreed: false,
@@ -329,8 +314,6 @@ impl Session {
     fn done(&self, ticket: u64, result: Result<(), String>) {
         if ticket != OWN {
             self.hub.inbox.push(Event::Done { ticket, peer: self.peer, result });
-        } else if let Err(why) = result {
-            self.hub.note(self.peer, Note::Unanswered(why));
         }
     }
 
@@ -369,9 +352,6 @@ impl Session {
             Happened::Connected(id) => {
                 self.hub.enter(self.peer, id, self.address, self.call, &self.line)?;
                 self.is_peer = true;
-                if let Some(diary) = &self.hub.diary {
-                    diary.tell(self.peer, &format!("connected {} {}", id.to_text(), self.address));
-                }
                 (self.gossip_moved, self.next_status) = (now, now);
                 self.gossip_out = self.connection.open(&PROTOCOLS);
             }
@@ -422,14 +402,8 @@ impl Session {
                 }
                 self.end_asked(stream, Err("it gave the answer up".to_string()));
             }
-            Happened::Identified(info) => {
-                if let Some(diary) = &self.hub.diary {
-                    let (version, agent) = (word(&info.protocol_version), word(&info.agent_version));
-                    diary.tell(self.peer, &format!("identified {version} {agent}"));
-                }
-            }
             // It takes no more streams, but those that are open go on.
-            Happened::GoneAway(_) | Happened::Writable(_) | Happened::Pong(_) => {}
+            Happened::Identified(_) | Happened::GoneAway(_) | Happened::Writable(_) | Happened::Pong(_) => {}
         }
         Ok(())
     }
@@ -447,7 +421,6 @@ impl Session {
             return Ok(());
         }
         if protocol == PING && self.pings.len() < MOST_PINGS {
-            self.hub.note(self.peer, Note::Pinged);
             self.pings.insert(stream, Pongs { bytes: Vec::new(), moved: now });
             return Ok(());
         }
@@ -514,9 +487,6 @@ impl Session {
                 let message = varint::read_message(&self.partial[at..], LONGEST_RPC);
                 let message = message.map_err(|_| "its message is too long".to_string())?;
                 let Some((rpc, length)) = message else { break };
-                if let Some(diary) = &self.hub.diary {
-                    diary.came(self.peer, "gossip", rpc);
-                }
                 self.hub.receive(self.peer, rpc);
                 at += length;
             }
@@ -544,9 +514,6 @@ impl Session {
             let mut result = Ok(());
             let is_end = bytes.is_empty();
             if !is_end {
-                if let Some(diary) = &self.hub.diary {
-                    diary.came(self.peer, &format!("part-of-answer {}", asked.protocol), &bytes);
-                }
                 asked.until = moved(asked.until, now, bytes.len());
                 result = asked.answer.read(&bytes, &mut parts);
             } else if asked.has_ended {
@@ -581,17 +548,10 @@ impl Session {
         if let Part::Status(status) = &part {
             if status.genesis != self.hub.genesis {
                 self.hub.put_off(self.call);
-                if self.hub.is_visit {
-                    self.hub.note(self.peer, Note::OtherChain);
-                    return;
-                }
                 self.line.stop("it is on another chain");
                 return;
             }
             self.hub.set_height(self.peer, status.height);
-        }
-        if let (OWN, Part::Refused { code, .. }) = (ticket, &part) {
-            self.hub.note(self.peer, Note::Unanswered(format!("it refused with code {code}")));
         }
         if ticket != OWN {
             self.hub.inbox.push(Event::Part { ticket, peer: self.peer, part });
@@ -604,11 +564,8 @@ impl Session {
             self.connection.read(stream, usize::MAX);
             return;
         };
-        let protocol: &'static str = *protocol;
+        let protocol = *protocol;
         let more = self.connection.read(stream, usize::MAX);
-        if let Some(diary) = self.hub.diary.as_ref().filter(|_| !more.is_empty()) {
-            diary.came(self.peer, &format!("part-of-request {protocol}"), &more);
-        }
         bytes.extend_from_slice(&more);
         let request = match Request::read(protocol, bytes) {
             Ok(None) => return,
@@ -637,20 +594,19 @@ impl Session {
                 // It may end the connection before it answers.
                 self.hub.put_off(self.call);
             }
-            self.hub.note(self.peer, Note::AskedStatus);
             // Its own status is of no use here, as this side asks for it.
             let bytes = Part::Status(self.hub.status()).encode(&self.hub.genesis);
-            Served::Answering { protocol, bytes, sent: 0, until: now + ANSWER_TIME }
+            Served::Answering { bytes, sent: 0, until: now + ANSWER_TIME }
         } else if self.hub.inbox.is_full() {
             let refusal = match request {
                 Request::Message(_) => Part::Received { code: BUSY },
                 _ => Part::Refused { code: crate::request::UNAVAILABLE, reason: "too busy".to_string() },
             };
-            Served::Answering { protocol, bytes: refusal.encode(&self.hub.genesis), sent: 0, until: now + ANSWER_TIME }
+            Served::Answering { bytes: refusal.encode(&self.hub.genesis), sent: 0, until: now + ANSWER_TIME }
         } else {
             let ticket = self.hub.ticket();
             self.hub.inbox.push(Event::Asked { ticket, peer: self.peer, request });
-            Served::Waiting { protocol, ticket }
+            Served::Waiting { ticket }
         };
         self.served.insert(stream, next);
     }
@@ -663,9 +619,6 @@ impl Session {
             return true;
         }
         let bytes = self.connection.read(stream, room);
-        if let Some(diary) = self.hub.diary.as_ref().filter(|_| !bytes.is_empty()) {
-            diary.came(self.peer, "ping", &bytes);
-        }
         pongs.bytes.extend_from_slice(&bytes);
         bytes.len() == room
     }
@@ -707,11 +660,6 @@ impl Session {
         };
         let end = sending.bytes.len().min(sending.sent + TURN);
         let count = self.connection.write(stream, &sending.bytes[sending.sent..end]);
-        if let Some(diary) = self.hub.diary.as_ref().filter(|_| count > 0 && sending.sent == 0) {
-            // The other side writes it down without the length in front.
-            let rpc = varint::read_message(&sending.bytes, LONGEST_RPC).ok().flatten().map(|(rpc, _)| rpc);
-            diary.sent(self.peer, "gossip", rpc.unwrap_or(&sending.bytes));
-        }
         sending.sent += count;
         if sending.sent == sending.bytes.len() {
             self.sending = None;
@@ -728,25 +676,16 @@ impl Session {
                 return false;
             }
             let count = self.connection.write(stream, &asked.request[asked.sent..]);
-            if let Some(diary) = self.hub.diary.as_ref().filter(|_| count > 0 && asked.sent == 0) {
-                diary.sent(self.peer, &format!("request {}", asked.protocol), &asked.request);
-            }
             asked.sent += count;
             if asked.sent == asked.request.len() {
                 asked.until = now + ANSWER_TIME;
                 self.connection.close(stream);
-                if asked.ticket == OWN {
-                    self.hub.note(self.peer, Note::Told);
-                }
             }
             return count > 0;
         }
-        if let Some(Served::Answering { protocol, bytes, sent, until }) = self.served.get_mut(&stream) {
+        if let Some(Served::Answering { bytes, sent, until }) = self.served.get_mut(&stream) {
             let end = bytes.len().min(*sent + TURN);
             let count = self.connection.write(stream, &bytes[*sent..end]);
-            if let Some(diary) = self.hub.diary.as_ref().filter(|_| count > 0 && *sent == 0) {
-                diary.sent(self.peer, &format!("answer {protocol}"), bytes);
-            }
             *sent += count;
             *until = moved(*until, now, count);
             if *sent == bytes.len() {
@@ -757,9 +696,6 @@ impl Session {
         }
         if let Some(pongs) = self.pings.get_mut(&stream) {
             let count = self.connection.write(stream, &pongs.bytes);
-            if let Some(diary) = self.hub.diary.as_ref().filter(|_| count > 0) {
-                diary.sent(self.peer, "pong", &pongs.bytes[..count]);
-            }
             pongs.bytes.drain(..count);
             if count > 0 || pongs.bytes.is_empty() {
                 pongs.moved = now;
@@ -809,13 +745,7 @@ impl Session {
     }
 
     fn finish(&mut self, why: &str) {
-        if let Some(diary) = &self.hub.diary {
-            diary.tell(self.peer, &format!("ended {}", if why.is_empty() { "without a reason" } else { why }));
-        }
         let _ = self.socket.shutdown(Shutdown::Both);
-        if !self.is_peer {
-            self.hub.note(self.peer, Note::Failed(why.to_string()));
-        }
         // The answers end before the peer is gone, but a request that comes now is refused by the line.
         let commands = self.line.close();
         let mut tickets: Vec<u64> = self.asked.values().map(|asked| asked.ticket).collect();
@@ -846,4 +776,9 @@ fn broken(error: &std::io::Error) -> String {
 
 fn is_later(error: &std::io::Error) -> bool {
     matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
+}
+
+/// The streams of which this is so.
+fn which<T>(streams: &BTreeMap<u32, T>, is_so: impl Fn(&T) -> bool) -> Vec<u32> {
+    streams.iter().filter(|(_, one)| is_so(*one)).map(|(stream, _)| *stream).collect()
 }

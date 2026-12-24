@@ -60,8 +60,7 @@ started by hand.
 | `execute` | Transactions, receipts, requests, and whole blocks of Profile 1 |
 | `verify` | Reads, checks and runs the blocks of a Profile 1 chain in a row, and keeps them on the disk |
 | `pool` | Transactions of Profile 1 that wait for a block, without input or output |
-| `follow` | A program that runs the blocks of a Profile 1 chain, recorded ones or those of the network, and compares every result |
-| `visit` | A program for the first session with another client: greets it, asks for blocks, and listens |
+| `follow` | A program that runs the blocks of a Profile 1 chain, recorded ones or those of a member's archive, and compares every result |
 | `store` | The log with its snapshots |
 | `member` | The consensus engine for Profile 1, also as a state machine |
 | `keep` | What a member of Profile 1 has on its disk: its record, the blocks that aren't final, and the rules of a start |
@@ -73,7 +72,7 @@ started by hand.
 | `gossip` | GossipSub as the network of Profile 1 has it, as a state machine without input or output |
 | `peers` | A node among many peers: connections, gossip, and requests for blocks |
 | `ask` | Asks other members for reports of their views and for ways out of a view, and answers them, as state machines |
-| `trial`, `storm`, `bench` | The simulator of the engine, the crash test of the store, and the benchmark |
+| `trial`, `storm`, `bench` | The simulator of the engine, the crash test of the store, and the check of the optimized cryptography |
 
 ## How it is checked
 
@@ -82,7 +81,7 @@ started by hand.
 | `storm.sh` | Crashes the store again and again, and checks that it keeps its promises |
 | `trial.sh` | Runs committees in simulated time with bad networks, crashes and traitors, and looks for forks |
 | `trial-mutants.sh` | Takes one safety rule at a time out of the engine, and checks that the tests or the simulator notice |
-| `fleet.sh` | Runs 4 real members, or `MEMBERS`, under load, kills them at random, and compares their blocks |
+| `fleet.sh` | Runs 4 real members, or `MEMBERS`, and a node that is none, under load, kills them at random, and compares their blocks |
 | `flood.sh` | Runs 4 real members while strangers send false messages, and checks that blocks still come fast enough |
 | `lost.sh` | Runs 4 members of Profile 1, takes the record of one away, and checks when it signs again |
 | `rpc-compare.sh` | Asks two nodes the same and compares each field; `rpc-compare-check.sh` shows that it notices a changed answer |
