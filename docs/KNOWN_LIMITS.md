@@ -40,13 +40,18 @@
   Pages in a browser get none. `pending` is the same as `latest`, except for a nonce, which counts the pool.
   `eth_syncing` relies on the heights that peers tell, which may be old. `n42_getProof` gives the proofs of the state's binary tree, as n42-rs does, not of a
   key that isn't there, and not after the latest final block, as no final header has that root yet. The hashes that it needs are kept only while `--http` is on, 64 KiB for
-  2048 writes, so a member has to have it from its first start. `eth_getProof` isn't there, as Ethereum's form can't show this tree. Not there yet: `trace_*` but `trace_transaction` and `trace_block`,
-  and all of `debug_*` but the four `getRaw...` and `traceTransaction`, `traceBlockByNumber`, `traceBlockByHash` and `traceCall`. The four know only the
-  `callTracer`. All of these run a block again whose state before is kept. That took at most 2 ms for blocks of 28 million
-  gas that wrote many slots, with 9 to 13 calls; blocks of many small calls weren't measured. A call that halted has no reason but "execution halted",
-  and calls that take more than 8 MiB together get an error.
+  2048 writes, so a member has to have it from its first start. `eth_getProof` isn't there, as Ethereum's form can't show this tree.
+  Traces are there with geth's `callTracer`, or as Parity's kind `trace`, and with nothing else. All of these run a block again whose state before is kept. That took at most 2 ms for blocks of 28 million
+  gas that wrote many slots, with 9 to 13 calls; blocks of many small calls weren't measured. Calls that take more than 8 MiB together get an error.
   Estimates may differ between clients: some give the least gas that suffices, some allow 1.5 % more, some give at least 21000.
-  Calls in a changed block (`blockOverrides`), with a moved or replaced precompile, authorizations or blobs get an error. Nothing here signs, and nothing will.
+  Calls with blobs, a price for them, or a moved or replaced precompile get an error. Nothing here signs, and nothing will.
+- **JSON-RPC follows Ethereum's [execution-apis](https://github.com/ethereum/execution-apis),** and geth or reth where that says nothing. It differs on purpose in this:
+  - A block shows its header's own fields, so that anybody can compute its hash: `sha3Uncles` is zero, `mobileRegistryRoot` is one more, and `withdrawals` are rewards in wei.
+  - `eth_createAccessList` doesn't name the block's maker unless its slots are read, as every call reads that account to pay it.
+  - `debug_trace*` without a tracer is refused. Ethereum's default there is the log of all opcodes.
+  - A hash or a block that nobody knows is `null` for `debug_getRawTransaction`, and an error for the other `debug_getRaw*`.
+  - Not there: `eth_coinbase`, `eth_config`, `eth_capabilities`, `eth_simulateV1`, `eth_fillTransaction`, `eth_getBlockAccessList` and `debug_getRawBlockAccessList`,
+    `debug_getBadBlocks`, `trace_filter`, and all that signs.
 - **A question to `--http` can hold up a member's vote for a moment.** Calls and traces run on the thread that checks proposals. A proposal goes before all that wait, but not before the
   one that runs. A call gets at most 2^24 gas for its work, whatever it asks for. Of those tried, hashes of 4 KiB took longest, 0.26 s, and 120,000 small calls 0.03 s, without a trace.
   After each question the thread is free of them for four times as long as it took. A trace runs a whole block again, so a member refuses one that may take more than 30 million gas. A node without a key doesn't.
