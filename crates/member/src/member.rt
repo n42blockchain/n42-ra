@@ -328,6 +328,10 @@ pub struct Member<K> {
     signed: BTreeMap<(u8, u64, usize), (Hash, Signature)>,
     /// The commit of the last record.
     recorded: u64,
+    /// The view of the highest certificate that any record names, and the first ticket of one that does.
+    noted: (u64, u64),
+    /// The last ticket that is durable.
+    durable: u64,
     now: Time,
     halted: Option<Halt>,
 }
@@ -429,7 +433,7 @@ impl<K: Keys> Member<K> {
         if entry.is_progress {
             record.timeouts = 0;
         }
-        let record_commit = record.committed.view();
+        let (record_commit, highest) = (record.committed.view(), record.highest.view());
         let mut blocks = BTreeMap::new();
         let mut block = Block::new(head);
         block.checked = Progress::Good;
@@ -479,6 +483,8 @@ impl<K: Keys> Member<K> {
             prepared: false,
             ballots: vec![Ballot { given_up: None, given_up_here: None }; members],
             signed: BTreeMap::new(),
+            noted: (highest, 0),
+            durable: 0,
             recorded: record_commit,
             now: 0,
             keys,
@@ -736,7 +742,8 @@ impl<K: Keys> Member<K> {
         }
         // The chain has a commit as soon as it is told. The record soon has to agree.
         self.update_record();
-        if now >= self.record_again || self.record.committed.view() > self.recorded {
+        let is_new = self.lock_phase == Phase::Commit && self.record.highest.view() > self.noted.0;
+        if now >= self.record_again || self.record.committed.view() > self.recorded || is_new {
             self.write(out);
         }
     }
@@ -783,6 +790,9 @@ impl<K: Keys> Member<K> {
         self.update_record();
         self.recorded = self.record.committed.view();
         self.tickets += 1;
+        if self.record.highest.view() > self.noted.0 {
+            self.noted = (self.record.highest.view(), self.tickets);
+        }
         out.push(Action::Record { ticket: self.tickets, record: self.record.clone() });
     }
 
@@ -817,19 +827,24 @@ impl<K: Keys> Member<K> {
         }
     }
 
+    /// Whether the highest certificate here is durable, or none of a commit. Nothing is signed before.
+    fn has_noted(&self) -> bool {
+        let (view, phase) = match &self.entering {
+            Some(Entering { lock: Some((lock, phase)), .. }) if lock.view() > self.lock.view() => (lock.view(), *phase),
+            _ => (self.lock.view(), self.lock_phase),
+        };
+        phase != Phase::Commit || view <= self.noted.0 && self.durable >= self.noted.1
+    }
+
     /// Each record has all of those before it.
     fn recorded(&mut self, now: Time, ticket: u64, out: &mut Vec<Action>) {
-        let mut done = Vec::new();
-        self.after.retain(|(of, then)| {
-            if *of <= ticket {
-                done.push(then.clone());
-            }
-            *of > ticket
-        });
+        self.durable = self.durable.max(ticket);
         if ticket >= self.tickets {
             self.record_again = Time::MAX;
         }
-        for then in done {
+        while self.has_noted() {
+            let Some(at) = self.after.iter().position(|(of, _)| *of <= ticket) else { return };
+            let (_, then) = self.after.remove(at);
             self.release(now, then, out);
         }
     }
@@ -1009,7 +1024,7 @@ impl<K: Keys> Member<K> {
         // The others may have missed it. If it isn't recorded yet, it goes out as soon as it is.
         self.deadline = self.config.timers.again(now);
         if !self.after.iter().any(|(_, then)| matches!(then, Then::GiveUp { .. })) {
-            self.send_timeout(now, out);
+            self.record(Then::GiveUp { view: self.view }, out);
         }
     }
 
@@ -1051,7 +1066,7 @@ impl<K: Keys> Member<K> {
         // Only what all others enter by: Timeouts that made it join show nothing.
         let is_led_by_others = self.lock.view() >= view || self.timeout.as_ref().is_some_and(|timeout| timeout.view >= view);
         let may_say_so = !self.record.abstains && view > marks.floor && view > marks.committed && self.given_up_until >= view;
-        if is_led_by_others || !may_say_so || view.saturating_add(MOST_BEHIND) < self.view {
+        if is_led_by_others || !may_say_so || !self.has_noted() || view.saturating_add(MOST_BEHIND) < self.view {
             return;
         }
         // It says the same each time that they ask, as a message may get lost, but not more often than a view is given up.
@@ -1328,7 +1343,7 @@ impl<K: Keys> Member<K> {
     /// The same goes for one that lost its own record: below its floor it may have signed, and without one anywhere.
     pub fn report(&self) -> Option<(u64, Proof)> {
         // A lower certificate would hide how far this member has been, and the other one builds its floor on that.
-        if self.withheld.is_some() || self.withheld_timeout.is_some() {
+        if self.withheld.is_some() || self.withheld_timeout.is_some() || !self.has_noted() {
             return None;
         }
         let mut best = match self.lock_phase {
