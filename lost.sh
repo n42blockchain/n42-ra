@@ -101,6 +101,14 @@ start 3 log-room; sleep 5; kill -0 "${members[3]}" || fail "it doesn't start aga
 grep "own signature" "$folder/log-0" | sort | uniq -d | grep . && fail "it says a signature twice"
 grep -q "own signature kind=commit_vote view=[0-9]* block=0x" "$folder/log-0" || fail "it doesn't say what it signs"
 
+# A second process with the key of member 2 begins with nothing, while the first one goes on.
+mkdir "$folder/second"; mv "$folder/member-2" "$folder/first"; mv "$folder/second" "$folder/member-2"; first=${members[2]}
+AT=$((base + 4)) start 2 log-second-key --new; second=${members[2]}; members+=("$first"); members[2]=$first
+within 40 "it doesn't hear its own key" grep -q "^ERROR: this key has signed elsewhere, in view" "$folder/log-second-key"
+sleep 20
+! grep "own signature" "$folder/log-second-key" || fail "two processes sign with one key"
+kill -KILL "$second"; wait "$second" 2> /dev/null || true; rm -r "$folder/member-2"; mv "$folder/first" "$folder/member-2"
+
 # The same number with two hashes is a fork.
 [ -z "$(awk '$1 == "final" { print $2, $3 }' "$folder"/log-* | sort -u | awk '{ print $1 }' | uniq -d)" ] || fail "FORK"
 echo "final blocks: $(last log-0) $(last log-floor) $(last log-again) $(last log-3); member 2 lost its record after $before"
