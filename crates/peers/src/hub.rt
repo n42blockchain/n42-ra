@@ -6,17 +6,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gossip::router::{frame, Action, Peer, Reader, Router, Time, Verdict};
-use gossip::rpc::Id;
+use gossip::router::{frame, Action, Peer, Reader, Router, Time};
 use stream::connection::Local;
 use stream::identity::PeerId;
-use wire::gossip::Topic;
 
-use crate::diary::Diary;
-use crate::inbox::{Event, Inbox, Note};
+use crate::inbox::{Event, Inbox};
 use crate::line::{Command, Line};
 use crate::request::Status;
-use crate::{PeerInfo, Target};
+use crate::{PeerInfo, Settings, Target};
 
 /// It begins like `BROKE`.
 const BROKE_RULES: &str = "it broke the rules of GossipSub";
@@ -80,10 +77,7 @@ pub struct Hub {
     pub inbox: Inbox,
     pub height: AtomicU64,
     pub tickets: AtomicU64,
-    pub diary: Option<Diary>,
     started: Instant,
-    pub is_visit: bool,
-    calls_once: bool,
     is_closed: bool,
     most_callers: usize,
     most_callers_per_address: usize,
@@ -91,27 +85,11 @@ pub struct Hub {
     partials: Mutex<BTreeMap<Peer, Partial>>,
 }
 
-pub struct Limits {
-    pub is_closed: bool,
-    pub callers: usize,
-    pub callers_per_address: usize,
-    pub is_visit: bool,
-    pub calls_once: bool,
-}
-
 impl Hub {
-    pub fn new(
-        local: Arc<Local>,
-        genesis: [u8; 32],
-        topics: &[Topic],
-        is_forwarding: bool,
-        targets: Vec<Target>,
-        limits: Limits,
-        seed: u64,
-        diary: Option<Diary>,
-    ) -> Hub {
-        let mut router = Router::new(genesis, topics, seed, 0);
-        router.set_forwarding(is_forwarding);
+    pub fn new(local: Arc<Local>, settings: Settings, seed: u64) -> Hub {
+        let Settings { genesis, topics, forwards, targets, is_closed, most_callers, most_callers_per_address, .. } = settings;
+        let mut router = Router::new(genesis, &topics, seed, 0);
+        router.set_forwarding(forwards);
         router.keep_room(targets.iter().filter_map(|target| target.id));
         let now = Instant::now();
         let mut calls = Vec::new();
@@ -133,19 +111,16 @@ impl Hub {
             inbox: Inbox::new(),
             height: AtomicU64::new(0),
             tickets: AtomicU64::new(1),
-            diary,
             started: now,
-            is_visit: limits.is_visit,
-            calls_once: limits.calls_once,
-            is_closed: limits.is_closed,
-            most_callers: limits.callers,
-            most_callers_per_address: limits.callers_per_address,
+            is_closed,
+            most_callers,
+            most_callers_per_address,
             state: Mutex::new(state),
             partials: Mutex::new(BTreeMap::new()),
         }
     }
 
-    fn now(&self) -> Time {
+    pub fn now(&self) -> Time {
         self.started.elapsed().as_millis() as Time
     }
 
@@ -212,10 +187,6 @@ impl Hub {
     pub fn call_ended(&self, at: usize, lasted: Duration, random: u8) {
         let mut state = self.state.lock().unwrap();
         let call = &mut state.calls[at];
-        if self.calls_once {
-            // It stays busy for good.
-            return;
-        }
         call.is_busy = false;
         if lasted >= GOOD {
             call.wait = FIRST_WAIT;
@@ -229,24 +200,6 @@ impl Hub {
         if let Some(at) = call {
             self.state.lock().unwrap().calls[at].wait = MOST_WAIT;
         }
-    }
-
-    pub fn note(&self, peer: Peer, note: Note) {
-        if self.is_visit {
-            self.inbox.push(Event::Note { peer, note });
-        }
-    }
-
-    pub fn faults(&self) -> u32 {
-        self.state.lock().unwrap().router.most_faults()
-    }
-
-    pub fn passed_wrong(&self) -> Option<(u64, PeerId)> {
-        self.state.lock().unwrap().router.passed_wrong()
-    }
-
-    pub fn left_out(&self) -> u64 {
-        self.state.lock().unwrap().router.left_out()
     }
 
     /// The other side has shown who it is. From here on it is a peer, or the error says why not.
@@ -347,56 +300,30 @@ impl Hub {
         parcels
     }
 
-    pub fn receive(&self, peer: Peer, rpc: &[u8]) {
-        // Reading and naming the messages takes the longest, and needs nothing that others change.
-        let incoming = self.reader.read(rpc);
+    /// Lets the router do something, and does what it wants done. The long part of that, `deliver`, waits until others get at the state again.
+    pub fn route<R>(&self, work: impl FnOnce(&mut Router, &mut Vec<Action>) -> R) -> R {
         let mut actions = Vec::new();
         let mut state = self.state.lock().unwrap();
-        state.router.receive(self.now(), peer, incoming, &mut actions);
+        let result = work(&mut state.router, &mut actions);
         let parcels = self.act(&mut state, actions);
         drop(state);
         deliver(parcels);
+        result
+    }
+
+    pub fn receive(&self, peer: Peer, rpc: &[u8]) {
+        // Reading and naming the messages takes the longest, and needs nothing that others change.
+        let incoming = self.reader.read(rpc);
+        self.route(|router, actions| router.receive(self.now(), peer, incoming, actions));
     }
 
     /// Does what the time asks for, and returns how long until the next.
     pub fn beat(&self) -> Duration {
-        let mut actions = Vec::new();
-        let mut state = self.state.lock().unwrap();
-        state.router.tick(self.now(), &mut actions);
-        let parcels = self.act(&mut state, actions);
-        let next = state.router.next_beat();
-        drop(state);
-        deliver(parcels);
+        let next = self.route(|router, actions| {
+            router.tick(self.now(), actions);
+            router.next_beat()
+        });
         Duration::from_millis(next.saturating_sub(self.now()))
-    }
-
-    pub fn leave_out(&self, id: &Id, peer: Peer) {
-        let mut actions = Vec::new();
-        let mut state = self.state.lock().unwrap();
-        state.router.leave_out(id, peer, &mut actions);
-        let parcels = self.act(&mut state, actions);
-        drop(state);
-        deliver(parcels);
-    }
-
-    pub fn judge(&self, id: &Id, verdict: Verdict) -> bool {
-        let mut actions = Vec::new();
-        let mut state = self.state.lock().unwrap();
-        let is_first = state.router.judge(id, verdict, &mut actions);
-        let parcels = self.act(&mut state, actions);
-        drop(state);
-        deliver(parcels);
-        is_first
-    }
-
-    pub fn publish(&self, topic: Topic, data: Vec<u8>) -> bool {
-        let mut actions = Vec::new();
-        let mut state = self.state.lock().unwrap();
-        let is_new = state.router.publish(self.now(), topic, data, &mut actions);
-        let parcels = self.act(&mut state, actions);
-        drop(state);
-        deliver(parcels);
-        is_new
     }
 
     pub fn command(&self, peer: Peer, command: Command) -> bool {
@@ -413,13 +340,7 @@ impl Hub {
     }
 
     pub fn charge(&self, peer: Peer) {
-        let mut actions = Vec::new();
-        let mut state = self.state.lock().unwrap();
-        let is_counted = state.router.charge(peer, &mut actions);
-        let parcels = self.act(&mut state, actions);
-        drop(state);
-        deliver(parcels);
-        if !is_counted {
+        if !self.route(|router, actions| router.charge(peer, actions)) {
             // Nobody counts the faults of a peer without GossipSub.
             self.expel(peer, "it gave a wrong answer");
         }
@@ -443,10 +364,6 @@ impl Hub {
             peers.push(PeerInfo { peer: *peer, id, address, is_outbound, height, lost: line.lost() });
         }
         peers
-    }
-
-    pub fn mesh(&self, topic: Topic) -> Vec<Peer> {
-        self.state.lock().unwrap().router.mesh(topic)
     }
 
     /// Whether this peer may send more of a message of which `bytes` are here. If too much is kept for all together,

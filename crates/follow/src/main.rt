@@ -1,97 +1,39 @@
 #![dialect(Rust)]
 
 //! follow [--keep ARCHIVE] GENESIS BLOCKS [FOLDER]: runs the recorded blocks of a Profile 1 chain from genesis on, and compares all
-//! results with the blocks'. `tools/make-recorded-blocks.sh` writes BLOCKS.
-//!
-//! follow [--keep ARCHIVE] [--name FILE] [--log FILE] [--memory MIB] [--strict FILE] --live GENESIS PEERS [LAST [FOLDER]]: the same with blocks from the network, up to the block LAST, or without
-//! an end if that is 0 or missing. PEERS are those to call, with commas between them, such as
-//! 127.0.0.1:27060/16Uiu2HA.., where the name is who has to answer. Nobody can call this node.
+//! results with the blocks'. `tools/make-recorded-blocks.sh` writes BLOCKS. It can also be the folder `archive` of a member, which may be running.
 //!
 //! With --keep only final blocks run, and all of them are kept in the folder ARCHIVE, and the next start goes on after them.
 //!
-//! With --log a new FILE gets a line for each message that goes out or comes in (see `diary` in `peers`), up to 4 GiB. With --memory it
-//! ends once it has more than so many MiB. It also ends if a message can't be written to the FILE. With --strict it ends at the first
-//! wrong thing that a peer gives, and a new FILE gets its bytes. An answer that can't be read, and gossip against its rules, end it too, but
-//! their bytes are only in the log. Else it sends that peer away and asks others.
-//!
-//! With --name the node keeps its name in FILE, which is made if it isn't there. `follow --name FILE` alone only prints the name, for a
-//! peer that has to know it before. Without it the node has another name each time.
-//!
 //! It ends at the first difference with status 1, and then FOLDER gets a report with the block, both results and all
 //! that the block wrote. It holds no key of a member, signs nothing and publishes nothing.
-
-mod choice;
-mod live;
-mod waiting;
 
 #[cfg(test)]
 mod tests;
 
 use std::fs::{create_dir_all, read_to_string, write};
 
-use std::time::{Duration, Instant};
-
-use peers::name::{kept_name, new_name, target};
-use peers::{Node, Settings, Target};
-use stream::identity::PeerId;
-use wire::gossip::Topic;
-
 use store::disk::Folder;
+use store::shadow::Shadow;
 
 use verify::archive::{Archive, Sizes};
+use verify::body;
 use verify::chain::Chain;
 use verify::checks::Problem;
-use crate::live::Live;
 use verify::read::{self, Recorded};
-
-/// How long the log of messages may get.
-const LONGEST_LOG: u64 = 4 << 30;
-/// How often a line tells how far it is.
-const STATUS_TIME: Duration = Duration::from_secs(30);
 
 fn main() -> u8 {
     let mut arguments: Vec<String> = std::env::args().skip(1).collect();
-    let (mut kept, mut limits) = (None, Limits { name: None, log: None, memory: None, strict: None });
-    while arguments.len() > 1 {
-        let value = arguments[1].clone();
-        match arguments[0].as_str() {
-            "--keep" => kept = Some(value),
-            "--name" => limits.name = Some(value),
-            "--log" => limits.log = Some(value),
-            "--strict" => limits.strict = Some(value),
-            "--memory" => match value.parse::<u64>() {
-                Ok(most) if most > 0 => limits.memory = Some(most),
-                _ => {
-                    eprintln!("--memory needs a number of MiB");
-                    return 2;
-                }
-            },
-            _ => break,
-        }
+    let mut kept = None;
+    if arguments.len() > 1 && arguments[0] == "--keep" {
+        kept = Some(arguments[1].clone());
         arguments.drain(..2);
     }
-    if let (Some(path), true) = (&limits.name, arguments.is_empty()) {
-        return match kept_name(path) {
-            Ok(key) => {
-                println!("{}", PeerId::new(key.public()).to_text());
-                0
-            }
-            Err(problem) => {
-                eprintln!("stopped: {problem}");
-                1
-            }
-        };
+    if !(2..=3).contains(&arguments.len()) {
+        eprintln!("usage: follow [--keep ARCHIVE] GENESIS BLOCKS [FOLDER]");
+        return 2;
     }
-    let is_live = arguments.first().is_some_and(|first| first == "--live");
-    let result = match arguments.len() {
-        3..=5 if is_live => run_live(&arguments[1..], kept, limits),
-        2..=3 if !is_live && limits.name.is_none() && limits.log.is_none() && limits.memory.is_none() && limits.strict.is_none() => run(&arguments, kept),
-        _ => {
-            eprintln!("usage: follow [--keep ARCHIVE] GENESIS BLOCKS [FOLDER], or follow [--keep ARCHIVE] [--name FILE] [--log FILE] [--memory MIB] [--strict FILE] --live GENESIS PEERS [LAST [FOLDER]]");
-            return 2;
-        }
-    };
-    match result {
+    match run(&arguments, kept) {
         Ok(()) => 0,
         Err(problem) => {
             eprintln!("stopped: {problem}");
@@ -124,77 +66,6 @@ fn begin(genesis: &String, kept: Option<String>) -> Result<(Chain, Kept), String
     Ok((chain, Some(archive)))
 }
 
-/// What the operator wants of a session with other nodes.
-struct Limits {
-    /// The file with the key of this node's name.
-    name: Option<String>,
-    /// Where to write down all messages.
-    log: Option<String>,
-    /// In MiB.
-    memory: Option<u64>,
-    /// Where the bytes go of the first wrong thing.
-    strict: Option<String>,
-}
-
-fn run_live(arguments: &[String], kept: Option<String>, limits: Limits) -> Result<(), String> {
-    let (chain, mut archive) = begin(&arguments[0], kept)?;
-    let genesis = chain.genesis();
-    let last = match arguments.get(2) {
-        Some(text) => text.parse::<u64>().map_err(|_| format!("{text} is no number"))?,
-        None => 0,
-    };
-    let last = if last == 0 { u64::MAX } else { last };
-    let first = chain.head().number;
-    if first >= last {
-        println!("nothing to do: the archive has block {last} already, and nobody was asked for anything");
-        return Ok(());
-    }
-    let key = match &limits.name {
-        Some(path) => kept_name(path)?,
-        None => new_name()?,
-    };
-    let mut settings = Settings::new(key, genesis);
-    // Those of a node that isn't a member.
-    settings.topics = vec![Topic::Block, Topic::Decisions];
-    settings.targets = arguments[1].split(',').map(target).collect::<Result<Vec<Target>, String>>()?;
-    // It takes no part in passing blocks on.
-    settings.forwards = false;
-    settings.diary = limits.log.map(|path| (path, LONGEST_LOG));
-    let node = Node::start(settings).map_err(|error| error.to_string())?;
-    node.set_height(chain.head().number);
-    println!("this node is {}", node.id().to_text());
-    let mut live = Live::new(&node, chain);
-    if let Some(most) = limits.memory {
-        live.limit_memory(most);
-    }
-    if let Some(path) = limits.strict {
-        live.be_strict(path)?;
-    }
-    while live.chain().head().number < last {
-        let result = live.run(last, Instant::now() + STATUS_TIME, &mut |chain, block| {
-            println!("{}", chain.summary());
-            archive.as_mut().map_or(Ok(()), |archive| archive.add(block, chain))
-        });
-        if let Err((block, problem)) = result {
-            let Some(block) = block else { return Err(problem.what) };
-            return Err(tell(arguments.get(3), &block, &problem));
-        }
-        // What a crash takes away comes again from the others.
-        if let Some(archive) = &mut archive {
-            archive.commit()?;
-        }
-        println!("status: {}", live.status());
-    }
-    // The last lines came after it looked last.
-    if let Some(problem) = node.diary_problem() {
-        return Err(format!("the log of messages isn't complete: {problem}"));
-    }
-    println!("blocks {} to {last} with {} transactions, all as in the network", first + 1, live.transactions());
-    println!("a quorum has made each of them final");
-    finish(live.chain(), false);
-    Ok(())
-}
-
 /// Writes the report, if there is a folder for it, and says what is wrong.
 fn tell(folder: Option<&String>, block: &Recorded, problem: &Problem) -> String {
     if let Some(folder) = folder {
@@ -216,10 +87,22 @@ fn finish(chain: &Chain, is_confirmed: bool) {
     println!("not checked: the registry of phones, the clock, and what only voters check");
 }
 
+/// All blocks of a member's archive. Nothing there changes, and of its results none comes along.
+fn archived(genesis: &String, folder: &String) -> Result<Vec<Recorded>, String> {
+    let disk = Shadow::open(folder).map_err(|error| format!("{folder}: {error:?}"))?;
+    let (archive, chain, _) = Archive::open_proved(disk, Chain::new(&open(genesis)?)?, Sizes::USUAL)?;
+    let block = |number| {
+        let bytes = archive.block(number).ok_or(format!("block {number} isn't in the archive"))?;
+        chain.checks().read(&bytes, body::header(&bytes)?)
+    };
+    (1..=chain.head().number).map(block).collect()
+}
+
 fn run(arguments: &[String], kept: Option<String>) -> Result<(), String> {
     let (mut chain, mut archive) = begin(&arguments[0], kept)?;
     let first = chain.head().number;
-    let blocks = read::blocks(&open(&arguments[1])?)?;
+    let is_folder = std::fs::metadata(&arguments[1]).is_ok_and(|what| what.is_dir());
+    let blocks = if is_folder { archived(&arguments[0], &arguments[1])? } else { read::blocks(&open(&arguments[1])?)? };
     if blocks.is_empty() {
         return Err("there are no blocks".to_string());
     }
