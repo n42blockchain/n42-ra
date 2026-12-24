@@ -72,7 +72,7 @@ started by hand.
 | `gossip` | GossipSub as the network of Profile 1 has it, as a state machine without input or output |
 | `peers` | A node among many peers: connections, gossip, and requests for blocks |
 | `ask` | Asks other members for reports of their views and for ways out of a view, and answers them, as state machines |
-| `trial`, `storm`, `bench` | The simulator of the engine, the crash test of the store, and the benchmark |
+| `trial`, `storm`, `bench` | The simulator of the engine, the crash test of the store, and the check of the optimized cryptography |
 
 ## How it is checked
 
