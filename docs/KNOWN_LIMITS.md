@@ -11,7 +11,7 @@
   sign twice. Never copy one, and never restore a backup of it.
 - **A failed sync of a folder's names is trusted when the process starts again.** File systems with a journal stop after
   such a failure, but nothing here checks that.
-- **`n42` doesn't watch how full its disk is.** It goes on until a write fails, and then it ends. The first chain's node ended while there was still room.
+- **`n42` only warns of a full disk.** With less than 4 GiB left it says so every 10 s. It goes on until a write fails, and then it ends. The first chain's node ended while there was still room.
 - **Nothing removes old blocks from the disk,** and the hash of each final block stays in memory.
 - **Evidence of double votes is incomplete.** A message with a false certificate isn't looked at, though its signature may be true. Only the member that receives both votes can see them, it compares
   them only if the first came in time and the view is one of the last twelve, and it keeps what it finds in a file, once for each member. Nothing acts
@@ -25,15 +25,22 @@
 - **A node without a member's key needs somebody who lets it in.** Without the line `bls` in its file with keys, `n42` follows the
   chain and answers questions, and signs nothing. Members let in only the peers that they name, so one of them, or another such node, has to
   name it. It checks all votes that it hears, though it needs only blocks and commits.
-- **JSON-RPC is there in part, and only with `--http PORT`, on 127.0.0.1.** The state is that of the latest final block:
-  a question about an older one gets an error. Receipts and logs are kept only while `--http` is on, and not of a block with
+- **JSON-RPC is there in part, and only with `--http PORT`, on 127.0.0.1.** The state is there after each of the last 256
+  final blocks, and after none before the last start: a question about an older one gets the error 4444, which says
+  which ones there are. What those blocks replaced is in memory, up to about a million values or 200 MiB: full blocks of 480 million
+  gas with the cheapest writes leave only about 8 states. Receipts and logs are kept only while `--http` is on, and not of a block with
   more than 8 MiB of them, which needs over 60 million gas. The others are missing, and a question about them gets an error too, or `null` if it names a transaction. They are never
   removed, all their places are in memory, and a start reads them all. On disk they take about 160 bytes a transaction, by 3232 small ones
   in 237 blocks. A fault of their disk stops the member, as any other does.
   Questions run on the thread that runs the blocks: one of them can hold it for a call of a block's gas, and all together for a
   fifth of the time. Under a flood of such calls an answer took up to 15 s, and the member still led in time. There are at most 32 callers, and others are refused, 1 MiB in a question, 100,000 blocks, 10,000 logs and about 16 MiB in an answer.
   Pages in a browser get none. `pending` is the same as `latest`, except for a nonce, which counts the pool.
-  `eth_syncing` relies on the heights that peers tell, which may be old. Not there yet: `eth_getProof`, `debug_*` and `trace_*`.
+  `eth_syncing` relies on the heights that peers tell, which may be old. `n42_getProof` gives the proofs of the state's binary tree, as n42-rs does, not of a
+  key that isn't there, and not after the latest final block, as no final header has that root yet. The hashes that it needs are kept only while `--http` is on, 64 KiB for
+  2048 writes, so a member has to have it from its first start. `eth_getProof` isn't there, as Ethereum's form can't show this tree. Not there yet: `trace_*`,
+  and all of `debug_*` but `getRawHeader`, `getRawBlock`, `getRawTransaction` and `getRawReceipts`. A raw receipt has the form over
+  which the next header's root is made, without a type and a bloom.
+  Estimates may differ between clients: some give the least gas that suffices, some allow 1.5 % more, some give at least 21000.
   Calls with overrides of the state, authorizations or blobs get an error. Nothing here signs, and nothing will.
 - **`peers` has one lock for its router.** RPCs are read and hashed, and long messages framed, outside of it. A vote
   still can't overtake a block that is already on its way on the same stream.
