@@ -4,18 +4,23 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crypto::keccak256;
+use execute::transaction::Transaction;
 use profile::json::Json;
+use profile::Hash;
 use store::disk::Disk;
 
-use crate::logs::{between, Filter};
-use crate::shape::{self, data, list, small};
-use crate::{block_at, failed, input, small_number, Hands, Wrong, LONGEST_ANSWER};
+use crate::logs::{between, some, Filter};
+use crate::shape::{self, data, list, object, small};
+use crate::{block_at, failed, input, member, small_number, syncing, with_receipts, Hands, Wrong, LONGEST_ANSWER, MOST_WAITING};
 
 const MOST: usize = 1000;
 /// One that nobody asks about for so long goes.
 const PATIENCE: Duration = Duration::from_secs(300);
 /// From how many blocks one answer has news. The next one has more.
 const MOST_BLOCKS: u64 = 1000;
+/// As in geth.
+const MOST_HASHES: usize = 200;
 
 #[derive(Clone)]
 enum Kind {
@@ -24,8 +29,12 @@ enum Kind {
     /// The same, but whole headers.
     Heads(u64),
     Logs(Arc<Filter>, u64),
-    /// With the pool's mark.
-    Waiting(u64),
+    /// The receipts of a block, or those of these transactions.
+    Receipts(Arc<Vec<Hash>>, u64),
+    /// With the pool's mark, and whether whole transactions are wanted.
+    Waiting(u64, bool),
+    /// Whether the last news was that this node is catching up.
+    Syncing(bool),
 }
 
 impl Kind {
@@ -35,7 +44,15 @@ impl Kind {
         Ok(match what {
             "blocks" => Kind::Blocks(next.0),
             "newHeads" => Kind::Heads(next.0),
-            "newPendingTransactions" => Kind::Waiting(next.1),
+            "newPendingTransactions" => Kind::Waiting(next.1, filter == Some(&Json::Bool(true))),
+            "syncing" => Kind::Syncing(false),
+            "transactionReceipts" => {
+                let wanted: Vec<Hash> = some(filter.and_then(|filter| member(filter, "transactionHashes")))?;
+                if wanted.len() > MOST_HASHES {
+                    return Err(input("more than 200 transactions"));
+                }
+                Kind::Receipts(Arc::new(wanted), next.0)
+            }
             "logs" => {
                 Kind::Logs(Arc::new(Filter::read(filter.unwrap_or(&Json::Null))?), next.0)
             }
@@ -46,13 +63,37 @@ impl Kind {
     /// What is new, from at most so many blocks, and what to ask with the next time.
     fn news<D: Disk + 'static>(self, hands: &Hands<'_, D>, most: u64) -> Result<(Kind, Vec<String>), Wrong> {
         let (first, whole) = match &self {
-            Kind::Waiting(mark) => {
-                let mark = *mark;
-                let (new, mark) = hands.on(move |worker| Ok(worker.pool().since(mark)))?;
-                return Ok((Kind::Waiting(mark), new.iter().map(|hash| data(hash)).collect()));
+            Kind::Waiting(mark, is_whole) => {
+                let (mark, is_whole) = (*mark, *is_whole);
+                let (new, mark, chain) = hands.on(move |worker| {
+                    let (new, mark) = worker.pool().since(mark);
+                    let mut left = MOST_WAITING;
+                    let mut all: Vec<(Hash, Vec<u8>)> = Vec::new();
+                    for hash in new {
+                        // Whoever is so slow that this isn't enough misses some.
+                        let bytes = worker.pool().get(&hash).filter(|one| is_whole && one.bytes.len() <= left).map_or(Vec::new(), |one| one.bytes.clone());
+                        left -= bytes.len();
+                        all.push((hash, bytes));
+                    }
+                    Ok((all, mark, worker.checks().genesis.settings.chain))
+                })?;
+                let shown = |(hash, bytes): &(Hash, Vec<u8>)| {
+                    if !is_whole {
+                        return Some(data(hash));
+                    }
+                    let transaction = Transaction::read(bytes, chain).ok()?;
+                    shape::waiting(bytes, &transaction, transaction.fee, None)
+                };
+                return Ok((Kind::Waiting(mark, is_whole), new.iter().filter_map(shown).collect()));
+            }
+            Kind::Syncing(was) => {
+                let now = syncing(hands)?;
+                let is = now.is_some();
+                let news = (is != *was).then(|| now.map_or("false".to_string(), |status| object(&[("syncing", "true".to_string()), ("status", status)])));
+                return Ok((Kind::Syncing(is), news.into_iter().collect()));
             }
             Kind::Blocks(first) => (*first, false),
-            Kind::Heads(first) | Kind::Logs(_, first) => (*first, true),
+            Kind::Heads(first) | Kind::Logs(_, first) | Kind::Receipts(_, first) => (*first, true),
         };
         let last = hands.on(|worker| Ok(worker.last_final().number))?.min(first.saturating_add(most - 1));
         if last < first {
@@ -63,6 +104,16 @@ impl Kind {
             return Ok((Kind::Logs(filter, last + 1), logs));
         }
         let mut all = Vec::new();
+        if let Kind::Receipts(wanted, _) = self {
+            for number in first..=last {
+                let (block, receipts, chain) = hands.on(move |worker| with_receipts(worker, number).map(|(block, receipts)| (block, receipts, worker.checks().genesis.settings.chain)))?;
+                let own = (0..receipts.len()).filter(|at| wanted.is_empty() || wanted.contains(&keccak256(&block.transactions[*at])));
+                let own: Vec<String> = own.filter_map(|at| shape::receipt(&block, &receipts, at, chain)).collect();
+                // Nothing to tell of is no news, as in geth.
+                all.extend((!own.is_empty()).then(|| list(own.into_iter())));
+            }
+            return Ok((Kind::Receipts(wanted, last + 1), all));
+        }
         for number in first..=last {
             let block = hands.on(move |worker| block_at(worker, number))?;
             // The header alone says nothing of the chain.
