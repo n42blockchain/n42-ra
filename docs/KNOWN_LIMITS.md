@@ -12,7 +12,9 @@
 - **A failed sync of a folder's names is trusted when the process starts again.** File systems with a journal stop after
   such a failure, but nothing here checks that.
 - **`n42` ends before the disk is full.** With less than 4 GiB left it says so every 10 s, and with less than 1 GiB, or what `--room` says, it signs no more and ends with 1. It looks every 10 s, so a disk that others fill faster can still make a write fail, which ends it too.
-- **Nothing removes old blocks from the disk,** and the hash of each final block stays in memory.
+- **Old blocks stay on the disk, unless `--keep BLOCKS` says how many of the last ones are enough.** Then files of 64 MiB with only older blocks go, and so do their receipts, at a snapshot
+  every 500 blocks. Peers can't get them here any more, and a question for one gets the error 4444. If the state is damaged later, the folder is of no use, as the first blocks can't
+  run again. So some members of a chain should keep all. The hash of each final block, and where it began, stay in memory in any case.
 - **Evidence of double votes is incomplete.** A message with a false certificate isn't looked at, though its signature may be true. Only the member that receives both votes can see them, it compares
   them only if the first came in time and the view is one of the last twelve, and it keeps what it finds in a file, once for each member. Nothing acts
   on that.
@@ -52,8 +54,8 @@
 - **A member that catches up gives no votes for blocks.** It votes only for what it ran itself. So it counts as one of the t members that may fail.
 - **`n42` and `follow` are for small states.** In memory are the hash of each contract code, and the place of each account and each storage slot, about 25 bytes for
   each, as measured with 700,000 of them. A start reads all of them from the disk: 7 seconds with these after 10 million writes, on a busy machine. If an entry turns out
-  to be damaged later, the program ends and says which folder has to go. On disk each account or slot that was ever written keeps 160 bytes, also when it has changed since. Nothing removes old
-  blocks, and a start reads all of them. If a fault of this program made a wrong state, it stays in the snapshots after the
+  to be damaged later, the program ends and says which folder has to go. On disk each write of an account or a slot keeps 32 bytes for good. The 128 bytes of its entry go two snapshots after a later write, once the 31 beside it are dead too; so `ls` shows more than `du`. A start
+  reads all blocks that are there. If a fault of this program made a wrong state, it stays in the snapshots after the
   fault is mended, so the folder has to go then.
 - **One real power loss was seen,** which nine members on one computer came through, as `docs/NODE_DESIGN.md` tells. All others are of the simulated disk.
 - **`member` can wait for ever for a block that nobody has.** A member that lost its record of votes signs nothing until it

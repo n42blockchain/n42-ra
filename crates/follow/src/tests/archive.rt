@@ -7,6 +7,7 @@ use store::disk::{Disk, Folder};
 use store::faulty::FaultyDisk;
 
 use verify::archive::{Archive, Found, Sizes};
+use verify::body;
 use verify::chain::Chain;
 use verify::read::{blocks, Recorded};
 
@@ -24,7 +25,11 @@ fn start(genesis: &str) -> Chain {
 
 /// Snapshots after every third block, and several records for each block.
 fn open(disks: &[FaultyDisk; 2], genesis: &str) -> Result<(Archive<FaultyDisk>, Chain, Found), String> {
-    Archive::open(disks[0].clone(), Some(disks[1].clone()), start(genesis), Sizes { piece: 300, blocks: 3, bytes: u64::MAX })
+    open_keeping(disks, genesis, u64::MAX)
+}
+
+fn open_keeping(disks: &[FaultyDisk; 2], genesis: &str, keep: u64) -> Result<(Archive<FaultyDisk>, Chain, Found), String> {
+    Archive::open(disks[0].clone(), Some(disks[1].clone()), start(genesis), Sizes { piece: 300, blocks: 3, bytes: u64::MAX, segment: if keep == u64::MAX { 1 << 20 } else { 4000 }, keep })
 }
 
 /// One for the blocks, and one for the state.
@@ -79,6 +84,7 @@ fn crash(which: usize) {
     let mut crashes = 0;
     for steps in 0..1000u64 {
         let disk = two(steps);
+        let open = |disk: &[FaultyDisk; 2], genesis: &str| open_keeping(disk, genesis, if steps % 4 < 2 { 2 } else { u64::MAX });
         disk[which].crash_after(steps);
         let mut durable = 0;
         let result = open(&disk, &genesis).and_then(|(mut archive, mut chain, _)| {
@@ -123,7 +129,7 @@ fn a_crash_of_the_state_at_any_time_leaves_a_right_chain() {
 fn long_blocks_make_a_snapshot_due() {
     let (genesis, blocks) = recorded("requests");
     let disk = two(5);
-    let sizes = Sizes { piece: 300, blocks: u64::MAX, bytes: 1500 };
+    let sizes = Sizes { piece: 300, blocks: u64::MAX, bytes: 1500, ..Sizes::USUAL };
     let (mut archive, mut chain, _) = Archive::open(disk[0].clone(), Some(disk[1].clone()), start(&genesis), sizes).unwrap();
     go_on(&mut archive, &mut chain, &blocks).unwrap();
     drop(archive);
@@ -180,7 +186,7 @@ fn a_wrong_archive_is_refused() {
 /// Runs what is final of a file, as the program does with `--keep`.
 fn keep(disk: &FaultyDisk, file: &[Recorded]) -> Result<u64, String> {
     let fresh = Chain::start(super::genesis()).unwrap();
-    let sizes = Sizes { piece: 300, blocks: 2, bytes: u64::MAX };
+    let sizes = Sizes { piece: 300, blocks: 2, bytes: u64::MAX, ..Sizes::USUAL };
     let (mut archive, mut chain, _) = Archive::open(disk.clone(), None, fresh, sizes)?;
     let (first, last) = (chain.head().number, chain.final_among(file)?);
     chain.compare_with(file).map_err(|(_, problem)| problem.what)?;
@@ -258,17 +264,59 @@ fn the_archive_of_a_member_gives_all_its_blocks() {
     };
     Folder::create(&path).unwrap();
     // With snapshots in between, after which a member itself doesn't run the blocks before them again.
-    let sizes = Sizes { piece: 300, blocks: 3, bytes: u64::MAX };
+    let sizes = Sizes { piece: 300, blocks: 3, bytes: u64::MAX, ..Sizes::USUAL };
     let (mut archive, mut chain, _) = Archive::open_proved(open("/archive"), Some(open("/state")), Chain::new(&genesis).unwrap(), sizes).unwrap();
     let all: Vec<&Recorded> = blocks[..=last].iter().collect();
     for block in &all {
         chain.add(block).unwrap();
     }
     let fresh = chain.world().take_fresh();
-    archive.commit_with(&all, &proof, &fresh, &mut || Ok(chain.encode())).unwrap();
+    archive.commit_with(&all, &proof, &fresh, &mut || Ok((chain.encode(), Vec::new()))).unwrap();
     let hashes = |blocks: &[Recorded]| blocks.iter().map(|block| block.hash).collect::<Vec<_>>();
     // The member still has it open.
     let found = archived(&"testdata/recorded/contracts-genesis.json".to_string(), &format!("{path}/archive"));
     std::fs::remove_dir_all(&path).unwrap();
     assert_eq!(hashes(&found.unwrap()), hashes(&blocks[..=last]));
+}
+
+/// The log keeps two snapshots, and a start may need the older one.
+#[test]
+fn a_room_is_given_back_one_snapshot_later() {
+    let (genesis, blocks) = recorded("contracts");
+    let mut disk = two(1);
+    let sizes = Sizes { piece: 300, blocks: 1, bytes: u64::MAX, ..Sizes::USUAL };
+    let (mut archive, mut chain, _) = Archive::open(disk[0].clone(), Some(disk[1].clone()), start(&genesis), sizes).unwrap();
+    // Far behind the entries of this chain.
+    disk[1].write_at("entries", 40 * 4096, &[1; 10 * 4096]).unwrap();
+    for (count, block) in blocks[..6].iter().enumerate() {
+        chain.add(block).unwrap();
+        let fresh = chain.world().take_fresh();
+        archive.commit_with(&[block], &Certificate::Start, &fresh, &mut || Ok((chain.encode(), vec![((2 << count) - 1) << 40]))).unwrap();
+        let freed = (0..10u64).filter(|page| disk[1].read_at("entries", (40 + page) * 4096, 4096).unwrap() == [0; 4096]).count();
+        assert_eq!(freed, count);
+    }
+}
+
+/// The last ones stay, and a start needs no others. Both snapshots can still be used.
+#[test]
+fn old_blocks_go() {
+    let (genesis, blocks) = recorded("contracts");
+    let states = states(&genesis, &blocks);
+    let disk = two(1);
+    for end in 1..=blocks.len() {
+        let (mut archive, mut chain, _) = open_keeping(&disk, &genesis, 4).unwrap();
+        go_on(&mut archive, &mut chain, &blocks[..end]).unwrap();
+        assert!(chain.encode() == states[end]);
+        let first = archive.first() as usize;
+        assert!(first <= (end + 1).saturating_sub(4).max(1), "{first} of {end}");
+        for (at, block) in blocks[..end].iter().enumerate() {
+            let bytes = archive.block(at as u64 + 1);
+            assert_eq!(bytes, (at + 1 >= first).then(|| body::write(block)), "{at} of {end}");
+        }
+    }
+    let first = open(&disk, &genesis).unwrap().0.first();
+    assert!(first as usize > blocks.len() / 2, "{first} of {}", blocks.len());
+    // Without its state such a folder is of no use.
+    let lost = [disk[0].clone(), FaultyDisk::new(7)];
+    assert!(open(&lost, &genesis).err().unwrap().contains("can't be used any more"));
 }
