@@ -27,7 +27,7 @@ use member::record::{Halt, Record};
 use pool::PoolError;
 use peers::request::{self, Part, Request, BUSY, UNAVAILABLE};
 use peers::{Node, Target};
-use profile::certificate::{Certificate, Committee};
+use profile::certificate::{Certificate, Committee, Phase};
 use profile::message::{Message, OpenError};
 use profile::report::read_view_certificate;
 use profile::views::{Schedule, Timers};
@@ -57,8 +57,8 @@ const MOST_BROKEN_OFF: usize = 1024;
 const PROGRAMS: Peer = Peer::MAX;
 /// How often the program says how it is.
 const REPORT: Duration = Duration::from_secs(10);
-/// With less room than this on its disk, the program says so with each report. It goes on until a write fails.
-const LITTLE_ROOM: u64 = 4 << 30;
+/// How often it looks how much room its disk has.
+const LOOK: Duration = Duration::from_secs(3);
 
 /// How much false a peer may bring in a minute. Whoever passes messages on has to check them first.
 const MOST_FORGED: u64 = 16;
@@ -111,8 +111,37 @@ fn room(folder: &str) -> Option<u64> {
     Some(word(8).saturating_mul(word(32)))
 }
 
+/// What the program says if it can't go on with so little room.
+fn no_room(folder: &str, least: u64) -> Option<String> {
+    let free = room(folder).filter(|free| *free < least)?;
+    Some(format!("STOPPED: disk space: {folder} has {} MiB free, limit {} MiB; make room and start again, nothing else", free >> 20, least >> 20))
+}
+
 fn now() -> Time {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as u64)
+}
+
+/// What stands for no block in what is signed.
+const NO_BLOCK: profile::Hash = [0; 32];
+
+/// Says once what the key signs, after the record is durable and before it leaves.
+fn signs() -> impl Fn(Phase, u64, &profile::Hash) + Send {
+    let last = Mutex::new([(0, NO_BLOCK); 6]);
+    move |phase, view, block| {
+        let last = &mut last.lock().unwrap()[phase as usize];
+        if *last != (view, *block) {
+            *last = (view, *block);
+            let kind = match phase {
+                Phase::Proposal => "proposal",
+                Phase::Vote => "vote",
+                Phase::Commit => "commit_vote",
+                Phase::Timeout => "timeout",
+                Phase::NewView => "new_view",
+            };
+            let block = if *block == NO_BLOCK { "none".to_string() } else { format!("0x{}", text(block)) };
+            println!("own signature kind={kind} view={view} block={block}");
+        }
+    }
 }
 
 pub fn run(settings: Settings) -> Result<(), String> {
@@ -136,7 +165,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
         (Some(me), Some(key)) => Some(ask::Bls { committee: committee()?, schedule: Schedule::new(&settings.genesis.settings), me, key }),
         _ => None,
     };
-    let keys = Bls { committee: committee()?, key: secret()? };
+    let keys = Bls { committee: committee()?, key: secret()?, tell: Some(Box::new(signs())) };
     let committee = committee()?;
     let chain = Chain::start(settings.genesis)?;
     // A folder that a crash could take away would seem to be that of a key that never signed.
@@ -151,6 +180,9 @@ pub fn run(settings: Settings) -> Result<(), String> {
             return Err(format!("{}: {error}. No start makes the folder of a member. Make an empty one, for --new if this key never signed anything on this chain, or for a member that lost all", settings.folder));
         }
         Err(_) => make(&settings.folder)?,
+    }
+    if let Some(what) = no_room(&settings.folder, settings.room) {
+        return Err(what);
     }
     let open = |part: &str| {
         let path = format!("{}/{part}", settings.folder);
@@ -304,6 +336,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
         passed_wrong: 0,
         began: Instant::now(),
         said: Instant::now(),
+        looked: Instant::now(),
         told: 0,
         told_at: Instant::now(),
         has_signed: false,
@@ -393,6 +426,9 @@ fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine:
             tasks.took(peer, began.elapsed());
             // It may go on before it ran, as its leader has sealed it.
             node.judge(&id, if done.wrong.is_some() { Verdict::Reject } else if was_known { Verdict::Ignore } else { Verdict::Accept });
+        }
+        if let Some(Event::Built { view, block }) = &done.event {
+            println!("own signature kind=seal view={view} block=0x{}", text(&block.hash));
         }
         for refusal in worker.refusals.drain(..) {
             println!("odd: {refusal}");
@@ -574,6 +610,7 @@ struct Engine {
     /// The clock of what is asked never goes back.
     began: Instant,
     said: Instant,
+    looked: Instant,
     /// Whether this member may ask the others for the floor that it lost.
     may_collect: bool,
     /// The last final block that a line told of.
@@ -659,18 +696,25 @@ impl Engine {
                 self.left.clear();
                 self.forged_since = Instant::now();
             }
+            if self.looked.elapsed() >= LOOK {
+                self.looked = Instant::now();
+                // While there is room, all that it wrote is whole. The record itself needs no more room than it has.
+                if let Some(what) = no_room(&self.folder, self.least) {
+                    println!("{what}");
+                    // For people only. No start reads it.
+                    let path = format!("{}/stop_reason.txt", self.folder);
+                    let written = std::fs::write(&path, &what).and_then(|_| std::fs::File::open(&path)?.sync_all());
+                    return Err(written.map_or_else(|error| format!("{what} ({path}: {error})"), |_| what.clone()));
+                }
+            }
             if self.said.elapsed() >= REPORT {
                 self.said = Instant::now();
                 let member = self.core.member();
                 let (last, peers) = (member.committed(), self.node.peers().len());
                 println!("view {}, final block {} of view {}, {peers} peers, {} votes sent", member.view(), last.number, last.view, self.votes);
                 let room = room(&self.folder);
-                if let Some(room) = room.filter(|room| *room < LITTLE_ROOM.max(self.least)) {
+                if let Some(room) = room.filter(|room| *room / 2 < self.least) {
                     println!("ERROR: only {} MiB are left on the disk of {}", room >> 20, self.folder);
-                    // While there is room, all that it wrote is whole. The record itself needs no more room than it has.
-                    if room < self.least {
-                        return Err("it ends before the disk is full: make room, and start again".to_string());
-                    }
                 }
                 let record = self.core.durable();
                 if self.reports.is_some() && record.abstains {

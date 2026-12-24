@@ -106,7 +106,7 @@ A record that says that the member has halted starts nothing but the answers to 
 | End | Why | Again |
 |---|---|---|
 | 1 | The record of votes can't be written, or was refused | No |
-| 1 | Less than 1 GiB, or what `--room` says, is free on the disk | No |
+| 1 | Less than 5 GiB, or what `--room` says, is free on the disk | No |
 | 1 | The disk of the blocks, the archive, the state or the receipts fails, or what it has is wrong | No |
 | 1 | A block needs what this program can't do, or its result isn't what it was | No |
 | 1 | Another process has the folder, or the arguments, the keys or the genesis are wrong | No |

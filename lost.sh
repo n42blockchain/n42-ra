@@ -77,7 +77,15 @@ kill -KILL "${members[1]}"; wait "${members[1]}" 2> /dev/null || true
 mv "$folder/member-1" "$folder/away"
 for word in "" "--new" "--floor 1000000"; do start 1 log-none $word; code "${members[1]}" 1; [ ! -e "$folder/member-1" ] || fail "it made a folder"; done; unset 'members[1]'
 # It ends in good order before the disk is full.
-start 3 log-full --room 1000000000; code "${members[3]}" 1; grep -q "before the disk is full" "$folder/log-full" || fail "it ended for another reason"; unset 'members[3]'
+start 3 log-full --room 1000000000; code "${members[3]}" 1; grep -q "STOPPED: disk space" "$folder/log-full" && [ ! -e "$folder/member-3/stop_reason.txt" ] || fail "it ended for another reason, or left something"
+free() { df -BM --output=avail "$folder" | tail -n 1 | tr -dc 0-9; }
+start 3 log-less --room $(($(free) - 300)); sleep 5; kill -0 "${members[3]}" || fail "it ended with room"
+fallocate -l 600M "$folder/filled"; code "${members[3]}" 1; rm "$folder/filled"; unset 'members[3]'
+grep -q "STOPPED: disk space" "$folder/member-3/stop_reason.txt" || fail "it doesn't say why it ended"
+# No start reads that.
+start 3 log-room; sleep 5; kill -0 "${members[3]}" || fail "it doesn't start again"
+grep "own signature" "$folder/log-0" | sort | uniq -d | grep . && fail "it says a signature twice"
+grep -q "own signature kind=commit_vote view=[0-9]* block=0x" "$folder/log-0" || fail "it doesn't say what it signs"
 
 # The same number with two hashes is a fork.
 [ -z "$(awk '$1 == "final" { print $2, $3 }' "$folder"/log-* | sort -u | awk '{ print $1 }' | uniq -d)" ] || fail "FORK"
