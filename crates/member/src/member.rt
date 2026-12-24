@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use profile::certificate::{Certificate, Phase, TimeoutCertificate};
+use profile::certificate::{Certificate, Joined, Phase, TimeoutCertificate};
 use profile::message::{Message, Vote};
 use profile::report::Proof;
 use profile::views::{Entry, Schedule, Timers};
@@ -690,8 +690,10 @@ impl<K: Keys> Member<K> {
             let committed = self.record.committed.view();
             // What it knows itself of the views where it may have signed counts like a report.
             let known = self.record.marks.floor;
-            let has_later_commit = self.collected.is_some_and(|collected| committed > collected.max(known));
-            if !(self.floor.is_some() || has_later_commit) || !self.has_kept_lock() {
+            let is_later = |floor: u64| committed > floor.max(known);
+            // Reports alone don't say where somebody else signs with this key.
+            let is_enough = self.floor.is_some_and(|floor| !self.record.has_heard || is_later(floor)) || self.collected.is_some_and(is_later);
+            if !is_enough || !self.has_kept_lock() {
                 return;
             }
         }
@@ -723,6 +725,7 @@ impl<K: Keys> Member<K> {
         self.saved.marks.floor = floor;
         let was_silent = self.record.abstains;
         self.record.abstains = false;
+        self.record.has_heard = false;
         if was_silent && self.record.marks.timed_out >= self.view {
             // Now its Timeout may go, with the lock of now, and only once this record is durable.
             self.after.retain(|(_, then)| !matches!(then, Then::GiveUp { .. }));
@@ -877,6 +880,7 @@ impl<K: Keys> Member<K> {
                     return;
                 }
                 let signature = self.keys.sign(Phase::Proposal, view, &block);
+                self.keep_evidence(self.me(), Phase::Proposal, view, block, signature, out);
                 let justify = self.lock.clone();
                 let message = Message::Proposal {
                     view,
@@ -922,8 +926,8 @@ impl<K: Keys> Member<K> {
     fn send_vote(&mut self, now: Time, phase: Phase, view: u64, block: Hash, out: &mut Vec<Action>) {
         let signature = self.keys.sign(phase, view, &block);
         let leader = self.leader(view);
+        self.keep_evidence(self.me(), phase, view, block, signature, out);
         if leader == self.me() {
-            self.keep_evidence(leader, phase, view, block, signature, out);
             self.count_vote(phase, view, block, out);
             return;
         }
@@ -1199,6 +1203,9 @@ impl<K: Keys> Member<K> {
 
     /// Keeps a certificate that was verified in case it makes a block final. No view has two blocks with one.
     fn note_commit(&mut self, certificate: &Certificate, phase: Phase, out: &mut Vec<Action>) {
+        if let Certificate::Of { view, joined, .. } = certificate {
+            self.hear_in(*view, joined, certificate, out);
+        }
         if let Some(lock) = self.rival_lock(certificate) {
             self.halt(Halt::Conflict, vec![certificate.clone(), lock], out);
         }
@@ -1210,6 +1217,68 @@ impl<K: Keys> Member<K> {
                 self.halt(Halt::Conflict, vec![certificate.clone(), self.proof.clone()], out);
             }
         }
+    }
+
+    /// A certificate that was verified, or the views of a timeout certificate, may count this member's own key.
+    fn hear_in(&mut self, view: u64, joined: &Joined, proof: &Certificate, out: &mut Vec<Action>) {
+        if self.config.me.is_some_and(|me| joined.has(me)) && view > self.own_views() {
+            self.hear(view, proof.clone(), out);
+        }
+    }
+
+    /// Up to where this member may have signed itself, by its record.
+    fn own_views(&self) -> u64 {
+        if self.record.abstains { self.record.marks.floor } else { self.record.view.max(self.record.signed()) }
+    }
+
+    /// A message in the name of this member. It is its own from before, or somebody else has its key.
+    fn hear_message(&mut self, message: &Message, out: &mut Vec<Action>) {
+        let (who, phase, view, block, signature) = match message {
+            Message::Proposal { view, block, proposer, signature, .. } => (*proposer, Phase::Proposal, *view, *block, *signature),
+            Message::Vote(vote) => (vote.voter, Phase::Vote, vote.view, vote.block, vote.signature),
+            Message::Commit(vote) => (vote.voter, Phase::Commit, vote.view, vote.block, vote.signature),
+            Message::Timeout { view, sender, signature, .. } => (*sender, Phase::Timeout, *view, NO_BLOCK, *signature),
+            Message::NewView { view, leader, signature, .. } => (*leader, Phase::NewView, *view, NO_BLOCK, *signature),
+            Message::Prepared { .. } | Message::Decide { .. } => return,
+        };
+        let me = who as usize;
+        let other = self.signed.get(&(phase as u8, view, me)).copied().filter(|(own, _)| *own != block);
+        if Some(me) != self.config.me || (view <= self.own_views() && other.is_none()) || !self.is_from(me, phase, view, &block, &signature) {
+            return;
+        }
+        // A certificate of one member only.
+        let alone = |block: Hash, signature: Signature| self.keys.join(&[(me, signature)]).map(|joined| Certificate::Of { view, block, joined });
+        let Some(proof) = alone(block, signature) else { return };
+        match other {
+            Some((own, signature)) => {
+                let proofs = [proof].into_iter().chain(alone(own, signature)).collect();
+                self.halt(Halt::Double, proofs, out);
+            }
+            None => self.hear(view, proof, out),
+        }
+    }
+
+    /// Somebody else signed with this member's key in this view, or the floor was too low.
+    fn hear(&mut self, view: u64, proof: Certificate, out: &mut Vec<Action>) {
+        if self.halted.is_some() {
+            return;
+        }
+        if !self.record.abstains && self.record.is_counted {
+            self.halt(Halt::Signer, vec![proof], out);
+            return;
+        }
+        // The record knows of all that this member signed itself, so the view that was heard is as good as a floor of its operator.
+        if !self.record.abstains || self.record.is_given {
+            (self.record.is_counted, self.record.is_given) = (true, true);
+            self.collected = self.collected.max(Some(view));
+        }
+        self.record.abstains = true;
+        self.record.has_heard = true;
+        self.record.marks.floor = view;
+        self.saved.marks.floor = view;
+        // Nothing that waits for the record will be signed any more.
+        self.after.retain(|(_, then)| matches!(then, Then::Enter { .. }));
+        self.write(out);
     }
 
     /// Takes a certificate that was verified, from a message about the view `about` (AM48, 1.2).
@@ -1265,6 +1334,8 @@ impl<K: Keys> Member<K> {
 
     /// Takes a timeout certificate, whose quorum was verified.
     fn take_timeout(&mut self, mut certificate: TimeoutCertificate, out: &mut Vec<Action>) {
+        let of_views = Certificate::Of { view: certificate.view, block: NO_BLOCK, joined: certificate.joined.clone() };
+        self.hear_in(certificate.view, &certificate.joined, &of_views, out);
         let mut lock = None;
         if certificate.highest.view() > self.lock.view() {
             match self.checked_phase(&certificate.highest) {
@@ -1444,6 +1515,10 @@ impl<K: Keys> Member<K> {
             if self.waiting.len() < MOST_WAITING {
                 self.waiting.push_back(message);
             }
+            return;
+        }
+        self.hear_message(&message, out);
+        if self.halted.is_some() {
             return;
         }
         match message {
