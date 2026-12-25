@@ -10,7 +10,7 @@ use prim::{Reader, Writer};
 use profile::account::{Account, NO_CODE};
 use profile::certificate::{Certificate, Phase};
 use profile::header::Header;
-use profile::pieces::Page;
+use profile::pieces::{Page, Piece};
 use profile::twigs::{Fresh, Twigs};
 use profile::Hash;
 use store::disk::Disk;
@@ -59,20 +59,25 @@ impl Base {
             if headers[named].number > newest || (first.number > 1 && named + 1 < NEEDED) {
                 continue;
             }
-            let from = (named + 1).saturating_sub(NEEDED);
-            let mut known: Known = (from..=named).map(|at| (hashes[at], (headers[at].number, view_of(&headers[at])))).collect();
-            if first.number == 1 && named + 1 < NEEDED {
-                known.insert(genesis, (0, 0));
-            }
-            let newest = match shown(&headers[named]) {
-                Some(Certificate::Of { view, block, .. }) => (view, known.get(&block).map_or(0, |(number, _)| *number)),
-                _ => (0, 0),
-            };
-            let results = Results::in_header(&headers[named + 1]);
-            let tip = Tip { head: headers[named].clone(), results, requests: Vec::new(), receipts: Vec::new(), details: String::new(), newest };
-            return Some(Base { tip, proof, known });
+            return Some(Base::after(genesis, headers, named, proof));
         }
         None
+    }
+
+    /// The block at this place, with the next one behind it. All of them were checked, each is the parent of the next, and `proof` is for this one or that.
+    pub(crate) fn after(genesis: Hash, headers: &[Header], named: usize, proof: Certificate) -> Base {
+        let from = (named + 1).saturating_sub(NEEDED);
+        let mut known: Known = (from..=named).map(|at| (headers[at].hash(), (headers[at].number, view_of(&headers[at])))).collect();
+        if headers[0].number == 1 && named + 1 < NEEDED {
+            known.insert(genesis, (0, 0));
+        }
+        let newest = match shown(&headers[named]) {
+            Some(Certificate::Of { view, block, .. }) => (view, known.get(&block).map_or(0, |(number, _)| *number)),
+            _ => (0, 0),
+        };
+        let results = Results::in_header(&headers[named + 1]);
+        let tip = Tip { head: headers[named].clone(), results, requests: Vec::new(), receipts: Vec::new(), details: String::new(), newest };
+        Base { tip, proof, known }
     }
 
     /// A page of the state after this block that begins with this twig. Its number and hash of the block aren't under the root.
@@ -85,6 +90,7 @@ impl Base {
 pub struct Taking<D> {
     state: Arc<State<D>>,
     base: Base,
+    slots: u64,
     pages: Vec<Page>,
     /// It has the codes. Its tree and hashes are those of genesis.
     world: World,
@@ -109,25 +115,36 @@ impl<D: Disk> Taking<D> {
         if end != count {
             return Err("no page shows the end of the state".to_string());
         }
+        Ok(Taking { pages, ..Taking::empty(chain, state, base, slots)? })
+    }
+
+    /// With a tree of so many slots, and nothing of it.
+    pub(crate) fn empty(chain: &mut Chain, state: Arc<State<D>>, base: Base, slots: u64) -> Result<Taking<D>, String> {
         let mut world = chain.world().clone();
         world.keep_in(state.clone());
         let mut tree = Writer::new();
         tree.u64(slots);
-        let mut taking = Taking { state, base, pages, world, tree, next: 0, lacks: BTreeSet::new() };
+        let mut taking = Taking { state, base, slots, pages: Vec::new(), world, tree, next: 0, lacks: BTreeSet::new() };
         taking.write_codes()?;
         Ok(taking)
     }
 
     /// The first twig that isn't here, and the number of all.
     pub fn left(&self) -> Option<(u64, u64)> {
-        Some((self.next, self.pages[0].count)).filter(|(next, count)| next < count)
+        Some((self.next, self.slots.div_ceil(TWIG as u64))).filter(|(next, count)| next < count)
     }
 
     /// `false` if this isn't the next twig.
     pub fn twig(&mut self, bytes: &[u8]) -> Result<bool, String> {
         let found = self.pages.iter().find_map(|page| page.twig(bytes).map(|(at, piece)| (at, page.twigs[(at - page.first) as usize].0, piece)));
-        let Some((at, leaves_root, mut piece)) = found.filter(|(at, _, _)| *at == self.next) else { return Ok(false) };
-        let (slots, mut fresh) = (self.pages[0].next as usize, Fresh::default());
+        let Some((_, leaves_root, piece)) = found.filter(|(at, _, _)| *at == self.next) else { return Ok(false) };
+        self.put(leaves_root, piece)?;
+        Ok(true)
+    }
+
+    /// The next twig.
+    pub(crate) fn put(&mut self, leaves_root: Hash, mut piece: Piece) -> Result<(), String> {
+        let (at, slots, mut fresh) = (self.next, self.slots as usize, Fresh::default());
         self.tree.fixed(&piece.live);
         if slots / TWIG > at as usize {
             self.tree.fixed(&leaves_root);
@@ -147,8 +164,7 @@ impl<D: Disk> Taking<D> {
             // The file goes up to the last slot, also if that is dead.
             fresh.entries.entry(slots - 1).or_default();
         }
-        self.state.write(&fresh).map_err(of_state)?;
-        Ok(true)
+        self.state.write(&fresh).map_err(of_state)
     }
 
     /// The codes that the twigs so far name, and that aren't here.
