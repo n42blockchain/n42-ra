@@ -11,10 +11,10 @@ use profile::certificate::Certificate;
 use profile::twigs::Fresh;
 use profile::Hash;
 use store::disk::{Disk, DiskError};
-use store::log::{Log, LogError};
+use store::log::{Log, LogError, MAX_SNAPSHOT_BYTES};
 
 use crate::body;
-use crate::chain::Chain;
+use crate::chain::{view_of, Chain, Known};
 use crate::checks::Problem;
 use crate::read::Recorded;
 use crate::state::State;
@@ -113,9 +113,18 @@ impl<D: Disk> Archive<D> {
         let mut why = "there is no snapshot of the state";
         if let (Some(snapshot), Some(state)) = (recovered.snapshot, &archive.state) {
             // One of another version of this program doesn't count, and one of another chain has other blocks beside it.
-            why = "the snapshot is of another version of this program, or of another chain";
-            let parts = read_snapshot(&snapshot.state).and_then(|(rest, proof, starts)| Some((chain.later(rest)?, proof, starts)));
-            if let Some((mut later, proof, starts)) = parts {
+            why = "the snapshot is of another version of this program, or of another chain, or the list of blocks beside the state is damaged or gone";
+            let mut starts = Vec::new();
+            let blocks = |first, last| {
+                let mut known = Known::new();
+                state.read_blocks(first, last, |number, hash, view, start| {
+                    known.insert(hash, (number, view));
+                    starts.push(start);
+                })?;
+                Some(known)
+            };
+            let parts = read_snapshot(&snapshot.state).and_then(|(rest, proof)| Some((chain.later(rest, blocks)?, proof)));
+            if let Some((mut later, proof)) = parts {
                 why = "the files of the state have less than the snapshot counts";
                 if state.has(later.2.slots(), later.2.codes().end()).map_err(of_state)? {
                     let wrong = |slot| format!("the state after block {}: entry {slot} in the files of the state is wrong. Move their folder away, and the next start makes it again from the archive", snapshot.number);
@@ -220,6 +229,7 @@ impl<D: Disk> Archive<D> {
         let read = body::header(bytes).and_then(|header| chain.checks().read(bytes, header));
         let read = read.map_err(|error| format!("block {number} of the archive: {error}"))?;
         chain.add(&read).map_err(|problem| format!("block {number} of the archive: {}", problem.what))?;
+        self.note(&read)?;
         self.keep_state(&chain.world().take_fresh())?;
         found.again += 1;
         self.new_blocks += 1;
@@ -243,6 +253,12 @@ impl<D: Disk> Archive<D> {
         Ok(())
     }
 
+    /// Writes down for the next snapshot which block this is and where it begins.
+    fn note(&self, block: &Recorded) -> Result<(), String> {
+        let (Some(state), number) = (&self.state, block.header.number) else { return Ok(()) };
+        state.write_block(number, &block.hash, view_of(&block.header), self.starts[number as usize - 1]).map_err(of_state)
+    }
+
     fn append(&mut self, block: &Recorded) -> Result<(), String> {
         let bytes = body::write(block);
         let count = bytes.len().div_ceil(self.sizes.piece);
@@ -257,7 +273,7 @@ impl<D: Disk> Archive<D> {
         }
         self.new_blocks += 1;
         self.new_bytes += bytes.len() as u64;
-        Ok(())
+        self.note(block)
     }
 
     fn is_snapshot_due(&self) -> bool {
@@ -297,12 +313,12 @@ impl<D: Disk> Archive<D> {
         self.state.as_ref().map_or(Ok(()), |state| state.sync()).map_err(of_state)?;
         let mut out = Writer::new();
         out.bytes(&self.proof.encode());
-        out.count(self.starts.len());
-        for start in &self.starts {
-            out.u64(*start);
-        }
         out.fixed(state);
-        match self.log.snapshot(&out.finish()) {
+        let bytes = out.finish();
+        if bytes.len() > MAX_SNAPSHOT_BYTES / 4 * 3 {
+            println!("odd: a snapshot takes {} MiB of the {} that it may have. Without one all blocks since the last run again at a start", bytes.len() >> 20, MAX_SNAPSHOT_BYTES >> 20);
+        }
+        match self.log.snapshot(&bytes) {
             Ok(_) => {
                 // Both snapshots that are kept now can do without what was dead in the older one.
                 self.state.iter().for_each(|state| state.free(&self.dead, &self.freed));
@@ -321,12 +337,8 @@ impl<D: Disk> Archive<D> {
 }
 
 /// The state of the chain, and what is before it.
-fn read_snapshot(bytes: &[u8]) -> Option<(&[u8], Certificate, Vec<u64>)> {
+fn read_snapshot(bytes: &[u8]) -> Option<(&[u8], Certificate)> {
     let mut input = Reader::new(bytes);
     let proof = Certificate::decode(input.bytes(LONGEST_PROOF).ok()?).ok()?;
-    let mut starts = Vec::new();
-    for _ in 0..input.count(u32::MAX as usize, 8).ok()? {
-        starts.push(input.u64().ok()?);
-    }
-    Some((bytes.get(4 + proof.encode().len() + 4 + 8 * starts.len()..)?, proof, starts))
+    Some((bytes.get(4 + proof.encode().len()..)?, proof))
 }
