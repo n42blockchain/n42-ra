@@ -1,0 +1,115 @@
+//! gov5's own keys, requests and answers; testdata/README.md says how they got here.
+
+use std::collections::BTreeMap;
+use std::fs::read_to_string;
+
+use crate::windows::mask;
+use crate::{bytes, hex, Phones, Registry};
+
+/// Does what each line says, from top to bottom:
+/// new | block HASH NUMBER | commit MS ROOT SNAPSHOT | height NUMBER MS | mask HEX [INDEX...]
+/// ask METHOD PATH BODY STATUS ANSWER, where a body of - is empty.
+#[test]
+fn answers_are_those_of_gov5() {
+    let (mut phones, mut blocks, mut asked) = (Phones::default(), BTreeMap::new(), 0);
+    for line in read_to_string("testdata/phones.txt").unwrap().lines() {
+        let words: Vec<&str> = line.split(' ').collect();
+        match words[0] {
+            "new" => (phones, blocks) = (Phones::default(), BTreeMap::new()),
+            "block" => { blocks.insert(bytes::<32>(words[1]).unwrap(), words[2].parse::<u64>().unwrap()); }
+            "commit" => {
+                phones.registry.commit(words[1].parse().unwrap());
+                assert_eq!(hex(&phones.registry.root()), words[2]);
+                let snapshot = phones.registry.snapshot();
+                assert_eq!(hex(&snapshot), words[3]);
+                // What comes back is the same, and nothing that is cut or longer does.
+                phones.registry = Registry::restore(&snapshot).unwrap();
+                assert_eq!((phones.registry.snapshot(), hex(&phones.registry.root())), (snapshot.clone(), words[2].to_string()));
+                assert!(Registry::restore(&snapshot[..snapshot.len() - 1]).is_none());
+                assert!(Registry::restore(&[&snapshot[..], &[0]].concat()).is_none());
+                assert!(Registry::restore(&[&snapshot[..], &snapshot[9..162]].concat()).is_none());
+            }
+            "height" => phones.windows.advance(words[1].parse().unwrap(), words[2].parse().unwrap()),
+            "mask" => assert_eq!(hex(&mask(&words[2..].iter().map(|index| index.parse().unwrap()).collect::<Vec<u32>>())), words[1]),
+            "ask" => {
+                let body = if words[3] == "-" { "" } else { words[3] };
+                let answer = phones.answer(words[1], words[2], body.as_bytes(), |block| blocks.get(block).copied()).unwrap();
+                assert_eq!((answer.status.to_string(), answer.body), (words[4].to_string(), words[5..].join(" ") + "\n"), "{line}");
+                asked += 1;
+            }
+            _ => panic!("{line}"),
+        }
+    }
+    assert_eq!(asked, ASKED);
+}
+
+/// So that an empty file doesn't pass.
+const ASKED: usize = 54;
+
+fn ask(phones: &mut Phones, body: &str) -> u16 {
+    phones.answer("POST", "/mobileverify/receipt", body.as_bytes(), |block| Some(block[0] as u64)).unwrap().status
+}
+
+/// The first phone of gov5's file, which is in, and what it says of a block with this number and this root.
+fn one() -> (Phones, bls::SecretKey) {
+    let secret = bls::SecretKey::from_bytes(&bytes("63f4e2c1cd4c9c42c44c5f460213544d9118f7d762f7aa1d258a11d517d9831e").unwrap()).unwrap();
+    let mut phones = Phones::default();
+    let key = secret.public_key().to_bytes();
+    let proof = secret.sign(&[&b"n42/mobileverify/pop/v1\0"[..], &key].concat());
+    assert_eq!(phones.registry.register(&key, &proof), Ok(None));
+    assert_eq!(phones.registry.commit(1), 1);
+    assert_eq!(phones.registry.commit(2), 0);
+    (phones, secret)
+}
+
+fn receipt(secret: &bls::SecretKey, number: u8, block: u8, root: u8) -> String {
+    let hash = [&[number, block][..], &[0; 30]].concat();
+    let signature = secret.sign(&[&hash[..], &(number as u64).to_le_bytes(), &[root; 32]].concat());
+    format!(
+        "{{\"blockHash\":\"{}\",\"blockNumber\":{number},\"receiptsRoot\":\"{}\",\"pubkey\":\"{}\",\"signature\":\"{}\"}}",
+        hex(&hash), hex(&[root; 32]), hex(&secret.public_key().to_bytes()), hex(&signature)
+    )
+}
+
+/// A late receipt can't put a smaller certificate in the place of one that is there, and a changed mind counts once.
+#[test]
+fn a_certificate_stays() {
+    let (mut phones, secret) = one();
+    assert_eq!(ask(&mut phones, &receipt(&secret, 7, 0, 1)), 200);
+    assert_eq!(ask(&mut phones, &receipt(&secret, 7, 0, 2)), 200);
+    phones.windows.advance(7, 0);
+    assert_eq!((phones.windows.open(), phones.windows.certificates()), (1, 0));
+    phones.windows.advance(8, 0);
+    assert_eq!((phones.windows.open(), phones.windows.certificates(), phones.windows.alarms()), (0, 1, 0));
+    let block = [&[7u8][..], &[0; 31]].concat().try_into().unwrap();
+    let certificate = phones.windows.certificate(&block).unwrap().to_string();
+    assert!(certificate.contains(&hex(&[2; 32])) && certificate.contains("\"signers\":1,"));
+    assert_eq!(ask(&mut phones, &receipt(&secret, 7, 0, 3)), 403);
+    phones.windows.advance(9, 0);
+    assert_eq!(phones.windows.certificate(&block), Some(certificate.as_str()));
+}
+
+#[test]
+fn the_lower_of_two_roots_wins_a_tie() {
+    let (mut phones, secret) = one();
+    let other = bls::SecretKey::from_bytes(&[1; 32]).unwrap();
+    let key = other.public_key().to_bytes();
+    phones.registry.register(&key, &other.sign(&[&b"n42/mobileverify/pop/v1\0"[..], &key].concat())).unwrap();
+    phones.registry.commit(2);
+    assert_eq!((ask(&mut phones, &receipt(&secret, 7, 0, 2)), ask(&mut phones, &receipt(&other, 7, 0, 1))), (200, 200));
+    phones.windows.advance(8, 0);
+    let block = [&[7u8][..], &[0; 31]].concat().try_into().unwrap();
+    assert!(phones.windows.certificate(&block).unwrap().contains(&hex(&[1; 32])));
+    assert_eq!(phones.windows.alarms(), 1);
+}
+
+#[test]
+fn the_windows_have_an_end() {
+    let (mut phones, secret) = one();
+    for block in 0..128 {
+        assert_eq!(ask(&mut phones, &receipt(&secret, 7, block, 1)), 200);
+    }
+    assert_eq!(ask(&mut phones, &receipt(&secret, 7, 128, 1)), 403);
+    // One that is open still takes some.
+    assert_eq!(ask(&mut phones, &receipt(&secret, 7, 0, 1)), 200);
+}

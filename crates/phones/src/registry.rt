@@ -1,0 +1,148 @@
+//! The phones that may vouch for blocks. A new one waits for the next commit, which gives it an index for good.
+
+use std::collections::BTreeMap;
+
+use bls::PublicKey;
+use crypto::blake3;
+use profile::Hash;
+
+use crate::check;
+
+const PROOF_TAG: &[u8] = b"n42/mobileverify/pop/v1\0";
+/// How many may wait for a commit, so that nobody can fill the memory.
+const MOST_PENDING: usize = 1 << 16;
+const SNAPSHOT_START: [u8; 5] = [0x4d, 0x56, 0x52, 0x53, 1];
+const SNAPSHOT_PHONE: usize = 48 + 96 + 1 + 8;
+
+struct Phone {
+    key: PublicKey,
+    proof: [u8; 96],
+    since_ms: u64,
+}
+
+/// No phone ever leaves, as with gov5's node. So a commit takes longer the more there are.
+#[derive(Default)]
+pub struct Registry {
+    phones: Vec<Phone>,
+    indices: BTreeMap<[u8; 48], u32>,
+    pending: BTreeMap<[u8; 48], [u8; 96]>,
+    root: Hash,
+}
+
+impl Registry {
+    /// The index of a phone that is in, or `None` for one that waits now.
+    pub fn register(&mut self, key: &[u8; 48], proof: &[u8; 96]) -> Result<Option<u32>, String> {
+        let wrong = "mobileverify: invalid proof of possession";
+        let checked = PublicKey::from_bytes(key).ok_or_else(|| format!("{wrong}: pubkey decode: could not unmarshal bytes into public key"))?;
+        check(&checked, &[PROOF_TAG, key].concat(), proof, wrong)?;
+        if let Some(index) = self.indices.get(key) {
+            return Ok(Some(*index));
+        }
+        if self.pending.len() >= MOST_PENDING && !self.pending.contains_key(key) {
+            return Err("mobileverify: too many pending registrations".to_string());
+        }
+        self.pending.entry(*key).or_insert(*proof);
+        Ok(None)
+    }
+
+    /// Lets those in that wait, in the order of their hashes, so that the same ones get the same indices everywhere.
+    /// Returns how many.
+    pub fn commit(&mut self, now_ms: u64) -> usize {
+        let mut new: Vec<([u8; 48], [u8; 96])> = std::mem::take(&mut self.pending).into_iter().collect();
+        new.sort_by_key(|(key, _)| blake3(key));
+        let count = new.len();
+        for (key, proof) in new {
+            let key = PublicKey::from_bytes(&key).expect("a key that was checked");
+            self.add(Phone { key, proof, since_ms: now_ms });
+        }
+        if count > 0 {
+            self.set_root();
+        }
+        count
+    }
+
+    fn add(&mut self, phone: Phone) {
+        self.indices.insert(phone.key.to_bytes(), self.phones.len() as u32);
+        self.phones.push(phone);
+    }
+
+    fn set_root(&mut self) {
+        let mut leaves: Vec<(Hash, Hash)> = self.indices.iter().map(|(key, index)| {
+            let place = blake3(key);
+            (place, blake3(&[&b"\0L"[..], &place, &(*index as u64).to_be_bytes()].concat()))
+        }).collect();
+        leaves.sort();
+        self.root = root(&leaves, 0);
+    }
+
+    /// The header's `registry_root`. It is zero without phones.
+    pub fn root(&self) -> Hash {
+        self.root
+    }
+
+    pub fn len(&self) -> usize {
+        self.phones.len()
+    }
+
+    pub fn pending(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Only for a phone that is in.
+    pub(crate) fn find(&self, key: &[u8; 48]) -> Option<(u32, &PublicKey)> {
+        let index = *self.indices.get(key)?;
+        Some((index, &self.phones[index as usize].key))
+    }
+
+    /// All that are in, as gov5 writes them. The times are those of the commits.
+    pub fn snapshot(&self) -> Vec<u8> {
+        let mut bytes = SNAPSHOT_START.to_vec();
+        bytes.extend_from_slice(&(self.phones.len() as u32).to_be_bytes());
+        for phone in &self.phones {
+            bytes.extend_from_slice(&phone.key.to_bytes());
+            bytes.extend_from_slice(&phone.proof);
+            bytes.push(1);
+            bytes.extend_from_slice(&phone.since_ms.to_be_bytes());
+        }
+        bytes
+    }
+
+    /// Reads this member's own snapshot, so it doesn't check the proofs again. `None` if it is damaged.
+    pub fn restore(bytes: &[u8]) -> Option<Registry> {
+        let phones = bytes.strip_prefix(&SNAPSHOT_START[..])?;
+        if phones.len() < 4 || (phones.len() - 4) % SNAPSHOT_PHONE != 0 {
+            return None;
+        }
+        let (count, phones) = phones.split_at(4);
+        if count != ((phones.len() / SNAPSHOT_PHONE) as u32).to_be_bytes() {
+            return None;
+        }
+        let mut registry = Registry::default();
+        for phone in phones.chunks(SNAPSHOT_PHONE) {
+            let key: [u8; 48] = phone[..48].try_into().ok()?;
+            if phone[144] != 1 || registry.indices.contains_key(&key) {
+                return None;
+            }
+            registry.add(Phone {
+                key: PublicKey::from_bytes(&key)?,
+                proof: phone[48..144].try_into().ok()?,
+                since_ms: u64::from_be_bytes(phone[145..].try_into().ok()?),
+            });
+        }
+        registry.set_root();
+        Some(registry)
+    }
+}
+
+/// The root of a binary tree in which the bits of a leaf's place lead to it, and a leaf stands as soon as it is alone.
+/// The leaves are in order, and no two have the same place.
+fn root(leaves: &[(Hash, Hash)], depth: usize) -> Hash {
+    match leaves {
+        [] => [0; 32],
+        [(_, leaf)] => *leaf,
+        _ => {
+            let middle = leaves.partition_point(|(place, _)| place[depth / 8] >> (7 - depth % 8) as u32 & 1 == 0);
+            blake3(&[root(&leaves[..middle], depth + 1), root(&leaves[middle..], depth + 1)].concat())
+        }
+    }
+}

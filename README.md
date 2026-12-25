@@ -60,6 +60,7 @@ move, if `n42_disk_free_bytes` is under 4 GiB, or if `n42_equivocations_total` g
 | `secp` | ECDSA for the EVM: keys recovered on secp256k1, signatures verified on P-256 |
 | `profile` | The genesis file, headers, consensus messages and state tree of Profile 1 |
 | `evidence` | The hash of the simulated committee's evidence, which each header of Profile 1 has for its parent |
+| `phones` | The registry of phones that check blocks, and their certificates. No node uses it yet |
 | `bn254` | Sums, multiples and pairings on BN254, for the EVM |
 | `evm` | Ethereum's virtual machine with the rules of Amsterdam |
 | `execute` | Transactions, receipts, requests, and whole blocks of Profile 1 |

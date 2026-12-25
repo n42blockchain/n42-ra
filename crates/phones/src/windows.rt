@@ -1,0 +1,124 @@
+//! What phones say of a block until the next one is there, and the certificates that this becomes.
+
+use std::collections::BTreeMap;
+
+use profile::Hash;
+
+use crate::registry::Registry;
+use crate::{check, hex};
+
+const MOST_OPEN: usize = 128;
+const MOST_CERTIFICATES: usize = 512;
+
+struct Window {
+    number: u64,
+    /// The last word of each phone, by its index: the receipts root that it found, and its signature.
+    receipts: BTreeMap<u32, (Hash, [u8; 96])>,
+}
+
+#[derive(Default)]
+pub struct Windows {
+    open: BTreeMap<Hash, Window>,
+    /// The number of the block, and the certificate as an object of JSON.
+    certificates: BTreeMap<Hash, (u64, String)>,
+    alarms: u64,
+}
+
+impl Windows {
+    /// `known` is the block's number, and `number` the one that the phone gave. Returns the phone's index.
+    pub(crate) fn submit(&mut self, registry: &Registry, block: Hash, known: u64, number: u64, root: Hash, key: &[u8; 48], signature: &[u8; 96]) -> Result<u32, String> {
+        if self.certificates.contains_key(&block) {
+            return Err("mobileverify: collection window closed".to_string());
+        }
+        let is_open = self.open.contains_key(&block);
+        if number != known {
+            let start = hex(&block[..8]);
+            let what = if is_open { format!("got {number}/{start} want {known}/{start}") } else { format!("receipt number {number}, block is {known}") };
+            return Err(format!("mobileverify: receipt is for a different block: {what}"));
+        }
+        if !is_open && self.open.len() >= MOST_OPEN {
+            return Err("mobileverify: too many open collection windows".to_string());
+        }
+        let (index, key) = registry.find(key).ok_or("mobileverify: verifier not registered")?;
+        check(key, &message(&block, number, &root), signature, "mobileverify: invalid receipt signature")?;
+        self.open.entry(block).or_insert_with(|| Window { number, receipts: BTreeMap::new() }).receipts.insert(index, (root, *signature));
+        Ok(index)
+    }
+
+    /// Closes the windows of all blocks before this height. gov5 waits four blocks more for the certificates of other
+    /// members, but profile 1 has no topics for them (AM34).
+    pub fn advance(&mut self, height: u64, now_ms: u64) {
+        let (closed, open) = std::mem::take(&mut self.open).into_iter().partition(|(_, window)| window.number < height);
+        self.open = open;
+        for (block, window) in closed {
+            self.close(block, window, now_ms);
+        }
+        while self.certificates.len() > MOST_CERTIFICATES {
+            let oldest = self.certificates.iter().min_by_key(|(_, (number, _))| *number).map(|(block, _)| *block).expect("there are some");
+            self.certificates.remove(&oldest);
+        }
+    }
+
+    /// Most phones win, and of two roots with as many the lower one.
+    fn close(&mut self, block: Hash, window: Window, now_ms: u64) {
+        let mut roots: BTreeMap<Hash, (Vec<u32>, Vec<[u8; 96]>)> = BTreeMap::new();
+        for (index, (root, signature)) in window.receipts {
+            let (indices, signatures) = roots.entry(root).or_default();
+            indices.push(index);
+            signatures.push(signature);
+        }
+        if roots.len() > 1 {
+            self.alarms += 1;
+        }
+        let Some((root, (indices, signatures))) = roots.into_iter().rev().max_by_key(|(_, (indices, _))| indices.len()) else { return };
+        // Phones can choose keys whose signatures cancel each other.
+        let Some(joined) = bls::join(&signatures) else { return };
+        let certificate = format!(
+            "{{\"blockHash\":\"0x{}\",\"blockNumber\":{},\"receiptsRoot\":\"0x{}\",\"aggregateSig\":\"{}\",\"signerMask\":\"{}\",\"signers\":{},\"windowClosedAt\":{now_ms}}}",
+            hex(&block), window.number, hex(&root), hex(&joined), hex(&mask(&indices)), indices.len()
+        );
+        self.certificates.insert(block, (window.number, certificate));
+    }
+
+    pub(crate) fn certificate(&self, block: &Hash) -> Option<&str> {
+        self.certificates.get(block).map(|(_, certificate)| certificate.as_str())
+    }
+
+    pub(crate) fn certificates(&self) -> usize {
+        self.certificates.len()
+    }
+
+    pub(crate) fn open(&self) -> usize {
+        self.open.len()
+    }
+
+    /// How many blocks the phones disagreed on.
+    pub fn alarms(&self) -> u64 {
+        self.alarms
+    }
+}
+
+fn message(block: &Hash, number: u64, root: &Hash) -> Vec<u8> {
+    [&block[..], &number.to_le_bytes(), root].concat()
+}
+
+/// How many there are, the first index, and how many are left out before each other one. The indices rise.
+pub(crate) fn mask(indices: &[u32]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    add_number(&mut bytes, indices.len() as u64);
+    let mut next = 0;
+    for index in indices {
+        add_number(&mut bytes, *index as u64 - next);
+        next = *index as u64 + 1;
+    }
+    bytes
+}
+
+/// Seven bits at a time, the lowest first.
+fn add_number(bytes: &mut Vec<u8>, mut number: u64) {
+    while number >= 0x80 {
+        bytes.push(number as u8 | 0x80);
+        number >>= 7;
+    }
+    bytes.push(number as u8);
+}

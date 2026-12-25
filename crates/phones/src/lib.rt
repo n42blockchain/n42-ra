@@ -1,0 +1,170 @@
+#![dialect(Rust)]
+
+//! What a member keeps for the phones that check blocks (rules I1 and I2 of N42's shared standard): which phones there
+//! are, what they said of a block, and the certificate that joins it. The answers are those of gov5's `/mobileverify`,
+//! byte for byte. Nothing here reads a socket, a clock or the chain.
+//!
+//! **No block may depend on this.** The certificates say how many registered keys signed, and anyone can register many.
+
+mod registry;
+mod windows;
+
+use bls::PublicKey;
+use profile::json::{parse, Json};
+use profile::number::hex_digit;
+use profile::Hash;
+
+pub use crate::registry::Registry;
+pub use crate::windows::Windows;
+
+const LONGEST_REGISTRATION: usize = 4 << 10;
+const LONGEST_RECEIPT: usize = 8 << 10;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Answer {
+    pub status: u16,
+    pub body: String,
+}
+
+impl Answer {
+    fn good(body: String) -> Answer {
+        Answer { status: 200, body: body + "\n" }
+    }
+
+    /// The reason is never a caller's own text, so nothing in it needs an escape.
+    fn bad(status: u16, why: &str) -> Answer {
+        Answer { status, body: format!("{{\"error\":\"{why}\"}}\n") }
+    }
+}
+
+/// The phones of one member, and what they said.
+#[derive(Default)]
+pub struct Phones {
+    pub registry: Registry,
+    pub windows: Windows,
+}
+
+impl Phones {
+    /// `None` for a path that isn't one of these. `number_of` gives the number of a block that this member has.
+    pub fn answer(&mut self, method: &str, path: &str, body: &[u8], number_of: impl Fn(&Hash) -> Option<u64>) -> Option<Answer> {
+        let path = path.strip_prefix("/mobileverify/")?;
+        let result = match path {
+            "register" | "receipt" if method != "POST" => Err((405, "POST only".to_string())),
+            "register" => self.register(body),
+            "receipt" => self.receipt(body, number_of),
+            "health" => Ok(self.health()),
+            _ => {
+                let block = path.strip_prefix("cert/")?;
+                if method != "GET" { Err((405, "GET only".to_string())) } else { self.certificate(block) }
+            }
+        };
+        Some(match result {
+            Ok(body) => Answer::good(body),
+            Err((status, why)) => Answer::bad(status, &why),
+        })
+    }
+
+    fn register(&mut self, body: &[u8]) -> Result<String, (u16, String)> {
+        let fields = Fields::read(body, LONGEST_REGISTRATION)?;
+        let (key, proof) = (bytes::<48>(fields.text("pubkey")?), bytes::<96>(fields.text("pop")?));
+        let (Some(key), Some(proof)) = (key, proof) else { return Err((400, "pubkey must be 48 hex bytes, pop 96".to_string())) };
+        let index = self.registry.register(&key, &proof).map_err(|why| (403, why))?;
+        Ok(format!("{{\"committed\":{},\"index\":{}}}", index.is_some(), index.unwrap_or(0)))
+    }
+
+    fn receipt(&mut self, body: &[u8], number_of: impl Fn(&Hash) -> Option<u64>) -> Result<String, (u16, String)> {
+        let fields = Fields::read(body, LONGEST_RECEIPT)?;
+        let number = fields.number("blockNumber")?;
+        fields.number("timestampMs")?;
+        let (block, root) = (bytes::<32>(fields.text("blockHash")?), bytes::<32>(fields.text("receiptsRoot")?));
+        let (key, signature) = (bytes::<48>(fields.text("pubkey")?), bytes::<96>(fields.text("signature")?));
+        let (Some(block), Some(root), Some(key), Some(signature)) = (block, root, key, signature) else {
+            return Err((400, "bad hex field lengths".to_string()));
+        };
+        let known = number_of(&block).ok_or((404, "mobileverify: unknown block".to_string()))?;
+        let index = self.windows.submit(&self.registry, block, known, number, root, &key, &signature).map_err(|why| (403, why))?;
+        Ok(format!("{{\"index\":{index}}}"))
+    }
+
+    fn certificate(&self, block: &str) -> Result<String, (u16, String)> {
+        let block = bytes::<32>(block).ok_or((400, "bad block hash".to_string()))?;
+        let certificate = self.windows.certificate(&block).ok_or((404, "no certificates for block".to_string()))?;
+        Ok(format!("[{certificate}]"))
+    }
+
+    fn health(&self) -> String {
+        format!(
+            "{{\"accumulator\":\"0x{}\",\"alarms\":{},\"certBlocks\":{},\"openWindows\":{},\"pending\":{},\"registry\":{}}}",
+            hex(&self.registry.root()), self.windows.alarms(), self.windows.certificates(), self.windows.open(), self.registry.pending(), self.registry.len()
+        )
+    }
+}
+
+/// The object of a request. As in Go, a field that isn't there is empty or 0, and others are ignored.
+struct Fields(Vec<(String, Json)>);
+
+impl Fields {
+    fn read(body: &[u8], longest: usize) -> Result<Fields, (u16, String)> {
+        let text = if body.len() > longest { None } else { std::str::from_utf8(body).ok() };
+        match text.and_then(|text| parse(text).ok()) {
+            Some(Json::Object(fields)) => Ok(Fields(fields)),
+            _ => Err(bad_json()),
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<&Json> {
+        self.0.iter().find(|(key, _)| key == name).map(|(_, value)| value)
+    }
+
+    fn text(&self, name: &str) -> Result<&str, (u16, String)> {
+        match self.get(name) {
+            None => Ok(""),
+            Some(Json::Text(text)) => Ok(text),
+            Some(_) => Err(bad_json()),
+        }
+    }
+
+    fn number(&self, name: &str) -> Result<u64, (u16, String)> {
+        match self.get(name) {
+            None => Ok(0),
+            Some(Json::Number(number)) => Ok(*number),
+            Some(_) => Err(bad_json()),
+        }
+    }
+}
+
+fn bad_json() -> (u16, String) {
+    (400, "bad json".to_string())
+}
+
+/// Hex of just this length, with or without 0x.
+fn bytes<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let digits = text.strip_prefix("0x").unwrap_or(text).as_bytes();
+    if digits.len() != 2 * N {
+        return None;
+    }
+    let mut bytes = [0u8; N];
+    for at in 0..N {
+        bytes[at] = hex_digit(digits[2 * at])? * 16 + hex_digit(digits[2 * at + 1])?;
+    }
+    Some(bytes)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Says what is wrong with a signature in gov5's words, after its own for the purpose.
+fn check(key: &PublicKey, message: &[u8], signature: &[u8; 96], wrong: &str) -> Result<(), String> {
+    if key.verify(message, signature) {
+        return Ok(());
+    }
+    // Only a point of the group can be joined.
+    if bls::join(&[*signature]).is_none() {
+        return Err(format!("{wrong}: signature decode: could not unmarshal bytes into signature"));
+    }
+    Err(wrong.to_string())
+}
+
+#[cfg(test)]
+mod tests;
