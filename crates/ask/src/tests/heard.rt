@@ -1,0 +1,83 @@
+//! From the bytes of gossip to the member: a vote with its own key isn't lost behind false ones.
+
+use gossip::router::{Action, Router, Verdict};
+use gossip::rpc::{Publication, Rpc};
+use member::keys::Bls;
+use member::member::{Action as Order, Config, Event, Link, Member};
+use member::record::{Halt, Record};
+use profile::certificate::Phase;
+use profile::message::{Message, Vote};
+use profile::views::{Schedule, Timers};
+use wire::gossip::Topic;
+
+use super::{committee, name, secret};
+use crate::topics;
+
+const GENESIS: [u8; 32] = [7; 32];
+const VIEW: u64 = 20;
+
+/// Peer 0 fills its room with false votes, and then brings the true one, which has no room. Peer 1 brings the same bytes.
+#[test]
+fn a_vote_with_the_own_key_is_heard_behind_a_flood() {
+    let (committee_of_four, block) = (committee(4), [9; 32]);
+    let vote = |signature: [u8; 96]| Message::Vote(Vote { view: VIEW, block, voter: 1, signature, timeout: None });
+    let bytes = |message: &Message| Topic::Consensus.pack(&message.encode()).expect("it is short");
+    let truth = bytes(&vote(secret(1).sign(&committee_of_four.signed_bytes(Phase::Vote, VIEW, &block))));
+
+    let mut router = Router::new(GENESIS, &[Topic::Consensus], 5, 0);
+    router.keep_room([name(0), name(1)]);
+    for peer in [0u64, 1] {
+        router.add_peer(peer, name(peer as usize), true, &mut Vec::new());
+    }
+    let say = |router: &mut Router, peer: u64, data: &[u8]| {
+        let message = Publication { topic: Topic::Consensus.name(&GENESIS), data: data.to_vec(), is_signed: false };
+        let incoming = router.reader().read(&Rpc { messages: vec![message], ..Rpc::default() }.encode());
+        let mut out = Vec::new();
+        router.receive(1, peer, incoming, &mut out);
+        out.into_iter().filter_map(|action| if let Action::Check { topic, id, data, .. } = action { Some((topic, id, data)) } else { None }).collect::<Vec<_>>()
+    };
+    let mut waiting = Vec::new();
+    for number in 0..200u8 {
+        let mut signature = [1; 96];
+        signature[95] = number;
+        waiting.extend(say(&mut router, 0, &bytes(&vote(signature))));
+    }
+    assert!(waiting.len() < 200 && say(&mut router, 0, &truth).is_empty());
+    assert_eq!(router.left_out(), Some((201 - waiting.len() as u64, name(0))));
+    let last = say(&mut router, 1, &truth);
+    assert_eq!(last.len(), 1);
+    waiting.extend(last);
+
+    let config = Config {
+        me: Some(1),
+        genesis: GENESIS,
+        schedule: Schedule { members: 4, tenure: 8, epoch_length: 200 },
+        timers: Timers { genesis_time: 1000, interval: 8000, base: 12_000, most: 60_000, members: 4 },
+    };
+    let keys = Bls { committee: committee(4), key: Some(secret(1)), tell: None };
+    let head = Link { hash: GENESIS, parent: [0; 32], number: 0, view: 0, time: 1000 };
+    let mut member = Member::new(config, keys, Record::new(), head, true).expect("the record is right");
+    // Its disk always works. Whether it stops for good.
+    let mut step = |event: Event| {
+        let (mut events, mut stops) = (vec![event], false);
+        while let Some(event) = events.pop() {
+            for order in member.step(1_000_000, event) {
+                match order {
+                    Order::Record { ticket, .. } => events.push(Event::Recorded { ticket }),
+                    Order::Halt { reason } => stops = reason == Halt::Signer,
+                    _ => {}
+                }
+            }
+        }
+        stops
+    };
+    assert!(!step(Event::Start));
+    let count = waiting.len();
+    for (at, (topic, id, data)) in waiting.into_iter().enumerate() {
+        let message = topics::open(topic, &data, &committee_of_four);
+        let verdict = if message.is_ok() { Verdict::Ignore } else { Verdict::Reject };
+        assert!(router.judge(&id, verdict, &mut Vec::new()));
+        let Ok(message) = message else { continue };
+        assert_eq!(step(Event::Received { message }), at + 1 == count, "{at}");
+    }
+}
