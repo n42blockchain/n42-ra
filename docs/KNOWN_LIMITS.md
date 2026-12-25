@@ -59,7 +59,7 @@
   - `eth_sendRawTransactionSync` waits 20 s at most, and takes one of the 32 places for callers as long. A nonce with a gap before it waits too, and has no error of its own.
   - `eth_simulateV1` shows blocks as this chain has them, so `stateRoot`, `gasUsed`, `receiptsRoot`, `logsBloom` and `requestsHash` of each are those after the block before it. The state's root after a
     simulated block isn't computed, so from the second one on `stateRoot` is zero, and `hash` is that of such a header. `mixHash` stays zero, also with another `prevRandao`, `parentBeaconBlockRoot` is zero, and
-    there are no rewards. All calls together may use the gas of one `eth_call`, 2^24 for their work, and get the error -38026 beyond that. No more than 256 blocks, 8 MiB of outputs and logs, and 64 KiB
+    there are no rewards. All calls together may use the gas of one `eth_call`, 2^24 for their work, and get the error -38026 beyond that. So does a call that names more gas than is left, and one that names none has what is left. No more than 256 blocks, 8 MiB of outputs and logs, and 64 KiB
     in a code are allowed. `withdrawals`, `blobBaseFee`, a moved or replaced precompile, and another code for the four contracts that each block calls are refused.
   - Whoever subscribes to whole pending transactions misses some if more than 16 MiB of them came since its last turn, of which there are five a second.
   - A block whose receipts aren't kept is left out for whoever subscribed to logs or receipts, or has a filter for logs, without a word. `eth_getLogs` has an error then.
