@@ -94,7 +94,9 @@ within 20 "it follows no more" has log-floor $(($(last log-0) + 3))
 for me in 0 1 2 3; do kill -0 "${members[me]}" 2> /dev/null || fail "member $me has ended"; done
 # A service may start a member again after 75 and not after 1. No second process gets a folder, and a port that is taken is no fault of the member's.
 first=${members[3]}; AT=$((base + 4)) start 3 log-second; code "${members[3]}" 1
-kill -KILL "$first"; wait "$first" 2> /dev/null || true; AT=$base start 3 log-port; code "${members[3]}" 75
+# By then the folder of an import tells already that something has started there.
+kill -KILL "$first"; wait "$first" 2> /dev/null || true; mkdir "$folder/member-3/imported"
+AT=$base start 3 log-port; code "${members[3]}" 75; [ -e "$folder/member-3/started" ] || fail "a start after an import leaves no sign"
 # No start makes the folder of a member that is lost.
 kill -KILL "${members[1]}"; wait "${members[1]}" 2> /dev/null || true
 mv "$folder/member-1" "$folder/away"
