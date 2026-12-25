@@ -73,6 +73,9 @@
   A header may show the commit of a block more than 255 blocks before the state. Then this node waits until a header here, or its record, shows the commit of the block itself.
   JSON-RPC gives the error 4444 for `latest` until the first final block after the state.
 - **A state that an earlier version kept is made again from the blocks.** So after `--keep` has removed the first ones, a folder of that version can't go on: a member needs an empty one, all blocks from a node that still has them, or an import, and a floor.
+- **If all blocks run again, the state takes all its room again.** That is so after an upgrade that changes the form of the snapshot. The room of dead entries had been given back, and it comes back
+  only at the second snapshot after the last start, so after up to 1000 blocks. Until then it takes about 160 bytes for each write of an account or a slot so far: with 105 million of them the folder grew from 5.9 to 16.2 GB.
+  So look at the length of the files in `state` with `ls -l` before an upgrade, which is what they will take, and have that much room.
 - **A member that catches up gives no votes for blocks.** It votes only for what it ran itself. So it counts as one of the t members that may fail.
 - **`n42` and `follow` are for small states.** In memory are the hash of each contract code, and the place of each account and each storage slot, about 25 bytes for
   each, as measured with 700,000 of them. A start reads all of them from the disk: 7 seconds with these after 10 million writes, on a busy machine. If an entry turns out
