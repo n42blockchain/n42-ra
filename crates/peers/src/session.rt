@@ -7,15 +7,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gossip::router::{Peer, LONGEST_RPC, PROTOCOLS};
+use gossip::rpc::{Publication, Rpc};
 use stream::connection::{Connection, Event as Happened};
 use stream::identify::multiaddr;
 use stream::link::random;
 use stream::varint;
+use wire::gossip::Topic;
 
 use crate::hub::Hub;
 use crate::Event;
 use crate::line::{Command, Line};
-use crate::request::{Answer, Part, Request, BLOCK, BUSY, CERTIFICATE, MESSAGE, RANGE, REPORT, STATUS};
+use crate::request::{Answer, Part, Request, BLOCK, BUSY, CERTIFICATE, MESSAGE, PUSH, RANGE, REPORT, STATUS};
 use crate::wake::{READABLE, WRITABLE};
 
 pub const PING: &str = "/ipfs/ping/1.0.0";
@@ -118,6 +120,8 @@ pub struct Session {
     answered: BTreeMap<u32, Instant>,
     served: BTreeMap<u32, Served>,
     pings: BTreeMap<u32, Pongs>,
+    /// The block that it is giving, on this stream until this time. One at a time, as there are other ways to get the next.
+    push: Option<(u32, Answer, Instant)>,
     /// Which stream sends first.
     turn: usize,
     heard: Instant,
@@ -188,6 +192,7 @@ fn serve(
         answered: BTreeMap::new(),
         served: BTreeMap::new(),
         pings: BTreeMap::new(),
+        push: None,
         turn: 0,
         heard: now,
         has_pinged: false,
@@ -260,6 +265,7 @@ impl Session {
         let mut late = which(&self.answered, |until| now >= *until);
         late.extend(which(&self.served, is_late));
         late.extend(which(&self.pings, |pongs| now >= pongs.moved + ANSWER_TIME && !pongs.bytes.is_empty()));
+        late.extend(self.push.take_if(|(_, _, until)| now >= *until).map(|(stream, _, _)| stream));
         for stream in late {
             self.connection.reset(stream);
             self.ready.remove(&stream);
@@ -392,6 +398,7 @@ impl Session {
                 self.served.remove(&stream);
                 self.answered.remove(&stream);
                 self.pings.remove(&stream);
+                self.push.take_if(|(pushed, _, _)| *pushed == stream);
                 self.old_gossip.remove(&stream);
                 if self.gossip_out == Some(stream) {
                     return Err(format!("{}: it gave its gossip up", crate::ENDED));
@@ -424,6 +431,10 @@ impl Session {
             self.pings.insert(stream, Pongs { bytes: Vec::new(), moved: now });
             return Ok(());
         }
+        if protocol == PUSH && self.push.is_none() && self.hub.is_named(self.peer) {
+            self.push = Some((stream, Answer::new(&Request::Block([0; 32]), self.hub.genesis), now + ANSWER_TIME));
+            return Ok(());
+        }
         let protocol = [STATUS, BLOCK, RANGE, REPORT, CERTIFICATE, MESSAGE].into_iter().find(|known| *known == protocol);
         match protocol {
             Some(protocol) if self.served.len() < MOST_SERVED => {
@@ -453,6 +464,9 @@ impl Session {
                 false
             } else if self.pings.contains_key(&stream) {
                 self.read_ping(stream)
+            } else if self.push.as_ref().is_some_and(|(pushed, _, _)| *pushed == stream) {
+                self.read_push(stream, now);
+                false
             } else {
                 // Such as an old gossip stream.
                 self.connection.read(stream, usize::MAX);
@@ -609,6 +623,25 @@ impl Session {
             Served::Waiting { ticket }
         };
         self.served.insert(stream, next);
+    }
+
+    /// A whole block counts like one that this peer sent on the topic, so all that is looked at there is looked at here too.
+    fn read_push(&mut self, stream: u32, now: Instant) {
+        let Some((_, answer, until)) = &mut self.push else { return };
+        let bytes = self.connection.read(stream, usize::MAX);
+        *until = moved(*until, now, bytes.len());
+        let mut parts = Vec::new();
+        if answer.read(&bytes, &mut parts).is_ok() && !answer.is_done() {
+            return;
+        }
+        self.push = None;
+        let Some(Part::Block(block)) = parts.pop() else { return self.connection.reset(stream) };
+        self.connection.close(stream);
+        self.answered.insert(stream, now + END_TIME);
+        if let Some(data) = Topic::Block.pack(&block) {
+            let message = Publication { topic: Topic::Block.name(&self.hub.genesis), data, is_signed: false };
+            self.hub.receive(self.peer, &Rpc { messages: vec![message], ..Rpc::default() }.encode());
+        }
     }
 
     /// Whether some is left, because the other side doesn't take the answers.

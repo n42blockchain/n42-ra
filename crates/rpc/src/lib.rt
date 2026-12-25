@@ -11,6 +11,7 @@ mod logs;
 pub mod shape;
 #[cfg(test)]
 mod tests;
+mod trace;
 
 use std::sync::mpsc::channel;
 use std::sync::Mutex;
@@ -55,7 +56,14 @@ pub trait Outside {
     fn height(&self) -> u64;
     /// Gives a message about transactions to the network, as `Topic::pack` made it.
     fn publish(&self, data: Vec<u8>);
+    /// The cases of members that signed two things in a view, as AM28 has them.
+    fn equivocations(&self) -> String;
+    /// How much gas a block may take that runs again for a question.
+    fn most_gas(&self) -> u64;
 }
+
+/// The most for a member, whose votes wait for it: about half a second.
+pub const MOST_GAS: u64 = 30_000_000;
 
 /// Why there is no answer, with the number that JSON-RPC has for it.
 struct Wrong(i64, String);
@@ -178,7 +186,7 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
     let block = || {
         let first = params.first().cloned().ok_or(input("no block"))?;
         // Those of `debug` take both.
-        let wants_hash = if method.starts_with("debug_") { is_hash(&first) } else { method.contains("Hash") };
+        let wants_hash = if method.starts_with("debug_") || method == "trace_block" { is_hash(&first) } else { method.contains("Hash") };
         hands.on(move |worker| find(worker, &first, wants_hash))
     };
     let at = |at: usize| params.get(at).cloned();
@@ -229,6 +237,7 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
             let (address, slot, block) = (address(&params, 0)?, word(&params, 1)?, at(2));
             data(&hands.on(move |worker| Ok(world(worker, block.as_ref())?.slot(&address, &slot).to_bytes()))?)
         }
+        "n42_equivocations" => hands.outside.equivocations(),
         "n42_getProof" => prove(hands, &params)?,
         "eth_getProof" => return Err(Wrong(-32004, "this chain's state is a binary tree: use n42_getProof".to_string())),
         "eth_getBlockByNumber" | "eth_getBlockByHash" | "eth_getHeaderByNumber" | "eth_getHeaderByHash" => {
@@ -249,7 +258,7 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
             let place = place()?;
             block()?.and_then(|block| block.transactions.get(place).map(|bytes| data(bytes))).unwrap_or_else(null)
         }
-        "eth_getTransactionByHash" | "eth_getRawTransactionByHash" | "eth_getTransactionReceipt" => {
+        "eth_getTransactionByHash" | "eth_getRawTransactionByHash" | "eth_getTransactionReceipt" | "debug_traceTransaction" | "trace_transaction" => {
             let hash: Hash = bytes(&params, 0)?.try_into().map_err(|_| input("a parameter is no hash"))?;
             let found = hands.on(move |worker| {
                 let Some((number, at)) = kept(worker)?.place(&hash) else {
@@ -260,6 +269,9 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
             match (found, method) {
                 (Ok((block, at, _)), "eth_getTransactionByHash") => shape::transaction(&block, at, chain()?).unwrap_or_else(null),
                 (Ok((block, at, _)), "eth_getRawTransactionByHash") => data(&block.transactions[at]),
+                (Ok((block, at, _)), "trace_transaction") => trace::flat(hands, block, Some(at))?,
+                (Ok((block, at, _)), "debug_traceTransaction") => trace::block(hands, block, Some(at), params.get(1))?.pop().ok_or(failed("transaction not found"))?,
+                (Err(_), "debug_traceTransaction") => return Err(failed("transaction not found")),
                 (Ok((block, at, receipts)), _) => {
                     let receipts = receipts.ok_or(failed("the disk doesn't give the receipts"))?;
                     shape::receipt(&block, &receipts, at, chain()?).unwrap_or_else(null)
@@ -272,6 +284,14 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
                 _ => null(),
             }
         }
+        "debug_traceBlockByNumber" | "debug_traceBlockByHash" => {
+            let block = block()?.ok_or(failed("this block isn't here"))?;
+            let hashes: Vec<Hash> = block.transactions.iter().map(|bytes| keccak256(bytes)).collect();
+            let all = trace::block(hands, block, None, params.get(1))?;
+            list(hashes.iter().zip(all).map(|(hash, calls)| object(&[("txHash", data(hash)), ("result", calls)])))
+        }
+        "trace_block" => block()?.map_or(Ok(null()), |block| trace::flat(hands, block, None))?,
+        "debug_traceCall" => trace::call(hands, &params)?,
         "debug_getRawHeader" => block()?.map_or_else(null, |block| data(&block.header.encode())),
         "debug_getRawBlock" => block()?.map_or_else(null, |block| data(&shape::encoded(&block))),
         "eth_getBlockReceipts" | "debug_getRawReceipts" => {
@@ -283,12 +303,12 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
             let chain = chain()?;
             found.map_or_else(null, |(block, receipts)| {
                 if method == "debug_getRawReceipts" {
-                    return list(receipts.iter().map(|receipt| data(&receipt.encode())));
+                    return list(receipts.iter().zip(&block.transactions).map(|(receipt, bytes)| data(&receipt.typed(bytes[0]))));
                 }
                 list((0..receipts.len()).map(|at| shape::receipt(&block, &receipts, at, chain).unwrap_or_else(null)))
             })
         }
-        "eth_call" => calls::output(&calls::run(hands, &params, None)?.0)?,
+        "eth_call" => calls::output(&calls::run(hands, &params, None, None)?.0)?,
         "eth_estimateGas" => calls::least_gas(hands, &params)?,
         "eth_createAccessList" => calls::access_list(hands, &params)?,
         "eth_feeHistory" => fees(hands, &params)?,
@@ -496,6 +516,9 @@ fn block_at<D: Disk>(worker: &Worker<D>, number: u64) -> Result<Recorded, Wrong>
         let header = checks.genesis.header.clone();
         return Ok(Recorded { hash: header.hash(), header, transactions: Vec::new(), rewards: Vec::new() });
     }
+    if number < worker.first_block() {
+        return Err(Wrong(4444, format!("pruned history unavailable: the first block here is {}", worker.first_block())));
+    }
     let block = worker.final_bytes(number).ok_or("the disk doesn't give it".to_string()).and_then(|bytes| checks.read(&bytes, body::header(&bytes)?));
     block.map_err(|what| failed(&what))
 }
@@ -512,7 +535,6 @@ fn find<D: Disk>(worker: &Worker<D>, block: &Json, wants_hash: bool) -> Result<O
     number.map(|number| block_at(worker, number)).transpose()
 }
 
-/// The state after a block.
 /// The proofs of an account and of slots in it, as n42-rs answers this. They lead to the root in the header after the block. What isn't
 /// there can't be proved.
 fn prove<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<String, Wrong> {

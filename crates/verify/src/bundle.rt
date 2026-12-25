@@ -1,0 +1,313 @@
+//! Reads a state that another client wrote into a folder, with the block after it and the certificate that made that one final. The names are
+//! `n42-cp1-bundle/2`, and `/1` for an older form without the codes by themselves. What the certificate says of the committee of our own genesis is the
+//! only word that counts. All else is compared with it, and nothing that a start would use is written before.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
+use std::sync::Arc;
+
+use crypto::{blake3, keccak256, sha256, Sha256};
+use execute::receipt::rewards_root;
+use prim::Reader;
+use profile::account::{slot_name, Account, NO_CODE};
+use profile::certificate::{Certificate, Phase, LONGEST_CERTIFICATE};
+use profile::header::Header;
+use profile::json::{parse, parse_escaped, Json};
+use profile::number::U256;
+use profile::pieces::read_twig;
+use profile::trie::list_root;
+use profile::twigs::key_of;
+use profile::Hash;
+use store::disk::Disk;
+
+use crate::body;
+use crate::chain::Chain;
+use crate::read::{hex, text, Recorded};
+use crate::state::State;
+use crate::taken::{Base, Taking, NEEDED};
+
+const BLOCK: &str = "block.rlp";
+const CODES: &str = "codes.bin";
+const PROOF: &str = "commit-qc.bin";
+const NEXT_BLOCK: &str = "next-block.rlp";
+const NEXT_HEADER: &str = "next-header.rlp";
+const TREE: &str = "qmdb.bin";
+const ROWS: &str = "state.jsonl";
+const HEADER: &str = "state.jsonl.header.rlp";
+/// Only the newer form has the last one.
+const FILES: [&str; 8] = [BLOCK, PROOF, NEXT_BLOCK, NEXT_HEADER, TREE, ROWS, HEADER, CODES];
+/// An older form may leave these out.
+const EMPTY: [&str; 4] = ["empty_counts_complete", "empty_accounts", "empty_accounts_with_storage", "retained_empty"];
+const LONGEST_HEADER: usize = 1 << 20;
+const TWIG: u64 = 2048;
+/// The start of the file with the tree, and the hash at its end.
+const FRAME: usize = 144 + 32;
+
+/// All that was checked, but for the root of the tree, which `Taking::finish` compares.
+pub struct Bundle<D> {
+    pub taking: Taking<D>,
+    /// The block after the state, which the certificate names. It has to run first.
+    pub next: Recorded,
+    pub proof: Certificate,
+    /// What the operator has to know.
+    pub unchecked: String,
+}
+
+struct Rows {
+    /// Name and value, by the key in the tree.
+    all: BTreeMap<Hash, (Vec<u8>, Vec<u8>)>,
+    codes: BTreeMap<Hash, Vec<u8>>,
+    accounts: u64,
+    empty: u64,
+    empty_with_slots: u64,
+}
+
+/// `chain` is at genesis.
+pub fn read<D: Disk>(folder: &str, chain: &mut Chain, state: Arc<State<D>>) -> Result<Bundle<D>, String> {
+    let manifest = parse_escaped(&String::from_utf8(whole(folder, "bundle.json")?).map_err(|_| "bundle.json isn't UTF-8")?)?;
+    let Json::Object(fields) = &manifest else { return Err("bundle.json isn't an object".to_string()) };
+    let field = |name: &str| fields.iter().find(|(other, _)| other == name).map(|(_, value)| value);
+    let is_old = match field("format") {
+        Some(Json::Text(format)) if format == "n42-cp1-bundle/2" => false,
+        Some(Json::Text(format)) if format == "n42-cp1-bundle/1" => true,
+        other => return Err(format!("it has another format: {other:?}")),
+    };
+    let Some(Json::Object(sums)) = field("files_sha256") else { return Err("files_sha256 is missing".to_string()) };
+    let files = &FILES[..FILES.len() - is_old as usize];
+    if let Some((name, _)) = sums.iter().find(|(name, _)| !FILES.contains(&name.as_str())) {
+        return Err(format!("it names the file {name}, which is none of this form"));
+    }
+    for name in files {
+        let sum = sums.iter().find(|(other, _)| other == name).ok_or_else(|| format!("files_sha256 lacks {name}"))?;
+        if !is_same(&sum.1, &Json::Text(sum_of(folder, name)?)) {
+            return Err(format!("{name} has another sum"));
+        }
+    }
+
+    let genesis = chain.genesis();
+    let (proof, headers) = read_proof(&whole(folder, PROOF)?, genesis)?;
+    let Certificate::Of { view, block: anchor, .. } = &proof else { return Err("there is no certificate".to_string()) };
+    if !proof.is_valid(Phase::Commit, &chain.checks().committee) {
+        return Err("the committee of this chain didn't sign the certificate".to_string());
+    }
+    let at = headers.len() - 2;
+    let (head, after) = (headers[at].clone(), &headers[at + 1]);
+    let mut blocks = Vec::new();
+    for (header, header_file, file) in [(&head, HEADER, BLOCK), (after, NEXT_HEADER, NEXT_BLOCK)] {
+        if whole(folder, header_file)? != header.encode() {
+            return Err(format!("{header_file} isn't the header that the certificate shows"));
+        }
+        let bytes = whole(folder, file)?;
+        // Any number of rewards, as those of a block that another chain had first can be among them.
+        let block = body::read(&bytes, header.clone(), usize::MAX).map_err(|why| format!("{file}: {why}"))?;
+        if body::write(&block) != bytes || list_root(&block.transactions) != header.transactions_root || rewards_root(&block.rewards) != header.rewards_root {
+            return Err(format!("{file} isn't the block of its header"));
+        }
+        blocks.push(block);
+    }
+    let next = blocks.remove(1);
+
+    let mut rows = read_rows(folder, &after.state_root)?;
+    let tree = whole(folder, TREE)?;
+    let count = rows.all.len() as u64;
+    let slots = next_slot(&tree, chain.checks().genesis.settings.chain, &genesis, &head, &after.state_root)?;
+    let numbers = [
+        ("chain_id", chain.checks().genesis.settings.chain), ("pivot_number", head.number), ("deferred_depth", 1), ("anchor_qc_view", *view),
+        ("anchor_block_number", after.number), ("anchor_lowest_header", headers[0].number), ("accounts", rows.accounts),
+        ("storage_slots", count - rows.accounts), ("qmdb_live_leaves", count), ("qmdb_next_slot", slots),
+        ("empty_accounts", rows.empty), ("empty_accounts_with_storage", rows.empty_with_slots), ("retained_empty", 0),
+    ];
+    let hashes = [("genesis_hash", genesis), ("pivot_hash", head.hash()), ("post_state_root", after.state_root), ("anchor_block_hash", *anchor)];
+    let mut found: Vec<(&str, Json)> = numbers.map(|(name, number)| (name, Json::Number(number))).to_vec();
+    found.extend(hashes.map(|(name, hash)| (name, Json::Text(format!("0x{}", text(&hash))))));
+    found.push((EMPTY[0], Json::Bool(true)));
+    let has_empty = !is_old || field(EMPTY[0]) == Some(&Json::Bool(true));
+    for (name, own) in found.iter().filter(|(name, _)| has_empty || !EMPTY.contains(name)) {
+        let given = field(name).ok_or_else(|| format!("{name} is missing"))?;
+        if !is_same(given, own) {
+            return Err(format!("{name} is {given:?}, and here it is {own:?}"));
+        }
+    }
+    let is_text = |name: &str| matches!(field(name), Some(Json::Text(_)));
+    let has_root = matches!(field("next_state_root"), Some(Json::Text(root)) if digits(root).is_some_and(|root| root.len() == 64));
+    if !is_old && !(is_text("root_label") && is_text("anchor_domain") && has_root) {
+        return Err("root_label, anchor_domain or next_state_root is missing or wrong".to_string());
+    }
+
+    let mut input = Reader::new(&tree[144..tree.len() - 32]);
+    let (mut dead, base) = (0, Base::after(genesis, &headers, at, proof.clone()));
+    let mut taking = Taking::empty(chain, state, base, slots)?;
+    while let Some((at, _)) = taking.left() {
+        let (leaves_root, piece) = read_twig(&mut input, at, slots, &mut |key| rows.all.remove(key), &mut dead)?;
+        taking.put(leaves_root, piece)?;
+    }
+    if input.remaining() > 0 || tree[136..144] != dead.to_le_bytes() {
+        return Err("the tree has more than its entries, or another number of dead ones".to_string());
+    }
+    if !rows.all.is_empty() {
+        return Err(format!("{} rows or slots aren't in the tree", rows.all.len()));
+    }
+    let mut codes = Vec::new();
+    for code in rows.codes.into_values() {
+        codes.extend_from_slice(&(code.len() as u32).to_le_bytes());
+        codes.extend_from_slice(&code);
+        taking.code(code)?;
+    }
+    // In their order there is only one way to write them.
+    if !is_old && whole(folder, CODES)? != codes {
+        return Err("codes.bin has others than the accounts".to_string());
+    }
+    let ignored = [(CODES, open(folder, CODES).is_ok()), ("next_state_root", field("next_state_root").is_some())];
+    let ignored: Vec<&str> = if is_old { ignored.iter().filter(|(_, is_there)| *is_there).map(|(name, _)| *name).collect() } else { vec!["next_state_root"] };
+    let unchecked = if ignored.is_empty() { String::new() } else { format!("bundle format n42-cp1-bundle/{}: NOT checked: {}", 2 - is_old as u8, ignored.join(", ")) };
+    Ok(Bundle { taking, next, proof, unchecked })
+}
+
+/// Hashes can have large letters too.
+fn is_same(given: &Json, own: &Json) -> bool {
+    match (given, own) {
+        (Json::Text(given), Json::Text(own)) => given.eq_ignore_ascii_case(own),
+        _ => given == own,
+    }
+}
+
+fn open(folder: &str, name: &str) -> Result<BufReader<File>, String> {
+    File::open(format!("{folder}/{name}")).map(BufReader::new).map_err(|error| format!("{name}: {error}"))
+}
+
+fn whole(folder: &str, name: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    open(folder, name)?.read_to_end(&mut bytes).map_err(|error| format!("{name}: {error}"))?;
+    Ok(bytes)
+}
+
+fn sum_of(folder: &str, name: &str) -> Result<String, String> {
+    let (mut file, mut hash, mut part) = (open(folder, name)?, Sha256::new(), vec![0; 1 << 20]);
+    loop {
+        match file.read(&mut part).map_err(|error| format!("{name}: {error}"))? {
+            0 => return Ok(text(&hash.finish())),
+            count => hash.update(&part[..count]),
+        }
+    }
+}
+
+/// The digits behind `0x`.
+fn digits(word: &str) -> Option<&str> {
+    word.strip_prefix("0x").filter(|digits| !digits.is_empty() && digits.bytes().all(|digit| digit.is_ascii_hexdigit()))
+}
+
+/// The certificate, and the headers from the lowest one up to the block that it names.
+fn read_proof(bytes: &[u8], genesis: Hash) -> Result<(Certificate, Vec<Header>), String> {
+    let short = |_| "commit-qc.bin is too short, or too long".to_string();
+    let mut input = Reader::new(bytes);
+    let proof = Certificate::decode(input.bytes(LONGEST_CERTIFICATE).map_err(short)?).map_err(|error| format!("the certificate: {error:?}"))?;
+    let mut headers: Vec<Header> = Vec::new();
+    let mut expected = if let Certificate::Of { block, .. } = &proof { *block } else { genesis };
+    for _ in 0..input.u16().map_err(short)? {
+        let bytes = input.bytes(LONGEST_HEADER).map_err(short)?;
+        let header = Header::decode(bytes).map_err(|error| format!("a header: {error:?}"))?;
+        let is_next = headers.last().is_none_or(|last| header.number.checked_add(1) == Some(last.number));
+        if keccak256(bytes) != expected || header.encode() != bytes || !is_next {
+            return Err(format!("the headers down to block {} aren't one chain", header.number));
+        }
+        expected = header.parent;
+        headers.push(header);
+    }
+    input.finish().map_err(short)?;
+    headers.reverse();
+    let (Some(first), Some(last)) = (headers.first(), headers.last()) else { return Err("there are no headers".to_string()) };
+    // `BLOCKHASH` needs those of 256 blocks.
+    if last.number < 3 || first.number != last.number.saturating_sub(NEEDED as u64).max(1) || (first.number == 1 && first.parent != genesis) {
+        return Err(format!("the headers of blocks {} to {} aren't those that are needed", first.number, last.number));
+    }
+    Ok((proof, headers))
+}
+
+fn read_rows(folder: &str, root: &Hash) -> Result<Rows, String> {
+    let mut rows = Rows { all: BTreeMap::new(), codes: BTreeMap::new(), accounts: 0, empty: 0, empty_with_slots: 0 };
+    let (mut file, mut line, mut last) = (open(folder, ROWS)?, Vec::new(), Vec::new());
+    for number in 1u64.. {
+        line.clear();
+        // It may be long, as it has a contract with all that it stores.
+        file.read_until(b'\n', &mut line).map_err(|error| format!("{ROWS}: {error}"))?;
+        if line.is_empty() && number > 1 {
+            break;
+        }
+        let row = line.strip_suffix(b"\n").and_then(|row| std::str::from_utf8(row).ok()).ok_or_else(|| format!("{ROWS}: line {number} has no end"))?;
+        let Json::Object(fields) = parse(row).map_err(|why| format!("{ROWS}: line {number}: {why}"))? else { return Err(format!("{ROWS}: line {number} is no object")) };
+        if number == 1 {
+            if !matches!(&fields[..], [(name, Json::Text(given))] if name == "root" && given.eq_ignore_ascii_case(&format!("0x{}", text(root)))) {
+                return Err(format!("{ROWS} is of another state"));
+            }
+            continue;
+        }
+        let address = rows.add(&fields).ok_or_else(|| format!("{ROWS}: line {number} is wrong"))?;
+        if address <= last {
+            return Err(format!("{ROWS}: line {number} isn't in its order"));
+        }
+        last = address;
+    }
+    Ok(rows)
+}
+
+impl Rows {
+    /// Its address, or nothing if it isn't as the form has it.
+    fn add(&mut self, fields: &[(String, Json)]) -> Option<Vec<u8>> {
+        const KEYS: [&str; 5] = ["address", "balance", "nonce", "code", "storage"];
+        if !fields.iter().all(|(name, _)| KEYS.contains(&name.as_str())) {
+            return None;
+        }
+        let field = |name: &str| fields.iter().find(|(other, _)| other == name).map(|(_, value)| value);
+        let word = |name: &str| if let Some(Json::Text(word)) = field(name) { digits(word) } else { None };
+        // Some leave out a zero.
+        let number = |name: &str| if field(name).is_none() { Some(U256::ZERO) } else { U256::from_bytes(&hex(word(name)?).ok()?) };
+        let address: [u8; 20] = word("address").filter(|address| address.len() == 40).and_then(|address| hex(address).ok())?.try_into().ok()?;
+        let code = match field("code") {
+            None => Vec::new(),
+            Some(Json::Text(empty)) if empty == "0x" => Vec::new(),
+            Some(_) => word("code").filter(|code| code.len() % 2 == 0).and_then(|code| hex(code).ok())?,
+        };
+        let account = Account { nonce: number("nonce")?.to_u64()?, balance: number("balance")?, code_hash: if code.is_empty() { NO_CODE } else { keccak256(&code) } };
+        let slots: &[(String, Json)] = match field("storage") {
+            None => &[],
+            Some(Json::Object(slots)) => slots,
+            Some(_) => return None,
+        };
+        let before = self.all.len();
+        for (slot, value) in slots {
+            let part = |word: &str| digits(word).filter(|word| word.len() == 64).and_then(|word| <Hash>::try_from(hex(word).ok()?).ok());
+            let Json::Text(value) = value else { return None };
+            let (slot, value) = (part(slot)?, part(value).filter(|value| *value != [0; 32])?);
+            let name = slot_name(&address, &slot);
+            self.all.insert(key_of(&name), (name, value.to_vec()));
+        }
+        // The same slot in small and in large letters.
+        if self.all.len() != before + slots.len() {
+            return None;
+        }
+        self.accounts += 1;
+        self.empty += account.is_empty() as u64;
+        self.empty_with_slots += (account.is_empty() && !slots.is_empty()) as u64;
+        if !code.is_empty() {
+            self.codes.insert(account.code_hash, code);
+        }
+        self.all.insert(key_of(&address), (address.to_vec(), account.encode()));
+        Some(address.to_vec())
+    }
+}
+
+/// How many slots the tree has, by the start of its file, which has to be about this chain and block.
+fn next_slot(tree: &[u8], chain: u64, genesis: &Hash, head: &Header, root: &Hash) -> Result<u64, String> {
+    let start = [b"N42QMDB\x03", &chain.to_le_bytes()[..], genesis, &head.number.to_le_bytes(), &head.hash(), root].concat();
+    if tree.len() < FRAME || tree[..120] != start || tree[120..128] != tree[128..136] {
+        return Err("the tree is of another block or form".to_string());
+    }
+    let end = tree.len() - 32;
+    if blake3(&tree[..end]) != tree[end..] {
+        return Err("the tree has another hash than its file says".to_string());
+    }
+    let slots = u64::from_le_bytes(tree[120..128].try_into().unwrap());
+    // The shortest record has 41 bytes for one slot, or 43 for a whole twig.
+    Some(slots).filter(|slots| *slots > 0 && *slots <= TWIG * ((end - 144) as u64 / 41 + 1)).ok_or_else(|| "the tree has fewer records than slots".to_string())
+}

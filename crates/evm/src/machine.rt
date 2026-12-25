@@ -10,6 +10,7 @@ use crate::gas::{self, words, End, Exhausted, Gas};
 use crate::precompile;
 use crate::run::{Block, Transaction};
 use crate::state::{Code, Mark, Source, State};
+use crate::trace::Trace;
 use crate::word::Word;
 use crate::{Address, Hash, Log, NotSupported};
 
@@ -26,6 +27,7 @@ pub enum Input {
 }
 
 pub struct Call {
+    pub opcode: u8,
     pub caller: Address,
     /// The account that this is about: it pays, and its storage is used.
     pub account: Address,
@@ -47,6 +49,7 @@ pub struct Call {
 }
 
 pub struct Creation {
+    pub opcode: u8,
     pub caller: Address,
     pub account: Address,
     pub code: Vec<u8>,
@@ -116,26 +119,28 @@ pub struct Context<'a> {
 pub struct Machine<'a, 's, S: Source> {
     pub state: State<'s, S>,
     pub context: Context<'a>,
+    /// If anybody wants to see the calls.
+    pub trace: Option<Trace>,
     frames: Vec<Frame>,
     memory: Vec<u8>,
 }
 
 impl<'a, 's, S: Source> Machine<'a, 's, S> {
     pub fn new(state: State<'s, S>, context: Context<'a>) -> Machine<'a, 's, S> {
-        Machine { state, context, frames: Vec::new(), memory: Vec::new() }
+        Machine { state, context, trace: None, frames: Vec::new(), memory: Vec::new() }
     }
 
     /// Runs a transaction's own call to its end, with all calls below it.
     pub fn call(&mut self, call: Call) -> Result<Ended, NotSupported> {
         match self.begin_call(call)? {
-            Some(ended) => Ok(ended),
+            Some(ended) => Ok(self.traced(ended)),
             None => self.go(),
         }
     }
 
     pub fn create(&mut self, creation: Creation) -> Result<Ended, NotSupported> {
         match self.begin_creation(creation) {
-            Some(ended) => Ok(ended),
+            Some(ended) => Ok(self.traced(ended)),
             None => self.go(),
         }
     }
@@ -160,12 +165,24 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
                 }
             };
             if let Some(ended) = ended {
+                let ended = self.traced(ended);
                 if self.frames.is_empty() {
                     return Ok(ended);
                 }
                 self.give_to_caller(ended);
             }
         }
+    }
+
+    /// Tells the trace of the end, if there is one.
+    fn traced(&mut self, ended: Ended) -> Ended {
+        if let Some(trace) = &mut self.trace {
+            match ended.kind {
+                Kind::Creation(address) if ended.end == End::Good => trace.end(self.state.logs.len(), ended.end, &ended.gas, &self.state.code_of(&address).bytes),
+                _ => trace.end(self.state.logs.len(), ended.end, &ended.gas, &ended.output),
+            }
+        }
+        ended
     }
 
     /// `None` if a new frame has to run first.
@@ -177,6 +194,12 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
             is_account_paid: call.is_account_paid,
             kind: Kind::Call(call.output.0, call.output.1),
         };
+        if let Some(trace) = &mut self.trace {
+            let input = given(call.input, &self.context, &self.memory);
+            // A borrowed code runs as the one who borrows it.
+            let from = if call.opcode == 0xf4 { call.account } else { call.caller };
+            trace.begin(self.state.logs.len(), call.opcode, from, call.code_at, call.value, call.gas.left, input);
+        }
         if self.frames.len() > DEEPEST {
             return Ok(Some(ended));
         }
@@ -187,11 +210,7 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
             }
         }
         if let Some(number) = precompile::number(&call.code_at) {
-            let input: &[u8] = match call.input {
-                Input::Transaction => &self.context.transaction.data,
-                Input::None => &[],
-                Input::Memory(from, length) => &self.memory[from..from + length],
-            };
+            let input = given(call.input, &self.context, &self.memory);
             ended.end = match precompile::run(number, input, ended.gas.left)? {
                 Some((price, output)) => {
                     ended.gas.left -= price;
@@ -238,6 +257,9 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
             is_account_paid: creation.is_account_paid,
             kind,
         };
+        if let Some(trace) = &mut self.trace {
+            trace.begin(self.state.logs.len(), creation.opcode, creation.caller, creation.account, creation.value, creation.gas.left, &creation.code);
+        }
         // This stays, even if the creation fails.
         self.state.raise_nonce(&creation.caller);
         self.state.warm(&creation.account);
@@ -575,7 +597,12 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
                     frame.gas.pay(gas::ACCOUNT_WRITE)?;
                     frame.gas.pay_state(gas::NEW_ACCOUNT)?;
                 }
+                let balance = self.state.account(&frame.account).balance;
                 self.state.destroy(&frame.account, &heir);
+                if let Some(trace) = &mut self.trace {
+                    trace.begin(self.state.logs.len(), opcode, frame.account, heir, balance, 0, &[]);
+                    trace.end(self.state.logs.len(), End::Good, &Gas::new(0, 0), &[]);
+                }
                 return Err(Stop::End(End::Good, Vec::new()));
             }
             // Also 0xfe, which is meant to be none.
@@ -585,11 +612,7 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
     }
 
     fn input(&self, frame: &Frame) -> &[u8] {
-        match frame.input {
-            Input::Transaction => &self.context.transaction.data,
-            Input::None => &[],
-            Input::Memory(from, length) => &self.memory[from..from + length],
-        }
+        given(frame.input, &self.context, &self.memory)
     }
 
     /// Pays for reaching an account, whose first access costs more.
@@ -702,6 +725,7 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
         }
         let account = if opcode == 0xf1 || opcode == 0xfa { to } else { frame.account };
         Err(Stop::Call(Call {
+            opcode,
             caller: if opcode == 0xf4 { frame.caller } else { frame.account },
             account,
             code_at: to,
@@ -732,7 +756,13 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
         let caller = self.state.account(&frame.account);
         // This frame isn't among the others while it runs.
         let is_too_deep = self.frames.len() + 1 > DEEPEST;
+        let opcode = if has_salt { 0xf5 } else { 0xf0 };
         if is_too_deep || caller.nonce == u64::MAX || caller.balance.is_below(value) {
+            if let Some(trace) = &mut self.trace {
+                let gas = Gas::new(frame.gas.left - frame.gas.left / 64, 0);
+                trace.begin(self.state.logs.len(), opcode, frame.account, [0; 20], value, gas.left, &self.memory[from..from + length]);
+                trace.end(self.state.logs.len(), End::Revert, &gas, &[]);
+            }
             frame.push(Word::ZERO)?;
             return Ok(());
         }
@@ -748,7 +778,15 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
         let given = frame.gas.left - frame.gas.left / 64;
         frame.gas.pay(given)?;
         let gas = Gas::new(given, frame.gas.reservoir);
-        Err(Stop::Creation(Creation { caller: frame.account, account, code, value, gas, is_account_paid }))
+        Err(Stop::Creation(Creation { opcode, caller: frame.account, account, code, value, gas, is_account_paid }))
+    }
+}
+
+fn given<'m>(input: Input, context: &'m Context<'_>, memory: &'m [u8]) -> &'m [u8] {
+    match input {
+        Input::Transaction => &context.transaction.data,
+        Input::None => &[],
+        Input::Memory(from, length) => &memory[from..from + length],
     }
 }
 

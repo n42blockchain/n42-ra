@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use profile::views::Marks;
@@ -88,8 +89,18 @@ impl Keys for Plain {
     }
 }
 
+thread_local! {
+    /// The member of this test, which signed only what the test shows.
+    pub static ME: Cell<usize> = const { Cell::new(3) };
+}
+
+/// The three others.
+fn others() -> impl Iterator<Item = usize> {
+    (0..4usize).filter(|member| *member != ME.get())
+}
+
 pub fn certify(phase: Phase, view: u64, block: Hash) -> Certificate {
-    let votes: Vec<(usize, Signature)> = (0..3usize).map(|member| (member, sign(member, phase, view, &block))).collect();
+    let votes: Vec<(usize, Signature)> = others().map(|member| (member, sign(member, phase, view, &block))).collect();
     Certificate::Of { view, block, joined: join(4, &votes).expect("the votes are right") }
 }
 
@@ -100,6 +111,7 @@ fn config(me: usize, members: usize, tenure: u64) -> Config {
 }
 
 fn start(me: usize, tenure: u64, record: Record, head: Link) -> Result<Member<Plain>, Refused> {
+    ME.set(me);
     Member::new(config(me, 4, tenure), Plain { me, members: 4 }, record, head, true)
 }
 
@@ -151,8 +163,15 @@ struct One {
 impl One {
     /// With tenure 8, member 0 leads the views 1 to 7.
     fn new(me: usize) -> One {
+        One::with_floor(me, 0)
+    }
+
+    /// One that lost its record before, and whose wait is over.
+    fn with_floor(me: usize, floor: u64) -> One {
+        ME.set(me);
+        let marks = Marks { floor, ..Marks::default() };
         let mut one = One {
-            member: start(me, 8, Record::new(), GENESIS).expect("the record is right"),
+            member: start(me, 8, Record { marks, ..Record::new() }, GENESIS).expect("the record is right"),
             disk: true,
             records: Vec::new(),
             now: BEGIN,
@@ -561,7 +580,8 @@ fn a_conflicting_commit_stops_the_member_for_good() {
     assert_eq!(one.member.committed(), first);
     let end = one.step(decide(2, child.hash));
     assert_eq!(end, [Action::Halt { reason: Halt::Conflict }]);
-    assert_eq!(one.records.last().expect("it wrote").halted, Some(Halt::Conflict));
+    let last = one.records.last().expect("it wrote");
+    assert_eq!((last.halted, last.proofs.clone()), (Some(Halt::Conflict), vec![certify(Phase::Commit, 2, child.hash), certify(Phase::Commit, 1, first.hash)]));
     assert_eq!(one.step(propose(0, 3, block(first, 3, 0), certify(Phase::Vote, 1, first.hash))), []);
 }
 
@@ -650,7 +670,7 @@ fn give_up(member: usize, view: u64, highest: Certificate) -> Event {
 }
 
 pub fn timeout(view: u64, highest: Certificate) -> TimeoutCertificate {
-    let votes: Vec<(usize, Signature)> = (0..3usize).map(|at| (at, sign(at, Phase::Timeout, view, &[0; 32]))).collect();
+    let votes: Vec<(usize, Signature)> = others().map(|at| (at, sign(at, Phase::Timeout, view, &[0; 32]))).collect();
     TimeoutCertificate { view, joined: join(4, &votes).expect("the votes are right"), highest }
 }
 
@@ -808,20 +828,15 @@ fn a_new_leader_proposes_on_the_highest_lock_that_anyone_told() {
     let first = block(GENESIS, 1, 0);
     let mut one = One::new(1);
     one.steps([Event::Arrived { block: first }]);
-    let message = Message::NewView {
-        view: 8,
-        timeout: timeout(1, Certificate::Start),
-        leader: 1,
-        signature: sign(1, Phase::NewView, 8, &[0; 32]),
-    };
-    one.step(Event::Received { message });
+    one.step(Event::Reported { proof: Proof::Timeout(timeout(1, Certificate::Start)) });
     assert_eq!((one.member.view(), one.member.lock_view()), (8, 0));
     let highest = certify(Phase::Vote, 1, first.hash);
     let late = |signature| Message::Timeout { view: 1, highest: highest.clone(), sender: 3, signature, timeout: None };
-    // If its signature is wrong, nothing in it counts.
-    assert_eq!(one.step(Event::Received { message: late([0; 96]) }), []);
+    // The certificate counts even if the signature beside it is wrong.
+    assert_eq!(one.step(Event::Received { message: late([0; 96]) }), [Action::Run { block: first.hash }]);
+    assert_eq!((one.member.forged(), one.member.lock_view()), (1, 1));
     let message = late(sign(3, Phase::Timeout, 1, &[0; 32]));
-    assert_eq!(one.step(Event::Received { message }), [Action::Run { block: first.hash }]);
+    assert_eq!(one.step(Event::Received { message }), []);
     one.step(Event::Ran { block: first.hash, verdict: Verdict::Good });
     one.now = one.member.next_deadline();
     assert_eq!(one.step(Event::Tick), [Action::Build { view: 8, parent: first.hash, proof: Certificate::Start }]);
@@ -839,6 +854,15 @@ fn a_new_leader_proposes_on_the_highest_lock_that_anyone_told() {
 fn a_forged_timeout_moves_nobody_out_of_its_view() {
     let first = block(GENESIS, 1, 0);
     let certificate = certify(Phase::Vote, 1, first.hash);
+    // The certificate is new here. The member stays for the second vote that it owes, and the Timeout isn't counted.
+    let mut one = One::new(1);
+    one.steps([propose(0, 1, first, Certificate::Start), Event::Arrived { block: first }]);
+    one.steps(good(first));
+    let message = Message::Timeout { view: 2, highest: certificate.clone(), sender: 3, signature: [7; 96], timeout: None };
+    assert_eq!(votes(&one.step(Event::Received { message })), [(Phase::Commit, 1, first.hash)]);
+    assert_eq!((one.member.view(), one.member.lock_view(), one.member.forged()), (1, 1, 1));
+    let counted = [0, 3].map(|sender| timeouts(&one.step(give_up(sender, 2, Certificate::Start))));
+    assert_eq!(counted, [vec![], vec![(2, 1)]]);
     let mut one = One::new(1);
     one.steps([propose(0, 1, first, Certificate::Start), Event::Arrived { block: first }]);
     one.steps(good(first));
@@ -850,9 +874,9 @@ fn a_forged_timeout_moves_nobody_out_of_its_view() {
     assert_eq!((one.member.view(), one.member.forged()), (2, 1));
     // The true leader of the next turn sends one that a quorum never signed.
     let mut forged = timeout(20, Certificate::Start);
-    forged.view = 7;
+    forged.view = 15;
     let view = one.member.view();
-    one.step(new_view(1, 8, forged));
+    one.step(new_view(2, 16, forged));
     assert_eq!((one.member.view(), one.member.forged()), (view, 2));
 }
 
@@ -874,6 +898,7 @@ fn a_leader_that_is_behind_gives_up_at_once() {
 
 #[test]
 fn a_member_that_owes_its_second_vote_is_not_lured_away() {
+    ME.set(1);
     let first = block(GENESIS, 1, 0);
     let certificate = certify(Phase::Vote, 1, first.hash);
     // It has the first round's certificate, but the block is still running.
@@ -986,7 +1011,7 @@ fn what_nobody_signed_changes_nothing() {
     let first = block(GENESIS, 1, 0);
     let forged: Vec<(usize, Signature)> = (0..3usize).map(|member| (member, [7; 96])).collect();
     let certificate = Certificate::Of { view: 1, block: first.hash, joined: join(4, &forged).expect("three votes") };
-    let mut one = One::new(1);
+    let mut one = One::new(0);
     one.step(Event::Arrived { block: first });
     let messages = [
         Message::Prepared { view: 1, block: first.hash, certificate: certificate.clone() },
@@ -1270,6 +1295,10 @@ fn a_restart_keeps_the_proof_that_a_view_is_over() {
 }
 
 pub fn new_view(leader: usize, view: u64, timeout: TimeoutCertificate) -> Event {
+    // Nobody else sends one in the name of the member of this test, which hears of the certificate in another way.
+    if leader == ME.get() {
+        return Event::Reported { proof: Proof::Timeout(timeout) };
+    }
     let signature = sign(leader, Phase::NewView, view, &[0; 32]);
     Event::Received { message: Message::NewView { view, timeout, leader: leader as u32, signature } }
 }
@@ -1444,7 +1473,7 @@ fn a_leader_waits_for_no_more_than_the_next_slot() {
     let mut one = One::new(1);
     // Half a second before a slot.
     one.now = BEGIN + 15_500;
-    one.step(new_view(1, 8, timeout(1, Certificate::Start)));
+    one.step(Event::Reported { proof: Proof::Timeout(timeout(1, Certificate::Start)) });
     assert_eq!((one.member.view(), one.member.next_deadline()), (8, BEGIN + 16_000));
 }
 
@@ -1466,6 +1495,7 @@ fn a_child_of_the_lock_may_have_an_older_certificate() {
 /// leader would have to build on a block that nobody has (ruling 52).
 #[test]
 fn a_restart_tells_of_no_certificate_whose_block_is_missing() {
+    ME.set(1);
     let first = block(GENESIS, 1, 0);
     let high = certify(Phase::Vote, 3, first.hash);
     let mut one = One::new(1);
@@ -1658,7 +1688,7 @@ fn a_member_that_lost_its_record_waits_for_a_floor() {
     one.member = start(1, 8, record, GENESIS).expect("the record is right");
     one.step(Event::Start);
     one.now += 20_000;
-    one.step(new_view(1, 40, timeout(39, Certificate::Start)));
+    one.step(Event::Reported { proof: Proof::Timeout(timeout(39, Certificate::Start)) });
     one.now += 8_000;
     assert!(!one.step(Event::Tick).iter().any(|action| matches!(action, Action::Build { .. })));
 
@@ -1697,8 +1727,8 @@ fn a_report_has_the_certificate_that_leads_furthest() {
     one.step(relay(3, 12, Certificate::Start, &timeout(12, Certificate::Start)));
     assert_eq!(one.member.report().map(|(view, _)| view), Some(16));
 
-    // And from another member, it moves this one.
-    let mut other = One::new(1);
+    // And from another member, it moves this one, which had a floor, as its key is in it.
+    let mut other = One::with_floor(1, 1);
     let (_, proof) = one.member.report().expect("there is one");
     other.step(Event::Reported { proof });
     assert_eq!(other.member.view(), 16);
@@ -1828,10 +1858,11 @@ fn who_is_silent_still_shows_the_way_out() {
     assert_eq!((one.member.view(), one.member.report()), (16, None));
     let Some(proof) = one.member.way_out(9) else { panic!("it has one") };
     assert_eq!(proof, Proof::Timeout(timeout(9, Certificate::Start)));
-    // And another member takes it.
-    let mut other = One::new(1);
+    // And another member takes it, which had a floor, as its key is in it.
+    let mut other = One::with_floor(1, 1);
     other.step(Event::Reported { proof });
     assert_eq!(other.member.view(), 16);
+    ME.set(0);
     // A damaged lock is worth nothing. The other certificate still is.
     let damaged = Certificate::Of { view: 20, block: first.hash, joined: join(4, &[(0, [1; 96]), (1, [2; 96]), (2, [3; 96])]).unwrap() };
     let halted = Record { view: 21, lock: damaged, timeout: Some(timeout(9, Certificate::Start)), halted: Some(Halt::Conflict), ..Record::new() };
@@ -1922,6 +1953,7 @@ fn a_leader_completes_the_second_round_of_a_view_that_it_left() {
 /// A commit counts by any road, and one of another chain is never passed over (ruling 60, 4).
 #[test]
 fn an_older_commit_of_another_chain_stops_the_member() {
+    ME.set(2);
     let (first, other) = (block(GENESIS, 1, 0), block(GENESIS, 2, 1));
     let second = block(first, 3, 0);
     let stops = |actions: &[Action]| actions.contains(&Action::Halt { reason: Halt::Conflict });
@@ -1937,9 +1969,404 @@ fn an_older_commit_of_another_chain_stops_the_member() {
     assert!(stops(&one.steps(known)));
 }
 
+/// The disk is slow when a commit of an earlier view comes, whose block isn't here.
+#[test]
+fn a_learned_commit_is_durable_before_the_next_signature() {
+    let (first, hidden) = (block(GENESIS, 1, 0), block(GENESIS, 1, 7));
+    let next = block(first, 8, 1);
+    // A Timeout that is said again, one that waits for its record, one for those behind, a second vote and a report.
+    for case in 0..5u32 {
+        for (comes, by_range) in [(true, false), (true, true), (false, false)] {
+            let mut one = One::new(2);
+            one.now = BEGIN + 9000;
+            one.steps([Event::Arrived { block: first }, new_view(1, 8, timeout(7, certify(Phase::Vote, 1, first.hash)))]);
+            one.steps(good(first));
+            let steps = |one: &mut One, events: Vec<Event>| -> (Vec<Action>, u64) {
+                let (mut all, mut last) = (Vec::new(), 0);
+                for event in events {
+                    for action in one.member.step(one.now, event) {
+                        if let Action::Record { ticket, record } = action {
+                            one.records.push(record);
+                            last = ticket;
+                        } else {
+                            all.push(action);
+                        }
+                    }
+                }
+                (all, last)
+            };
+            if case == 2 {
+                // Two others take it further, and it has nothing to show for that.
+                one.steps([give_up(0, 16, Certificate::Start), give_up(3, 17, Certificate::Start)]);
+            }
+            if case == 0 {
+                one.now = one.member.next_deadline();
+                assert_eq!(timeouts(&one.step(Event::Tick)).len(), 1);
+            }
+            if case == 3 {
+                one.steps([propose(1, 8, next, certify(Phase::Vote, 1, first.hash)), Event::Arrived { block: next }]);
+                one.steps(good(next));
+            }
+            let mut before = 0;
+            if case == 1 {
+                one.now = one.member.next_deadline();
+                before = steps(&mut one, vec![Event::Tick]).1;
+            } else if case == 3 {
+                before = steps(&mut one, vec![prepared(8, next.hash)]).1;
+            }
+            // The second vote is for the lock, so only a later commit is news there.
+            // It may come alone, or by a range whose blocks didn't run yet.
+            let link = if case == 3 { block(next, 9, 1) } else { block(first, 6, 7) };
+            let commit = match (by_range, case) {
+                (true, 3) => range(&[first, next, link]),
+                (true, _) => range(&[first, link]),
+                (false, 3) => decide(9, link.hash),
+                (false, _) => decide(6, hidden.hash),
+            };
+            let learned = if comes { steps(&mut one, vec![commit]).1 } else { 0 };
+            assert_eq!(learned > 0, comes, "{case}");
+            assert!(!comes || one.records.last().unwrap().unplaced.last().is_some_and(|commit| commit.view() >= 6));
+            let mut sent = Vec::new();
+            match case {
+                0 => {
+                    one.now += 100_000;
+                    let (all, ticket) = steps(&mut one, vec![Event::Tick]);
+                    sent.extend(all);
+                    before = if comes { 0 } else { ticket };
+                }
+                2 => sent.extend(steps(&mut one, vec![give_up(1, 12, Certificate::Start)]).0),
+                _ => {}
+            }
+            sent.extend(steps(&mut one, vec![Event::Recorded { ticket: before }]).0);
+            let signs = |sent: &[Action]| !timeouts(sent).is_empty() || !votes(sent).is_empty();
+            if case == 4 {
+                assert_eq!(one.member.report().is_some(), !comes);
+            } else {
+                assert_eq!(signs(&sent), !comes, "{case}");
+            }
+            if comes {
+                sent = steps(&mut one, vec![Event::Recorded { ticket: 1000 }, give_up(1, 12, Certificate::Start)]).0;
+                // No second vote beside a commit whose block is missing, though that was on its way.
+                assert_eq!(signs(&sent) || case == 4 && one.member.report().is_some(), case != 3, "{case}");
+            }
+        }
+    }
+}
+
+/// It learns a commit whose block is missing, and then a higher certificate becomes its lock. It stops after any of its writes.
+#[test]
+fn a_restart_remembers_a_commit_that_waited_for_its_block() {
+    let (first, hidden) = (block(GENESIS, 1, 0), block(GENESIS, 1, 7));
+    let next = block(first, 8, 1);
+    for me in [1usize, 2] {
+        let mut one = One::new(me);
+        let lock = certify(Phase::Vote, 5, first.hash);
+        one.now = BEGIN + 9000;
+        one.steps([Event::Arrived { block: first }, new_view(1, 8, timeout(7, certify(Phase::Vote, 1, first.hash)))]);
+        one.steps(good(first));
+        one.records.clear();
+        one.step(decide(4, hidden.hash));
+        one.step(new_view(1, 8, timeout(7, lock.clone())));
+        one.step(prepared(9, block(next, 9, 1).hash));
+        assert_eq!(one.member.lock_view(), 9);
+        for record in one.records.clone() {
+            assert_eq!(record.unplaced, [certify(Phase::Commit, 4, hidden.hash)]);
+            // The view after it is its own to lead, or it hears a proposal there.
+            let mut again = One::new(me);
+            again.member = start(me, 8, Record { highest: lock.clone(), ..record }, GENESIS).unwrap();
+            again.now = BEGIN + 9000;
+            let mut all = again.steps([Event::Start, Event::Stored { block: first }]);
+            all.extend(again.steps(good(first)));
+            all.extend(again.step(new_view(1, 12, timeout(11, lock.clone()))));
+            again.now += 7000;
+            all.extend(again.step(Event::Tick));
+            let block = block(first, 12, 1);
+            all.extend(again.steps([propose(1, 12, block, lock.clone()), Event::Arrived { block }]));
+            all.extend(again.steps(good(block)));
+            all.extend(again.step(prepared(12, block.hash)));
+            assert_eq!(votes(&all), []);
+            assert!(!all.iter().any(|action| matches!(action, Action::Build { .. })) && all.contains(&Action::Fetch { block: hidden.hash }));
+        }
+    }
+}
+
+/// A block of the view of the lock, which isn't the one of the lock, comes as a commit by a range. Nothing of the range becomes final.
+#[test]
+fn a_range_is_compared_with_the_lock_first() {
+    let blocks = chain_to(3);
+    for is_slow in [false, true] {
+        let mut one = One::new(2);
+        // With a slow disk the member is still on its way to the view after the lock.
+        one.disk = !is_slow;
+        one.step(prepared(3, [23; 32]));
+        one.disk = true;
+        assert_eq!(one.step(range(&blocks[1..])), [Action::Halt { reason: Halt::Conflict }]);
+        assert_eq!(one.member.committed(), GENESIS);
+    }
+}
+
+/// No block becomes final in the step that finds a commit of another chain.
+#[test]
+fn all_known_commits_are_compared_before_one_is_carried_out() {
+    let blocks = chain_to(3);
+    let other = block(GENESIS, 2, 1);
+    for (view, rival) in [(1, other.hash), (2, other.hash), (2, blocks[2].hash)] {
+        let mut one = One::new(2);
+        one.steps([decide(view, rival), decide(3, blocks[3].hash)]);
+        one.steps([Event::Arrived { block: blocks[1] }, Event::Arrived { block: blocks[2] }]);
+        let end = one.step(Event::Arrived { block: blocks[3] });
+        if rival == other.hash {
+            assert_eq!((end, one.member.committed()), (vec![Action::Halt { reason: Halt::Conflict }], GENESIS));
+        } else {
+            assert_eq!(one.member.committed(), blocks[3]);
+        }
+    }
+}
+
+fn is_silent(one: &One) -> bool {
+    one.records.last().is_some_and(|record| record.abstains)
+}
+
+/// What somebody else signed with the key of member 1 in this view.
+fn own_messages(view: u64) -> Vec<Event> {
+    let signature = |phase: Phase, block: Hash| sign(1, phase, view, &block);
+    let lead = Certificate::Start;
+    let given_up = Message::Timeout { view, highest: lead.clone(), sender: 1, signature: signature(Phase::Timeout, [0; 32]), timeout: None };
+    let new = Message::NewView { view, timeout: timeout(view - 1, lead), leader: 1, signature: signature(Phase::NewView, [0; 32]) };
+    let block = block(GENESIS, view, 9);
+    vec![
+        propose(1, view, block, Certificate::Start),
+        vote_of(1, Phase::Vote, view, block.hash, signature(Phase::Vote, block.hash), None),
+        vote_of(1, Phase::Commit, view, block.hash, signature(Phase::Commit, block.hash), None),
+        Event::Received { message: given_up },
+        Event::Received { message: new },
+    ]
+}
+
+fn blocks_commit(view: u64, block: Hash) -> Certificate {
+    let Event::Received { message: Message::Decide { certificate, .. } } = own_certificates(view, block).swap_remove(1) else { panic!() };
+    certificate
+}
+
+/// In a certificate that counts the key, whoever `ME` leaves out.
+fn own_certificates(view: u64, block: Hash) -> Vec<Event> {
+    ME.set(0);
+    let events = vec![prepared(view, block), decide(view, block), Event::Reported { proof: Proof::Timeout(timeout(view, Certificate::Start)) }];
+    ME.set(1);
+    events
+}
+
+/// Its record has all that it signed but a NewView, so anything else stops it the first time, also in a view that it has entered long ago.
+#[test]
+fn a_member_that_never_had_a_floor_stops_when_it_hears_its_key() {
+    let blocks = chain_to(20);
+    for at in 0..9usize {
+        for restarts in [false, true] {
+            let mut one = One::new(1);
+            one.steps([range(&blocks[1..=10])]);
+            let heard = |view: u64| {
+                let shown = Event::Shown { commits: vec![blocks_commit(view, blocks[view as usize].hash)] };
+                [own_messages(view), own_certificates(view, blocks[view as usize].hash), vec![shown]].concat()[at].clone()
+            };
+            if restarts {
+                let last = one.records.last().unwrap().clone();
+                let head = blocks[last.committed.view() as usize];
+                one.member = start(1, 8, last, head).unwrap();
+            }
+            let is_halted = |one: &One| one.records.last().unwrap().halted.is_some();
+            // Its marks end before this one, though it has entered view 11.
+            let mut actions = one.step(heard(5));
+            assert_eq!(is_halted(&one), at != 4, "{at}");
+            if at == 4 {
+                actions = one.step(heard(20));
+            }
+            assert!(actions.contains(&Action::Halt { reason: Halt::Signer }) && votes(&actions) == [], "{at}");
+            assert_eq!(one.records.last().unwrap().proofs.len(), 1);
+        }
+    }
+    // What it signed itself is no reason, however often it comes.
+    let mut one = One::new(1);
+    one.steps([Event::Arrived { block: blocks[1] }, propose(0, 1, blocks[1], Certificate::Start)]);
+    one.steps(good(blocks[1]));
+    one.step(range(&blocks[1..=10]));
+    assert_eq!(one.records.last().unwrap().marks.voted, 1);
+    let shown = Event::Shown { commits: vec![blocks_commit(1, blocks[1].hash)] };
+    one.steps([own_certificates(1, blocks[1].hash), vec![shown, own_messages(9)[4].clone()]].concat());
+    assert!(one.records.last().unwrap().halted.is_none() && !is_silent(&one));
+}
+
+/// With a floor, the first time the member waits for a commit above it, also after a restart, and the second time it stops for good.
+#[test]
+fn a_key_that_signs_elsewhere_waits_once_and_then_stops() {
+    let blocks = chain_to(60);
+    let state = |one: &One| { let last = one.records.last().unwrap(); (last.abstains, last.has_heard, last.is_counted, last.marks.floor) };
+    for at in 0..8usize {
+        let heard = |view: u64| [own_messages(view), own_certificates(view, blocks[view as usize].hash)].concat()[at].clone();
+        for restarts in [false, true] {
+            let mut one = One::with_floor(1, 1);
+            one.steps([range(&blocks[1..=10])]);
+            // Its own, from before.
+            one.step(heard(1));
+            assert!(!is_silent(&one), "{at}");
+            assert_eq!(votes(&one.step(heard(20))), []);
+            assert_eq!(state(&one), (true, true, true, 20), "{at}");
+            // Another raises only the view.
+            one.step(heard(24));
+            assert_eq!(state(&one), (true, true, true, 24), "{at}");
+            // No floor of the others ends it, and no commit that isn't above.
+            one.steps([Event::Floor { view: 22 }, range(&blocks[11..=24])]);
+            assert!(state(&one).0);
+            if restarts {
+                let last = one.records.last().unwrap().clone();
+                let head = blocks[last.committed.view() as usize];
+                one.member = start(1, 8, last, head).unwrap();
+                one.steps([Event::Start, Event::Collected { view: 24 }]);
+                assert!(state(&one).0);
+            }
+            one.steps(if one.member.committed() == blocks[24] { vec![range(&blocks[25..=26])] } else { vec![range(&blocks[1..=26])] });
+            for block in &blocks[1..=26] {
+                one.steps(good(*block));
+            }
+            let (abstains, has_heard, is_counted, floor) = state(&one);
+            assert!((abstains, has_heard, is_counted) == (false, false, true) && floor >= 24, "{at} {restarts}");
+            assert!(one.step(heard(40)).contains(&Action::Halt { reason: Halt::Signer }), "{at}");
+            assert_eq!(one.records.last().unwrap().proofs.len(), 1);
+        }
+        // One of a view that is long past waits for a commit that wasn't here before.
+        for restarts in [false, true] {
+            if at == 4 {
+                break;
+            }
+            let mut one = One::with_floor(1, 2);
+            one.steps([range(&blocks[1..=10])]);
+            assert_eq!(votes(&one.step(heard(5))), []);
+            assert_eq!(state(&one), (true, true, true, 11), "{at}");
+            assert_eq!(one.records.last().unwrap().proofs.len(), 1);
+            if restarts {
+                let last = one.records.last().unwrap().clone();
+                let head = blocks[last.committed.view() as usize];
+                one.member = start(1, 8, last, head).unwrap();
+                one.steps([Event::Start, Event::Collected { view: 11 }]);
+            }
+            let from = one.member.committed().view as usize + 1;
+            one.steps([Event::Shown { commits: vec![blocks_commit(10, blocks[10].hash)] }, range(&blocks[from..=11])]);
+            for block in &blocks[1..=11] {
+                one.steps(good(*block));
+            }
+            assert!(state(&one).0, "{at} {restarts}");
+            one.steps([range(&blocks[12..=12])]);
+            one.steps(good(blocks[12]));
+            assert!(!state(&one).0 && state(&one).3 >= 12, "{at} {restarts}");
+        }
+        // A forged one, or one that doesn't name the member, says nothing.
+        let mut other = One::new(0);
+        other.step(heard(20));
+        assert!(!is_silent(&other));
+    }
+    let mut one = One::new(1);
+    one.step(vote_of(1, Phase::Vote, 20, [9; 32], [7; 96], None));
+    assert!(!is_silent(&one) && one.member.forged() == 1);
+}
+
+/// A leader that waits for its slot, or for its lock to run, makes no block any more once it heard its key. The seal is a signature too.
+#[test]
+fn a_leader_that_hears_its_key_asks_for_no_block() {
+    let first = block(GENESIS, 1, 0);
+    for hears in [false, true] {
+        let mut one = One::with_floor(1, 1);
+        one.steps([Event::Arrived { block: first }, prepared(1, first.hash)]);
+        one.steps(good(first));
+        // Half a second before its slot.
+        one.now = BEGIN + 15_500;
+        one.step(Event::Reported { proof: Proof::Timeout(timeout(7, certify(Phase::Vote, 1, first.hash))) });
+        assert_eq!(one.member.view(), 8);
+        let mut all = if hears { one.step(own_messages(20)[1].clone()) } else { vec![] };
+        for _ in 0..4u32 {
+            one.now += 8000;
+            all.extend(one.step(Event::Tick));
+        }
+        assert_eq!(all.iter().any(|action| matches!(action, Action::Build { .. })), !hears);
+    }
+}
+
+/// Two blocks in one view with its own key, whoever made the other signature.
+#[test]
+fn a_member_whose_key_signed_two_blocks_stops_for_good() {
+    let (first, other) = (block(GENESIS, 1, 0), block(GENESIS, 1, 1));
+    let mut one = One::new(1);
+    one.steps([Event::Arrived { block: first }, propose(0, 1, first, Certificate::Start)]);
+    assert_eq!(votes(&one.steps(good(first))), [(Phase::Vote, 1, first.hash)]);
+    let vote = |block: Hash| vote_of(1, Phase::Vote, 1, block, sign(1, Phase::Vote, 1, &block), None);
+    assert_eq!(one.step(vote(first.hash)), []);
+    assert_eq!(one.step(vote(other.hash)), [Action::Halt { reason: Halt::Double }]);
+    assert_eq!(one.records.last().unwrap().proofs.len(), 2);
+}
+
+/// A floor that was too low: the own key above it counts already. Without any floor it doesn't, but reports alone are no longer enough.
+#[test]
+fn a_lost_member_that_hears_its_key_waits_for_a_commit_above_it() {
+    for is_given in [true, false] {
+        let mut one = One::new(1);
+        let marks = Marks { floor: 9 * is_given as u64, ..Marks::default() };
+        one.member = start(1, 8, Record { marks, is_given, ..Record::lost() }, GENESIS).unwrap();
+        one.step(Event::Start);
+        one.steps(is_given.then_some(Event::Collected { view: 9 }));
+        one.step(own_messages(20)[1].clone());
+        let last = one.records.last().unwrap();
+        assert_eq!((last.abstains, last.has_heard, last.is_counted, last.marks.floor), (true, true, is_given, 20));
+        if !is_given {
+            one.step(Event::Floor { view: 24 });
+            assert!(is_silent(&one));
+        }
+        let blocks = chain_to(26);
+        one.step(range(&blocks[1..]));
+        blocks[1..].iter().for_each(|block| drop(one.steps(good(*block))));
+        assert!(!is_silent(&one) && one.records.last().unwrap().marks.floor >= 20, "{is_given}");
+    }
+}
+
+/// The way down from either is unknown here. What the two headers say is enough if the later one can't be above the earlier one.
+#[test]
+fn two_headers_without_a_way_between_them_can_show_a_fork() {
+    ME.set(2);
+    let blocks = chain_to(6);
+    let low = blocks[4];
+    let at = |number: u64, parent: Hash| Link { number, parent, ..block(GENESIS, 9, 1) };
+    let cases = [(at(3, [7; 32]), true), (at(4, [7; 32]), true), (at(5, [7; 32]), true), (at(5, low.hash), false), (at(6, [7; 32]), false), (at(6, low.hash), false)];
+    for (high, is_fork) in cases {
+        for (is_commit, high_first) in [(true, true), (true, false), (false, true), (false, false)] {
+            let certified = if is_commit { decide(9, high.hash) } else { prepared(9, high.hash) };
+            let mut parts = [[decide(4, low.hash), Event::Arrived { block: low }], [certified, Event::Arrived { block: high }]];
+            if high_first {
+                parts.reverse();
+            }
+            let mut one = One::new(2);
+            let all = one.steps(parts.concat());
+            assert_eq!(all.contains(&Action::Halt { reason: Halt::Conflict }), is_fork, "{high:?} {is_commit} {high_first}");
+            assert_eq!(one.records.last().expect("it wrote").proofs.len(), if is_fork { 2 } else { 0 });
+        }
+    }
+}
+
+/// Two commits of one view, whose blocks are both missing, below a higher lock.
+#[test]
+fn two_commits_of_one_view_stop_the_member_wherever_its_lock_stands() {
+    let first = block(GENESIS, 1, 0);
+    for restarts in [false, true] {
+        let mut one = One::new(2);
+        one.steps([Event::Arrived { block: first }, prepared(1, first.hash), prepared(9, [9; 32]), decide(4, [4; 32])]);
+        if restarts {
+            one.member = start(2, 8, one.records.last().unwrap().clone(), GENESIS).unwrap();
+            one.step(Event::Start);
+        }
+        assert!(one.step(decide(4, [5; 32])).contains(&Action::Halt { reason: Halt::Conflict }), "{restarts}");
+    }
+}
+
 /// The reviewer found these ways past the alarm.
 #[test]
 fn a_commit_of_another_chain_is_noticed_however_it_comes() {
+    ME.set(2);
     let (first, low) = (block(GENESIS, 1, 0), block(GENESIS, 4, 1));
     let second = block(first, 3, 0);
     let stops = |actions: &[Action]| actions.contains(&Action::Halt { reason: Halt::Conflict });
@@ -2094,25 +2521,24 @@ fn the_lock_of_the_last_second_vote_counts_beside_a_missing_block() {
 fn the_archive_tells_of_a_commit_that_is_too_old() {
     let (blocks, other) = (chain_to(300), block(GENESIS, 5, 1));
     let asks = |actions: &[Action]| actions.iter().any(|action| matches!(action, Action::Compare { .. }));
-    for is_first in [true, false] {
-        let mut one = One::new(2);
-        let mut all = if is_first { one.step(decide(5, other.hash)) } else { Vec::new() };
-        all.extend(one.step(range(&blocks[1..])));
-        if !is_first {
-            assert!(!asks(&all));
-            all = one.step(decide(5, other.hash));
-        }
-        assert!(asks(&all));
-        // Whoever sends a forged one has to pay for the check.
-        let forged = Message::Decide { view: 5, block: [9; 32], certificate: certify(Phase::Vote, 5, [9; 32]) };
-        assert_eq!((one.step(Event::Received { message: forged }), one.member.forged()), (vec![], 1));
-        assert!(one.step(Event::Foreign).contains(&Action::Halt { reason: Halt::Conflict }));
-    }
+    let halt = Action::Halt { reason: Halt::Conflict };
+    // If it came first, the whole way is here to compare it with.
+    let mut one = One::new(2);
+    one.step(decide(5, other.hash));
+    assert_eq!(one.step(range(&blocks[1..])), [halt.clone()]);
+    let mut one = One::new(2);
+    assert!(!asks(&one.step(range(&blocks[1..]))));
+    assert!(asks(&one.step(decide(5, other.hash))));
+    // Whoever sends a forged one has to pay for the check.
+    let forged = Message::Decide { view: 5, block: [9; 32], certificate: certify(Phase::Vote, 5, [9; 32]) };
+    assert_eq!((one.step(Event::Received { message: forged }), one.member.forged()), (vec![], 1));
+    assert!(one.step(Event::Foreign { proof: Certificate::Start }).contains(&halt));
 }
 
 /// It is evidence, and nothing to build on.
 #[test]
 fn no_lock_rises_to_a_commit_of_another_chain() {
+    ME.set(2);
     let first = block(GENESIS, 1, 0);
     let other = Link { number: 2, ..block(GENESIS, 2, 1) };
     let proof = certify(Phase::Commit, 2, other.hash);
@@ -2201,6 +2627,7 @@ fn a_vote_of_a_view_that_is_not_kept_is_not_checked() {
 
 #[test]
 fn a_vote_that_waits_for_the_disk_stays_if_a_commit_comes_whose_block_is_missing() {
+    ME.set(2);
     let first = block(GENESIS, 1, 0);
     let next = block(first, 8, 1);
     let lock = certify(Phase::Vote, 5, first.hash);
@@ -2243,6 +2670,45 @@ fn a_commit_of_an_earlier_view_leaves_the_present_one_alone() {
     // Not in the second round either.
     all.extend(one.step(prepared(8, next.hash)));
     assert_eq!(votes(&all), []);
+}
+
+/// The leader hears of a commit whose block it doesn't have: before it builds, while it builds, or while the disk writes what it built.
+#[test]
+fn a_leader_proposes_nothing_beside_a_commit_whose_block_is_missing() {
+    let (first, other) = (block(GENESIS, 1, 0), block(GENESIS, 4, 7));
+    let next = block(first, 8, 1);
+    for comes_at in 0..4u32 {
+        // Views 8 to 15 are its own. Its lock is above that commit.
+        let mut one = One::new(1);
+        one.now = BEGIN + 9000;
+        one.steps([Event::Arrived { block: first }, Event::Reported { proof: Proof::Timeout(timeout(7, certify(Phase::Vote, 5, first.hash))) }]);
+        one.step(Event::Ran { block: first.hash, verdict: Verdict::Good });
+        let mut all = Vec::new();
+        for at in 0..3u32 {
+            if comes_at == at {
+                all.extend(one.step(decide(4, other.hash)));
+            }
+            match at {
+                0 => {
+                    one.now = BEGIN + 16_000;
+                    all.extend(one.step(Event::Tick));
+                }
+                1 => {
+                    one.disk = false;
+                    all.extend(one.step(Event::Built { view: 8, block: next }));
+                }
+                _ => {
+                    one.disk = true;
+                    for ticket in 1..=100u64 {
+                        all.extend(one.step(Event::Recorded { ticket }));
+                    }
+                }
+            }
+        }
+        assert_eq!(all.iter().any(|action| matches!(action, Action::Build { .. })), comes_at > 0, "{comes_at}");
+        assert_eq!(all.contains(&Action::Publish { block: next.hash }), comes_at == 3, "{comes_at}: {all:?}");
+        assert!(one.member.next_deadline() > one.now, "{comes_at}");
+    }
 }
 
 #[test]
@@ -2341,7 +2807,6 @@ fn lost_records_give_no_second_vote() {
     };
     for vector in vectors {
         let parent = block(GENESIS, 8, 1);
-        let lock = certify(Phase::Vote, 8, parent.hash);
         let mut all: Vec<One> = (0..4usize).map(One::new).collect();
         let mut is_waiting = false;
         let Some(Json::List(steps)) = field(vector, "steps") else { panic!() };
@@ -2388,6 +2853,9 @@ fn lost_records_give_no_second_vote() {
                 continue;
             }
             let me = number(step, "member").unwrap() as usize;
+            // Nobody has its own signature in what it hears.
+            ME.set(me);
+            let lock = certify(Phase::Vote, 8, parent.hash);
             let one = &mut all[me];
             if let Some(saved) = field(step, "restarts_with") {
                 let mut record = Record::new();
@@ -2458,7 +2926,7 @@ fn lost_records_give_no_second_vote() {
             } else {
                 let view = number(step, "view").unwrap();
                 if field(step, "receives") == Some(&Json::Text("TC".to_string())) {
-                    one.step(relay(3, view, Certificate::Start, &timeout(view, lock.clone())));
+                    one.step(relay(if me == 3 { 0 } else { 3 }, view, Certificate::Start, &timeout(view, lock.clone())));
                 } else if let Some(name) = field(step, "block") {
                     one.step(decide(view, named(name).hash));
                 } else {
@@ -2865,6 +3333,7 @@ fn a_common_stall_silences_nobody() {
 /// certificate goes into the lock and into the timeout certificate, whichever copy comes first.
 #[test]
 fn a_second_timeout_of_a_member_brings_its_higher_certificate() {
+    ME.set(1);
     let first = block(GENESIS, 1, 0);
     let high = certify(Phase::Vote, 1, first.hash);
     for copies in [[Certificate::Start, high.clone()], [high.clone(), Certificate::Start]] {
@@ -2887,6 +3356,7 @@ fn a_second_timeout_of_a_member_brings_its_higher_certificate() {
 /// The certificate of view 3 waits for its write. What leads further has an older one, and the first may not get lost.
 #[test]
 fn a_higher_certificate_stays_while_the_member_goes_further() {
+    ME.set(2);
     let [low, high] = [certify(Phase::Vote, 1, [21; 32]), certify(Phase::Vote, 3, [23; 32])];
     let mut one = One::new(2);
     let mut tickets = unanswered(&mut one, prepared(3, [23; 32]));
@@ -3093,9 +3563,11 @@ fn a_timeout_certificate_that_hides_a_commit_makes_no_second_one() {
     let lock = Certificate::Of { view: 3, block: first.hash, joined: sign_all([0, 1, 3, 4, 5], Phase::Vote, 3, first.hash) };
     let hiding = TimeoutCertificate { view: 4, joined: sign_all([0, 1, 2, 5, 6], Phase::Timeout, 4, [0; 32]), highest: Certificate::Start };
     let other = block(GENESIS, 5, 5);
+    // They signed what the certificates say.
+    let signed = Record { view: 4, marks: Marks { voted: 3, timed_out: 4, ..Marks::default() }, ..Record::new() };
     let begin = |me: usize| {
         let mut one = One::new(0);
-        one.member = Member::new(config(me, members, 1), Plain { me, members }, Record::new(), GENESIS, true).expect("right");
+        one.member = Member::new(config(me, members, 1), Plain { me, members }, signed.clone(), GENESIS, true).expect("right");
         one.step(Event::Start);
         one
     };
@@ -3259,6 +3731,7 @@ fn a_pulled_child_without_a_view_gets_no_parent_onto_the_disk() {
 /// Whoever brings something false is charged for it, and the message that is real still counts afterwards.
 #[test]
 fn false_signatures_and_certificates_are_counted_and_do_nothing() {
+    ME.set(2);
     let first = block(GENESIS, 1, 0);
     let false_votes: Vec<(usize, Signature)> = (0..3usize).map(|member| (member, [7; 96])).collect();
     let joined = join(4, &false_votes).expect("three votes");
@@ -3275,7 +3748,6 @@ fn false_signatures_and_certificates_are_counted_and_do_nothing() {
     let vote = Vote { view: 8, block: first.hash, voter: 0, signature: [9; 96], timeout: None };
     let false_ones = [
         timeout_with(&highest, [9; 96]),
-        timeout_with(&good, [9; 96]),
         timeout_with(&Certificate::Start, [9; 96]),
         // A real signature with a false certificate beside it.
         timeout_with(&highest, signed),
@@ -3291,6 +3763,10 @@ fn false_signatures_and_certificates_are_counted_and_do_nothing() {
     // It leads no view now, so it doesn't look at votes.
     one.step(Event::Received { message: Message::Vote(vote) });
     assert_eq!(one.member.forged(), expected);
+    // Of this one only the certificate counts.
+    one.step(timeout_with(&good, [9; 96]));
+    expected += 1;
+    assert_eq!((one.member.forged(), one.member.lock_view()), (expected, 1));
     one.step(timeout_with(&good, signed));
     assert_eq!((one.member.forged(), one.member.lock_view()), (expected, 1));
     // The Timeout wasn't spoilt either: with those of two others there is a quorum.
@@ -3319,6 +3795,9 @@ fn a_forged_message_hides_no_double_signature() {
             assert_eq!(leader.step(vote_of(3, phase, 1, first.hash, signed(first).1, None)), []);
             let accused = Action::Accuse { member: 3, phase, view: 1, first: signed(first), second: signed(second) };
             assert_eq!(leader.step(vote_of(3, phase, 1, second.hash, signed(second).1, None)), [accused]);
+            // A third one says no more about this member.
+            let third = blocks[2];
+            assert_eq!(leader.step(vote_of(3, phase, 1, third.hash, signed(third).1, None)), []);
         }
 
         let signed = |block: Link| (block.hash, sign(0, Phase::Proposal, 1, &block.hash));
@@ -3340,6 +3819,29 @@ fn a_forged_message_hides_no_double_signature() {
         assert_eq!(one.step(propose(0, 1, second, Certificate::Start)), [accused]);
         // What was real first gets the vote.
         assert_eq!(votes(&one.steps(good(first))), [(Phase::Vote, 1, first.hash)]);
+    }
+}
+
+#[test]
+fn a_member_that_does_not_lead_sees_two_votes_that_it_passes_on() {
+    let blocks = [block(GENESIS, 1, 0), block(GENESIS, 1, 1)];
+    for phase in [Phase::Vote, Phase::Commit] {
+        let [first, second] = blocks.map(|block| (block.hash, sign(3, phase, 1, &block.hash)));
+        let accused = Action::Accuse { member: 3, phase, view: 1, first, second };
+        // The leader sees them as before, and only once.
+        for me in [0, 1] {
+            let mut one = One::new(me);
+            let mut pass = |(block, signature): (Hash, Signature)| {
+                let Event::Received { message } = vote_of(3, phase, 1, block, signature, None) else { panic!() };
+                one.step(Event::Passed { message })
+            };
+            assert_eq!([pass(first), pass(first), pass(second)], [vec![], vec![], vec![accused.clone()]]);
+        }
+        // Nobody has checked these.
+        let mut one = One::new(1);
+        for (block, signature) in [first, second] {
+            assert_eq!(one.step(vote_of(3, phase, 1, block, signature, None)), []);
+        }
     }
 }
 

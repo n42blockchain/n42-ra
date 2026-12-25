@@ -9,13 +9,26 @@
   reports the bytes left out. Nothing may assume that the log holds all that another file refers to.
 - **A key is guarded by its folder.** The lock is on the folder and not on the key, so a copied or restored folder can
   sign twice. Never copy one, and never restore a backup of it.
+  A member that hears its own key in a later view than its record knows of stops for good. One that lost its record before
+  waits the first time for a commit above that, which doesn't show that no other process runs. That limits the harm and doesn't
+  prevent it. After a restart it doesn't compare the blocks that it signed before.
 - **A failed sync of a folder's names is trusted when the process starts again.** File systems with a journal stop after
   such a failure, but nothing here checks that.
-- **`n42` only warns of a full disk.** With less than 4 GiB left it says so every 10 s. It goes on until a write fails, and then it ends. The first chain's node ended while there was still room.
-- **Nothing removes old blocks from the disk,** and the hash of each final block stays in memory.
-- **Evidence of double votes is incomplete.** A message with a false certificate isn't looked at, though its signature may be true. Only the member that receives both votes can see them, it compares
-  them only if the first came in time and the view is one of the last twelve, and it keeps what it finds in a file, once for each member. Nothing acts
-  on that.
+- **`n42` ends before the disk is full.** With less than 10 GiB left it says so every 10 s, and with less than 5 GiB, or what `--room` says, it signs no more, ends with 1 and leaves the reason in `stop_reason.txt`. Without that room it doesn't start. It looks every 3 s, so a disk that others fill faster can still make a write fail, which ends it too.
+- **A leader's block may come straight from it** (`/rpc/block_push/1/ssz_snappy`), one at a time from each peer that has a name here, and up to 64 MiB. The names are what the operator gave: nothing here ties the
+  key of a connection to a member. This node itself gives its blocks only on the topic and to those who ask.
+- **Old blocks stay on the disk, unless `--keep BLOCKS` says how many of the last ones are enough.** Then files of 64 MiB with only older blocks go, and so do their receipts, at a snapshot
+  every 500 blocks. Peers can't get them here any more, and a question for one gets the error 4444. If the state is damaged later, the folder is of no use, as the first blocks can't
+  run again. So some members of a chain should keep all. The hash of each final block, and where it began, stay in memory in any case.
+- **A snapshot has at most 1 GiB.** It takes 288 bytes for each 2048 writes ever made, so with 100 writes a block it comes to that after about 19 years of 8 s blocks, or 5 of 2 s, but with 10,000
+  after 70 days or 18. From three quarters of it on the node says so every 500 blocks. After that it goes on, but a start runs all blocks since the last snapshot again, and nothing old goes from the disk any more.
+- **A long snapshot holds up blocks.** The thread that runs them writes it, which took 0.5 s for 128 MiB, 0.9 s for 256 MiB and 4.8 s for 1 GiB when measured, with three times that in memory.
+- **The list of all blocks has one copy**, in `blocks` beside the state, with a check for each line. If one is damaged, all blocks run again. With `--keep` they can't, and the folder is of no use.
+- **There is no way back to a version with another form of the snapshot.** A folder without its first blocks, by `--keep` or an import, only starts with the version that wrote its snapshot. A later one
+  refuses it and leaves it as it was. But an earlier one may write genesis over its state before it stops.
+- **Evidence of double votes is incomplete.** A message with a false certificate isn't looked at, though its signature may be true. A member compares
+  the votes that it passes on or collects, only if the view is one of the last twelve, and as a leader only if the first came in time. It keeps at most 16 cases of each member
+  in `equivocations.jsonl`. Nothing acts on that.
 - **Profile 1's genesis files don't prove that members hold their BLS keys.** Without that one member can forge joined
   signatures. The standard's draft 2 of `blsPop` fixes it; `bls` can make and check such proofs, `profile` can't read them.
 - **`stream` has fixed windows.** A stream gets at most a window for each round trip. `peers` takes 16 MiB, and the
@@ -38,20 +51,35 @@
   Pages in a browser get none. `pending` is the same as `latest`, except for a nonce, which counts the pool.
   `eth_syncing` relies on the heights that peers tell, which may be old. `n42_getProof` gives the proofs of the state's binary tree, as n42-rs does, not of a
   key that isn't there, and not after the latest final block, as no final header has that root yet. The hashes that it needs are kept only while `--http` is on, 64 KiB for
-  2048 writes, so a member has to have it from its first start. `eth_getProof` isn't there, as Ethereum's form can't show this tree. Not there yet: `trace_*`,
-  and all of `debug_*` but `getRawHeader`, `getRawBlock`, `getRawTransaction` and `getRawReceipts`. A raw receipt has the form over
-  which the next header's root is made, without a type and a bloom.
+  2048 writes, so a member has to have it from its first start. `eth_getProof` isn't there, as Ethereum's form can't show this tree. Not there yet: `trace_*` but `trace_transaction` and `trace_block`,
+  and all of `debug_*` but the four `getRaw...` and `traceTransaction`, `traceBlockByNumber`, `traceBlockByHash` and `traceCall`. The four know only the
+  `callTracer`. All of these run a block again whose state before is kept. That took at most 2 ms for blocks of 28 million
+  gas that wrote many slots, with 9 to 13 calls; blocks of many small calls weren't measured. A call that halted has no reason but "execution halted",
+  and calls that take more than 8 MiB together get an error.
   Estimates may differ between clients: some give the least gas that suffices, some allow 1.5 % more, some give at least 21000.
-  Calls with overrides of the state, authorizations or blobs get an error. Nothing here signs, and nothing will.
+  Calls in a changed block (`blockOverrides`), with a moved or replaced precompile, authorizations or blobs get an error. Nothing here signs, and nothing will.
+- **A question to `--http` can hold up a member's vote for a moment.** Calls and traces run on the thread that checks proposals. A proposal goes before all that wait, but not before the
+  one that runs. A call gets at most 2^24 gas for its work, whatever it asks for. Of those tried, hashes of 4 KiB took longest, 0.26 s, and 120,000 small calls 0.03 s, without a trace.
+  After each question the thread is free of them for four times as long as it took. A trace runs a whole block again, so a member refuses one that may take more than 30 million gas. A node without a key doesn't.
 - **`peers` has one lock for its router.** RPCs are read and hashed, and long messages framed, outside of it. A vote
   still can't overtake a block that is already on its way on the same stream.
+- **A node that began with `--import` relies on the committee for all before that.** It takes the state after a block from files that another client wrote, and what it can't check it names in its last line.
+  It compares the root only after it wrote the state, so files with wrong contents can fill the disk before they are refused. Start with an empty folder again then.
+  The body of the block after the state has to be among them. It holds the whole state in memory while it reads, about 2 GiB for 7 million slots. A member needs `--floor` for its first start there. If the others run, it waits for a commit above that. If all begin anew
+  from the same files, or beside members that go on, under the conditions that the usage text of `n42` names, each has to say so with `--consensus.first-start-head`, or all wait for ever. The word is only taken while nothing has started in the folder. No program sees that the key started in another folder,
+  or in a copy of this one, so it may be given only once for each key, and after a loss the member has to wait for the others. Nothing tells whether the other members
+  really begin anew too, or hold the last commit: that is for the operators. They give up all views up to the floor first, which takes one time limit for each tenure.
+  It has no blocks up to that one, and never ran those that led there. If its state is damaged later, it needs a new import. It doesn't notice a commit in conflict with its blocks if that comes late, as it may be of a block from before.
+  A header may show the commit of a block more than 255 blocks before the state. Then this node waits until a header here, or its record, shows the commit of the block itself.
+  JSON-RPC gives the error 4444 for `latest` until the first final block after the state.
+- **A state that an earlier version kept is made again from the blocks.** So after `--keep` has removed the first ones, a folder of that version can't go on: a member needs an empty one, all blocks from a node that still has them, or an import, and a floor.
 - **A member that catches up gives no votes for blocks.** It votes only for what it ran itself. So it counts as one of the t members that may fail.
 - **`n42` and `follow` are for small states.** In memory are the hash of each contract code, and the place of each account and each storage slot, about 25 bytes for
   each, as measured with 700,000 of them. A start reads all of them from the disk: 7 seconds with these after 10 million writes, on a busy machine. If an entry turns out
-  to be damaged later, the program ends and says which folder has to go. On disk each account or slot that was ever written keeps 160 bytes, also when it has changed since. Nothing removes old
-  blocks, and a start reads all of them. If a fault of this program made a wrong state, it stays in the snapshots after the
+  to be damaged later, the program ends and says which folder has to go. On disk each write of an account or a slot keeps 32 bytes for good. The 128 bytes of its entry go two snapshots after a later write, once the 31 beside it are dead too; so `ls` shows more than `du`. A start
+  reads all blocks that are there. If a fault of this program made a wrong state, it stays in the snapshots after the
   fault is mended, so the folder has to go then.
-- **No real power loss was tested.** Only the simulated disk has them.
+- **One real power loss was seen,** which nine members on one computer came through, as `docs/NODE_DESIGN.md` tells. All others are of the simulated disk.
 - **`member` can wait for ever for a block that nobody has.** A member that lost its record of votes signs nothing until it
   has the block of its lock, and a floor from its operator doesn't change that, as it may have helped to commit the block.
   If a quorum needs this member, the chain stands. Ruling 52 (i) gives the operator a word for a lost block, which isn't
@@ -72,23 +100,22 @@
 - **Strangers can still cost a member of `n42` some time.** Its answers to questions for certificates and reports cost signatures, and
   only their number is limited. How much that is hasn't been measured. Members have to be named in the command line, or false
   messages from their address, also of others there, shut them out for up to a minute.
-- **A record that an earlier version of `n42` made isn't taken, and none whose lock or last commit doesn't verify, or whose lock is older than its last vote to commit.** The member doesn't start then. The version that made it can go on with
-  one that is sound. To change to the new one, stop the member, move the folder `record` out of the member's folder, leave `blocks` and `archive`, and start without
-  `--new` and without `--floor`. It has then lost its record: it signs nothing until it has a commit above the floor that the others give it. So do it
-  with one member at a time, and with the next one only when that one votes again, as a quorum without records stops the chain. Never put the old record back. Never do it with a
-  member that has stopped for good, as only the old record says so: keep its folder and look for the cause.
+- **A record of the first form (`n42reco1`) isn't taken, and none whose lock or last commit doesn't verify, or whose lock is older than its last vote to commit.** The member doesn't start then. The version that made it can go on with
+  one that is sound. There is no way yet to take it over: a throwaway chain that needs the new version begins anew. Never move a record away, and never put an older one back.
+  With a member that has stopped for good, keep its folder as it is and look for the cause.
+  A record of the second form is taken over at the first start. After that there is no way back for the folder: an earlier version can't read the new form, and takes the record for a damaged one.
 - **An answer with blocks is unpacked up to 64 MiB a block,** though the chain's gas allows about 1 MB. `n42` has at most 16 such questions open at
   once, so peers that answer falsely can fill 1 GiB, beside the 256 MiB of whole blocks that may wait.
 - **A block whose transactions all depend on each other gains nothing from several threads.** With 2000 calls that write the same slot, one
   took about 4.3 microseconds on a busy computer, against about 2 for calls that don't meet. The gas limit bounds this as before.
-- **`n42` ends if the computer's clock goes back by more than a second.** Its deadlines would be too far away. A start with the right time
+- **`n42` ends if the computer's clock goes back by more than a second,** with 75, so a service starts it again. Its deadlines would be too far away. A start with the right time
   goes on. If it jumps forward, the member gives up its view once.
 - **The same message can't go out twice by gossip within 30 s,** as the standard has it. A member that connects
   meanwhile doesn't get it, unless nobody at all was there to get it. `n42` gives Timeouts that it repeats to each peer directly. With a client that doesn't take those, the way out of a
   view can take about 30 s longer after a start.
 - **A new name costs a stranger nothing.** `n42` limits what false messages cost by connection and by address. Many addresses at once
   could still slow a member down. A peer that is named in the command line isn't sent away
-  for false messages, as it may only have passed them on. But it is shut out for a minute if it gives a wrong block as an answer, or breaks the rules of GossipSub. Whoever shares
+  for false messages, as it may only have passed them on, nor for a wrong block as an answer, after which it is asked last for a while. But it is shut out for a minute if it breaks the rules of GossipSub, or answers four times with a wrong report or certificate. Whoever shares
   the address of a member can take the 8 places for callers from there.
 - **`n42` works best in a full mesh.** It passes on blocks, transactions and messages of others that it has checked. But one that lost its record asks only
   those that it is connected with, and needs a quorum of them.

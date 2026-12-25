@@ -23,7 +23,7 @@ use store::disk::Disk;
 use verify::archive::{self, Archive, Sizes};
 use verify::body;
 use verify::chain::{encode, Chain, Known};
-use verify::checks::{Checks, Tip};
+use verify::checks::{shown, view_of, Checks, Tip};
 use verify::read::{text, Recorded};
 
 use crate::receipts::Receipts;
@@ -44,7 +44,7 @@ pub struct Worker<D> {
     branches: Branches,
     /// What came of the last block of the archive, and of each after it that ran. They are the same blocks as in `branches`.
     tips: BTreeMap<Hash, Tip>,
-    /// All blocks of the archive. None may ever be left out, or `Job::Compare` would stop a sound member for good.
+    /// All blocks of the archive. None may ever be left out, or `Job::Compare` would stop a sound member for good. Only a chain that `began_late` lacks some.
     known: Known,
     /// Blocks that aren't in the archive, whether they ran or not. Their headers were checked, and what they have in them
     /// belongs to the header.
@@ -59,6 +59,10 @@ pub struct Worker<D> {
     problem: Option<String>,
     /// Why blocks were refused, for the operator.
     pub refusals: Vec<String>,
+    /// The highest view of a block that came too early, as each is told once.
+    early: u64,
+    /// A block that the record shows as final at the start.
+    pub committed: Option<Hash>,
 }
 
 pub struct Opened<D> {
@@ -90,6 +94,8 @@ impl<D: Disk> Worker<D> {
             receipts: None,
             problem: None,
             refusals: Vec::new(),
+            early: 0,
+            committed: None,
         };
         for block in &found {
             if worker.known.contains_key(&block.hash) {
@@ -107,9 +113,14 @@ impl<D: Disk> Worker<D> {
 
     /// Keeps the receipts of all blocks that become final from now on, and the state after each of the last ones.
     pub fn keep_receipts(&mut self, disk: D) -> Result<(), String> {
-        self.receipts = Some(Receipts::open(disk)?);
-        self.branches.keep_past(MOST_REPLACED);
+        self.receipts = Some(Receipts::open(disk, self.archive.sizes().segment)?);
+        self.keep_past();
         Ok(())
+    }
+
+    /// Keeps the state after each of the last blocks that become final from now on.
+    pub fn keep_past(&mut self) {
+        self.branches.keep_past(MOST_REPLACED);
     }
 
     pub fn receipts(&self) -> Option<&Receipts<D>> {
@@ -184,6 +195,14 @@ impl<D: Disk> Worker<D> {
         links
     }
 
+    /// The block after an imported state, as `NUMBER:HASH`, if nothing has started here since. Each start moves it into the archive before the member signs.
+    pub fn untouched_import(&self) -> Option<String> {
+        let links = self.links();
+        let [link] = &links[..] else { return None };
+        let is_next = link.parent == self.last_final().hash && matches!(self.proof(), Certificate::Of { block, .. } if *block == link.hash);
+        is_next.then(|| format!("{}:0x{}", link.number, text(&link.hash)))
+    }
+
     /// How many blocks are here that aren't in the archive, and how many of them have run.
     pub fn counts(&self) -> (usize, usize) {
         (self.here.len(), self.branches.count())
@@ -201,7 +220,7 @@ impl<D: Disk> Worker<D> {
 
     /// The certificate in the header of a block that isn't in the archive.
     pub fn shown(&self, block: &Hash) -> Option<Certificate> {
-        Certificate::decode(self.here.get(block)?.header.extra().ok()?.certificate).ok()
+        shown(&self.here.get(block)?.header)
     }
 
     /// A block as others ask for it, final or not.
@@ -210,6 +229,11 @@ impl<D: Disk> Worker<D> {
             Some(block) => Some(body::write(block)),
             None => self.final_bytes(self.known.get(block)?.0),
         }
+    }
+
+    /// The first final block that is still here.
+    pub fn first_block(&self) -> u64 {
+        self.archive.first()
     }
 
     /// The block of the archive with this number. Nothing if there is none, or if the disk doesn't give it.
@@ -255,6 +279,11 @@ impl<D: Disk> Worker<D> {
         self.known.contains_key(block)
     }
 
+    /// Whether this chain began with the state of others. It knows only the last 256 blocks before that.
+    pub fn began_late(&self) -> bool {
+        self.archive.began_late()
+    }
+
     /// Whether the block that begins like this is here or final. Then nobody has looked at the body that came with it.
     pub fn is_known(&self, start: &[u8]) -> bool {
         self.is_final(start) || body::header(start).is_ok_and(|header| self.here.contains_key(&header.hash()))
@@ -265,6 +294,11 @@ impl<D: Disk> Worker<D> {
     pub fn check(&mut self, hash: &Hash, now: Time) -> Verdict {
         let Some(block) = self.here.get(hash) else { return Verdict::NotYet };
         if block.header.time > (now / 1000).saturating_add(MOST_AHEAD) {
+            let (view, ahead) = (view_of(&block.header), block.header.time.saturating_mul(1000).saturating_sub(now));
+            if view > self.early {
+                self.early = view;
+                self.refusals.push(format!("the block of view {view} is {ahead} ms ahead of the clock here, and gets no vote before {MOST_AHEAD} s: check this computer's clock"));
+            }
             return Verdict::NotYet;
         }
         let mut reads = Vec::new();
@@ -314,7 +348,12 @@ impl<D: Disk> Worker<D> {
         let Some(block) = self.here.get(hash) else { return Verdict::NotYet };
         if !self.tips.contains_key(hash) {
             let Some(parent) = self.tips.get(&block.header.parent) else { return Verdict::NotYet };
-            let shown = match self.checks.check_on(parent, block, &|hash| self.before(&block.header.parent, hash)) {
+            // The certificate may name a block from before this chain began. That it is an ancestor is the committee's word then, and so the block itself needs a commit.
+            let is_older = self.began_late() && matches!(self.shown(hash), Some(Certificate::Of { block: named, .. }) if self.before(&block.header.parent, &named).is_none());
+            if is_older && !self.is_committed(hash) {
+                return Verdict::NotYet;
+            }
+            let shown = match self.checks.check_on(parent, block, &|hash| self.before(&block.header.parent, hash).or(is_older.then_some((0, 0)))) {
                 Ok(shown) => shown,
                 Err(problem) => return self.refuse(hash, &format!("{}\n{}", problem.what, problem.details)),
             };
@@ -336,6 +375,12 @@ impl<D: Disk> Worker<D> {
             self.tips.insert(*hash, tip);
         }
         Verdict::Good
+    }
+
+    /// Whether the header of a block that is here, or the record, shows the commit of this one, or of one after it.
+    fn is_committed(&self, hash: &Hash) -> bool {
+        self.committed.is_some_and(|block| self.before(&block, hash).is_some())
+            || self.here.keys().any(|later| matches!(self.shown(later), Some(Certificate::Of { block, .. }) if self.before(&block, hash).is_some()))
     }
 
     /// The number and the view of a block, if it is `last` or before it.
@@ -392,12 +437,16 @@ impl<D: Disk> Worker<D> {
             }
             receipts.commit().map_err(wrong)?;
         }
-        let (checks, tip, known, branches) = (&self.checks, &self.tips[last], &self.known, &mut self.branches);
+        let (checks, tip, branches) = (&self.checks, &self.tips[last], &mut self.branches);
         let mut state = || match branches.world(last) {
-            Ok(world) => Ok(encode(checks, tip, known, world)),
+            Ok(world) => Ok((encode(checks, tip, world), world.dead())),
             Err(error) => Err(format!("the state after a final block: {error:?}")),
         };
+        let first = self.archive.first();
         self.archive.commit_with(&moved, proof, &fresh, &mut state)?;
+        if let Some(receipts) = self.receipts.as_mut().filter(|_| self.archive.first() > first) {
+            receipts.forget(self.archive.first()).map_err(|error| format!("the receipts: {error:?}"))?;
+        }
         // Those that are beside a final block can never run again.
         for hash in &dropped {
             self.tips.remove(hash);
@@ -573,10 +622,6 @@ impl<D: Disk> Worker<D> {
         // The same check as for any other's block, before this one gets out.
         self.arrived(&body::write(&block))
     }
-}
-
-fn view_of(header: &Header) -> u64 {
-    header.extra().map_or(0, |extra| extra.view)
 }
 
 fn link(hash: &Hash, header: &Header) -> Link {

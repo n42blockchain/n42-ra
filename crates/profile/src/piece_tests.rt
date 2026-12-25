@@ -1,0 +1,297 @@
+//! Pieces of a small made-up state, and what a liar could make of them. gov5's vectors stay outside of this repository, as their terms are others.
+
+use std::fs::read;
+
+use crypto::{blake3, sha256};
+use prim::Reader;
+
+use crate::json::{parse, Json};
+use crate::pieces::{read_twig, write_page, write_twig, Page};
+use crate::tests::{array, hex};
+use crate::twigs::{bits_root, heap, key_of, leaf, node, Change, Past, Twigs, SLOTS};
+use crate::Hash;
+
+/// A twig as it is given: its number, its live bits, and its records.
+fn given(at: u64, live: &[u8; SLOTS / 8], records: &[Vec<u8>]) -> Vec<u8> {
+    [&at.to_le_bytes()[..], live, &(records.len() as u32).to_le_bytes(), &records.concat()].concat()
+}
+
+/// A page with those twigs from `first` to `end`, and the root of all. The proof has the nodes beside both ends of each row.
+fn page_of(next: u64, twigs: &[(Hash, Hash)], first: usize, end: usize) -> (Vec<u8>, Hash) {
+    let mut row: Vec<Hash> = twigs.iter().map(|(leaves, bits)| node(leaves, bits)).collect();
+    row.resize(twigs.len().next_power_of_two(), [0; 32]);
+    let (mut low, mut high, mut proof) = (first, end, Vec::<Hash>::new());
+    while row.len() > 1 {
+        proof.extend((low % 2 == 1).then(|| row[low - 1]));
+        proof.extend((high % 2 == 1).then(|| row[high]));
+        (low, high) = (low / 2, high.div_ceil(2));
+        row = row.chunks_exact(2).map(|pair| node(&pair[0], &pair[1])).collect();
+    }
+    let mut bytes = [&5u64.to_le_bytes()[..], &[5; 32], &row[0]].concat();
+    for number in [next, twigs.len() as u64, first as u64] {
+        bytes.extend_from_slice(&number.to_le_bytes());
+    }
+    bytes.extend_from_slice(&((end - first) as u32).to_le_bytes());
+    bytes.extend(twigs[first..end].iter().flat_map(|(leaves, bits)| [*leaves, *bits].concat()));
+    bytes.extend_from_slice(&(proof.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&proof.concat());
+    (bytes, row[0])
+}
+
+/// A twig without anything live, a full one, and one of 100 entries, of which every third is dead. Gives its page and what is given of each.
+fn state() -> (Page, Vec<Vec<u8>>) {
+    let next = 2 * SLOTS + 100;
+    let (mut roots, mut twigs) = (vec![([7; 32], bits_root(&[0; SLOTS / 8]))], vec![given(0, &[0; SLOTS / 8], &[[&[3, 0, 8][..], &[7; 32]].concat()])]);
+    for (at, count) in [(1u64, SLOTS), (2, next % SLOTS)] {
+        let (mut live, mut leaves, mut records) = ([0; SLOTS / 8], Vec::new(), Vec::new());
+        for slot in 0..count {
+            let name = vec![slot as u8; if slot % 2 == 0 { 20 } else { 52 }];
+            let value = vec![at as u8; 1 + slot % 76];
+            leaves.push(leaf(&blake3(&name), &value));
+            if slot % 3 == 2 {
+                records.push([&[2][..], &leaves[slot]].concat());
+            } else {
+                live[slot / 8] |= 1 << (slot % 8);
+                records.push([&[4, name.len() as u8][..], &name, &(value.len() as u32).to_le_bytes(), &value].concat());
+            }
+        }
+        roots.push((heap(&leaves)[1], bits_root(&live)));
+        twigs.push(given(at, &live, &records));
+    }
+    let (bytes, root) = page_of(next as u64, &roots, 0, 3);
+    (Page::read(&bytes, &root).unwrap(), twigs)
+}
+
+#[test]
+fn a_state_comes_piece_by_piece() {
+    let (page, twigs) = state();
+    assert_eq!((page.number, page.next, page.first, page.count), (5, 4196, 0, 3));
+    let pieces: Vec<_> = twigs.iter().map(|bytes| page.twig(bytes).unwrap()).collect();
+    let counts: Vec<_> = pieces.iter().map(|(at, piece)| (*at, piece.leaves.len(), piece.entries.len())).collect();
+    assert_eq!(counts, [(0, 0, 0), (1, 2048, 1366), (2, 100, 67)]);
+    for (at, piece) in &pieces {
+        for entry in &piece.entries {
+            let slot = (entry.slot - at * SLOTS as u64) as usize;
+            assert!(piece.live[slot / 8] >> (slot % 8) & 1 == 1);
+            assert_eq!(leaf(&blake3(&entry.name), &entry.value), piece.leaves[slot]);
+        }
+    }
+}
+
+/// The number and the hash of the block aren't under the root, and neither is the next slot within its twig.
+#[test]
+fn no_other_byte_of_a_page_can_change() {
+    let twigs: Vec<(Hash, Hash)> = (0..5).map(|at| (blake3(&[1, at]), blake3(&[2, at]))).collect();
+    let (bytes, root) = page_of(4 * SLOTS as u64 + 300, &twigs, 1, 3);
+    for at in 40..bytes.len() {
+        let mut other = bytes.clone();
+        other[at] ^= 1;
+        assert!((72..74).contains(&at) || Page::read(&other, &root).is_none(), "{at}");
+        assert!(Page::read(&bytes[..at], &root).is_none());
+    }
+    assert!(Page::read(&bytes, &root).is_some());
+    assert!(Page::read(&[&bytes[..], &[0]].concat(), &root).is_none());
+    assert!(Page::read(&bytes, &[7; 32]).is_none());
+    for count in 1..=9 {
+        let twigs: Vec<(Hash, Hash)> = (0..count).map(|at| (blake3(&[1, at]), blake3(&[2, at]))).collect();
+        for first in 0..twigs.len() {
+            for end in first + 1..=twigs.len() {
+                let (bytes, root) = page_of((twigs.len() * SLOTS) as u64, &twigs, first, end);
+                assert!(Page::read(&bytes, &root).is_some(), "{first}..{end} of {count}");
+            }
+        }
+    }
+}
+
+/// One twig less than there are, in pages at the end and in one in the middle, each with a node of the last twig in its proof.
+#[test]
+fn what_is_behind_the_last_twig_is_checked() {
+    for (count, first, end) in [(6, 0, 5), (6, 4, 5), (7, 4, 5)] {
+        let twigs: Vec<(Hash, Hash)> = (0..count).map(|at| (blake3(&[1, at]), blake3(&[2, at]))).collect();
+        let (mut bytes, root) = page_of(count as u64 * SLOTS as u64, &twigs, first, end);
+        assert!(Page::read(&bytes, &root).is_some());
+        bytes[72..80].copy_from_slice(&((count as u64 - 1) * SLOTS as u64).to_le_bytes());
+        bytes[80..88].copy_from_slice(&(count as u64 - 1).to_le_bytes());
+        assert!(Page::read(&bytes, &root).is_none(), "{first}..{end} of {count}");
+    }
+}
+
+/// The shortest entry: an address, and an account with a small nonce alone.
+#[test]
+fn a_twig_may_have_short_entries_only() {
+    let (name, value) = ([7u8; 20], [2u8, 1]);
+    let mut live = [0; SLOTS / 8];
+    live[0] = 1;
+    let (bytes, root) = page_of(1, &[(heap(&[leaf(&blake3(&name), &value)])[1], bits_root(&live))], 0, 1);
+    let one = given(0, &live, &[[&[4, 20][..], &name, &[2, 0, 0, 0], &value].concat()]);
+    assert!(Page::read(&bytes, &root).unwrap().twig(&one).is_some());
+}
+
+#[test]
+fn no_byte_of_a_twig_can_change() {
+    let (page, twigs) = state();
+    for at in [0, 2] {
+        let bytes = &twigs[at];
+        // All at both ends. Between them a prime step meets every field of the records, and each byte costs a whole twig of hashes.
+        for byte in (0..bytes.len()).filter(|byte| *byte < 600 || byte + 200 > bytes.len() || byte % 61 == 0) {
+            let mut other = bytes.clone();
+            other[byte] ^= 1;
+            assert!(page.twig(&other).is_none(), "{at} {byte}");
+        }
+        assert!(page.twig(&bytes[..bytes.len() - 1]).is_none() && page.twig(&[&bytes[..], &[0]].concat()).is_none());
+    }
+}
+
+/// The root is the same with more slots that were never written, and the next block would write to a wrong one.
+#[test]
+fn no_slot_may_be_made_up_behind_the_last() {
+    let (mut page, twigs) = state();
+    let mut more = twigs[2].clone();
+    more[264] += 1;
+    more.push(2);
+    more.extend_from_slice(&[0; 32]);
+    page.next += 1;
+    assert!(page.twig(&twigs[2]).is_none() && page.twig(&more).is_none());
+    page.next -= 2;
+    assert!(page.twig(&twigs[2]).is_none());
+}
+
+/// The last twig is given with its leaves, even if none of them is live. Else nobody could see how many it has.
+#[test]
+fn the_last_twig_cannot_be_hollow() {
+    let (dead, live) = (blake3(&[1]), [0; SLOTS / 8]);
+    let leaves_root = heap(&[dead])[1];
+    let mut page = Page { number: 1, block: [1; 32], next: 1, first: 0, count: 1, twigs: vec![(leaves_root, bits_root(&live))] };
+    let hollow = given(0, &live, &[[&[3, 0, 8][..], &leaves_root].concat()]);
+    assert_eq!(page.twig(&given(0, &live, &[[&[2][..], &dead].concat()])).unwrap().1.leaves, [dead]);
+    for next in [1, SLOTS as u64] {
+        page.next = next;
+        assert!(page.twig(&hollow).is_none());
+    }
+    (page.next, page.count) = (SLOTS as u64 + 1, 2);
+    assert!(page.twig(&hollow).is_some());
+}
+
+/// The others keep an empty account in the tree that they can't name any more.
+#[test]
+fn only_an_empty_account_can_be_without_a_name() {
+    let mut live = [0; SLOTS / 8];
+    live[0] = 1;
+    for (value, is_good) in [(vec![0], true), (vec![1], false), (vec![], false), (vec![0, 0], false)] {
+        let twigs = vec![(heap(&[leaf(&[9; 32], &value)])[1], bits_root(&live))];
+        let page = Page { number: 1, block: [1; 32], next: 1, first: 0, count: 1, twigs };
+        let record = [&[1][..], &[9; 32], &(value.len() as u32).to_le_bytes(), &value].concat();
+        let name = page.twig(&given(0, &live, &[record])).map(|(_, piece)| piece.entries[0].name.clone());
+        assert_eq!(name, is_good.then(|| vec![9; 32]));
+    }
+}
+
+/// What a state gives of itself after each of its last blocks is what the reader takes, and nothing is missing in it.
+#[test]
+fn a_state_is_given_as_it_is_read() {
+    let mut tree = Twigs::new();
+    let (mut seen, mut past) = (Vec::new(), Vec::<Past>::new());
+    for (block, writes) in [0u32, 3000, 5, 1091, 0, 700, 6000, 40].into_iter().enumerate() {
+        // Later blocks write to some of the same names again, and delete some.
+        let change = |number: u32| {
+            let name = [&number.to_le_bytes()[..], &vec![9; if number % 2 == 0 { 16 } else { 48 }]].concat();
+            Change::of(name, (number % 7 > 0 || block == 1).then(|| vec![block as u8; 1 + number as usize % 76]))
+        };
+        let changes = (0..writes).map(|number| change(if block == 6 { number } else { number * 3 }));
+        past.push(tree.apply_for_now(&changes.collect::<Vec<_>>()).1.into_past());
+        let live: Vec<(Hash, Vec<u8>)> = (0..9000).map(|number| change(number).key).filter_map(|key| Some((key, tree.get(&key)?))).collect();
+        seen.push((tree.root(), tree.next_slot(), live));
+    }
+    assert!(tree.next_slot() > 4 * SLOTS);
+    for (at, (root, next, live)) in seen.iter().enumerate().skip(1) {
+        let then = tree.then(&past[at + 1..]).seen().unwrap();
+        let count = next.div_ceil(SLOTS) as u64;
+        let mut entries = Vec::new();
+        for most in [1, 2, 16_384] {
+            let mut first = 0;
+            while first < count {
+                let page = Page::read(&write_page(&then, 7, &[8; 32], first, most).unwrap(), root).unwrap();
+                assert_eq!((page.number, page.block, page.next, page.first, page.count), (7, [8; 32], *next as u64, first, count));
+                for twig in first..first + page.twigs.len() as u64 {
+                    let (number, piece) = page.twig(&write_twig(&then, twig, 0).unwrap()).unwrap();
+                    assert_eq!(number, twig);
+                    if most > 1 {
+                        continue;
+                    }
+                    // From some slot on, the same without the others. From behind the last one, the bits alone.
+                    let cut = |from: u64| write_twig(&then, twig, from).unwrap();
+                    let start = twig * SLOTS as u64;
+                    let count = |bytes: &[u8]| u32::from_le_bytes(bytes[264..268].try_into().unwrap()) as u64;
+                    let (length, all) = ((*next as u64 - start).min(SLOTS as u64), cut(0));
+                    assert_eq!((cut(start), cut(u64::MAX)), (all.clone(), [&all[..264], &[0; 4]].concat()));
+                    let rest = cut(start + 3);
+                    assert!(count(&rest) == length.saturating_sub(3) && (count(&all) == 1 || all.ends_with(&rest[268..])));
+                    entries.extend(piece.entries);
+                }
+                first += page.twigs.len() as u64;
+            }
+        }
+        let mut given: Vec<(Hash, Vec<u8>)> = entries.into_iter().map(|entry| (key_of(&entry.name), entry.value)).collect();
+        given.sort();
+        let mut live = live.clone();
+        live.sort();
+        assert!(given == live, "{} and {} at {at}", given.len(), live.len());
+        assert!(write_page(&then, 7, &[8; 32], count, 1).is_none() && write_twig(&then, count, 0).is_none() && write_page(&then, 7, &[8; 32], 0, 0).is_none());
+    }
+}
+
+fn field<'a>(json: &'a Json, name: &str) -> &'a Json {
+    let Json::Object(fields) = json else { panic!("no object around {name}") };
+    &fields.iter().find(|(other, _)| other == name).unwrap_or_else(|| panic!("no {name}")).1
+}
+
+fn text(json: &Json) -> &str {
+    let Json::Text(text) = json else { panic!("no text") };
+    text
+}
+
+/// `SYNC_VECTORS` names the folder internal/testdata/sync-v11 of gov5.
+#[test]
+fn the_vectors_of_gov5_are_read_as_gov5_means_them() {
+    let Ok(folder) = std::env::var("SYNC_VECTORS") else {
+        println!("not run: SYNC_VECTORS names no folder");
+        return;
+    };
+    // The name of each case with the bytes of its good answers.
+    let cases = |file: &str, hash: &str| {
+        let bytes = read(format!("{folder}/{file}")).unwrap();
+        assert_eq!(sha256(&bytes), array::<32>(hash), "{file} is another one");
+        // This reader of JSON takes neither escapes nor what isn't ASCII, and both are only in the descriptions.
+        let json = parse(&std::str::from_utf8(&bytes).unwrap().replace("\\u003e", ">").replace("§", "")).unwrap();
+        let Json::List(cases) = field(&json, "cases") else { panic!() };
+        cases.iter().map(|case| {
+            let Json::List(chunks) = field(case, "response_chunks") else { panic!() };
+            let good = chunks.iter().filter(|chunk| text(field(chunk, "code")) == "0x00");
+            (text(field(case, "name")).to_string(), good.map(|chunk| hex(&text(field(chunk, "payload"))[2..])).collect())
+        }).collect::<Vec<(String, Vec<Vec<u8>>)>>()
+    };
+    let pages = cases("qmdb_manifest_1.json", "c793ecb4a8abe23b60d4eb629432e4f8c65cab9acccf1bdc0e0dece925eb23c9");
+    let twigs = cases("qmdb_twigs_1.json", "273a46e42a6fe38209f347335b87b7fb34214e555abacf2930f21f51433762a0");
+    let page = |name: &str| {
+        let bytes = &pages.iter().find(|(other, _)| other == name).unwrap().1[0];
+        Page::read(bytes, &bytes[40..72].try_into().unwrap()).unwrap()
+    };
+    let (chain, all) = (page("chain_pivot"), page("synthetic_all"));
+    assert_eq!((chain.next, all.next, page("synthetic_middle").first), (82, 4196, 1));
+    // The made-up ones name live entries only by hashes, which no server sends. So of these only the one without any is good.
+    let mut good = Vec::new();
+    for (name, chunks) in &twigs {
+        let page = if name == "chain_twig" { &chain } else { &all };
+        good.extend(chunks.iter().filter_map(|bytes| page.twig(bytes)).map(|(at, piece)| (name.as_str(), at, piece.leaves.len(), piece.entries.len())));
+    }
+    assert_eq!(good, [("chain_twig", 0, 82, 40), ("hollow_and_live", 0, 0, 0)]);
+    println!("run: the vectors of gov5");
+}
+
+/// In a file with the whole tree each full twig may leave its leaves out, also the last one.
+#[test]
+fn only_a_full_twig_of_a_file_hides_its_leaves() {
+    let record = [&0u64.to_le_bytes()[..], &[3, 0, 8], &[7; 32]].concat();
+    let is_taken = |next: u64| read_twig(&mut Reader::new(&record), 0, next, &mut |_| None, &mut 0).is_ok();
+    assert!(is_taken(2049) && is_taken(2048) && !is_taken(2047));
+}

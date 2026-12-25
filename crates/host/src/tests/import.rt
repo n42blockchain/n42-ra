@@ -1,0 +1,377 @@
+//! A folder that begins with the state in the files of another client. A test writes these files itself.
+
+use std::fs;
+
+use profile::pieces::Page;
+use profile::twigs::{key_of, Change, Twigs};
+use profile::views::Schedule;
+use verify::read::text;
+
+use super::taken::{blocks_of_four, nearly_full_chain, nearly_full_giver, nearly_full_pieces, started, started_with};
+use super::*;
+use crate::import::import;
+use crate::start::{Disks, Ready};
+use member::keys::Bls;
+
+/// The files after block 2, by name.
+fn files() -> &'static BTreeMap<&'static str, Vec<u8>> {
+    static FILES: OnceLock<BTreeMap<&'static str, Vec<u8>>> = OnceLock::new();
+    FILES.get_or_init(|| {
+        let (pieces, blocks) = (nearly_full_pieces(), blocks_of_four());
+        let (checks, headers) = (nearly_full_chain(), &pieces.headers);
+        let (head, next) = (&headers[1], &headers[2]);
+        let pages = pieces.pages.iter().map(|page| Page::read(page, &next.state_root).unwrap());
+        let mut giver = nearly_full_giver();
+        let codes = giver.world(&giver.last_final().hash).unwrap().codes().clone();
+
+        let (mut tree, mut rows, mut all_codes, mut dead) = (Vec::new(), BTreeMap::<Vec<u8>, (Account, Vec<String>)>::new(), BTreeMap::new(), 0u64);
+        let mut slots = 0;
+        for (page, twig) in pages.zip(&pieces.twigs) {
+            slots = page.next;
+            let (at, piece) = page.twig(twig).unwrap();
+            let mut entries = piece.entries.iter();
+            for (within, leaf) in piece.leaves.iter().enumerate() {
+                tree.extend_from_slice(&(at * 2048 + within as u64).to_le_bytes());
+                if piece.live[within / 8] >> (within % 8) & 1 == 0 {
+                    tree.push(2);
+                    tree.extend_from_slice(leaf);
+                    dead += 1;
+                    continue;
+                }
+                let entry = entries.next().unwrap();
+                tree.push(1);
+                tree.extend_from_slice(&key_of(&entry.name));
+                tree.extend_from_slice(&(entry.value.len() as u32).to_le_bytes());
+                tree.extend_from_slice(&entry.value);
+                let row = rows.entry(entry.name[..20].to_vec()).or_insert((Account { nonce: 0, balance: U256::from_u64(0), code_hash: profile::account::NO_CODE }, Vec::new()));
+                if entry.name.len() == 20 {
+                    row.0 = Account::decode(&entry.value).unwrap();
+                } else {
+                    row.1.push(format!("\"0x{}\":\"0x{}\"", text(&entry.name[20..]), text(&entry.value)));
+                }
+            }
+        }
+        let start = [
+            b"N42QMDB\x03", &checks.checks().genesis.settings.chain.to_le_bytes()[..], &checks.genesis(), &2u64.to_le_bytes(), &head.hash(), &next.state_root,
+            &slots.to_le_bytes(), &slots.to_le_bytes(), &dead.to_le_bytes(),
+        ];
+        let mut tree = [&start.concat()[..], &tree].concat();
+        tree.extend_from_slice(&crypto::blake3(&tree));
+
+        let mut lines = format!("{{\"root\":\"0x{}\"}}\n", text(&next.state_root));
+        for (address, (account, slots)) in &rows {
+            let code = codes.get(&account.code_hash).bytes.clone();
+            if !code.is_empty() {
+                all_codes.insert(account.code_hash, code.clone());
+            }
+            let (code, balance) = (if code.is_empty() { String::new() } else { format!(",\"code\":\"0x{}\"", text(&code)) }, text(&account.balance.to_bytes()));
+            lines += &format!("{{\"address\":\"0x{}\",\"balance\":\"0x{balance}\",\"nonce\":\"0x{:x}\"{code},\"storage\":{{{}}}}}\n", text(address), account.nonce, slots.join(","));
+        }
+        let mut proof = Vec::new();
+        for (part, has_count) in [(blocks[2].1.encode(), true), (next.encode(), false), (head.encode(), false), (headers[0].encode(), false)] {
+            proof.extend_from_slice(&(part.len() as u32).to_le_bytes());
+            proof.extend_from_slice(&part);
+            if has_count {
+                proof.extend_from_slice(&[3, 0]);
+            }
+        }
+        let codes = all_codes.values().flat_map(|code: &Vec<u8>| [&(code.len() as u32).to_le_bytes()[..], code].concat()).collect();
+        let slots_there: usize = rows.values().map(|(_, slots)| slots.len()).sum();
+        let manifest = format!(
+            "{{\"format\":\"n42-cp1-bundle/2\",\"chain_id\":{},\"genesis_hash\":\"0x{}\",\"pivot_number\":2,\"pivot_hash\":\"0x{}\",\"post_state_root\":\"0x{}\",\"next_state_root\":\"0x{}\",\
+\"deferred_depth\":1,\"root_label\":\"\\u003e\",\"anchor_domain\":\"\",\"anchor_qc_view\":{},\"anchor_block_number\":3,\"anchor_block_hash\":\"0x{}\",\"anchor_lowest_header\":1,\"accounts\":{},\
+\"storage_slots\":{slots_there},\"qmdb_live_leaves\":{},\"qmdb_next_slot\":{slots},\"empty_counts_complete\":true,\"empty_accounts\":0,\"empty_accounts_with_storage\":0,\"retained_empty\":0",
+            checks.checks().genesis.settings.chain, text(&checks.genesis()), text(&head.hash()), text(&next.state_root), text(&headers[3].state_root),
+            blocks[2].1.view(), text(&next.hash()), rows.len(), rows.len() + slots_there
+        );
+        BTreeMap::from([
+            ("bundle.json", manifest.into_bytes()), ("block.rlp", blocks[1].0.clone()), ("next-block.rlp", blocks[2].0.clone()), ("commit-qc.bin", proof), ("codes.bin", codes),
+            ("state.jsonl.header.rlp", head.encode()), ("next-header.rlp", next.encode()), ("qmdb.bin", tree), ("state.jsonl", lines.into_bytes()),
+        ])
+    })
+}
+
+/// Writes the files with their sums, and imports them.
+fn import_files(files: &BTreeMap<&'static str, Vec<u8>>, disks: &Three, record: &FaultyDisk) -> Result<String, String> {
+    static NUMBER: AtomicUsize = AtomicUsize::new(0);
+    let folder = std::env::temp_dir().join(format!("n42-ra-import-{}-{}", std::process::id(), NUMBER.fetch_add(1, Ordering::SeqCst)));
+    fs::create_dir(&folder).unwrap();
+    let sums: Vec<String> = files.iter().filter(|(name, _)| **name != "bundle.json").map(|(name, bytes)| format!("\"{name}\":\"{}\"", text(&crypto::sha256(bytes)))).collect();
+    for (name, bytes) in files {
+        let end = if *name == "bundle.json" { format!(",\"files_sha256\":{{{}}}}}", sums.join(",")) } else { String::new() };
+        fs::write(folder.join(name), [bytes, end.as_bytes()].concat()).unwrap();
+    }
+    let all = Disks { record: record.clone(), blocks: disks[2].clone(), archive: disks[0].clone(), state: disks[1].clone(), receipts: None };
+    let result = import(all, nearly_full_chain(), SIZES, folder.to_str().unwrap());
+    fs::remove_dir_all(&folder).unwrap();
+    result
+}
+
+/// The header of block 4 has the state after block 3, which runs here.
+#[test]
+fn a_chain_goes_on_from_the_files_of_another_client() {
+    let (disks, record, blocks) = (three(1), FaultyDisk::new(50), blocks_of_four());
+    let said = import_files(files(), &disks, &record).unwrap();
+    assert!(said.contains("after block 2") && said.contains("NOT checked: next_state_root"), "{said}");
+    // The second start finds block 3 in the archive.
+    for _ in 0..2 {
+        assert_eq!(started(nearly_full(), &disks, &record, SIZES, None, None).unwrap().worker.last_final().number, 3);
+    }
+    for _ in 0..2 {
+        let mut worker = open_nearly_full(&disks).worker;
+        end_all(&mut worker, blocks).unwrap();
+        assert_eq!((worker.last_final().number, worker.problem()), (4, None));
+    }
+    assert!(import_files(files(), &disks, &record).unwrap_err().contains("has a chain already"));
+    // Some clients leave out a zero.
+    let mut shorter = files().clone();
+    let lines = String::from_utf8(files()["state.jsonl"].clone()).unwrap();
+    assert!(lines.contains(",\"nonce\":\"0x0\""));
+    shorter.insert("state.jsonl", lines.replace(",\"nonce\":\"0x0\"", "").into_bytes());
+    import_files(&shorter, &three(3), &FaultyDisk::new(52)).unwrap();
+}
+
+/// Each part once, with the sums and the hash of the tree as they should be then.
+#[test]
+fn files_with_something_wrong_are_refused() {
+    let replace = |name: &'static str, old: &str, new: &str| {
+        let text = String::from_utf8(files()[name].clone()).unwrap();
+        assert!(text.contains(old), "{old}");
+        (name, text.replacen(old, new, 1).into_bytes())
+    };
+    let changed = |name: &'static str, at: usize, by: u8| {
+        let mut bytes = files()[name].clone();
+        let at = if at < bytes.len() { at } else { bytes.len() - 1 };
+        bytes[at] ^= by;
+        (name, bytes)
+    };
+    let tree = |at: usize, by: u8| {
+        let (name, mut bytes) = changed("qmdb.bin", at, by);
+        let end = bytes.len() - 32;
+        let hash = crypto::blake3(&bytes[..end]);
+        bytes[end..].copy_from_slice(&hash);
+        (name, bytes)
+    };
+    let lines = String::from_utf8(files()["state.jsonl"].clone()).unwrap();
+    let less = |skip: usize| ("state.jsonl", lines.split_inclusive('\n').enumerate().filter(|(at, _)| *at != skip).map(|(_, line)| line).collect::<String>().into_bytes());
+    let cases = [
+        (replace("bundle.json", "bundle/2", "bundle/3"), "another format"),
+        (replace("bundle.json", "\"retained_empty\":0", "\"other\":0"), "retained_empty is missing"),
+        (replace("bundle.json", "\"anchor_lowest_header\":1", "\"anchor_lowest_header\":2"), "anchor_lowest_header"),
+        (replace("bundle.json", "\"next_state_root\":\"0x", "\"next_state_root\":\"0x0"), "next_state_root"),
+        (changed("commit-qc.bin", 70, 1), "certificate"),
+        (changed("commit-qc.bin", 400, 1), "header"),
+        (changed("next-header.rlp", 100, 1), "isn't the header"),
+        (changed("block.rlp", usize::MAX, 1), "block.rlp"),
+        (changed("next-block.rlp", usize::MAX, 1), "next-block.rlp"),
+        (changed("codes.bin", 9, 1), "codes.bin"),
+        (changed("qmdb.bin", 200, 1), "another hash"),
+        (tree(60, 1), "another block or form"),
+        (tree(136, 1), "another number of dead"),
+        (tree(144, 1), "another slot"),
+        (tree(152, 8), "wrong record"),
+        (less(0), "another state"),
+        (less(1), "accounts is"),
+        (replace("state.jsonl", "\"nonce\":\"0x", "\"nonce\":\"0x1"), "no row like it"),
+        (replace("state.jsonl", "\"nonce\"", "\"secretKey\":\"0x1\",\"nonce\""), "is wrong"),
+        (("state.jsonl", files()["state.jsonl"][..lines.len() - 1].to_vec()), "has no end"),
+        (("state.jsonl", (lines.clone() + "\n").into_bytes()), "the text ends"),
+    ];
+    let genesis = nearly_full_chain().genesis();
+    for ((name, bytes), why) in cases {
+        let (disks, record) = (three(2), FaultyDisk::new(50));
+        let mut wrong = files().clone();
+        wrong.insert(name, bytes);
+        let error = import_files(&wrong, &disks, &record).unwrap_err();
+        assert!(error.contains(why), "{name}, {why}: {error}");
+        // No start finds anything of it, and the right files can still come.
+        assert_eq!(started(nearly_full(), &disks, &FaultyDisk::new(51), SIZES, None, None).unwrap().worker.last_final().hash, genesis);
+    }
+}
+
+/// The root is only known at the end, and until then a file of 4 KiB must not write 100 twigs.
+#[test]
+fn twigs_without_anything_live_take_no_room() {
+    let mut tree = files()["qmdb.bin"][..120].to_vec();
+    let before = u64::from_le_bytes(files()["qmdb.bin"][120..128].try_into().unwrap());
+    let slots = 100 * 2048 + 1u64;
+    [slots, slots, 100].iter().for_each(|number| tree.extend_from_slice(&number.to_le_bytes()));
+    for at in 0..100u64 {
+        tree.extend_from_slice(&[&(at * 2048).to_le_bytes()[..], &[3, 0, 8], &[7; 32]].concat());
+    }
+    tree.extend_from_slice(&crypto::blake3(&tree));
+    let manifest = String::from_utf8(files()["bundle.json"].clone()).unwrap().replace(&format!("\"qmdb_next_slot\":{before}"), &format!("\"qmdb_next_slot\":{slots}"));
+    let (disks, mut wrong) = (three(2), files().clone());
+    wrong.insert("qmdb.bin", tree);
+    wrong.insert("bundle.json", manifest.into_bytes());
+    let error = import_files(&wrong, &disks, &FaultyDisk::new(50)).unwrap_err();
+    assert!(error.contains("the tree ends in slot 204800"), "{error}");
+    assert!(disks[1].operations() < 50, "{}", disks[1].operations());
+    // A start wants the whole length.
+    assert_eq!(disks[1].length("leaves").unwrap(), 100 * 2048 * 32);
+}
+
+/// The same accounts in another tree, whose last twig is full and has nothing live. Its root stands in block 3, which runs after the import.
+#[test]
+fn the_last_twig_may_be_full_and_dead() {
+    let (pieces, blocks) = (nearly_full_pieces(), blocks_of_four());
+    let (mut tree, mut taken) = (Twigs::new(), 0);
+    for (page, twig) in pieces.pages.iter().zip(&pieces.twigs) {
+        let page = Page::read(page, &pieces.headers[2].state_root).unwrap();
+        taken = page.next as usize;
+        page.twig(twig).unwrap().1.entries.into_iter().for_each(|entry| tree.set(key_of(&entry.name), entry.name, entry.value));
+    }
+    // One key fills the rest and one twig more, and goes.
+    let end = tree.next_slot().next_multiple_of(2048) + 2048;
+    while tree.next_slot() < end {
+        tree.set(key_of(&[7; 20]), vec![7; 20], vec![7]);
+    }
+    tree.remove(&key_of(&[7; 20]));
+    let root = tree.root();
+
+    let then = tree.then(&[]);
+    let seen = then.seen().unwrap();
+    let (mut records, mut dead) = (Vec::new(), 0u64);
+    for at in 0..end / 2048 - 1 {
+        for (within, leaf) in seen.nodes(at).unwrap()[2048..].iter().enumerate() {
+            let slot = at * 2048 + within;
+            records.extend_from_slice(&(slot as u64).to_le_bytes());
+            if seen.live(at)[within / 8] >> (within % 8) & 1 == 1 {
+                let (name, value) = seen.entry(slot).unwrap();
+                records.extend([&[1][..], &key_of(&name), &(value.len() as u32).to_le_bytes(), &value].concat());
+            } else {
+                records.extend([&[2][..], leaf].concat());
+                dead += 1;
+            }
+        }
+    }
+    assert_eq!(seen.live(end / 2048 - 1), &[0; 256]);
+    records.extend([&(end as u64 - 2048).to_le_bytes()[..], &[3, 0, 8], &seen.leaves_root(end / 2048 - 1)].concat());
+
+    let swap = |bytes: &[u8], old: &[u8], new: &[u8]| {
+        let at = bytes.windows(old.len()).position(|part| part == old).unwrap();
+        [&bytes[..at], new, &bytes[at + old.len()..]].concat()
+    };
+    let (old_root, old_hash) = (pieces.headers[2].state_root, pieces.headers[2].hash());
+    let next = swap(&blocks[2].0, &old_root, &root);
+    let header = body::header(&next).unwrap();
+    let shown = proof(3, header.hash());
+    let mut others = files().clone();
+    let head = [&others["qmdb.bin"][..88], &root, &(end as u64).to_le_bytes(), &(end as u64).to_le_bytes(), &(dead + 1).to_le_bytes(), &records].concat();
+    others.insert("qmdb.bin", [&head[..], &crypto::blake3(&head)].concat());
+    others.insert("commit-qc.bin", swap(&swap(&others["commit-qc.bin"], &blocks[2].1.encode(), &shown.encode()), &pieces.headers[2].encode(), &header.encode()));
+    others.insert("state.jsonl", swap(&others["state.jsonl"], text(&old_root).as_bytes(), text(&root).as_bytes()));
+    let manifest = [(text(&old_root), text(&root)), (text(&old_hash), text(&header.hash())), (format!("next_slot\":{taken}"), format!("next_slot\":{end}"))];
+    others.insert("bundle.json", manifest.iter().fold(others["bundle.json"].clone(), |bytes, (old, new)| swap(&bytes, old.as_bytes(), new.as_bytes())));
+    others.insert("next-header.rlp", header.encode());
+    others.insert("next-block.rlp", next);
+
+    // What block 3 changes, in a tree that never was in a file.
+    let mut giver = nearly_full_giver();
+    let after = giver.then(3).unwrap();
+    let after = after.tree.seen().unwrap();
+    assert!(after.next > taken);
+    let changes = (taken..after.next).map(|slot| after.entry(slot).unwrap()).map(|(name, value)| Change::of(name, Some(value))).collect();
+    let expected = tree.apply(changes);
+
+    let (disks, record) = (three(1), FaultyDisk::new(50));
+    import_files(&others, &disks, &record).unwrap();
+    // The first start runs block 3, and the second one finds it.
+    for _ in 0..2 {
+        let worker = started(nearly_full(), &disks, &record, SIZES, None, None).unwrap().worker;
+        let last = worker.last_final();
+        assert_eq!((last.number, last.hash), (3, header.hash()));
+        assert_eq!(worker.tip(&last.hash).unwrap().results.state_root, expected);
+    }
+}
+
+/// A crash leaves nothing that starts after block 2, or all of it, and the same files can come again.
+fn cut_off(which: usize) {
+    let whole = three(0);
+    import_files(files(), &whole, &FaultyDisk::new(50)).unwrap();
+    let count = whole[which].operations();
+    for stop in (0..count).step_by((count as usize).div_ceil(4)).chain([count - 1]) {
+        let (disks, record) = (three(stop), FaultyDisk::new(50));
+        disks[which].crash_after(stop);
+        assert!(import_files(files(), &disks, &record).is_err());
+        disks.iter().for_each(|disk| disk.restart_after_power_loss());
+        let again = import_files(files(), &disks, &record);
+        assert!(again.as_ref().err().is_none_or(|error| error.contains("has a chain already")), "{which} {stop} {again:?}");
+        assert_eq!(started(nearly_full(), &disks, &record, SIZES, None, None).unwrap().worker.last_final().number, 3);
+    }
+}
+
+#[test]
+fn an_import_that_a_crash_of_the_archive_cuts_off_can_begin_again() {
+    cut_off(0);
+}
+
+#[test]
+fn an_import_that_a_crash_of_the_state_cuts_off_can_begin_again() {
+    cut_off(1);
+}
+
+#[test]
+fn an_import_that_a_crash_of_the_log_cuts_off_can_begin_again() {
+    cut_off(2);
+}
+
+/// What a start says, with the operator's words: a floor, and the block that all begin with.
+fn begins(disks: &Three, record: &FaultyDisk, me: Option<usize>, floor: Option<u64>, head: Option<&str>) -> Result<Ready<Bls, FaultyDisk>, String> {
+    started_with(nearly_full(), disks, record, SIZES, me, floor, head)
+}
+
+fn imported() -> (Three, FaultyDisk) {
+    let (disks, record) = (three(4), FaultyDisk::new(50));
+    import_files(files(), &disks, &record).unwrap();
+    (disks, record)
+}
+
+/// Alone it waits for a commit above its floor. With the word that all begin anew it doesn't, and votes only above the floor.
+#[test]
+fn a_member_starts_after_an_import_only_with_its_operators_words() {
+    let blocks = blocks_of_four();
+    let hash = nearly_full_pieces().headers[2].hash();
+    let (head, other) = (format!("3:0x{}", text(&hash)), format!("2:0x{}", text(&hash)));
+    let anchor = blocks[2].1.view();
+    let refused = |disks: &Three, record: &FaultyDisk, floor: Option<u64>, head: Option<&str>, why: &str| {
+        let before = record.list().unwrap();
+        let error = begins(disks, record, Some(1), floor, head).err().unwrap();
+        assert!(error.contains(why), "{floor:?} {head:?}: {error}");
+        assert_eq!(record.list().unwrap(), before);
+    };
+    let (disks, record) = imported();
+    refused(&disks, &record, None, None, "with --floor");
+    refused(&disks, &record, None, Some(&head), "with --floor");
+    refused(&disks, &record, Some(40), Some(&other), "no first start with that block");
+    // The least one is the view after a timeout of the one after the anchor's.
+    let least = Schedule::new(&nearly_full().settings).after_timeout(anchor + 1).unwrap();
+    for words in [None, Some(&head[..])] {
+        for floor in [anchor, least - 1] {
+            refused(&disks, &record, Some(floor), words, &format!("The least one is {least}"));
+        }
+    }
+    let (disks, record) = imported();
+    begins(&disks, &record, Some(1), Some(least), Some(&head)).unwrap();
+    let (disks, record) = imported();
+    refused(&disks, &record, Some(40), Some(&other), "no first start with that block");
+    for words in [None, Some(&head[..])] {
+        let (disks, record) = imported();
+        let ready = begins(&disks, &record, Some(1), Some(40), words).unwrap();
+        let state = ready.core.durable().clone();
+        assert_eq!((state.abstains, state.marks.floor, state.committed.view(), ready.worker.last_final().number), (words.is_none(), 40, anchor, 3));
+        assert_eq!(ready.first.iter().any(|event| matches!(event, Event::Collected { view: 40 })), words.is_none());
+        drop(ready);
+        // The word counts once, and not after a loss of the record either.
+        refused(&disks, &record, Some(40), Some(&head), "something started here before");
+        refused(&disks, &FaultyDisk::new(51), Some(40), Some(&head), "right after --import");
+        refused(&disks, &FaultyDisk::new(51), Some(40), None, "right after --import");
+        let again = begins(&disks, &record, Some(1), None, None).unwrap();
+        assert_eq!((again.core.durable().abstains, again.core.durable().marks.floor), (words.is_none(), 40));
+    }
+    // Neither for a folder that ran without a key, nor for one that never was an import.
+    let (disks, record) = imported();
+    begins(&disks, &record, None, None, None).unwrap();
+    refused(&disks, &record, Some(40), Some(&head), "something started here before");
+    refused(&three(5), &FaultyDisk::new(50), Some(40), Some(&head), "no first start with that block");
+}

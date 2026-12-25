@@ -18,7 +18,8 @@ program also has the parts of libc that start it.
   kills and restarts, and catch up when they fall behind.
 - **It makes blocks together with the other N42 clients.** gov5 (Go), n42-rs and n42-26 (Rust) share a standard, Profile 1. In
   test chains with seven members of all four kinds, ra proposes and votes, and all get the same blocks and states. The longest
-  such run had 7,049 blocks and 101,133 transactions. All this was on one machine, with throwaway keys.
+  such run had 7,049 blocks and 101,133 transactions. All members were on one machine, with throwaway keys. A node
+  that doesn't vote has followed a chain of seven ra members from a second one, over a local network.
 - **It is a normal node that answers questions.** With `--http` it has a part of Ethereum's JSON-RPC, with the state after each of the last 256
   final blocks, and `n42_getProof` with proofs of the binary state tree, the same bytes as those of gov5 and n42-rs. A node without a
   member's key follows the chain and answers too.
@@ -49,7 +50,7 @@ With `KEEP=1` the folder stays, with the genesis file, the keys and a log for ea
 started by hand.
 
 With `--http PORT`, `n42` shows how it is at `/metrics`. Raise an alarm if `n42_report_time_seconds` is more than 60 seconds old, if `n42_final_block` doesn't
-move, or if `n42_disk_free_bytes` is under 4 GiB.
+move, if `n42_disk_free_bytes` is under 4 GiB, or if `n42_equivocations_total` grows: then a member signed two things in one view.
 
 ## What is here
 

@@ -41,6 +41,8 @@ pub struct Deliveries {
     highest: Option<u64>,
     /// How many messages were wrong.
     wrong: u64,
+    /// How many weren't looked at, as too many came, and who sent the last.
+    left_out: Option<(u64, PeerId)>,
     /// With which of the unknown peers the next message begins, so that each gets one in time.
     turn: usize,
     /// What went on: the view, the kind, who signed it, and the block. With which certificates, and when last. Only what was proved gets in here.
@@ -51,12 +53,16 @@ impl Deliveries {
     /// `base` is the least time that a view may take, and `members` are the names of the other members' nodes, as far as
     /// they are known.
     pub fn new(base: Time, members: Vec<PeerId>) -> Deliveries {
-        Deliveries { members, window: base / 2, recent: Vec::new(), highest: None, wrong: 0, turn: 0, passed: BTreeMap::new() }
+        Deliveries { members, window: base / 2, recent: Vec::new(), highest: None, wrong: 0, left_out: None, turn: 0, passed: BTreeMap::new() }
     }
 
     /// How many messages were wrong until now. Each may have cost the check of a signature.
     pub fn wrong(&self) -> u64 {
         self.wrong
+    }
+
+    pub fn left_out(&self) -> Option<(u64, PeerId)> {
+        self.left_out
     }
 
     /// Gives a Timeout of this member to all that are connected, unless gossip is enough. That is so for the first one of a
@@ -128,7 +134,12 @@ impl Deliveries {
             Some((of, at)) if key.1 == 5 && of.iter().all(|other| certificate >= *other) && now >= at + PASSED_AGAIN => true,
             Some(_) => return Some(false),
         };
-        if message.is_signed(committee) == Some(false) || !message.is_certified(committee) {
+        let is_signed = message.is_signed(committee) != Some(false);
+        // The certificate in a Timeout counts whoever signed the rest (AM38, item 1), so the engine still looks at it.
+        if !is_signed && matches!(message, Message::Timeout { highest, .. } if highest.view() > lock) {
+            return Some(false);
+        }
+        if !is_signed || !message.is_certified(committee) {
             self.wrong += 1;
             return None;
         }
@@ -150,16 +161,17 @@ impl Deliveries {
     /// The form comes first, as it says whose message it is. Only what costs the check of a signature uses room up.
     fn judge(&mut self, now: Time, peer: Peer, bytes: &[u8], committee: &Committee, network: &impl Network) -> (u8, Option<Message>) {
         let Ok(message) = Message::open_alone(bytes, committee) else { return (WRONG, None) };
-        let Message::Timeout { view, sender, .. } = &message else { return (TAKEN, None) };
+        let Message::Timeout { view, sender, highest, .. } = &message else { return (TAKEN, None) };
         if !message.is_in_range(committee) {
             return (WRONG, None);
         }
-        let (view, sender) = (*view, *sender);
+        let (view, sender, has_certificate) = (*view, *sender, *highest != Certificate::Start);
         let who = network.connected().iter().find(|(other, _)| *other == peer).map(|(_, who)| *who);
         let Some(who) = who.filter(|who| self.has_room(now, who, sender, view, committee.len())) else { return (BUSY, None) };
         self.recent.push((who, sender, view, now));
         if message.is_signed(committee) != Some(true) {
-            return (WRONG, None);
+            // `pass` finds out whether its certificate matters.
+            return (WRONG, has_certificate.then_some(message));
         }
         // The engine knows whether it has it already, and whether the other one needs help.
         (TAKEN, Some(message))
@@ -169,10 +181,15 @@ impl Deliveries {
     fn has_room(&mut self, now: Time, who: &PeerId, sender: u32, view: u64, members: usize) -> bool {
         self.recent.retain(|(_, _, _, at)| now < *at + self.window);
         let mut own = self.recent.iter().filter(|(other, _, _, _)| other == who);
-        if own.clone().count() >= MOST_OF_ONE * members || own.any(|(_, of, about, _)| (*of, *about) == (sender, view)) {
+        let is_full = own.clone().count() >= MOST_OF_ONE * members;
+        if !is_full && own.any(|(_, of, about, _)| (*of, *about) == (sender, view)) {
             return false;
         }
         let strangers = self.recent.iter().filter(|(other, _, _, _)| !self.members.contains(other)).count();
-        self.members.contains(who) || strangers < MOST_OF_STRANGERS
+        let has_room = !is_full && (self.members.contains(who) || strangers < MOST_OF_STRANGERS);
+        if !has_room {
+            self.left_out = Some((self.left_out.map_or(0, |(count, _)| count) + 1, *who));
+        }
+        has_room
     }
 }

@@ -1,7 +1,7 @@
 # A node for Profile 1
 
 Step 7 of [ENGINE_DESIGN.md](ENGINE_DESIGN.md): the engine with the network, the execution and the disk. The program is
-`n42`. *It has run only among members of ra.*
+`n42`. *It has run among members of ra, and in test chains of seven members with gov5, n42-rs and n42-26.*
 
 It runs only on throwaway chains with throwaway keys. Whether it ever joins a real network is the owner's decision.
 
@@ -40,6 +40,8 @@ It runs only on throwaway chains with throwaway keys. Whether it ever joins a re
    `crates/keep`. It also refuses a record that takes back anything.
 2. **Blocks** go into a log when `Check` or `Run` finds them good, before the answer. A final one stays. Others go once
    the engine says `Forget`.
+   Each is written under its own name at once, so a crash can leave a part of one, which counts as damaged. A start writes the whole ones
+   again, as a sync may have failed before it.
    This is also a rule of safety, as a member that lost its record takes the views of these headers for views where it may
    have voted (rule 5e). The maker of a block chooses the view in its header, so nothing may get into this log by another
    road, such as a block that just arrived. The engine asks for `Check` and `Run` only if a certificate, or the views that
@@ -58,6 +60,9 @@ Two orders follow from the parts as they are:
 - **The archive keeps the certificate of each commit**, after its blocks. A start goes back to the last block that has one, and
   the rest comes again out of the log of blocks. A member that lost its record starts from the last one. Without a
   certificate it would have to begin at genesis, and its own state would be of no use.
+- **An archive may begin with the state of others** (`--import`). The state after block P has its root in the header of P + 1, and that header
+  counts once a certificate of a commit leads to it. What the files say has to give that root, and each code by its hash. The snapshot is written last, with the
+  number 0 in the log, so before it there is no archive. Block P + 1 is the first one here, and the known hashes begin at P - 255. It takes no record and no lock from anybody.
 
 What refers to something is written after it: the block before the record that locks it, the block and its results before
 the second vote, the final certificate last. A test with the faulty disk stops between any two writes.
@@ -97,12 +102,37 @@ would take about 0.2 s to put again, but none was measured. While nothing become
 
 A record that says that the member has halted starts nothing but the answers to requests for blocks.
 
+## An end
+
+`n42` never ends by itself unless something is wrong. Its exit code says whether a service may start it again. `n42.service` is one for systemd.
+
+| End | Why | Again |
+|---|---|---|
+| 1 | The record of votes can't be written, or was refused | No |
+| 1 | Less than 5 GiB, or what `--room` says, is free on the disk | No |
+| 1 | The disk of the blocks, the archive, the state or the receipts fails, or what it has is wrong | No |
+| 1 | A block needs what this program can't do, or its result isn't what it was | No |
+| 1 | Another process has the folder, or the arguments, the keys or the genesis are wrong | No |
+| 75 | A port is taken, the network can't start, or the system gives no thread | Yes |
+| 75 | The clock went back by more than a second | Yes, as soon as it runs forward again |
+| A signal | A kill, too little memory, or a panic, which is a fault of this program | Yes, five times an hour |
+
+Everything that isn't named gets 1. An end at any moment leaves the record whole, as it has two copies, and a start judges it by itself: a member that finds it lost
+or older than its blocks signs nothing. So a start after the computer went down needs nobody either.
+
+That happened once, on 2026-12-24: a real power loss of one computer, with all seven members of a test chain on it. In each the first copy of the record said that it had voted
+in view 18874 and the second one 18873, both whole. All seven started by themselves after block 18871, gave up view 18874, signed next in view 18880, and went on without a fork.
+
+A member that has stopped for good, or that abstains, doesn't end. It says so in its log. Every 10 s it says that it stands still, once no block has become final
+for 60 s, and `n42_seconds_without_final_block` has the same for programs that watch.
+
 ## Actions and their work
 
 - `Send`, `Broadcast`: gossip goes to all, also for `Send`, as in the other clients.
 - `Publish`: the topic of blocks. The node publishes nothing else that it didn't get from the engine.
 - `Fetch`, `FetchRange`: a request to one peer, and to another one after a failure.
-- `Undecided`, `Accuse`, `Halt`: into a file, and a line for the operator. The proof goes into no
+- `Undecided`, `Halt`: a line for the operator.
+- `Accuse`: a line for the operator, and one in `equivocations.jsonl`, at most 16 of each member. `n42_equivocations` answers them. The proof goes into no
   block yet. Two sealed headers of one view aren't kept, as nothing that a member signs is in them.
 
 ## Limits
@@ -139,8 +169,9 @@ Each step ends with tests, broken rules that the tests must notice, and a review
    lower view than such a header is an older one, and the member starts as one that lost its record. The number beside the
    record shows the same if a new record was made since then. An older state of the same record is often not noticed, for
    example if the member voted again for a block with an old header. If the whole folder is put back, nobody can notice
-   it. So **the operator must never put back a copy, of a file or of the folder.** A member whose record is gone starts
-   without one: it abstains until the others' reports give it a floor.
+   it. So **the operator must never put back a copy, of a file or of the folder.** A member with blocks
+   and nothing of a record doesn't start. One whose folder is empty, or whose record alone is gone, starts without one:
+   it abstains until its operator, or with `--collect` the others' reports, give it a floor.
    The engine gets its first events only from `Started::first_events`, which has each `Stored` before the floor.
    A floor goes in as `Collected`, from reports or from the operator (ruling 52 h). After that the member
    signs nothing until it holds a commit of a view above the floor, with its block and all before it, as the reports may not

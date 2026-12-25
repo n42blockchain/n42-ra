@@ -1,8 +1,9 @@
-//! The entries of the state's tree, the leaves of its full twigs and the codes, each in a file of its own, at a place that their number gives. They never
-//! change once their blocks are final. Blocks that run again after a crash write the same bytes there once more.
+//! The entries of the state's tree, the leaves of its full twigs, the codes and a line for each block, each in a file of its own, at a place that their
+//! number gives. They never change once their blocks are final. Blocks that run again after a crash write the same bytes there once more.
 
-use std::sync::RwLock;
+use std::sync::{RwLock, RwLockWriteGuard};
 
+use prim::Reader;
 use profile::twigs::{Fresh, Kept};
 use profile::Hash;
 use store::disk::{Disk, DiskError};
@@ -10,10 +11,15 @@ use store::disk::{Disk, DiskError};
 const ENTRIES: &str = "entries";
 const LEAVES: &str = "leaves";
 const CODES: &str = "codes";
-/// The key, the length of the value in one byte, the value, zeros, and 8 bytes of a hash of all that and of the place. The longest value is an account of 76 bytes.
+const BLOCKS: &str = "blocks";
+/// The hash of a block, its view, its first record in the archive, and 8 bytes of a hash of all that and of the block's number.
+const BLOCK: usize = 56;
+/// The lengths of the name and of the value in one byte each, both, zeros, and 8 bytes of a hash of all that and of the place. The longest is an account, with 20 and 76 bytes.
 const ENTRY: usize = 128;
 const CHECKED: usize = ENTRY - 8;
 const TWIG: usize = 2048;
+/// What a disk gives back at the least.
+const PAGE: usize = 32 * ENTRY;
 
 pub struct State<D> {
     /// The threads that run a block read at the same time.
@@ -22,13 +28,17 @@ pub struct State<D> {
 
 impl<D: Disk> State<D> {
     pub fn open(mut disk: D) -> Result<State<D>, DiskError> {
-        for file in [ENTRIES, LEAVES, CODES] {
+        for file in [ENTRIES, LEAVES, CODES, BLOCKS] {
             if !disk.list()?.iter().any(|name| name == file) {
                 disk.create(file)?;
             }
         }
         disk.sync_names()?;
         Ok(State { disk: RwLock::new(disk) })
+    }
+
+    fn disk(&self) -> RwLockWriteGuard<'_, D> {
+        self.disk.write().unwrap()
     }
 
     /// Whether so many slots and bytes of codes are here, from the first one on.
@@ -40,20 +50,21 @@ impl<D: Disk> State<D> {
     /// All of it is durable after `sync`.
     pub fn write(&self, fresh: &Fresh) -> Result<(), DiskError> {
         for (twig, leaves) in &fresh.filled {
-            self.disk.write().unwrap().write_at(LEAVES, (twig * TWIG * 32) as u64, &leaves.concat())?;
+            self.disk().write_at(LEAVES, (twig * TWIG * 32) as u64, &leaves.concat())?;
         }
         for (at, code) in &fresh.codes {
-            self.disk.write().unwrap().write_at(CODES, *at, code)?;
+            self.disk().write_at(CODES, *at, code)?;
         }
         // Those that lie side by side go in one piece.
         let (mut bytes, mut end) = (Vec::new(), 0);
-        for (slot, (key, value)) in &fresh.entries {
+        for (slot, (name, value)) in &fresh.entries {
             if *slot != end {
                 self.write_before(end, &bytes)?;
                 bytes.clear();
             }
-            bytes.extend_from_slice(key);
-            bytes.push(value.len() as u8);
+            assert!(name.len() + value.len() <= CHECKED - 2, "an entry has room for {} bytes, and one of {} came", CHECKED - 2, name.len() + value.len());
+            bytes.extend_from_slice(&[name.len() as u8, value.len() as u8]);
+            bytes.extend_from_slice(name);
             bytes.extend_from_slice(value);
             bytes.resize(bytes.len().next_multiple_of(ENTRY) - 8, 0);
             let check = check(*slot, &bytes[bytes.len() - CHECKED..]);
@@ -63,14 +74,54 @@ impl<D: Disk> State<D> {
         self.write_before(end, &bytes)
     }
 
+    pub fn write_block(&self, number: u64, hash: &Hash, view: u64, start: u64) -> Result<(), DiskError> {
+        let mut bytes = [&hash[..], &view.to_le_bytes(), &start.to_le_bytes()].concat();
+        bytes.extend_from_slice(&check(number as usize, &bytes));
+        self.disk().write_at(BLOCKS, number * BLOCK as u64, &bytes)
+    }
+
+    /// Gives the number, hash, view and first record of each of these blocks. Nothing if one of them is damaged or isn't here.
+    pub fn read_blocks(&self, first: u64, last: u64, mut each: impl FnMut(u64, Hash, u64, u64)) -> Option<()> {
+        let mut number = first;
+        while number <= last {
+            let count = (last - number + 1).min(1 << 16) as usize;
+            let bytes = self.disk.read().unwrap().read_at(BLOCKS, number * BLOCK as u64, count * BLOCK).ok()?;
+            for bytes in bytes.chunks_exact(BLOCK) {
+                let mut input = Reader::new(bytes);
+                let (hash, view, start) = (input.array::<32>().ok()?, input.u64().ok()?, input.u64().ok()?);
+                if check(number as usize, &bytes[..BLOCK - 8]) != bytes[BLOCK - 8..] {
+                    return None;
+                }
+                each(number, hash, view, start);
+                number += 1;
+            }
+        }
+        Some(())
+    }
+
     fn write_before(&self, end: usize, bytes: &[u8]) -> Result<(), DiskError> {
-        if bytes.is_empty() { Ok(()) } else { self.disk.write().unwrap().write_at(ENTRIES, (end * ENTRY - bytes.len()) as u64, bytes) }
+        if bytes.is_empty() { Ok(()) } else { self.disk().write_at(ENTRIES, (end * ENTRY - bytes.len()) as u64, bytes) }
+    }
+
+    /// Gives back the room of the entries that `dead` has, as `Twigs::dead` gives it, and `before` hasn't.
+    pub fn free(&self, dead: &[u64], before: &[u64]) {
+        let mut disk = self.disk();
+        for (twig, dead) in dead.iter().enumerate() {
+            let mut new = dead & !before.get(twig).unwrap_or(&0);
+            while new != 0 {
+                let first = new.trailing_zeros();
+                let count = (new >> first).trailing_ones();
+                disk.free(ENTRIES, ((twig * 64 + first as usize) * PAGE) as u64, count as u64 * PAGE as u64);
+                new &= new.checked_add(1 << first).unwrap_or(0);
+            }
+        }
     }
 
     pub fn sync(&self) -> Result<(), DiskError> {
-        self.disk.write().unwrap().sync(ENTRIES)?;
-        self.disk.write().unwrap().sync(CODES)?;
-        self.disk.write().unwrap().sync(LEAVES)
+        self.disk().sync(ENTRIES)?;
+        self.disk().sync(CODES)?;
+        self.disk().sync(BLOCKS)?;
+        self.disk().sync(LEAVES)
     }
 }
 
@@ -90,11 +141,12 @@ impl<D: Disk> Kept for State<D> {
         self.disk.read().unwrap().read_at(CODES, at, length).ok()
     }
 
-    fn entry(&self, slot: usize) -> Option<(Hash, Vec<u8>)> {
+    fn entry(&self, slot: usize) -> Option<(Vec<u8>, Vec<u8>)> {
         let bytes = self.disk.read().unwrap().read_at(ENTRIES, (slot * ENTRY) as u64, ENTRY).ok()?;
         if check(slot, &bytes[..CHECKED]) != bytes[CHECKED..] {
             return None;
         }
-        Some((bytes[..32].try_into().unwrap(), bytes.get(33..33 + bytes[32] as usize)?.to_vec()))
+        let end = 2 + bytes[0] as usize;
+        Some((bytes.get(2..end)?.to_vec(), bytes.get(end..end + bytes[1] as usize)?.to_vec()))
     }
 }

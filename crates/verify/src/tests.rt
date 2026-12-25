@@ -1,5 +1,6 @@
 //! What a block has to be before its transactions matter, against the vectors that all clients share.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use execute::codes::Codes;
@@ -7,7 +8,7 @@ use profile::header::{Header, HeaderError, Rules};
 use profile::json::{parse, Json};
 use profile::number::{hex_digit, U256};
 use profile::rlp::Writer;
-use profile::twigs::{Fresh, Kept};
+use profile::twigs::{Change, Fresh, Kept, Twigs};
 use profile::{Address, Hash};
 use store::disk::Disk;
 use store::faulty::FaultyDisk;
@@ -265,9 +266,9 @@ fn codes_of_other_branches_damage_none() {
 fn a_damaged_entry_is_none_and_neither_is_that_of_another_slot() {
     let mut disk = FaultyDisk::new(1);
     let state = State::open(disk.clone()).unwrap();
-    let entries = (0..3u8).map(|slot| (slot as usize, ([slot; 32], vec![slot; 5]))).collect();
+    let entries = (0..3u8).map(|slot| (slot as usize, (vec![slot; 32], vec![slot; 5]))).collect();
     state.write(&Fresh { entries, ..Fresh::default() }).unwrap();
-    assert_eq!(state.entry(1), Some(([1; 32], vec![1; 5])));
+    assert_eq!(state.entry(1), Some((vec![1; 32], vec![1; 5])));
     let whole = disk.read_at("entries", 0, 384).unwrap();
     for at in 128..256 {
         disk.write_at("entries", at, &[whole[at as usize] ^ 1 << (at % 8)]).unwrap();
@@ -277,4 +278,107 @@ fn a_damaged_entry_is_none_and_neither_is_that_of_another_slot() {
     disk.write_at("entries", 128, &whole[256..]).unwrap();
     assert_eq!(state.entry(1), None);
     assert!(state.entry(0).is_some() && state.entry(2).is_some());
+}
+
+#[test]
+#[should_panic]
+fn no_entry_is_cut_silently() {
+    let state = State::open(FaultyDisk::new(1)).unwrap();
+    for length in [86, 87] {
+        state.write(&Fresh { entries: [(0, (vec![1; 32], vec![1; length]))].into_iter().collect(), ..Fresh::default() }).unwrap();
+        assert_eq!(state.entry(0).unwrap().1.len(), 86);
+    }
+}
+
+/// Each of the last two states can still be read as a whole, though all rooms are given back that were dead in the older one.
+#[test]
+fn rooms_of_dead_entries_are_given_back() {
+    let mut disk = FaultyDisk::new(1);
+    let state = Arc::new(State::open(disk.clone()).unwrap());
+    let (mut tree, mut now, mut kept) = (Twigs::new(), BTreeMap::new(), Vec::new());
+    tree.keep_in(state.clone());
+    let (mut freed, mut random) = (Vec::new(), 1u64);
+    for _ in 0..12 {
+        for _ in 0..1500 {
+            random = random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            // Most writes go to few keys, and some keys stay for long.
+            let number = if random >> 61 == 0 { random >> 40 & 1023 } else { random >> 40 & 31 };
+            let key = crypto::blake3(&number.to_le_bytes());
+            if random >> 58 & 7 == 0 {
+                tree.remove(&key);
+                now.remove(&key);
+            } else {
+                tree.set(key, key.to_vec(), random.to_le_bytes().to_vec());
+                now.insert(key, random.to_le_bytes().to_vec());
+            }
+        }
+        state.write(&tree.take_fresh()).unwrap();
+        let mut bytes = prim::Writer::new();
+        tree.encode(&mut bytes);
+        kept.push((bytes.finish(), tree.root(), now.clone(), tree.dead()));
+        if kept.len() < 2 {
+            continue;
+        }
+        let dead = kept[kept.len() - 2].3.clone();
+        state.free(&dead, &freed);
+        for (bytes, root, values, _) in &kept[kept.len() - 2..] {
+            let mut again = Twigs::decode(&mut prim::Reader::new(bytes)).unwrap();
+            again.load(state.clone()).unwrap();
+            assert_eq!((again.root(), again.live_count()), (*root, values.len()));
+            assert!(values.iter().all(|(key, value)| again.get(key).as_ref() == Some(value)));
+        }
+        for page in 0..dead.len() * 64 {
+            let is_empty = disk.read_at("entries", page as u64 * 4096, 4096).unwrap().iter().all(|byte| *byte == 0);
+            assert_eq!(is_empty, dead[page / 64] >> (page % 64) & 1 == 1, "{page}");
+        }
+        freed = dead;
+    }
+    assert!(freed.iter().map(|dead| dead.count_ones()).sum::<u32>() > 100);
+}
+
+/// A snapshot after each final block, so that rooms go as early as they can. The states before are still whole then, and so is
+/// the last one after a block on top of it was taken back.
+#[test]
+fn older_states_need_no_room_that_was_given_back() {
+    let mut disk = FaultyDisk::new(1);
+    let state = Arc::new(State::open(disk.clone()).unwrap());
+    let mut tree = Twigs::new();
+    tree.keep_in(state.clone());
+    // Each read is one of the disk.
+    tree.remember(0);
+    let (mut past, mut states, mut random) = (Vec::new(), vec![BTreeMap::new()], 1u64);
+    let (mut dead, mut freed) = (Vec::new(), Vec::new());
+    let mut changes = || -> BTreeMap<Hash, Option<Vec<u8>>> {
+        (0..300).map(|_| {
+            random = random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let value = (random >> 58 & 7 != 0).then(|| random.to_le_bytes().to_vec());
+            (crypto::blake3(&(random >> 40 & 511).to_le_bytes()), value)
+        }).collect()
+    };
+    let listed = |changes: &BTreeMap<Hash, Option<Vec<u8>>>| changes.iter().map(|(key, value)| Change { key: *key, name: key.to_vec(), value: value.clone() }).collect::<Vec<Change>>();
+    for _ in 0..40 {
+        let block = changes();
+        past.push(tree.apply_for_now(&listed(&block)).1.into_past());
+        let mut now: BTreeMap<Hash, Vec<u8>> = states[states.len() - 1].clone();
+        for (key, value) in block {
+            match value {
+                Some(value) => drop(now.insert(key, value)),
+                None => drop(now.remove(&key)),
+            }
+        }
+        states.push(now);
+        let (root, older) = (tree.root(), std::mem::replace(&mut dead, tree.dead()));
+        let (_, back) = tree.apply_for_now(&listed(&changes()));
+        state.write(&tree.take_fresh()).unwrap();
+        state.free(&older, &freed);
+        freed = older;
+        tree.take_back(back);
+        assert_eq!(tree.root(), root);
+        for (at, values) in states.iter().enumerate().rev().take(8) {
+            let then = tree.then(&past[at..]);
+            assert!((0..512u64).map(|number| crypto::blake3(&number.to_le_bytes())).all(|key| then.get(&key).as_ref() == values.get(&key)), "{at}");
+        }
+    }
+    assert!(freed.iter().map(|dead| dead.count_ones()).sum::<u32>() > 100);
+    assert!(disk.read_at("entries", 0, 4096).unwrap().iter().all(|byte| *byte == 0));
 }

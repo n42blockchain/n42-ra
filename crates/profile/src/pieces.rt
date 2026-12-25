@@ -1,0 +1,229 @@
+//! The state after a final block as others give it, in pieces (N42-SYNC-SPEC, 5.3): pages with the roots of its twigs, and the twigs one by one.
+//! Each piece is checked here on its own, against the root that the header after that block has. So it doesn't matter who gave it.
+
+use crypto::blake3;
+use prim::{Reader, Writer};
+
+use crate::twigs::{bits_root, heap, key_of, leaf, node, Seen, SLOTS};
+use crate::Hash;
+
+/// The most twigs in one page.
+pub const MOST_TWIGS: usize = 16_384;
+/// The longest value is an account.
+const LONGEST_VALUE: usize = 76;
+
+pub struct Page {
+    /// The block after which the state was so.
+    pub number: u64,
+    pub block: Hash,
+    /// The first slot without an entry. No root says it. But the slot before it has a leaf, which `twig` looks for.
+    pub next: u64,
+    /// The number of the first twig here, of all `count`.
+    pub first: u64,
+    pub count: u64,
+    /// The roots of the leaves and of the live bits of each.
+    pub twigs: Vec<(Hash, Hash)>,
+}
+
+pub struct Piece {
+    pub live: [u8; SLOTS / 8],
+    /// Without those after the last entry. None at all if no slot of the twig is live and it isn't the last one: the page has the root of them.
+    pub leaves: Vec<Hash>,
+    pub entries: Vec<Given>,
+}
+
+pub struct Given {
+    pub slot: u64,
+    /// An address, or an address and a slot, and the tree has the hash of it. Or only that hash, with its 32 bytes: of an empty account.
+    pub name: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+fn hashes(input: &mut Reader, most: usize) -> Option<Vec<Hash>> {
+    (0..input.count(most, 32).ok()?).map(|_| input.array::<32>().ok()).collect()
+}
+
+impl Page {
+    /// Nothing if it isn't a page of the state with this root.
+    pub fn read(bytes: &[u8], root: &Hash) -> Option<Page> {
+        let mut input = Reader::new(bytes);
+        let (number, block, claimed) = (input.u64().ok()?, input.array::<32>().ok()?, input.array::<32>().ok()?);
+        let (next, count, first) = (input.u64().ok()?, input.u64().ok()?, input.u64().ok()?);
+        let mut twigs = Vec::new();
+        for _ in 0..input.count(MOST_TWIGS, 64).ok()? {
+            twigs.push((input.array::<32>().ok()?, input.array::<32>().ok()?));
+        }
+        let mut proof = hashes(&mut input, 128)?.into_iter();
+        input.finish().ok()?;
+        let is_inside = first.checked_add(twigs.len() as u64).is_some_and(|end| end <= count);
+        if claimed != *root || count != next.div_ceil(SLOTS as u64) || twigs.is_empty() || !is_inside {
+            return None;
+        }
+        // The proof has what is missing at both ends of each row, from the bottom up, with the zeros that fill the tree.
+        // Behind the last twig only these may be. Whoever takes a state needs the page that ends at `count` too.
+        let mut row: Vec<Hash> = twigs.iter().map(|(leaves, bits)| node(leaves, bits)).collect();
+        let (mut at, mut width, mut span, mut zero) = (first, count.next_power_of_two(), 1, [0u8; 32]);
+        while width > 1 {
+            if at % 2 == 1 {
+                row.insert(0, proof.next()?);
+            }
+            if row.len() % 2 == 1 {
+                let start = (at / 2 * 2 + row.len() as u64) * span;
+                row.push(proof.next().filter(|right| start < count || *right == zero)?);
+            }
+            row = row.chunks_exact(2).map(|pair| node(&pair[0], &pair[1])).collect();
+            (at, width, span, zero) = (at / 2, width / 2, span * 2, node(&zero, &zero));
+        }
+        (proof.next().is_none() && row[0] == *root).then_some(Page { number, block, next, first, count, twigs })
+    }
+
+    /// One whole twig of this page, with its number. Nothing if it isn't as the page says.
+    pub fn twig(&self, bytes: &[u8]) -> Option<(u64, Piece)> {
+        let mut input = Reader::new(bytes);
+        let at = input.u64().ok()?;
+        let (leaves_root, bits) = self.twigs.get(usize::try_from(at.checked_sub(self.first)?).ok()?)?;
+        let live = input.array::<{ SLOTS / 8 }>().ok()?;
+        if bits_root(&live) != *bits {
+            return None;
+        }
+        let start = at * SLOTS as u64;
+        let length = (self.next - start).min(SLOTS as u64) as usize;
+        let mut piece = Piece { live, leaves: Vec::new(), entries: Vec::new() };
+        let count = input.count(SLOTS, 26).ok()?;
+        for slot in 0..count {
+            let is_live = live[slot / 8] >> (slot % 8) & 1 == 1;
+            match (input.u8().ok()?, is_live) {
+                // An entry of which only the hash is left. Nobody else says where the last one is, and so none may be made up behind it.
+                (2, false) => piece.leaves.push(input.array::<32>().ok().filter(|leaf| *leaf != [0; 32])?),
+                // The last twig has to show its leaves. Else one with room left, and nothing live, could pass for a full one.
+                (3, false) if count == 1 && at + 1 < self.count && live == [0; SLOTS / 8] => {
+                    let is_right = input.u16().ok()? as usize == SLOTS && input.array::<32>().ok()? == *leaves_root;
+                    input.finish().ok()?;
+                    return is_right.then_some((at, piece));
+                }
+                (4, true) => {
+                    let length = input.u8().ok()? as usize;
+                    let name = input.take(length).ok().filter(|name| matches!(name.len(), 20 | 52))?.to_vec();
+                    let value = input.bytes(LONGEST_VALUE).ok()?.to_vec();
+                    piece.leaves.push(leaf(&blake3(&name), &value));
+                    piece.entries.push(Given { slot: start + slot as u64, name, value });
+                }
+                // The other clients can't name an empty account that the tree still has. Whatever else comes without a name is refused.
+                (1, true) => {
+                    let key = input.array::<32>().ok()?;
+                    let value = input.bytes(LONGEST_VALUE).ok().filter(|value| *value == [0])?.to_vec();
+                    piece.leaves.push(leaf(&key, &value));
+                    piece.entries.push(Given { slot: start + slot as u64, name: key.to_vec(), value });
+                }
+                _ => return None,
+            }
+        }
+        input.finish().ok()?;
+        (count == length && heap(&piece.leaves)[1] == *leaves_root).then_some((at, piece))
+    }
+}
+
+/// The next twig of a file with the whole tree, of whose `next` slots `at` twigs came before, and the root of its leaves. `name` gives the name and the
+/// value of a key once. `dead` counts the records without an entry.
+pub fn read_twig(input: &mut Reader, at: u64, next: u64, name: &mut dyn FnMut(&Hash) -> Option<(Vec<u8>, Vec<u8>)>, dead: &mut u64) -> Result<(Hash, Piece), String> {
+    let start = at * SLOTS as u64;
+    let length = (next - start).min(SLOTS as u64) as usize;
+    let mut piece = Piece { live: [0; SLOTS / 8], leaves: Vec::new(), entries: Vec::new() };
+    for (within, slot) in (start..next).take(SLOTS).enumerate() {
+        let short = |_| format!("the tree ends in slot {slot}");
+        if input.u64().map_err(short)? != slot {
+            return Err(format!("the tree has another slot instead of {slot}"));
+        }
+        match input.u8().map_err(short)? {
+            1 => {
+                let key = input.array::<32>().map_err(short)?;
+                let value = input.bytes(LONGEST_VALUE).map_err(short)?;
+                let (name, value) = name(&key).filter(|(_, own)| own == value).ok_or_else(|| format!("the entry in slot {slot} has no row like it, or is there twice"))?;
+                piece.live[within / 8] |= 1 << (within % 8);
+                piece.leaves.push(leaf(&key, &value));
+                piece.entries.push(Given { slot, name, value });
+            }
+            2 => {
+                let hash = input.array::<32>().map_err(short)?;
+                if hash == [0; 32] {
+                    return Err(format!("slot {slot} was never written"));
+                }
+                piece.leaves.push(hash);
+                *dead += 1;
+            }
+            3 if within == 0 && length == SLOTS && input.u16().map_err(short)? as usize == SLOTS => {
+                *dead += 1;
+                return Ok((input.array::<32>().map_err(short)?, piece));
+            }
+            _ => return Err(format!("slot {slot} has a wrong record")),
+        }
+    }
+    Ok((heap(&piece.leaves)[1], piece))
+}
+
+/// The page of `most` twigs from `first` on, or of those that there are. `number` and `block` say after which block this was seen.
+pub fn write_page(seen: &Seen<'_>, number: u64, block: &Hash, first: u64, most: usize) -> Option<Vec<u8>> {
+    let count = seen.count();
+    let first = usize::try_from(first).ok().filter(|first| *first < count && most > 0)?;
+    let end = count.min(first + most.min(MOST_TWIGS));
+    let levels = seen.levels();
+    let mut out = Writer::new();
+    out.u64(number);
+    out.fixed(block);
+    out.fixed(&levels[levels.len() - 1][0]);
+    [seen.next, count, first].iter().for_each(|number| out.u64(*number as u64));
+    out.count(end - first);
+    for at in first..end {
+        out.fixed(&seen.leaves_root(at));
+        out.fixed(&bits_root(seen.live(at)));
+    }
+    // What is missing at both ends of each row, from the bottom up.
+    let (mut low, mut high, mut proof) = (first, end, Vec::new());
+    for row in &levels[..levels.len() - 1] {
+        proof.extend((low % 2 == 1).then(|| row[low - 1]));
+        proof.extend((high % 2 == 1).then(|| row[high]));
+        (low, high) = (low / 2, high.div_ceil(2));
+    }
+    out.count(proof.len());
+    proof.iter().for_each(|hash| out.fixed(hash));
+    Some(out.finish())
+}
+
+/// The live bits of a twig, and its records from the slot `from` of the whole tree on. Nothing if there is no such twig, or if the disk doesn't
+/// have all of it any more.
+pub fn write_twig(seen: &Seen<'_>, at: u64, from: u64) -> Option<Vec<u8>> {
+    let count = seen.count();
+    let at = usize::try_from(at).ok().filter(|at| *at < count)?;
+    let live = seen.live(at);
+    let mut out = Writer::new();
+    out.u64(at as u64);
+    out.fixed(live);
+    let length = SLOTS.min(seen.next - at * SLOTS);
+    let first = usize::try_from(from).unwrap_or(usize::MAX).saturating_sub(at * SLOTS).min(length);
+    if *live == [0; SLOTS / 8] && at + 1 < count && first == 0 {
+        out.count(1);
+        out.u8(3);
+        out.u16(SLOTS as u16);
+        out.fixed(&seen.leaves_root(at));
+        return Some(out.finish());
+    }
+    out.count(length - first);
+    if first == length {
+        return Some(out.finish());
+    }
+    for (slot, hash) in seen.nodes(at)?[SLOTS..SLOTS + length].iter().enumerate().skip(first) {
+        if live[slot / 8] >> (slot % 8) & 1 == 0 {
+            out.u8(2);
+            out.fixed(hash);
+            continue;
+        }
+        let (name, value) = seen.entry(at * SLOTS + slot).filter(|(name, value)| leaf(&key_of(name), value) == *hash)?;
+        out.u8(if name.len() == 32 { 1 } else { 4 });
+        if name.len() != 32 {
+            out.u8(name.len() as u8);
+        }
+        name.iter().for_each(|byte| out.u8(*byte));
+        out.bytes(&value);
+    }
+    Some(out.finish())
+}
