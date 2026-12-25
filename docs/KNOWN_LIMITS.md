@@ -130,6 +130,8 @@
 - **Strangers can still cost a member of `n42` some time.** Its answers to questions for certificates and reports cost signatures, and
   only their number is limited. How much that is hasn't been measured. Members have to be named in the command line, or false
   messages from their address, also of others there, shut them out for up to a minute.
+- **A wrong `--consensus.void-views` can't be mended in a folder.** The first start or `--import` checks it, unless the head comes only later or
+  lies below the folder's first block, and says so. All nodes have to have the same one: compare the line `void views`. `follow` doesn't know it.
 - **A record of the first form (`n42reco1`) isn't taken, and none whose lock or last commit doesn't verify, or whose lock is older than its last vote to commit.** The member doesn't start then. The version that made it can go on with
   one that is sound. There is no way yet to take it over: a throwaway chain that needs the new version begins anew. Never move a record away, and never put an older one back.
   With a member that has stopped for good, keep its folder as it is and look for the cause.

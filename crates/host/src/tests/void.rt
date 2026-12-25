@@ -1,0 +1,171 @@
+//! The setting of views that are left out, against what a folder has.
+
+use super::import::{files, import_on};
+use super::taken::{blocks_of_four, started};
+use super::*;
+use profile::certificate::Void;
+
+/// The chain of `four`, whose block N is of view N, with the setting for this block of it.
+fn with(number: u64, after: u64, last: u64) -> Genesis {
+    let mut genesis = nearly_full();
+    genesis.void = Some(Void { number, head: hash_of(number), after, last, is_kept: false });
+    genesis
+}
+
+fn hash_of(number: u64) -> Hash {
+    blocks_of_four().get(number as usize - 1).map_or([7; 32], |(bytes, _)| body::header(bytes).unwrap().hash())
+}
+
+fn chain(genesis: Genesis) -> Chain {
+    trusting_chain(genesis, |_, _, root| Some(*root))
+}
+
+/// A folder with these blocks.
+fn has(seed: u64, count: usize) -> Three {
+    let disks = three(seed);
+    end_all(&mut open_nearly_full(&disks).worker, &blocks_of_four()[..count]).unwrap();
+    disks
+}
+
+#[test]
+fn a_folder_takes_only_a_setting_that_fits_it() {
+    let disks = has(1, 4);
+    let tried = |genesis: Genesis| started(genesis, &disks, &FaultyDisk::new(50), SIZES, None, None).err().unwrap_or_default();
+    let mut other = with(4, 4, 10);
+    other.void.as_mut().unwrap().head = [7; 32];
+    for (genesis, wrong) in [
+        (with(4, 4, 10), ""),
+        (other, "head 4 is 0x"),
+        (with(4, 5, 10), "a certificate of view 4 here, and not of 5"),
+        (with(4, 3, 10), "void view 4"),
+        (with(2, 2, 3), "void view 3"),
+        (with(5, 5, 10), ""),
+    ] {
+        let error = tried(genesis);
+        assert!(error.contains(wrong) && error.is_empty() == wrong.is_empty(), "{error} and not {wrong}");
+    }
+    // The header after the head shows its certificate too.
+    let checks = |genesis| chain(genesis).into_parts().0;
+    let header = |number: u64| body::header(&blocks_of_four().get(number as usize - 1)?.0).ok();
+    let last = &blocks_of_four()[2].1;
+    assert_eq!(checks(with(2, 2, 9)).take_void(&header, 1, 3, last), Ok(None));
+    assert!(checks(with(2, 1, 9)).take_void(&header, 1, 3, last).is_err());
+    // Of a folder that begins later, both the first header and the certificate have to be after the void views.
+    let below = |lowest, view| checks(with(2, 2, 9)).take_void(&|_| None, lowest, 30, &proof(view, [8; 32]));
+    assert!(below(10, 10).unwrap().unwrap().contains("below this store and was not checked"));
+    assert!(below(9, 10).is_err() && below(10, 9).is_err());
+    assert!(checks(with(5, 5, 9)).take_void(&header, 1, 3, last).unwrap().unwrap().contains("not here yet"));
+}
+
+#[test]
+fn a_record_with_a_void_view_is_refused() {
+    let disks = has(2, 4);
+    let owner = Owner { genesis: own().header.hash(), key: own().settings.members[1].key };
+    let commit = &blocks_of_four()[3].1;
+    let good = || Record { view: 6, lock: commit.clone(), highest: commit.clone(), committed: commit.clone(), ..Record::new() };
+    let marks = |voted, committed| Marks { voted, committed, ..Marks::default() };
+    let late = TimeoutCertificate { view: 8, joined: Joined::new(4, &[(0, key(0).sign(b"any"))]).unwrap(), highest: proof(5, [8; 32]) };
+    for (at, (record, is_right)) in [
+        (Record { marks: Marks { timed_out: 6, ..marks(4, 4) }, ..good() }, true),
+        (Record { marks: marks(5, 4), ..good() }, false),
+        (Record { marks: marks(4, 5), ..good() }, false),
+        (Record { sealed: Some((5, [8; 32])), ..good() }, false),
+        (Record { lock: proof(5, [8; 32]), ..good() }, false),
+        (Record { highest: proof(5, [8; 32]), ..good() }, false),
+        (Record { unplaced: vec![proof(5, [8; 32])], ..good() }, false),
+        (Record { timeout: Some(late), ..good() }, false),
+    ].into_iter().enumerate() {
+        let disk = FaultyDisk::new(60 + at as u64);
+        RecordFile::create(disk.clone(), owner.clone(), record.clone()).unwrap();
+        let ready = started(with(4, 4, 10), &disks, &disk, SIZES, Some(1), None);
+        assert_eq!(ready.is_ok(), is_right, "{at}: {:?}", ready.err());
+        let again = RecordFile::look(&disk, &owner).unwrap();
+        assert!(is_right || again.0 == record);
+        // It votes above them only, also without a word on that.
+        assert_eq!(ready.is_ok_and(|ready| ready.first.iter().any(|event| matches!(event, Event::Collected { view: 10 }))), is_right);
+    }
+    // Without the setting all is as before.
+    let ready = started(nearly_full(), &disks, &FaultyDisk::new(70), SIZES, Some(1), Some(9)).unwrap();
+    assert!(!ready.first.iter().any(|event| matches!(event, Event::Collected { view: 10 })));
+}
+
+#[test]
+fn void_blocks_dont_come_in() {
+    let blocks = blocks_of_four();
+    let open = |genesis, disks: &Three| Worker::open(disks[0].clone(), disks[1].clone(), disks[2].clone(), chain(genesis), SIZES).map(|opened| opened.worker);
+    // The last one shows a certificate of a void view, and its own is later.
+    let mut worker = open(with(2, 2, 3), &has(3, 2)).unwrap();
+    for block in &blocks[2..] {
+        assert_eq!(worker.arrived(&block.0).unwrap_err(), "void view 3");
+    }
+    let mut free = open(nearly_full(), &has(4, 2)).unwrap();
+    assert!(blocks[2..].iter().all(|block| free.arrived(&block.0).is_ok()));
+    // Beside a head that isn't here yet no other block comes in.
+    let mut other = with(4, 5, 10);
+    other.void.as_mut().unwrap().head = [7; 32];
+    assert_eq!(open(other, &has(5, 3)).unwrap().arrived(&blocks[3].0).unwrap_err(), "void view 4");
+    // When the head comes, its certificate has to be the one of the setting.
+    for (seed, after, is_right) in [(6, 4, true), (7, 5, false)] {
+        let disks = has(seed, 3);
+        let result = end_all(&mut open(with(4, after, 10), &disks).unwrap(), blocks);
+        assert!(result.is_ok() == is_right && result.err().is_none_or(|why| why.contains("the setting is wrong")));
+        assert_eq!(open(nearly_full(), &disks).unwrap().last_final().number, 3 + is_right as u64);
+    }
+    // Too low, the head itself says so, or the certificate in the block after it.
+    let hash = hash_of(3);
+    let other = |view, joined: Certificate| {
+        let Certificate::Of { joined, .. } = joined else { panic!("no certificate") };
+        let mut maker = open(nearly_full(), &has(20 + view, 3)).unwrap();
+        let commit = Certificate::Of { view, block: hash, joined };
+        let block = maker.build(view + 1, &hash, &commit, (maker.last_final().time + 8) * 1000, &|_| [0; SEAL_BYTES]).unwrap();
+        maker.bytes(&block.hash).unwrap()
+    };
+    let (true_one, false_one) = (other(5, proof(5, hash)), other(6, proof(5, hash)));
+    for (seed, count, genesis, block, is_wrong) in [
+        (9, 3, with(4, 3, 10), &blocks[3].0, true),
+        (10, 2, with(3, 3, 10), &true_one, true),
+        (11, 2, with(3, 3, 10), &false_one, false),
+        // It was compared when the head came.
+        (12, 3, with(3, 3, 10), &true_one, false),
+    ] {
+        let mut worker = open(genesis, &has(seed, count)).unwrap();
+        assert!(worker.arrived(block).is_err());
+        assert_eq!(worker.problem().is_some_and(|why| why.contains("the setting is wrong")), is_wrong, "{seed}");
+    }
+    // A crash left a block beside the head in the log.
+    let disks = has(13, 3);
+    let mut worker = open(nearly_full(), &disks).unwrap();
+    let beside = worker.arrived(&blocks[3].0).unwrap().hash;
+    let head = worker.build(6, &hash, &blocks[2].1, (worker.last_final().time + 16) * 1000, &|_| [0; SEAL_BYTES]).unwrap().hash;
+    assert!([beside, head].iter().all(|block| worker.run(block) == Verdict::Good));
+    worker.commit(&[head], &proof(6, head)).unwrap();
+    drop(worker);
+    let mut genesis = nearly_full();
+    genesis.void = Some(Void { number: 4, head, after: 6, last: 10, is_kept: false });
+    let worker = open(genesis, &disks).unwrap();
+    assert!(worker.has(&beside));
+    assert_eq!(worker.check_void(None), Ok(None));
+    // One in the log, which ran and isn't final.
+    let disks = has(8, 2);
+    let mut worker = open(nearly_full(), &disks).unwrap();
+    let block = worker.arrived(&blocks[2].0).unwrap().hash;
+    assert_eq!(worker.run(&block), Verdict::Good);
+    drop(worker);
+    assert!(open(with(2, 2, 3), &disks).err().unwrap().contains("void view 3"));
+}
+
+#[test]
+fn an_import_looks_at_the_setting_too() {
+    for (seed, (genesis, wrong)) in [(with(3, 3, 9), ""), (with(3, 2, 9), "void view 3"), (with(2, 2, 3), "void view 3"), (with(3, 4, 9), "and not of 4"), (with(4, 4, 9), "")].into_iter().enumerate() {
+        let result = import_on(chain(genesis), files(), &three(20 + seed as u64), &FaultyDisk::new(90));
+        assert_eq!(result.is_ok(), wrong.is_empty(), "{result:?}");
+        assert!(result.err().unwrap_or_default().contains(wrong));
+    }
+    // The first start may bring it as well.
+    let (disks, record) = (three(30), FaultyDisk::new(91));
+    import_on(chain(nearly_full()), files(), &disks, &record).unwrap();
+    let tried = |genesis| started(genesis, &disks, &record, SIZES, None, None);
+    assert!(tried(with(3, 4, 9)).err().unwrap().contains("and not of 4"));
+    assert!(tried(with(2, 2, 9)).err().unwrap().contains("void view 3"));
+    assert_eq!(tried(with(3, 3, 9)).unwrap().worker.last_final().number, 3);
+}

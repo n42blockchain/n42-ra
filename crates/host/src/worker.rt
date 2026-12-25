@@ -14,8 +14,9 @@ use execute::receipt::rewards_root;
 use execute::world::{Then, World};
 use keep::blocks::{Blocks, Found, Origin};
 use member::member::{Link, Time, Verdict};
+use member::record::Record;
 use pool::{Limits, Pool, PoolError, State};
-use profile::certificate::Certificate;
+use profile::certificate::{Certificate, Void};
 use profile::header::{Header, SEAL_BYTES};
 use profile::trie::list_root;
 use profile::twigs::{Old, Seen};
@@ -24,7 +25,7 @@ use store::disk::Disk;
 use verify::archive::{self, Archive, Sizes};
 use verify::body;
 use verify::chain::{encode, Chain, Known};
-use verify::checks::{shown, view_of, Checks, Tip};
+use verify::checks::{shown, view_of, Checks, Tip, VOID};
 use verify::read::{text, Recorded};
 
 use crate::receipts::Receipts;
@@ -39,6 +40,10 @@ pub type Seal<'a> = dyn Fn(&Hash) -> [u8; SEAL_BYTES] + 'a;
 
 /// Of how many replaced values the old states may consist, about 80 MiB as measured. Full blocks of 480 million gas can have 125,000 each.
 const MOST_REPLACED: usize = 1 << 20;
+
+fn wrong_setting(void: &Void, view: u64) -> String {
+    format!("void views: the commit of head {} is of view {view} or later, and not of {}, so the setting is wrong", void.number, void.after)
+}
 
 pub struct Worker<D> {
     checks: Checks,
@@ -216,6 +221,36 @@ impl<D: Disk> Worker<D> {
         is_next.then(|| format!("{}:0x{}", link.number, text(&link.hash)))
     }
 
+    /// Whether this folder goes with the setting of views that are left out: it may hold no block, certificate or vote of one, also not in its
+    /// record. Changes nothing, and gives what the operator has to know.
+    pub fn check_void(&self, record: Option<&Record>) -> Result<Option<String>, String> {
+        let Some(void) = &self.checks.committee.void else { return Ok(None) };
+        let mut found: Vec<(String, u64)> = self.known.iter().map(|(_, (number, view))| (format!("block {number}"), *view)).filter(|(_, view)| void.has(*view)).collect();
+        found.push(("the last commit".to_string(), self.proof().view()));
+        if let Some(record) = record {
+            let timeout = record.timeout.iter().map(|timeout| &timeout.highest);
+            let all = [&record.lock, &record.highest, &record.committed].into_iter().chain(&record.unplaced).chain(timeout);
+            found.extend(all.map(|certificate| ("a certificate of the record".to_string(), certificate.view())));
+            let votes = [record.marks.voted, record.marks.committed, record.sealed.map_or(0, |(view, _)| view)];
+            found.extend(votes.map(|view| ("a signature of the record".to_string(), view)));
+        }
+        if let Some((what, view)) = found.iter().find(|(_, view)| void.has(*view)) {
+            return Err(format!("{what} is of the void view {view}. Nothing was changed: keep this folder, and begin with an empty one"));
+        }
+        // After an import the certificate names the next block. What else isn't final may be beside the others.
+        let next = match self.proof() {
+            Certificate::Of { block, .. } => self.here.get(block).map(|block| &block.header),
+            Certificate::Start => None,
+        };
+        let header = |number| match self.final_bytes(number) {
+            Some(bytes) => body::header(&bytes).ok(),
+            None => next.filter(|next| next.number == number).cloned(),
+        };
+        let named = next.map_or(self.last_final().number, |next| next.number);
+        let lowest = self.known.values().min().map_or(0, |(_, view)| *view);
+        self.checks.take_void(&header, lowest, named, self.proof())
+    }
+
     /// How many blocks are here that aren't in the archive, and how many of them have run.
     pub fn counts(&self) -> (usize, usize) {
         (self.here.len(), self.branches.count())
@@ -274,11 +309,31 @@ impl<D: Disk> Worker<D> {
         if self.known.contains_key(&hash) {
             return Ok(link(&hash, &header));
         }
+        self.check_beside(&header, &hash)?;
         self.checks.check_header(&header)?;
         let block = self.checks.read(bytes, header)?;
         let link = link(&hash, &block.header);
         self.here.insert(hash, block);
         Ok(link)
+    }
+
+    /// While the head before the void views isn't final here, no other block of its height comes in. Nobody has compared the setting with its
+    /// certificate then, so this looks for one that says otherwise, also of a void view, and stops.
+    fn check_beside(&mut self, header: &Header, hash: &Hash) -> Result<(), String> {
+        let Some(void) = self.checks.committee.void.as_ref().filter(|void| self.last_final().number < void.number) else { return Ok(()) };
+        let own = view_of(header);
+        if header.number == void.number && *hash != void.head {
+            return Err(format!("{VOID}{own}"));
+        }
+        // No commit is of an earlier view than its block.
+        let least = (*hash == void.head && own > void.after).then_some(own);
+        let is_other = |commit: &Certificate| commit.view() != void.after && self.checks.committee.is_of_head(commit);
+        if let Some(view) = least.or_else(|| shown(header).filter(is_other).map(|commit| commit.view())) {
+            let wrong = wrong_setting(void, view);
+            self.problem = self.problem.take().or(Some(wrong.clone()));
+            return Err(wrong);
+        }
+        Ok(())
     }
 
     pub fn longest_block(&self) -> usize {
@@ -445,6 +500,12 @@ impl<D: Disk> Worker<D> {
             let block = self.here.get(hash).ok_or("a final block is missing")?;
             self.known.insert(*hash, (block.header.number, view_of(&block.header)));
             moved.push(block);
+        }
+        if let Some(void) = self.checks.committee.void.as_ref().filter(|void| blocks.contains(&void.head)) {
+            let mut commits = moved.iter().filter_map(|block| shown(&block.header)).chain([proof.clone()]);
+            if let Some(commit) = commits.find(|commit| matches!(commit, Certificate::Of { block, view, .. } if *block == void.head && *view != void.after)) {
+                return Err(wrong_setting(void, commit.view()));
+            }
         }
         // They may be of a block that isn't final too. If it never is, others come for the same twig.
         let fresh = self.branches.take_fresh();
