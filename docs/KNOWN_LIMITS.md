@@ -97,7 +97,7 @@
   view can take about 30 s longer after a start.
 - **A new name costs a stranger nothing.** `n42` limits what false messages cost by connection and by address. Many addresses at once
   could still slow a member down. A peer that is named in the command line isn't sent away
-  for false messages, as it may only have passed them on, nor for a wrong block as an answer, after which it is asked last for a while. But it is shut out for a minute if it breaks the rules of GossipSub. Whoever shares
+  for false messages, as it may only have passed them on, nor for a wrong block as an answer, after which it is asked last for a while. But it is shut out for a minute if it breaks the rules of GossipSub, or answers four times with a wrong report or certificate. Whoever shares
   the address of a member can take the 8 places for callers from there.
 - **`n42` works best in a full mesh.** It passes on blocks, transactions and messages of others that it has checked. But one that lost its record asks only
   those that it is connected with, and needs a quorum of them.
