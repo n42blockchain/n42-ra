@@ -1,13 +1,11 @@
 #![dialect(Rust)]
 
 //! What a member keeps for the phones that check blocks (rules I1 and I2 of N42's shared standard): which phones there
-//! are, what they said of a block, the certificate
-//! that joins it, and the packets from which they run it again. The answers are those of gov5's `/mobileverify`,
+//! are, what they said of a block, and the certificate that joins it. The answers are those of gov5's `/mobileverify`,
 //! byte for byte. Nothing here reads a socket, a clock or the chain.
 //!
 //! **No block may depend on this.** The certificates say how many registered keys signed, and anyone can register many.
 
-mod packets;
 mod registry;
 mod windows;
 
@@ -19,31 +17,23 @@ use profile::Hash;
 pub use crate::registry::Registry;
 pub use crate::windows::Windows;
 
-use crate::packets::Packets;
-
 const LONGEST_REGISTRATION: usize = 4 << 10;
 const LONGEST_RECEIPT: usize = 8 << 10;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Answer {
     pub status: u16,
-    /// Lines of the head that say what the body is.
-    pub head: &'static str,
-    pub body: Vec<u8>,
+    pub body: String,
 }
 
-const JSON: &str = "Content-Type: application/json\r\n";
-const NEWEST: &str = "Content-Type: application/json\r\nCache-Control: no-store\r\n";
-const PACKET: &str = "Content-Type: application/octet-stream\r\nCache-Control: public, max-age=31536000, immutable\r\n";
-
 impl Answer {
-    fn good(head: &'static str, body: String) -> Answer {
-        Answer { status: 200, head, body: (body + "\n").into_bytes() }
+    fn good(body: String) -> Answer {
+        Answer { status: 200, body: body + "\n" }
     }
 
     /// The reason is never a caller's own text, so nothing in it needs an escape.
     fn bad(status: u16, why: &str) -> Answer {
-        Answer { status, head: JSON, body: format!("{{\"error\":\"{why}\"}}\n").into_bytes() }
+        Answer { status, body: format!("{{\"error\":\"{why}\"}}\n") }
     }
 }
 
@@ -52,35 +42,24 @@ impl Answer {
 pub struct Phones {
     pub registry: Registry,
     pub windows: Windows,
-    packets: Packets,
 }
 
 impl Phones {
-    /// `None` for a path that isn't one of these. `head` is the newest block, and `number_of` gives the number of a block
-    /// that this member has. `is_local` says that the caller is a program on this computer, which may bring packets.
-    pub fn answer(&mut self, method: &str, path: &str, body: &[u8], is_local: bool, head: (u64, Hash), number_of: impl Fn(&Hash) -> Option<u64>) -> Option<Answer> {
+    /// `None` for a path that isn't one of these. `number_of` gives the number of a block that this member has.
+    pub fn answer(&mut self, method: &str, path: &str, body: &[u8], number_of: impl Fn(&Hash) -> Option<u64>) -> Option<Answer> {
         let path = path.strip_prefix("/mobileverify/")?;
         let result = match path {
             "register" | "receipt" if method != "POST" => Err((405, "POST only".to_string())),
-            "register" => self.register(body).map(|body| Answer::good(JSON, body)),
-            "receipt" => self.receipt(body, number_of).map(|body| Answer::good(JSON, body)),
-            "health" => Ok(Answer::good(JSON, self.health())),
-            "packet" if method != "PUT" => Err((405, "PUT only".to_string())),
-            "packet" if !is_local => Err((403, "loopback only".to_string())),
-            "packet" => self.packets.put(body, head.0, number_of).map(|(block, number, is_new)| {
-                Answer::good(JSON, format!("{{\"hash\":\"0x{}\",\"new\":{is_new},\"number\":{number}}}", hex(&block)))
-            }),
-            _ if path != "latest" && !path.starts_with("cert/") && !path.starts_with("packet/") => return None,
-            _ if method != "GET" => Err((405, "GET only".to_string())),
-            "latest" => {
-                let (number, block) = head;
-                let has_packet = self.packets.get(number, &block).is_some();
-                Ok(Answer::good(NEWEST, format!("{{\"hash\":\"0x{}\",\"number\":{number},\"packet\":{has_packet}}}", hex(&block))))
+            "register" => self.register(body),
+            "receipt" => self.receipt(body, number_of),
+            "health" => Ok(self.health()),
+            _ => {
+                let block = path.strip_prefix("cert/")?;
+                if method != "GET" { Err((405, "GET only".to_string())) } else { self.certificate(block) }
             }
-            _ => self.of_block(path, number_of),
         };
         Some(match result {
-            Ok(answer) => answer,
+            Ok(body) => Answer::good(body),
             Err((status, why)) => Answer::bad(status, &why),
         })
     }
@@ -107,15 +86,10 @@ impl Phones {
         Ok(format!("{{\"index\":{index}}}"))
     }
 
-    fn of_block(&self, path: &str, number_of: impl Fn(&Hash) -> Option<u64>) -> Result<Answer, (u16, String)> {
-        let (kind, block) = path.split_once('/').unwrap_or_default();
+    fn certificate(&self, block: &str) -> Result<String, (u16, String)> {
         let block = bytes::<32>(block).ok_or((400, "bad block hash".to_string()))?;
-        if kind == "packet" {
-            let packet = number_of(&block).and_then(|number| self.packets.get(number, &block)).ok_or((404, "packet not in window".to_string()))?;
-            return Ok(Answer { status: 200, head: PACKET, body: packet.to_vec() });
-        }
         let certificate = self.windows.certificate(&block).ok_or((404, "no certificates for block".to_string()))?;
-        Ok(Answer::good(JSON, format!("[{certificate}]")))
+        Ok(format!("[{certificate}]"))
     }
 
     fn health(&self) -> String {
@@ -178,15 +152,6 @@ fn bytes<const N: usize>(text: &str) -> Option<[u8; N]> {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// Seven bits at a time, the lowest first.
-fn add_number(bytes: &mut Vec<u8>, mut number: u64) {
-    while number >= 0x80 {
-        bytes.push(number as u8 | 0x80);
-        number >>= 7;
-    }
-    bytes.push(number as u8);
 }
 
 /// Says what is wrong with a signature in gov5's words, after its own for the purpose.

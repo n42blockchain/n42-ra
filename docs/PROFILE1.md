@@ -58,12 +58,13 @@ Each ends with the vectors named, the mutants or attacks that belong to it, and 
    timers, which votes are still allowed, and the view to restart in, with the vectors V7, AM33, AM36, AM46a and AM48.
    The engine is `crates/member`, by the design in [ENGINE_DESIGN.md](ENGINE_DESIGN.md), which says what it lacks.*
 6. **Phones.** The registry and the service for them, which each member must run. *`crates/phones` has the registry, the
-   receipts, the certificates and the packets that phones check, with gov5's own requests and answers. Registrations
-   have their own room in `crates/gossip`, and no node subscribes to them yet. Still missing: the listener. and somebody who
-   makes the packets. ra can't, as they list the reads of gov5's state in its order. gov5's `mobileverify-packetd` can work beside a
-   member, which takes packets from this computer only. But at 48b9ab057 it refuses each block of this profile, as the header has the
-   parent's receipts root, and so does gov5's own leader. n42-rs's `docs/spec/LIGHT_CLIENT_PROOF_V1.md` says in section 5 how a phone
-   is to check such a block, by the next header. ra doesn't subscribe to the topic for packets, where long ones would hold up votes. Until then a leader repeats its parent's registry root, as AM21 allows.*
+   receipts and the certificates, with gov5's own requests and answers. Registrations have their own room in `crates/gossip`,
+   and no node subscribes to them yet. Still missing: the listener. A registration gives no right and no reward.
+   The packets from which phones run a block again have no form for this profile yet, and nobody makes them. What stands is
+   section 5 of n42-rs's `docs/spec/LIGHT_CLIENT_PROOF_V1.md`: the one of a block is there once the next block is final, with the
+   proof of that, as the next header has the receipts root. Until then a phone has to refuse to sign blocks of this profile. A node need not
+   take part in the topic for packets, and ra doesn't, as long ones would hold up votes. A leader repeats its parent's registry root,
+   as AM21 allows.*
 7. **A mixed round** on a new test genesis with throwaway keys: first ra follows, then it votes, then it leads.
 
 ra must not vote in a network with others before step 7, and no real key may ever be given to it: Rattle is a research
