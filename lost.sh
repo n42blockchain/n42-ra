@@ -19,7 +19,7 @@ mapfile -t names < "$folder/names"
 start() {
   local me=$1 log=$2 others=() at; shift 2
   for at in ${OTHERS-0 1 2 3}; do [ "$at" = "$me" ] || others+=("127.0.0.1:$((base + at))/${names[at]}"); done
-  "$program" "$folder/genesis.json" "$folder/member-$me" "$folder/keys-$me" "127.0.0.1:${AT:-$((base + me))}" "$@" "${others[@]}" \
+  "$program" "$folder/genesis.json" "$folder/${IN:-member-$me}" "$folder/keys-$me" "127.0.0.1:${AT:-$((base + me))}" "$@" "${others[@]}" \
     > "$folder/$log" 2>&1 & members[me]=$!
 }
 last() { awk '$1 == "final" { n = $2 } END { print n + 0 }' "$folder/$1"; }
@@ -29,6 +29,7 @@ within() {
   until "$@"; do [ $SECONDS -lt $until ] || fail "$what"; sleep 0.2; done
 }
 has() { [ "$(last "$1")" -ge "$2" ]; }
+code() { local status=0; wait "$1" || status=$?; [ $status = "$2" ] || fail "it ended with $status, and not $2"; }
 
 for me in 0 1 2 3; do start $me log-$me --new; done
 within 40 "no blocks are final" has log-2 3
@@ -36,23 +37,51 @@ kill -KILL "${members[2]}"; wait "${members[2]}" 2> /dev/null || true
 mv "$folder/member-2/record" "$folder/record-2"
 before=$(last log-2)
 sleep 2
-start 2 log-again
+# Blocks without anything of a record are no start, whatever the floor. It may have stopped for good.
+for word in "" "--floor 1000000"; do
+  start 2 log-blocks $word; status=0; wait "${members[2]}" || status=$?
+  [ $status = 1 ] && grep -q "nothing of a record" "$folder/log-blocks" && [ ! -e "$folder/member-2/record" ] || fail "it starts beside its blocks without a record"
+done
+mv "$folder/member-2" "$folder/blocks-2"; mkdir "$folder/member-2"
+# Without a word of its operator it asks nobody, and says what it needs.
+start 2 log-waits
+within 20 "it doesn't say what it needs" grep -q '^ERROR: signs nothing, as it lost its record: it needs a floor' "$folder/log-waits"
+! grep -q '^the reports of the others\|^proposes or votes' "$folder/log-waits" || fail "it signs without a floor"
+kill -KILL "${members[2]}"; wait "${members[2]}" 2> /dev/null || true
+start 2 log-again --collect
 within 60 "it never signs again" grep -q '^proposes or votes for the first time' "$folder/log-again"
 within 20 "it makes no blocks with the others" has log-again $((before + 6))
 
 # What it said, in this order: that its record is lost, the floor, the commit above that, and its first signature.
-awk '/^odd: this member goes on without its record/ { lost = NR }
-     /^the reports of the others give the floor/ { given = NR; floor = $NF }
+grep -q '^odd: this member goes on without its record' "$folder/log-waits" || fail "it doesn't say that its record is gone"
+awk '/^the reports of the others give the floor/ { given = NR; floor = $NF }
      /^may sign above view/ { free = NR; above = $5 + 0; commit = $NF }
      /^proposes or votes for the first time/ { signed = NR; view = $NF }
      END {
        print "floor " floor ", commit of view " commit ", first signature in view " view " and not up to " above
-       exit !(lost && lost < given && given < free && free < signed && commit > floor && above >= commit && view > above)
+       exit !(given && given < free && free < signed && commit > floor && above >= commit && view > above)
      }' "$folder/log-again" || fail "it signed too early"
+# A second process with the key of member 2 begins with nothing, and the first one ends. It hears what its key signed, and stops for good.
+# While member 3 stands still each certificate needs that key. With four members a second process may hear nothing of it, and signs.
+# The first one had a floor. It goes on.
+first=${members[2]}; mkdir "$folder/second"
+IN=second start 2 log-head --consensus.first-start-head 0:0x00; code "${members[2]}" 1
+genesis=$(grep -o -m 1 "0:0x[0-9a-f]*" "$folder/log-head")
+[ -n "$genesis" ] && [ -z "$(ls "$folder/second")" ] || fail "it begins with another block"
+kill -STOP "${members[3]}"; sleep 1; before_stop=$(last log-0)
+within 40 "three members make no blocks" has log-0 $((before_stop + 2))
+IN=second AT=$((base + 4)) start 2 log-second-key --consensus.first-start-head "$genesis"; members+=("$first")
+sleep 2; kill -0 "$first" || fail "the first process ended"
+kill -KILL "$first"; wait "$first" 2> /dev/null || true
+within 60 "it doesn't hear its own key" grep -q "^ERROR: this member has stopped for good, and signs nothing: this member's key signed elsewhere" "$folder/log-second-key"
+sleep 5; kill -KILL "${members[2]}"; wait "${members[2]}" 2> /dev/null || true
+! awk '/^ERROR: this member has stopped for good/ { over = 1 } /^own signature/ && (over || !/kind=timeout view=1 /)' "$folder/log-second-key" | grep . || fail "it signs"
+kill -CONT "${members[3]}"; start 2 log-first-on; members=("${members[@]:0:4}")
+within 40 "the first one doesn't go on" grep -q "^own signature" "$folder/log-first-on"
 # The same happens to another one, which first starts without a floor, and then its operator gives one. Its record of the first
 # start knows nothing, so the operator is heard.
 kill -KILL "${members[1]}"; wait "${members[1]}" 2> /dev/null || true
-mv "$folder/member-1/record" "$folder/record-1"
+mv "$folder/member-1/record/record" "$folder/record-1"
 # It knows nobody, and nobody finds it, so that no reports give it a floor before it is stopped.
 OTHERS='' AT=$((base + 4)) start 1 log-silent
 within 10 "it doesn't say that its record is gone" grep -q '^odd: this member goes on without its record' "$folder/log-silent"
@@ -64,11 +93,37 @@ within 20 "it follows no more" has log-floor $(($(last log-0) + 3))
 
 for me in 0 1 2 3; do kill -0 "${members[me]}" 2> /dev/null || fail "member $me has ended"; done
 # A service may start a member again after 75 and not after 1. No second process gets a folder, and a port that is taken is no fault of the member's.
-code() { local status=0; wait "$1" || status=$?; [ $status = "$2" ] || fail "it ended with $status, and not $2"; }
 first=${members[3]}; AT=$((base + 4)) start 3 log-second; code "${members[3]}" 1
 kill -KILL "$first"; wait "$first" 2> /dev/null || true; AT=$base start 3 log-port; code "${members[3]}" 75
+# No start makes the folder of a member that is lost.
+kill -KILL "${members[1]}"; wait "${members[1]}" 2> /dev/null || true
+mv "$folder/member-1" "$folder/away"
+for word in "" "--new" "--floor 1000000"; do start 1 log-none $word; code "${members[1]}" 1; [ ! -e "$folder/member-1" ] || fail "it made a folder"; done; unset 'members[1]'
+# A record without the blocks that belong to it is no start.
+for part in blocks archive; do
+  mv "$folder/member-3/$part" "$folder/part"; start 3 "log-no-$part"; code "${members[3]}" 1
+  grep -q "$part is lost" "$folder/log-no-$part" && [ ! -e "$folder/member-3/$part" ] || fail "it goes on without its $part"; mv "$folder/part" "$folder/member-3/$part"
+done
+# What stopped a member for good holds, also without its record, and says why at each start.
+mkdir "$folder/kept"; cp -r "$folder/member-3" "$folder/kept/"; : > "$folder/member-3/record/halted"
+start 3 log-halted; sleep 5; kill -KILL "${members[3]}"; wait "${members[3]}" 2> /dev/null || true
+rm -r "$folder/member-3/record/record"; start 3 log-halted-again; sleep 8; kill -KILL "${members[3]}"; wait "${members[3]}" 2> /dev/null || true
+for log in log-halted log-halted-again; do
+  grep -q "^ERROR: this member has stopped for good" "$folder/$log" || fail "it doesn't say that it stopped"
+  ! grep -q "own signature" "$folder/$log" || fail "a member that stopped for good signs"
+done
+rm -r "$folder/member-3"; mv "$folder/kept/member-3" "$folder/member-3"
 # It ends in good order before the disk is full.
-start 3 log-full --room 1000000000; code "${members[3]}" 1; grep -q "before the disk is full" "$folder/log-full" || fail "it ended for another reason"; unset 'members[3]'
+start 3 log-full --room 1000000000; code "${members[3]}" 1; grep -q "STOPPED: disk space" "$folder/log-full" && [ ! -e "$folder/member-3/stop_reason.txt" ] || fail "it ended for another reason, or left something"
+free() { df -BM --output=avail "$folder" | tail -n 1 | tr -dc 0-9; }
+# Others write to this disk too, so its room is counted in parts of what is free.
+room=$(free); start 3 log-less --room $((room - room / 20)); sleep 5; kill -0 "${members[3]}" || fail "it ended with room"
+fallocate -l $((room / 10))M "$folder/filled"; code "${members[3]}" 1; rm "$folder/filled"; unset 'members[3]'
+grep -q "STOPPED: disk space" "$folder/member-3/stop_reason.txt" || fail "it doesn't say why it ended"
+# No start reads that.
+start 3 log-room; sleep 5; kill -0 "${members[3]}" || fail "it doesn't start again"
+grep "own signature" "$folder/log-0" | sort | uniq -d | grep . && fail "it says a signature twice"
+grep -q "own signature kind=commit_vote view=[0-9]* block=0x" "$folder/log-0" || fail "it doesn't say what it signs"
 
 # The same number with two hashes is a fork.
 [ -z "$(awk '$1 == "final" { print $2, $3 }' "$folder"/log-* | sort -u | awk '{ print $1 }' | uniq -d)" ] || fail "FORK"

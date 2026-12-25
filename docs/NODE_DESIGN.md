@@ -106,7 +106,7 @@ A record that says that the member has halted starts nothing but the answers to 
 | End | Why | Again |
 |---|---|---|
 | 1 | The record of votes can't be written, or was refused | No |
-| 1 | Less than 1 GiB, or what `--room` says, is free on the disk | No |
+| 1 | Less than 5 GiB, or what `--room` says, is free on the disk | No |
 | 1 | The disk of the blocks, the archive, the state or the receipts fails, or what it has is wrong | No |
 | 1 | A block needs what this program can't do, or its result isn't what it was | No |
 | 1 | Another process has the folder, or the arguments, the keys or the genesis are wrong | No |
@@ -166,8 +166,9 @@ Each step ends with tests, broken rules that the tests must notice, and a review
    lower view than such a header is an older one, and the member starts as one that lost its record. The number beside the
    record shows the same if a new record was made since then. An older state of the same record is often not noticed, for
    example if the member voted again for a block with an old header. If the whole folder is put back, nobody can notice
-   it. So **the operator must never put back a copy, of a file or of the folder.** A member whose record is gone starts
-   without one: it abstains until the others' reports give it a floor.
+   it. So **the operator must never put back a copy, of a file or of the folder.** A member with blocks
+   and nothing of a record doesn't start. One whose folder is empty, or whose record alone is gone, starts without one:
+   it abstains until its operator, or with `--collect` the others' reports, give it a floor.
    The engine gets its first events only from `Started::first_events`, which has each `Stored` before the floor.
    A floor goes in as `Collected`, from reports or from the operator (ruling 52 h). After that the member
    signs nothing until it holds a commit of a view above the floor, with its block and all before it, as the reports may not

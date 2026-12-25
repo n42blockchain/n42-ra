@@ -8,12 +8,12 @@ use profile::Hash;
 use store::disk::Disk;
 
 use crate::blocks::{Found, Origin};
-use crate::record::{Owner, RecordError, RecordFile};
+use crate::record::{halted, Owner, RecordError, RecordFile};
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum StartError {
     Record(RecordError),
-    /// The operator's floor isn't above a view that something on the disk shows.
+    /// The operator's floor isn't above a view that something on the disk shows, or is below the one that was given before.
     FloorTooLow { known: u64 },
 }
 
@@ -73,27 +73,29 @@ pub fn start<D: Disk>(
     let known = blocks.iter().map(|block| block.view).max().unwrap_or(0).max(last_final.view());
     let mut known = known;
     let (mut old_lock, mut old_commit) = (None, None);
-    let (mut halted, mut refused) = (None, Vec::new());
+    let (mut refused, mut unplaced) = (Vec::new(), Vec::new());
+    let (mut has_heard, mut is_counted) = (false, false);
+    let (mut halted, proofs) = halted(&disk).map_err(StartError::Record)?.map_or((None, Vec::new()), |(reason, proofs)| (Some(reason), proofs));
     let lost = match RecordFile::look(&disk, &owner) {
         // A member votes in no view up to its floor, so nothing is hidden there.
         Ok((record, true)) if record.view.max(record.marks.floor) >= checked => {
-            // The engine raises any other floor by itself. But it can't tell view 1, where everybody starts, from a view
-            // where the member may have signed.
-            if record.abstains && floor == Some(0) {
-                return Err(StartError::FloorTooLow { known: record.view.max(record.marks.floor).max(1) });
+            // The one that was given may come again, and any other has to be above all that is known.
+            let known = if record.is_given { record.marks.floor.saturating_sub(1) } else { record.view.max(record.marks.floor).max(1) };
+            if record.abstains && floor.is_some_and(|floor| floor <= known) {
+                return Err(StartError::FloorTooLow { known });
             }
             let mut opened = RecordFile::open(disk, owner).map_err(StartError::Record)?;
             // A higher floor has to be there after the next start too, also if that one names none.
-            let mut floor = floor;
-            if record.abstains {
-                if let Some(given) = floor.filter(|floor| !record.is_given || *floor > record.marks.floor) {
-                    let marks = Marks { floor: given.max(record.marks.floor), ..record.marks };
-                    opened.file.write(&Record { marks, is_given: true, ..record.clone() }).map_err(StartError::Record)?;
-                }
-                floor = floor.max(record.is_given.then_some(record.marks.floor));
+            if let Some(floor) = floor.filter(|_| record.abstains) {
+                let marks = Marks { floor, ..record.marks };
+                opened.file.write(&Record { marks, is_given: true, ..record.clone() }).map_err(StartError::Record)?;
             }
-            // Of a whole record only a floor above all that it signed says anything new. The engine can't tell, as a vote may wait there.
-            floor = floor.filter(|floor| record.abstains || *floor > record.signed());
+            let halted = record.halted.or(halted);
+            if halted.is_some() {
+                opened.file.write(&Record { halted, proofs, ..opened.file.record().clone() }).map_err(StartError::Record)?;
+            }
+            let given = (record.abstains && record.is_given).then_some(record.marks.floor);
+            let floor = floor.or(given).filter(|floor| !record.has_passed(*floor));
             return Ok(Started { file: opened.file, lost: None, is_repaired: opened.is_repaired, floor });
         }
         Ok((old, _)) => {
@@ -106,8 +108,11 @@ pub fn start<D: Disk>(
             // without its block would only keep the member silent, and one that lost its whole record has none either.
             old_commit = Some(if is_commit(&old.highest) { old.highest.clone() } else { old.committed.clone() });
             // Who stopped for good stays stopped, and a block that was bad once is bad.
-            halted = old.halted;
+            halted = old.halted.or(halted);
             refused = old.refused.clone();
+            (has_heard, is_counted) = (old.has_heard, old.is_counted);
+            // And a commit that it knew is one.
+            unplaced = old.unplaced.clone();
             Lost::Older
         }
         Err(RecordError::Missing) => {
@@ -135,8 +140,9 @@ pub fn start<D: Disk>(
     let committed = last_final.clone();
     let lock = old_lock.unwrap_or(last_final.clone());
     let highest = old_commit.filter(|commit| commit.view() > lock.view()).unwrap_or(lock.clone());
-    let record = Record { lock, highest, committed, halted, refused, ..record };
-    let file = RecordFile::begin_again(disk, owner, record).map_err(StartError::Record)?;
+    let record = Record { lock, highest, committed, unplaced, has_heard, is_counted, halted, proofs, refused, ..record };
+    let mut file = RecordFile::begin_again(disk, owner, record.clone()).map_err(StartError::Record)?;
+    file.write(&record).map_err(StartError::Record)?;
     Ok(Started { file, lost: Some(lost), is_repaired: false, floor: floor.filter(|floor| *floor > 0) })
 }
 
