@@ -8,14 +8,16 @@ pub mod http;
 mod calls;
 mod filters;
 mod logs;
+mod node;
 pub mod shape;
+mod simulate;
 #[cfg(test)]
 mod tests;
 mod trace;
 
 use std::sync::mpsc::channel;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crypto::keccak256;
 use evm::Source;
@@ -27,7 +29,7 @@ use host::receipts::Receipts;
 use host::worker::Worker;
 use pool::PoolError;
 use profile::account::{account_key, slot_key};
-use profile::json::{parse, Json};
+use profile::json::{parse_question, Json};
 use profile::number::U256;
 use profile::{Address, Hash};
 use store::disk::Disk;
@@ -46,6 +48,8 @@ const LONGEST_ANSWER: usize = 16 << 20;
 const BEHIND: u64 = 8;
 /// How many slots one question may want proved. Each may need the 2047 hashes of a full twig.
 const MOST_SLOTS: usize = 100;
+/// How many slots one question may read, as in geth.
+const MOST_VALUES: usize = 1024;
 /// What a maker gets at least by the pool's rule, in wei per gas.
 const TIP: u64 = 1_000_000_000;
 
@@ -68,7 +72,7 @@ pub const MOST_GAS: u64 = 30_000_000;
 /// Why there is no answer, with the number that JSON-RPC has for it.
 struct Wrong(i64, String);
 
-/// The number for a call that ended with `REVERT`. Its text is the output in hex.
+/// The number for a call that ended with `REVERT`. Its text is the reason, the end of the message, and the output in hex.
 const REVERTED: i64 = 3;
 
 fn input(what: &str) -> Wrong {
@@ -115,10 +119,14 @@ impl<D: Disk + 'static> Hands<'_, D> {
 
 /// Answers what a caller wrote.
 pub fn answer<D: Disk + 'static>(text: &str, hands: &Hands<'_, D>, mut subscriptions: Option<&mut Subscriptions>) -> String {
-    match parse(text) {
+    match parse_question(text) {
         Err(what) => reply("null", Err(Wrong(-32700, what))),
         Ok(Json::List(all)) if all.is_empty() || all.len() > MOST_TOGETHER => {
             reply("null", Err(Wrong(-32600, "none or too many questions".to_string())))
+        }
+        // One after the other they could wait for hours.
+        Ok(Json::List(all)) if all.iter().filter(|one| member(one, "method") == Some(&Json::Text("eth_sendRawTransactionSync".to_string()))).count() > 1 => {
+            reply("null", Err(Wrong(-32600, "only one question may wait".to_string())))
         }
         Ok(Json::List(all)) => {
             let mut length = 0;
@@ -135,9 +143,9 @@ pub fn answer<D: Disk + 'static>(text: &str, hands: &Hands<'_, D>, mut subscript
 fn reply(id: &str, result: Result<String, Wrong>) -> String {
     match result {
         Ok(result) => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}"),
-        Err(Wrong(REVERTED, output)) => {
-            format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":3,\"message\":\"execution reverted\",\"data\":{output}}}}}")
-        }
+        Err(Wrong(REVERTED, rest)) => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":3,\"message\":\"execution reverted{rest}}}}}"),
+        // As in EIP-7966, with the hash.
+        Err(Wrong(WAITS, hash)) => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":4,\"message\":\"the transaction waits, but was in no final block in time\",\"data\":{hash}}}}}"),
         // Nothing in quotes may end the text.
         Err(Wrong(code, what)) => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":{code},\"message\":\"{}\"}}}}", what.replace('\\', "/").replace('"', "'")),
     }
@@ -163,7 +171,7 @@ fn answer_one<D: Disk + 'static>(mut question: Json, hands: &Hands<'_, D>, subsc
     };
     let params = match take("params") {
         Some(Json::List(params)) => Some(params),
-        None => Some(Vec::new()),
+        None | Some(Json::Null) => Some(Vec::new()),
         _ => None,
     };
     let result = match (take("method"), params) {
@@ -186,7 +194,7 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
     let block = || {
         let first = params.first().cloned().ok_or(input("no block"))?;
         // Those of `debug` take both.
-        let wants_hash = if method.starts_with("debug_") || method == "trace_block" { is_hash(&first) } else { method.contains("Hash") };
+        let wants_hash = if method.starts_with("debug_") || method.starts_with("trace_") { is_hash(&first) } else { method.contains("Hash") };
         hands.on(move |worker| find(worker, &first, wants_hash))
     };
     let at = |at: usize| params.get(at).cloned();
@@ -199,24 +207,21 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
         "net_peerCount" => small(hands.outside.peers() as u64),
         "eth_chainId" => small(chain()?),
         "eth_mining" => "false".to_string(),
-        "eth_syncing" => {
-            let (here, there) = (hands.on(|worker| Ok(worker.last_final().number))?, hands.outside.height());
-            if there <= here + BEHIND {
-                "false".to_string()
-            } else {
-                object(&[("startingBlock", small(0)), ("currentBlock", small(here)), ("highestBlock", small(there))])
-            }
-        }
+        "eth_syncing" => syncing(hands)?.unwrap_or("false".to_string()),
         "eth_accounts" => "[]".to_string(),
+        "eth_capabilities" => node::capabilities(hands)?,
+        "eth_config" => node::config(hands)?,
+        // The console of geth asks for it first.
+        "rpc_modules" => object(&["debug", "eth", "n42", "net", "rpc", "trace", "txpool", "web3"].map(|name| (name, "\"1.0\"".to_string()))),
         "eth_blockNumber" => small(hands.on(|worker| Ok(worker.last_final().number))?),
         "eth_maxPriorityFeePerGas" => small(TIP),
         "eth_blobBaseFee" => small(1),
-        "eth_gasPrice" => {
+        "eth_gasPrice" | "eth_baseFee" => {
             let head = hands.on(|worker| block_at(worker, worker.last_final().number))?.header;
-            let price = head.next_base_fee().and_then(|fee| fee.add(U256::from_u64(TIP)));
+            let price = head.next_base_fee().and_then(|fee| fee.add(U256::from_u64(if method == "eth_baseFee" { 0 } else { TIP })));
             number(price.ok_or(failed("the price is too high"))?)
         }
-        "eth_getBalance" | "eth_getTransactionCount" | "eth_getCode" => {
+        "eth_getBalance" | "eth_getTransactionCount" | "eth_getCode" | "eth_getAccountInfo" => {
             let (address, block) = (address(&params, 0)?, at(1));
             let is_pending = block == Some(Json::Text("pending".to_string()));
             let (account, code, next) = hands.on(move |worker| {
@@ -230,6 +235,7 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
             match method {
                 "eth_getBalance" => number(account.balance),
                 "eth_getCode" => data(&code),
+                "eth_getAccountInfo" => object(&[("balance", number(account.balance)), ("nonce", small(account.nonce)), ("code", data(&code))]),
                 _ => small(next.unwrap_or(0).max(account.nonce)),
             }
         }
@@ -237,9 +243,43 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
             let (address, slot, block) = (address(&params, 0)?, word(&params, 1)?, at(2));
             data(&hands.on(move |worker| Ok(world(worker, block.as_ref())?.slot(&address, &slot).to_bytes()))?)
         }
+        "eth_getStorageValues" => {
+            let (Some(Json::Object(wanted)), block) = (params.first(), at(1)) else { return Err(input("no addresses with slots")) };
+            let mut slots: Vec<(Address, Hash)> = Vec::new();
+            for (name, keys) in wanted {
+                let (address, Json::List(keys)) = (address(&[Json::Text(name.clone())], 0)?, keys) else { return Err(input("slots that are no list")) };
+                for at in 0..keys.len() {
+                    slots.push((address, word(keys, at)?));
+                }
+            }
+            if slots.is_empty() || slots.len() > MOST_VALUES {
+                return Err(input("no slots, or more than 1024"));
+            }
+            let mut values = hands.on(move |worker| {
+                let world = world(worker, block.as_ref())?;
+                Ok(slots.iter().map(|(address, slot)| world.slot(address, slot).to_bytes()).collect::<Vec<Hash>>())
+            })?.into_iter();
+            let own = |(name, keys): &(String, Json)| {
+                let count = if let Json::List(keys) = keys { keys.len() } else { 0 };
+                format!("\"{name}\":{}", list(values.by_ref().take(count).map(|value| data(&value))))
+            };
+            format!("{{{}}}", wanted.iter().map(own).collect::<Vec<String>>().join(","))
+        }
+        "n42_proofWindow" => {
+            let window = hands.on(|worker| {
+                let (oldest, last) = (worker.oldest(), worker.last_final().number);
+                // No final header has the root after the last block.
+                Ok((oldest, last.checked_sub(1).filter(|latest| *latest >= oldest && worker.prove(*latest, &[]).is_some())))
+            })?;
+            let kept = |number: u64| if window.1.is_some() { small(number) } else { null() };
+            let mode = if window.1.is_some() { "\"256\"" } else { "\"off\"" };
+            object(&[("history", window.1.is_some().to_string()), ("mode", mode.to_string()), ("earliest", kept(window.0)), ("latest", kept(window.1.unwrap_or(0))), ("broken", null())])
+        }
         "n42_equivocations" => hands.outside.equivocations(),
         "n42_getProof" => prove(hands, &params)?,
         "eth_getProof" => return Err(Wrong(-32004, "this chain's state is a binary tree: use n42_getProof".to_string())),
+        // The next block's header isn't there before the block.
+        "eth_getHeaderByNumber" if at(0) == Some(Json::Text("pending".to_string())) => null(),
         "eth_getBlockByNumber" | "eth_getBlockByHash" | "eth_getHeaderByNumber" | "eth_getHeaderByHash" => {
             let (is_whole, has_body) = (params.get(1) == Some(&Json::Bool(true)), method.starts_with("eth_getBlock"));
             let chain = chain()?;
@@ -258,8 +298,9 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
             let place = place()?;
             block()?.and_then(|block| block.transactions.get(place).map(|bytes| data(bytes))).unwrap_or_else(null)
         }
-        "eth_getTransactionByHash" | "eth_getRawTransactionByHash" | "eth_getTransactionReceipt" | "debug_traceTransaction" | "trace_transaction" => {
-            let hash: Hash = bytes(&params, 0)?.try_into().map_err(|_| input("a parameter is no hash"))?;
+        "eth_getTransactionByHash" | "eth_getRawTransactionByHash" | "eth_getTransactionReceipt" | "debug_traceTransaction" | "trace_transaction" | "trace_get"
+        | "trace_replayTransaction" => {
+            let hash = hash(&params, 0)?;
             let found = hands.on(move |worker| {
                 let Some((number, at)) = kept(worker)?.place(&hash) else {
                     return Ok(Err(worker.pool().get(&hash).map(|one| one.bytes.clone())));
@@ -269,7 +310,13 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
             match (found, method) {
                 (Ok((block, at, _)), "eth_getTransactionByHash") => shape::transaction(&block, at, chain()?).unwrap_or_else(null),
                 (Ok((block, at, _)), "eth_getRawTransactionByHash") => data(&block.transactions[at]),
-                (Ok((block, at, _)), "trace_transaction") => trace::flat(hands, block, Some(at))?,
+                (Ok((block, at, _)), "trace_transaction") => list(trace::flat(hands, block, Some(at), None)?.into_iter()),
+                (Ok((block, at, _)), "trace_replayTransaction") => trace::replays(hands, block, Some(at), params.get(1))?.pop().unwrap_or_else(null),
+                (Ok((block, at, _)), "trace_get") => {
+                    let Some(Json::List(place)) = params.get(1) else { return Err(input("no list of a call's place")) };
+                    let place = place.iter().map(small_number).collect::<Result<Vec<u64>, Wrong>>()?;
+                    trace::flat(hands, block, Some(at), Some(&place))?.pop().unwrap_or_else(null)
+                }
                 (Ok((block, at, _)), "debug_traceTransaction") => trace::block(hands, block, Some(at), params.get(1))?.pop().ok_or(failed("transaction not found"))?,
                 (Err(_), "debug_traceTransaction") => return Err(failed("transaction not found")),
                 (Ok((block, at, receipts)), _) => {
@@ -290,11 +337,28 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
             let all = trace::block(hands, block, None, params.get(1))?;
             list(hashes.iter().zip(all).map(|(hash, calls)| object(&[("txHash", data(hash)), ("result", calls)])))
         }
-        "trace_block" => block()?.map_or(Ok(null()), |block| trace::flat(hands, block, None))?,
+        "trace_block" => block()?.map_or(Ok(null()), |block| Ok(list(trace::flat(hands, block, None, None)?.into_iter())))?,
+        "trace_replayBlockTransactions" => list(trace::replays(hands, block()?.ok_or(failed("this block isn't here"))?, None, params.get(1))?.into_iter()),
+        "trace_call" => trace::parity_call(hands, &params)?,
         "debug_traceCall" => trace::call(hands, &params)?,
-        "debug_getRawHeader" => block()?.map_or_else(null, |block| data(&block.header.encode())),
-        "debug_getRawBlock" => block()?.map_or_else(null, |block| data(&shape::encoded(&block))),
-        "eth_getBlockReceipts" | "debug_getRawReceipts" => {
+        "debug_getRawHeader" => data(&block()?.ok_or(failed("this block isn't here"))?.header.encode()),
+        "debug_getRawBlock" => data(&shape::encoded(&block()?.ok_or(failed("this block isn't here"))?)),
+        "debug_getRawTransactions" => list(block()?.ok_or(failed("this block isn't here"))?.transactions.iter().map(|bytes| data(bytes))),
+        "debug_getRawReceipts" => {
+            let first = params.first().cloned();
+            let (block, receipts) = hands.on(move |worker| with_receipts(worker, here(worker, first.as_ref())?))?;
+            list(receipts.iter().zip(&block.transactions).map(|(receipt, bytes)| data(&receipt.typed(bytes[0]))))
+        }
+        "debug_codeByHash" => {
+            let hash = hash(&params, 0)?;
+            let code = hands.on(move |worker| {
+                let last = worker.last_final().hash;
+                let codes = worker.world(&last).ok_or(failed("the state isn't here"))?.codes();
+                Ok(codes.length(&hash).map(|_| codes.get(&hash)))
+            })?;
+            code.map_or_else(null, |code| data(&code.bytes))
+        }
+        "eth_getBlockReceipts" => {
             let first = params.first().cloned();
             let found = hands.on(move |worker| match number_of(worker, first.as_ref())? {
                 Some(number) if number <= worker.last_final().number => with_receipts(worker, number).map(Some),
@@ -302,14 +366,12 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
             })?;
             let chain = chain()?;
             found.map_or_else(null, |(block, receipts)| {
-                if method == "debug_getRawReceipts" {
-                    return list(receipts.iter().zip(&block.transactions).map(|(receipt, bytes)| data(&receipt.typed(bytes[0]))));
-                }
                 list((0..receipts.len()).map(|at| shape::receipt(&block, &receipts, at, chain).unwrap_or_else(null)))
             })
         }
         "eth_call" => calls::output(&calls::run(hands, &params, None, None)?.0)?,
-        "eth_estimateGas" => calls::least_gas(hands, &params)?,
+        "eth_estimateGas" => small(calls::least_gas(hands, &params)?),
+        "eth_simulateV1" => simulate::simulate(hands, &params)?,
         "eth_createAccessList" => calls::access_list(hands, &params)?,
         "eth_feeHistory" => fees(hands, &params)?,
         "txpool_status" => {
@@ -328,21 +390,62 @@ fn call<D: Disk + 'static>(hands: &Hands<'_, D>, method: &str, params: Vec<Json>
         "eth_getFilterChanges" => hands.filters.changes(hands, params.first())?,
         "eth_getFilterLogs" => logs::find(hands, &*hands.filters.wanted(params.first())?)?,
         "eth_getLogs" => logs::find(hands, &logs::Filter::read(params.first().ok_or(input("no filter"))?)?)?,
-        "eth_sendRawTransaction" => {
-            let bytes = bytes(&params, 0)?;
-            let message = batch::pack(&[bytes.clone()]);
-            let hash = hands.on(move |worker| {
-                worker.add_transaction(&bytes).map_err(|error| match error {
-                    PoolError::Known => failed("already known"),
-                    PoolError::Nonce => failed("nonce too low"),
-                    other => failed(&format!("the pool doesn't take it: {other:?}")),
-                })
-            })?;
-            message.into_iter().filter_map(|message| Topic::Transactions.pack(&message)).for_each(|data| hands.outside.publish(data));
-            data(&hash)
+        "eth_fillTransaction" => calls::filled(hands, &params)?,
+        "eth_sendRawTransaction" => send(hands, &params)?,
+        "eth_sendRawTransactionSync" => {
+            let wait = match params.get(1) {
+                Some(Json::Number(wait)) => *wait,
+                Some(Json::Text(_)) => small_number(&params[1])?,
+                _ => 0,
+            };
+            let wait = Duration::from_millis(wait).min(LONGEST_WAIT);
+            let until = Instant::now() + if wait.is_zero() { LONGEST_WAIT } else { wait };
+            let hash = send(hands, &params)?;
+            loop {
+                // It is in the pool now, whatever keeps this from an answer.
+                let receipt = call(hands, "eth_getTransactionReceipt", vec![Json::Text(hash.trim_matches('"').to_string())]).unwrap_or_else(|_| null());
+                if receipt != "null" {
+                    return Ok(receipt);
+                }
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(Wrong(WAITS, hash));
+                }
+                std::thread::sleep(left.min(Duration::from_millis(200)));
+            }
         }
         _ => return Err(Wrong(-32601, format!("no method {method}"))),
     })
+}
+
+/// The error's text is the hash of the transaction then.
+const WAITS: i64 = 4;
+/// How long the thread of a caller waits for a receipt, as in geth.
+const LONGEST_WAIT: Duration = Duration::from_secs(20);
+
+/// Gives a transaction to the pool and to the others, and its hash to the caller.
+fn send<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<String, Wrong> {
+    let bytes = bytes(params, 0)?;
+    let message = batch::pack(&[bytes.clone()]);
+    let hash = hands.on(move |worker| {
+        worker.add_transaction(&bytes).map_err(|error| match error {
+            PoolError::Known => failed("already known"),
+            PoolError::Nonce => failed("nonce too low"),
+            // Libraries know these by geth's words.
+            PoolError::Balance => failed("insufficient funds for gas * price + value"),
+            PoolError::NotRaised => failed("replacement transaction underpriced"),
+            PoolError::TooCheap => failed("transaction underpriced"),
+            other => failed(&format!("the pool doesn't take it: {other:?}")),
+        })
+    })?;
+    message.into_iter().filter_map(|message| Topic::Transactions.pack(&message)).for_each(|data| hands.outside.publish(data));
+    Ok(data(&hash))
+}
+
+/// How far it is, if this node is catching up.
+fn syncing<D: Disk + 'static>(hands: &Hands<'_, D>) -> Result<Option<String>, Wrong> {
+    let (here, there) = (hands.on(|worker| Ok(worker.last_final().number))?, hands.outside.height());
+    Ok((there > here + BEHIND).then(|| object(&[("startingBlock", small(0)), ("currentBlock", small(here)), ("highestBlock", small(there))])))
 }
 
 /// How many bytes of waiting transactions one answer may be about.
@@ -394,11 +497,15 @@ fn fees<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<Stri
         Some(Json::Number(count)) => *count,
         other => small_number(other.ok_or(input("no number of blocks"))?)?,
     };
-    let shares: Vec<u64> = match params.get(2) {
+    let shares: Vec<f64> = match params.get(2) {
         None | Some(Json::Null) => Vec::new(),
         Some(Json::List(all)) if all.len() <= 100 => {
-            let share = |one: &Json| if let Json::Number(share @ 0..=100) = one { Ok(*share) } else { Err(input("a percentile has to be a whole number up to 100")) };
-            all.iter().map(share).collect::<Result<_, _>>()?
+            let share = |one: &Json| match one {
+                Json::Number(share) => Some(*share as f64),
+                Json::Fraction(share) => share.parse::<f64>().ok(),
+                _ => None,
+            };
+            all.iter().map(|one| share(one).filter(|share| *share <= 100.0).ok_or(input("a percentile has to be a number up to 100"))).collect::<Result<_, _>>()?
         }
         _ => return Err(input("percentiles that are no list of at most 100")),
     };
@@ -406,11 +513,12 @@ fn fees<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<Stri
         return Err(input("percentiles that don't rise"));
     }
     let newest = params.get(1).cloned();
-    let last = hands.on(move |worker| match number_of(worker, newest.as_ref())? {
-        Some(number) if number <= worker.last_final().number => Ok(number),
-        _ => Err(failed("this block isn't here")),
-    })?;
-    let first = (last + 1).saturating_sub(count.min(MOST_FEES));
+    let (last, oldest) = hands.on(move |worker| Ok((here(worker, newest.as_ref())?, worker.first_block())))?;
+    // Genesis is always here, but no answer may have a gap.
+    let first = (last + 1).saturating_sub(count.min(MOST_FEES)).max(if oldest > 1 { oldest } else { 0 });
+    if first > last && count > 0 {
+        return Err(gone(oldest));
+    }
     let (mut prices, mut used, mut rewards) = (Vec::new(), Vec::new(), Vec::new());
     for number in first..=last {
         let wants_tips = !shares.is_empty();
@@ -436,15 +544,24 @@ fn fees<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<Stri
         let mut at = tips.iter();
         let mut tip = U256::from_u64(0);
         rewards.push(list(shares.iter().map(|share| {
-            // The tip of the one that is there once this share of the gas is used.
-            while tips.len() > 0 && (passed == 0 || (passed as u128) * 100 < before as u128 * *share as u128) {
+            // The tip of the one that is there once this share of the gas is used, rounded as execution-apis has it.
+            let least = (before as f64 * *share / 100.0) as u64;
+            while tips.len() > 0 && (passed == 0 || passed < least) {
                 let Some((next, gas)) = at.next() else { break };
                 (tip, passed) = (*next, passed + gas);
             }
             shape::number(tip)
         })));
     }
-    let mut fields = vec![("oldestBlock", small(first)), ("baseFeePerGas", list(prices.into_iter())), ("gasUsedRatio", list(used.into_iter()))];
+    // No block has blobs, and their price stays at the least.
+    let (blob_prices, blobs_used) = (prices.iter().map(|_| small(1)), used.iter().map(|_| "0".to_string()));
+    let mut fields = vec![
+        ("oldestBlock", small(first)),
+        ("baseFeePerBlobGas", list(blob_prices)),
+        ("blobGasUsedRatio", list(blobs_used)),
+        ("baseFeePerGas", list(prices.into_iter())),
+        ("gasUsedRatio", list(used.into_iter())),
+    ];
     if !shares.is_empty() {
         fields.push(("reward", list(rewards.into_iter())));
     }
@@ -457,7 +574,7 @@ fn with_receipts<D: Disk>(worker: &Worker<D>, number: u64) -> Result<(Recorded, 
     if block.transactions.is_empty() {
         return Ok((block, Vec::new()));
     }
-    let receipts = kept(worker)?.of(number).ok_or(failed(&format!("the receipts of block {number} aren't kept")))?;
+    let receipts = kept(worker)?.of(number).ok_or(Wrong(4444, format!("pruned history unavailable: the receipts of block {number} aren't kept")))?;
     Ok((block, receipts))
 }
 
@@ -477,6 +594,10 @@ fn bytes(params: &[Json], at: usize) -> Result<Vec<u8>, Wrong> {
 
 fn address(params: &[Json], at: usize) -> Result<Address, Wrong> {
     bytes(params, at)?.try_into().map_err(|_| input("a parameter is no address"))
+}
+
+fn hash(params: &[Json], at: usize) -> Result<Hash, Wrong> {
+    bytes(params, at)?.try_into().map_err(|_| input("a parameter is no hash"))
 }
 
 /// Some leave out zeros at the front.
@@ -499,7 +620,7 @@ fn number_of<D: Disk>(worker: &Worker<D>, block: Option<&Json>) -> Result<Option
         Some(Json::Text(word)) => match word.as_str() {
             "latest" | "pending" | "safe" | "finalized" => Ok(Some(latest)),
             "earliest" => Ok(Some(0)),
-            _ if word.len() == 66 => Ok(worker.number_of(&bytes(&[Json::Text(word.clone())], 0)?.try_into().map_err(|_| input("no hash"))?)),
+            _ if word.len() == 66 => Ok(worker.number_of(&hash(&[Json::Text(word.clone())], 0)?)),
             _ => small_number(&Json::Text(word.clone())).map(Some),
         },
         Some(other) => match (member(other, "blockNumber"), member(other, "blockHash")) {
@@ -510,6 +631,15 @@ fn number_of<D: Disk>(worker: &Worker<D>, block: Option<&Json>) -> Result<Option
     }
 }
 
+/// The same for a block that has to be here.
+fn here<D: Disk>(worker: &Worker<D>, block: Option<&Json>) -> Result<u64, Wrong> {
+    number_of(worker, block)?.filter(|number| *number <= worker.last_final().number).ok_or(failed("this block isn't here"))
+}
+
+fn gone(first: u64) -> Wrong {
+    Wrong(4444, format!("pruned history unavailable: the first block here is {first}"))
+}
+
 fn block_at<D: Disk>(worker: &Worker<D>, number: u64) -> Result<Recorded, Wrong> {
     let checks = worker.checks();
     if number == 0 {
@@ -517,7 +647,7 @@ fn block_at<D: Disk>(worker: &Worker<D>, number: u64) -> Result<Recorded, Wrong>
         return Ok(Recorded { hash: header.hash(), header, transactions: Vec::new(), rewards: Vec::new() });
     }
     if number < worker.first_block() {
-        return Err(Wrong(4444, format!("pruned history unavailable: the first block here is {}", worker.first_block())));
+        return Err(gone(worker.first_block()));
     }
     let block = worker.final_bytes(number).ok_or("the disk doesn't give it".to_string()).and_then(|bytes| checks.read(&bytes, body::header(&bytes)?));
     block.map_err(|what| failed(&what))
@@ -581,7 +711,7 @@ fn prove<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<Str
 }
 
 fn world<'a, D: Disk>(worker: &'a mut Worker<D>, block: Option<&Json>) -> Result<Then<'a>, Wrong> {
-    let number = number_of(worker, block)?.ok_or(failed("this block isn't here"))?;
+    let number = here(worker, block)?;
     then(worker, number)
 }
 

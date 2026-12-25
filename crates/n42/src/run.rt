@@ -18,31 +18,34 @@ use host::core::{work, Core, Done, Job, Order};
 use host::equivocations::{self, Equivocations};
 use host::fetch::{Fetcher, Want};
 use host::passed::Passed;
+use host::give::give_in_turn;
 use host::import::import;
 use host::queue::{Queue, MOST_OF_ONE};
 use host::start::{start, Disks, Ready};
+use host::take::take_from;
 use host::worker::Worker;
-use keep::record::{Owner, RecordFile};
+use keep::record::{put, Owner, RecordFile};
 use member::keys::{Bls, Keys};
 use member::member::{Config, Event, Time};
 use member::record::{Halt, Record};
 use pool::PoolError;
-use peers::request::{self, Part, Request, BUSY, UNAVAILABLE};
+use peers::request::{self, Part, Request, BUSY, TAKEN, UNAVAILABLE};
 use peers::{Node, Target};
-use profile::certificate::{Certificate, Committee, Phase};
+use profile::certificate::{Certificate, Committee, Phase, Void};
 use profile::message::{Message, OpenError};
-use profile::report::read_view_certificate;
+use profile::report::{read_view_certificate, void_view};
 use profile::views::{Schedule, Timers};
 use store::disk::Folder;
 use stream::identity::PeerId;
 use verify::archive::Sizes;
 use verify::body;
 use verify::chain::Chain;
+use verify::checks::VOID;
 use verify::read::text;
 use wire::gossip::{unpack_start, Topic};
 use wire::snappy::expand;
 
-use crate::settings::Settings;
+use crate::settings::{check_void, Settings};
 
 /// How much one answer to a request for a range has at most.
 const RANGE_BLOCKS: u64 = 256;
@@ -57,10 +60,15 @@ const MOST_WAITING_BYTES: usize = 256 << 20;
 const MOST_BROKEN_OFF: usize = 1024;
 /// In whose place the programs wait that ask by RPC. No peer has this number.
 const PROGRAMS: Peer = Peer::MAX;
+/// The part of the folder with the setting of the views that are left out, and its file.
+const VOID_VIEWS: [&str; 2] = ["void-views", "setting"];
 /// How often the program says how it is.
 const REPORT: Duration = Duration::from_secs(10);
 /// How often it looks how much room its disk has.
 const LOOK: Duration = Duration::from_secs(3);
+
+/// Before it asks its peers for a state, and before it asks all of them again.
+const TAKE_PAUSE: Duration = Duration::from_secs(5);
 
 /// How much false a peer may bring in a minute. Whoever passes messages on has to check them first.
 const MOST_FORGED: u64 = 16;
@@ -119,6 +127,13 @@ fn no_room(folder: &str, least: u64) -> Option<String> {
     Some(format!("STOPPED: disk space: {folder} has {} MiB free, limit {} MiB; make room and start again, nothing else", free >> 20, least >> 20))
 }
 
+/// Leaves in the folder why the program ends, for people only. No start reads it.
+pub fn stopped(folder: &str, what: String) -> String {
+    let path = format!("{folder}/stop_reason.txt");
+    let written = std::fs::write(&path, &what).and_then(|_| std::fs::File::open(&path)?.sync_all());
+    written.err().map_or(what.clone(), |error| format!("{what} ({path}: {error})"))
+}
+
 fn now() -> Time {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as u64)
 }
@@ -154,6 +169,17 @@ pub fn run(mut settings: Settings) -> Result<(), String> {
     let is_again = settings.first_head.is_some() && Folder::open(&format!("{}/record", settings.folder)).is_ok_and(started);
     if is_again {
         (settings.is_new, settings.first_head) = (false, None);
+    }
+    if let Some(kept) = kept_void(&settings.folder)? {
+        if settings.genesis.void.as_ref().is_some_and(|void| void.to_string() != kept.to_string()) {
+            return Err(format!("--consensus.void-views: this folder has {kept}, and that never changes"));
+        }
+        settings.genesis.void = Some(kept);
+    }
+    let void = settings.genesis.void.clone();
+    if let Some(void) = &void {
+        check_void(void, settings.floor, settings.first_head.as_deref())?;
+        println!("void views {} to {} after head {}:0x{}", void.after + 1, void.last, void.number, text(&void.head));
     }
     let committee = || Committee::new(&settings.genesis).ok_or("a member's key isn't a point of the group");
     let seal_key = secret()?;
@@ -221,21 +247,35 @@ pub fn run(mut settings: Settings) -> Result<(), String> {
     let disks = Disks { record, blocks: open("blocks")?, archive: open("archive")?, state: open("state")?, receipts: settings.http.map(|_| open("receipts")).transpose()? };
     let equivocations = Arc::new(Mutex::new(Equivocations::open(open(".")?).map_err(|error| format!("the file of equivocations: {error:?}"))?));
     let sizes = Sizes { keep: settings.keep, ..Sizes::USUAL };
+    let mut net = peers::Settings::new(settings.network, genesis);
+    net.is_closed = !settings.is_open;
+    net.targets = settings.peers.iter().map(|(address, id)| Target { address: *address, id: *id }).collect();
+    let keep_void = || match void.filter(|void| !void.is_kept) {
+        Some(void) => put(&mut open(VOID_VIEWS[0])?, VOID_VIEWS[1], &[(0, void.to_string().as_bytes())]).map_err(|error| format!("the setting of void views: {error:?}")),
+        None => Ok(()),
+    };
     if let Some(from) = settings.import {
         println!("{}", import(disks, chain, sizes, &from).map_err(|error| format!("--import: {error}"))?);
+        keep_void()?;
         // A member may start here with a floor. `start` looks for itself whether nothing else has.
         make(&format!("{}/imported", settings.folder))?;
+        return Ok(());
+    }
+    if settings.takes_state {
+        take_from(net, disks, chain, sizes, TAKE_PAUSE, &|| no_room(&settings.folder, settings.room).map(|what| stopped(&settings.folder, what))).map_err(|error| format!("--take-state: {error}"))?;
+        println!("has the whole state, and ends. Start it again without --take-state, with all its other words");
         return Ok(());
     }
     let (owner, floor) = (Owner { genesis, key: key.unwrap_or([0; 48]) }, if settings.is_new { Some(0) } else { settings.floor });
     let first_head = settings.first_head.as_deref().filter(|_| !settings.is_new);
     let is_first = exists("imported") && !exists("started");
     let ready = start(disks, chain, sizes, config, keys, owner, floor, first_head)?;
-    // Nothing is signed yet. Should the record be lost, this still tells that the folder is no fresh import.
+    keep_void()?;
+    // Nothing is signed or sent yet. Should the record be lost, this still tells that the folder is no fresh import.
     if is_first {
         make(&format!("{}/started", settings.folder))?;
     }
-    let Ready { core, worker, file, first, lost, is_repaired, moved } = ready;
+    let Ready { core, mut worker, file, first, lost, is_repaired, moved } = ready;
     match lost {
         Some(_) if me.is_none() => {}
         Some(_) if settings.is_new => println!("this member is new on this chain"),
@@ -259,17 +299,29 @@ pub fn run(mut settings: Settings) -> Result<(), String> {
     if is_repaired {
         println!("odd: one of the two copies of the record was damaged");
     }
+    let least_floor = committee.void.as_ref().map_or(0, |void| void.last);
     let who = me.map_or("a node that is no member".to_string(), |me| format!("member {me}"));
     println!("{who} starts after block {}, and {moved} blocks went into the archive now", worker.last_final().number);
 
-    let mut net = peers::Settings::new(settings.network, genesis);
-    net.is_closed = !settings.is_open;
-    net.targets = settings.peers.iter().map(|(address, id)| Target { address: *address, id: *id }).collect();
     net.topics = vec![Topic::Block, Topic::Consensus, Topic::Decisions, Topic::Transactions];
     net.listen = Some(settings.listen);
-    const SERVED: &[&str] = &[request::BLOCK, request::PUSH, request::RANGE, request::CERTIFICATE, request::MESSAGE, request::REPORT];
+    const SERVED: &[&str] = &[
+        request::STATE_BLOCKS,
+        request::STATE_PAGE,
+        request::STATE_TWIGS,
+        request::STATE_CODES,
+        request::BLOCK,
+        request::PUSH,
+        request::RANGE,
+        request::CERTIFICATE,
+        request::MESSAGE,
+        request::REPORT,
+    ];
     // A report is signed, so only a member can give one.
-    net.serves = if me.is_some() { SERVED } else { &SERVED[..SERVED.len() - 1] };
+    net.serves = &SERVED[if settings.gives_state { 0 } else { request::STATE.len() }..SERVED.len() - me.is_none() as usize];
+    if settings.gives_state {
+        worker.keep_past();
+    }
     let node = Arc::new(Node::start(net).unwrap_or_else(|error| again(&format!("the network: {error}"))));
     node.set_height(worker.last_final().number);
     println!("listens on {}, as {}", settings.listen, node.id().to_text());
@@ -336,7 +388,7 @@ pub fn run(mut settings: Settings) -> Result<(), String> {
                     continue;
                 }
             };
-            if let Err(message) = its_engine.message(peer, Input::Network(event)) {
+            if let Err(message) = line_up(&its_engine, peer, event) {
                 pass_by(&its_node, message);
                 if named.contains(&peer) {
                     left_out += 1;
@@ -387,6 +439,9 @@ pub fn run(mut settings: Settings) -> Result<(), String> {
         passed_wrong: 0,
         wrong_answers: 0,
         refused_at: None,
+        least_floor,
+        void: (0, None),
+        void_at: None,
         began: Instant::now(),
         said: Instant::now(),
         looked: Instant::now(),
@@ -407,8 +462,41 @@ pub fn run(mut settings: Settings) -> Result<(), String> {
     engine.go_on()
 }
 
+fn kept_void(folder: &str) -> Result<Option<Void>, String> {
+    let path = format!("{folder}/{}", VOID_VIEWS.join("/"));
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Void::read(&text).map(|void| Some(Void { is_kept: true, ..void })).ok_or(format!("{path} can't be read")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{path}: {error}")),
+    }
+}
+
+/// The view that a refused block was left out for.
+fn void_of(wrong: &Option<String>) -> Option<u64> {
+    wrong.as_ref()?.strip_prefix(VOID)?.parse().ok()
+}
+
+/// Who brought a message that the committee leaves out, and for which view.
+fn void_in(event: &peers::Event, committee: &Committee) -> Option<(Peer, u64)> {
+    committee.void.as_ref()?;
+    let (peer, view) = match event {
+        peers::Event::Check { topic: topic @ (Topic::Consensus | Topic::Decisions), data, peer, .. } => (peer, topics::open(*topic, data, committee).ok()?.void_view(committee)),
+        peers::Event::Asked { peer, request: Request::Message(bytes), .. } => (peer, Message::open(bytes, committee).ok()?.void_view(committee)),
+        peers::Event::Part { peer, part: Part::Certificate(body), .. } => (peer, void_view(body, false, committee)),
+        peers::Event::Part { peer, part: Part::Report(body), .. } => (peer, void_view(body, true, committee)),
+        _ => return None,
+    };
+    Some((*peer, view?))
+}
+
 fn is_whole(topic: Topic, data: &[u8], message: &Message, committee: &Committee) -> bool {
     topic.unpack(data).is_ok_and(|bytes| bytes == if topic == Topic::Consensus { message.encode() } else { message.seal_for(committee) })
+}
+
+/// A block costs the engine nothing but to pass it on, and its vote waits for it. So it goes before what costs signatures.
+fn line_up(engine: &Queue<Input>, peer: Peer, event: peers::Event) -> Result<(), Input> {
+    let is_block = matches!(event, peers::Event::Check { topic: Topic::Block, .. });
+    if is_block { engine.urgent(peer, Input::Network(event)) } else { engine.message(peer, Input::Network(event)) }
 }
 
 /// Nobody will look at this message of a peer. It counts again if somebody else brings it.
@@ -438,7 +526,7 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
 /// for is one block of a peer, one message with transactions, or one answer of up to `RANGE_BYTES` from the disk. Then come
 /// blocks that peers send, and then transactions. Each peer gets its share of the time that is left.
 fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine: &Queue<Input>, key: Option<&bls::SecretKey>, view: &AtomicU64) {
-    let mut passed = Passed::new();
+    let (mut passed, mut free) = (Passed::new(), Instant::now());
     loop {
         let Some((peer, task)) = tasks.next(Duration::from_secs(3600), true) else { continue };
         let began = Instant::now();
@@ -462,7 +550,10 @@ fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine:
                 (Job::Arrived { block: expand(&data, worker.longest_block()).unwrap_or_default() }, 0)
             }
             Task::Serve { peer, ticket, request } => {
-                node.answer(peer, ticket, &serve(&worker, request));
+                match request {
+                    Request::State { protocol, body } => give_in_turn(&mut worker, &mut free, protocol, &body, |parts| node.answer(peer, ticket, parts)),
+                    _ => node.answer(peer, ticket, &serve(&worker, request)),
+                }
                 continue;
             }
             Task::Errand(errand) => {
@@ -486,7 +577,7 @@ fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine:
                 passed.add(of, hash);
             }
             // It may go on before it ran, as its leader has sealed it.
-            node.judge(&id, if done.wrong.is_some() { Verdict::Reject } else if was_known { Verdict::Ignore } else { Verdict::Accept });
+            node.judge(&id, if void_of(&done.wrong).is_some() { Verdict::Ignore } else if done.wrong.is_some() { Verdict::Reject } else if was_known { Verdict::Ignore } else { Verdict::Accept });
         }
         if let Some(Event::Built { view, block }) = &done.event {
             println!("own signature kind=seal view={view} block=0x{}", text(&block.hash));
@@ -593,7 +684,7 @@ fn serve(worker: &Worker<Folder>, request: Request) -> Vec<Part> {
                 parts.push(Part::Block(block));
             }
         }
-        Request::Status(_) | Request::Report(_) | Request::Certificate(_) | Request::Message(_) => {}
+        Request::State { .. } | Request::Status(_) | Request::Report(_) | Request::Certificate(_) | Request::Message(_) => {}
     }
     if parts.is_empty() {
         parts.push(Part::Refused { code: UNAVAILABLE, reason: String::new() });
@@ -679,6 +770,10 @@ struct Engine {
     /// Of peers with a name, and when that was last told.
     wrong_answers: u64,
     refused_at: Option<Instant>,
+    least_floor: u64,
+    /// Messages and blocks of views that are left out, the last of them, and when that was last told.
+    void: (u64, Option<(Peer, u64)>),
+    void_at: Option<Instant>,
     /// The clock of what is asked never goes back.
     began: Instant,
     said: Instant,
@@ -778,11 +873,12 @@ impl Engine {
                 // While there is room, all that it wrote is whole. The record itself needs no more room than it has.
                 if let Some(what) = no_room(&self.folder, self.least) {
                     println!("{what}");
-                    // For people only. No start reads it.
-                    let path = format!("{}/stop_reason.txt", self.folder);
-                    let written = std::fs::write(&path, &what).and_then(|_| std::fs::File::open(&path)?.sync_all());
-                    return Err(written.map_or_else(|error| format!("{what} ({path}: {error})"), |_| what.clone()));
+                    return Err(stopped(&self.folder, what));
                 }
+            }
+            if let ((count, Some((peer, view))), Some(void), true) = (self.void, &self.committee.void, self.void_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(60))) {
+                println!("warning: void views: refused {count} certificates or blocks of views {} to {}, the last of view {view} from peer {peer}", void.after + 1, void.last);
+                (self.void.1, self.void_at) = (None, Some(Instant::now()));
             }
             if self.said.elapsed() >= REPORT {
                 self.said = Instant::now();
@@ -1019,10 +1115,23 @@ impl Engine {
             (Source::Asked { want, .. }, None) => self.fetcher.found(*want),
             _ => {}
         }
+        let void = void_of(&wrong);
         match (&source, &wrong) {
+            (Source::Gossip { peer }, _) | (Source::Asked { peer: Some(peer), .. }, _) if void.is_some() => {
+                self.void = (self.void.0 + 1, void.map(|view| (*peer, view)));
+                if let Source::Asked { .. } = source {
+                    self.fetcher.nothing(*peer);
+                }
+            }
             (Source::Gossip { peer }, Some(_)) => self.blame(*peer, WRONG_BLOCK),
             (Source::Asked { peer: Some(peer), .. }, Some(_)) => self.refuse(*peer, "it gave a wrong block"),
             _ => {}
+        }
+        // The head itself shows whether the setting is right, however far off that is.
+        if let Some(Void { number, head, .. }) = self.committee.void.clone().filter(|_| void.is_some()) {
+            if self.core.member().committed().number < number {
+                self.seek(Want::Block(head))?;
+            }
         }
         if let (Some(Event::Checked { block: checked, .. }), Some((block, since, after))) = (&done.event, &mut self.proposed) {
             if checked == block {
@@ -1044,10 +1153,20 @@ impl Engine {
     }
 
     fn hear(&mut self, event: peers::Event) -> Result<(), String> {
+        if let Some(void) = void_in(&event, &self.committee) {
+            self.void = (self.void.0 + 1, Some(void));
+            match event {
+                peers::Event::Check { id, .. } => self.judge(&id, Verdict::Ignore),
+                peers::Event::Asked { ticket, peer, .. } => self.node.answer(peer, ticket, &[Part::Received { code: TAKEN }]),
+                _ => {}
+            }
+            return Ok(());
+        }
         let (steady, member, durable) = (self.steady(), self.core.member(), self.core.durable());
         let learned = self.reports.as_mut().map(|reports| reports.take(steady, &event, durable, || member.report(), &*self.node));
-        for event in learned.unwrap_or_default() {
-            if let Event::Collected { view } = &event {
+        for mut event in learned.unwrap_or_default() {
+            if let Event::Collected { view } = &mut event {
+                *view = self.least_floor.max(*view);
                 println!("the reports of the others give the floor {view}");
             }
             self.step(event)?;
@@ -1136,5 +1255,123 @@ impl Engine {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use member::member::{Link, Member};
+    use profile::genesis::Genesis;
+
+    /// Its leader may have cost the engine the most lately, and all others have votes that wait.
+    #[test]
+    fn a_block_goes_before_messages_that_cost_signatures() {
+        let engine = Queue::new(8);
+        let check = |topic, peer| peers::Event::Check { topic, id: [0; 20], data: Arc::new(Vec::new()), peer };
+        let next = || engine.next(Duration::ZERO, true);
+        assert!(line_up(&engine, 1, check(Topic::Consensus, 1)).is_ok());
+        assert!(next().is_some());
+        engine.took(1, Duration::from_millis(9));
+        for (topic, peer) in [(Topic::Consensus, 1), (Topic::Block, 1), (Topic::Consensus, 2)] {
+            assert!(line_up(&engine, peer, check(topic, peer)).is_ok());
+        }
+        for (topic, peer) in [(Topic::Block, 1), (Topic::Consensus, 2), (Topic::Consensus, 1)] {
+            assert!(matches!(next(), Some((Some(from), Input::Network(peers::Event::Check { topic: of, .. }))) if (of, from) == (topic, peer)));
+        }
+    }
+
+    /// Those that carry one are taken out before anything else sees them, and nobody is at fault.
+    #[test]
+    fn messages_with_void_views_are_found() {
+        use profile::certificate::{Joined, TimeoutCertificate};
+        use profile::message::Vote;
+        use profile::report::{write_view_certificate, Proof};
+        let key = bls::SecretKey::from_bytes(&[1; 32]).unwrap();
+        let mut committee = Committee::of(7, [1; 32], vec![*key.public_key()]);
+        let joined = || Joined::new(1, &[(0, key.sign(b"any"))]).unwrap();
+        let old = || Certificate::Of { view: 12, block: [2; 32], joined: joined() };
+        let vote = |view| Message::Vote(Vote { view, block: [2; 32], voter: 0, signature: [0; 96], timeout: None });
+        let timeout = |highest| Message::Timeout { view: 30, highest, sender: 0, signature: [0; 96], timeout: None };
+        let decide = Message::Decide { view: 12, block: [2; 32], certificate: old() };
+        let check = |topic: Topic, bytes: Vec<u8>| peers::Event::Check { topic, id: [0; 20], data: Arc::new(topic.pack(&bytes).unwrap()), peer: 3 };
+        let ask = |bytes| peers::Event::Asked { ticket: 1, peer: 3, request: Request::Message(bytes) };
+        let answer = |proof| peers::Event::Part { ticket: 1, peer: 3, part: Part::Certificate(write_view_certificate(&proof)) };
+        let events = |committee: &Committee| [
+            check(Topic::Consensus, vote(12).encode()), check(Topic::Decisions, decide.seal_for(committee)), ask(timeout(old()).seal_for(committee)), answer(Proof::Commit(old())),
+            answer(Proof::Timeout(TimeoutCertificate { view: 30, joined: joined(), highest: old() })),
+        ];
+        assert!(events(&committee).iter().all(|event| void_in(event, &committee).is_none()));
+        committee.void = Void::read(&format!("5:0x{}:9:20", "ab".repeat(32)));
+        assert!(events(&committee).iter().all(|event| void_in(event, &committee) == Some((3, 12))));
+        for event in [check(Topic::Consensus, vote(21).encode()), ask(timeout(Certificate::Start).seal_for(&committee))] {
+            assert_eq!(void_in(&event, &committee), None);
+        }
+        assert_eq!((void_of(&Some(format!("{VOID}12"))), void_of(&Some("its seal is wrong".to_string())), void_of(&None)), (Some(12), None, None));
+    }
+
+    /// After a refused block of a void view, only the head itself can tell whether the setting is right, and only as long as it isn't final here.
+    #[test]
+    fn a_void_block_makes_the_head_wanted() {
+        let folder = std::env::temp_dir().join(format!("n42-head-{}", std::process::id())).to_str().unwrap().to_string();
+        Folder::create(&folder).unwrap();
+        let mut genesis = Genesis::read(&std::fs::read_to_string("testdata/recorded/requests-genesis.json").unwrap()).unwrap();
+        for (number, wrong, is_wanted) in [(5, format!("{VOID}12"), true), (5, "its seal is wrong".to_string(), false), (0, format!("{VOID}12"), false)] {
+            let head = [3; 32];
+            genesis.void = Some(Void { number, head, after: 9, last: 20, is_kept: true });
+            let committee = || Committee::new(&genesis).unwrap();
+            let (hash, time) = (genesis.header.hash(), genesis.header.time);
+            let config = Config { me: None, genesis: hash, schedule: Schedule::new(&genesis.settings), timers: Timers::new(&genesis.settings, time) };
+            let last = Link { hash, parent: [0; 32], number: 0, view: 0, time };
+            let core = Core::new(Member::new(config, Bls { committee: committee(), key: None, tell: None }, Record::lost(), last, true).ok().unwrap(), Record::lost());
+            let mut engine = Engine {
+                core,
+                reports: None,
+                ways: Ways::new(committee().len(), Vec::new()),
+                deliveries: Deliveries::new(1, Vec::new()),
+                fetcher: Fetcher::new(),
+                committee: committee(),
+                node: Arc::new(Node::start(peers::Settings::new(secp::SecretKey::from_bytes(&[1; 32]).unwrap(), hash)).unwrap()),
+                input: Arc::new(Queue::new(8)),
+                held: Arc::new(AtomicUsize::new(0)),
+                clock: Clock::new(),
+                to_worker: Arc::new(Queue::new(8)),
+                to_record: channel().0,
+                sources: VecDeque::new(),
+                names: Vec::new(),
+                here: HashSet::new(),
+                strangers: HashMap::new(),
+                left: HashMap::new(),
+                forged: HashMap::new(),
+                forged_there: HashMap::new(),
+                forged_since: Instant::now(),
+                left_out: 0,
+                passed_wrong: 0,
+                view: Arc::new(AtomicU64::new(0)),
+                wrong_answers: 0,
+                refused_at: None,
+                least_floor: 0,
+                void: (0, None),
+                void_at: None,
+                began: Instant::now(),
+                said: Instant::now(),
+                looked: Instant::now(),
+                may_collect: false,
+                told: 0,
+                told_at: Instant::now(),
+                has_signed: false,
+                votes: 0,
+                proposed: None,
+                folder: folder.clone(),
+                least: 0,
+                metrics: Arc::new(Mutex::new(String::new())),
+                equivocations: Arc::new(Mutex::new(Equivocations::open(Folder::open(&folder).unwrap()).unwrap())),
+            };
+            engine.fetcher.came(4, true);
+            engine.finish(Source::Asked { peer: Some(4), want: Want::From(1) }, Done { wrong: Some(wrong), ..Done::default() }).unwrap();
+            let wanted = engine.fetcher.want(engine.steady(), Want::Block(head));
+            assert_eq!(matches!(wanted, Some((4, Request::Block(block))) if block == head), is_wanted);
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

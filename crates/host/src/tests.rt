@@ -13,6 +13,7 @@ use member::member::{Event, Verdict};
 use member::record::{Halt, Record};
 use profile::certificate::{Certificate, Committee, Joined, Phase, TimeoutCertificate};
 use execute::transaction::Transaction;
+use peers::request::{Part, END, INVALID, STATE_BLOCKS, STATE_CODES, STATE_PAGE, STATE_TWIGS, UNAVAILABLE};
 use profile::account::Account;
 use profile::genesis::{Funded, Genesis};
 use profile::header::{Header, HeaderError, SEAL_BYTES};
@@ -31,6 +32,7 @@ use verify::checks::Evidence;
 use verify::read::{blocks, hex, Recorded};
 
 use crate::core::{work, Job};
+use crate::give::give;
 use crate::worker::{Opened, Worker};
 
 mod batch;
@@ -43,6 +45,7 @@ mod queue;
 mod receipts;
 mod shared;
 mod taken;
+mod void;
 mod world;
 
 const LATE: u64 = u64::MAX;
@@ -823,4 +826,74 @@ fn a_block_that_runs_side_by_side_ends_the_same() {
         root = outcome.state_root;
         assert_eq!(outcome, run(&mut other, gas - 1));
     }
+}
+
+/// Another node asks for all of the state, as the bytes of the common protocol have it, and checks each piece against the header.
+#[test]
+fn the_state_is_given_piece_by_piece() {
+    let mut worker = open_nearly_full(&three(0)).worker;
+    let asked = |worker: &mut Worker<FaultyDisk>, protocol, body: &[u8]| give(worker, protocol, body);
+    let refused = |code| vec![Part::Refused { code, reason: String::new() }];
+    // Nothing is kept from before.
+    worker.keep_past();
+    assert_eq!(asked(&mut worker, STATE_BLOCKS, &[]), refused(UNAVAILABLE));
+    let blocks = four();
+    end_all(&mut worker, &blocks).unwrap();
+    let [Part::State { code: 0, body: offer }] = &asked(&mut worker, STATE_BLOCKS, &[])[..] else { panic!() };
+    let number = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().unwrap());
+    assert_eq!((offer.len(), number(&offer[..8]), number(&offer[8..16]), number(&offer[16..24]), offer[56]), (57, 1, 0, 3, 3));
+    let block: Hash = offer[24..56].try_into().unwrap();
+    let header = |at: usize| body::header(&blocks[at - 1].0).unwrap();
+    assert_eq!((block, worker.number_of(&block)), (header(4).parent, Some(3)));
+
+    let page_of = |block: &Hash, first: u64, count: u32| [&block[..], &first.to_le_bytes(), &count.to_le_bytes(), &[0; 4]].concat();
+    let twigs_of = |block: &Hash, first: u64, count: u32, from: u64, bits: u32, most: u32| {
+        [&block[..], &first.to_le_bytes(), &count.to_le_bytes(), &from.to_le_bytes(), &bits.to_le_bytes(), &most.to_le_bytes()].concat()
+    };
+    let end = |next: u64, slot: u64, why: u8| Part::State { code: END, body: [&next.to_le_bytes()[..], &slot.to_le_bytes(), &[why]].concat() };
+    // After each block, against the root in the header of the next one.
+    for at in 1..=3 {
+        let (block, root) = (header(at + 1).parent, header(at + 1).state_root);
+        let [Part::State { code: 0, body }] = &asked(&mut worker, STATE_PAGE, &page_of(&block, 0, 16_384))[..] else { panic!() };
+        let page = Page::read(body, &root).unwrap();
+        assert_eq!((page.number, page.block, page.count), (at as u64, block, page.twigs.len() as u64));
+        let parts = asked(&mut worker, STATE_TWIGS, &twigs_of(&block, 0, page.count as u32, 0, 0, 0));
+        assert_eq!(parts.last(), Some(&end(page.count, page.next, 0)));
+        for (at, part) in parts[..parts.len() - 1].iter().enumerate() {
+            let Part::State { code: 0, body } = part else { panic!() };
+            assert_eq!(page.twig(body).unwrap().0, at as u64);
+        }
+        // One at least comes, however little the other side takes, and no more than there are.
+        let some = asked(&mut worker, STATE_TWIGS, &twigs_of(&block, 0, page.count as u32 + 1, 0, 0, 1));
+        assert_eq!((some.len(), some.last()), (2, Some(&if page.count > 1 { end(1, page.next, 1) } else { end(1, page.next, 4) })));
+        let bits = asked(&mut worker, STATE_TWIGS, &twigs_of(&block, 0, 256, 0, 1, 0));
+        assert!(bits.last() == Some(&end(page.count, page.next, 4)) && bits.len() as u64 == page.count + 1);
+        assert!(matches!(&bits[0], Part::State { code: 0, body } if body.len() == 268));
+        for (protocol, body) in [
+            (STATE_PAGE, page_of(&block, page.count, 1)),
+            (STATE_PAGE, page_of(&block, 0, 0)),
+            (STATE_PAGE, page_of(&block, 0, 16_385)),
+            (STATE_PAGE, [page_of(&block, 0, 1), vec![0]].concat()),
+            (STATE_TWIGS, twigs_of(&block, page.count, 1, 0, 0, 0)),
+            (STATE_TWIGS, twigs_of(&block, u64::MAX, 256, 0, 0, 0)),
+            (STATE_TWIGS, twigs_of(&block, 0, 257, 0, 0, 0)),
+            (STATE_TWIGS, twigs_of(&block, 0, 1, 0, 2, 0)),
+        ] {
+            assert_eq!(asked(&mut worker, protocol, &body), refused(INVALID), "{protocol}");
+        }
+    }
+    // The last one has no header after it yet, and nobody knows the other.
+    for block in [worker.last_final().hash, [7; 32]] {
+        assert_eq!(asked(&mut worker, STATE_PAGE, &page_of(&block, 0, 1)), refused(UNAVAILABLE));
+        assert_eq!(asked(&mut worker, STATE_TWIGS, &twigs_of(&block, 0, 1, 0, 0, 0)), refused(UNAVAILABLE));
+    }
+
+    let last = worker.last_final().hash;
+    let code = worker.checks().genesis.accounts.values().map(|funded| funded.code.clone()).find(|code| !code.is_empty()).unwrap();
+    let hashes = [&2u16.to_le_bytes()[..], &crypto::keccak256(&code), &[7; 32]].concat();
+    assert_eq!(asked(&mut worker, STATE_CODES, &hashes), [Part::State { code: 0, body: code }, refused(UNAVAILABLE).remove(0)]);
+    for wrong in [&hashes[..65], &[0, 0], &[1], &[&[1, 1][..], &[7; 257 * 32]].concat()] {
+        assert_eq!(asked(&mut worker, STATE_CODES, wrong), refused(INVALID));
+    }
+    assert_eq!((asked(&mut worker, STATE_BLOCKS, &[1]), worker.place()), (refused(INVALID), last));
 }

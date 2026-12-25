@@ -7,6 +7,7 @@ use profile::certificate::Certificate;
 use profile::twigs::Kept;
 use store::disk::{Disk, Folder};
 use store::faulty::FaultyDisk;
+use store::log::Log;
 
 use verify::archive::{Archive, Found, Sizes};
 use verify::body;
@@ -215,6 +216,114 @@ fn a_damaged_list_of_blocks_is_made_again() {
         let (archive, chain, found) = open(&disk, &genesis).unwrap();
         assert!(found.snapshot > 0, "{at}");
         assert!(blocks.iter().all(|block| chain.has(&block.hash) && archive.block(block.header.number) == Some(body::write(block))));
+    }
+}
+
+/// Its last snapshot is of another version then.
+fn make_other_version(disk: &FaultyDisk) {
+    let (mut log, recovered) = Log::open(disk.clone(), 1 << 20).unwrap();
+    let mut other = recovered.snapshot.unwrap().state;
+    // Its form comes behind the certificate, which has its length first.
+    let form = 4 + u32::from_le_bytes(other[..4].try_into().unwrap()) as usize;
+    other[form] -= 1;
+    log.snapshot(&other).unwrap();
+}
+
+/// All blocks run again only once, also if no block comes after that, and if the last block already had a snapshot.
+#[test]
+fn a_snapshot_of_another_version_is_replaced() {
+    let (genesis, blocks) = recorded("requests");
+    let states = states(&genesis, &blocks);
+    for end in [3, 4] {
+        for which in [0, 1] {
+            for steps in 0..1000 {
+                let disk = two(steps);
+                let (mut archive, mut chain, _) = open(&disk, &genesis).unwrap();
+                go_on(&mut archive, &mut chain, &blocks[..end]).unwrap();
+                drop(archive);
+                make_other_version(&disk[0]);
+                let run = || open(&disk, &genesis).map(|(_, chain, found)| {
+                    assert!(chain.encode() == states[end], "{steps}");
+                    (found.snapshot as usize, found.again as usize)
+                });
+                disk[which].crash_after(steps);
+                let is_whole = run().map(|found| assert_eq!(found, (0, end))).is_ok();
+                disk.iter().for_each(|disk| disk.restart_after_power_loss());
+                let found = run().unwrap();
+                assert!(found == (end, 0) || !is_whole && found == (0, end), "{steps}: {found:?}");
+                assert_eq!(run(), Ok((end, 0)));
+                if is_whole {
+                    assert!(steps > 5);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// After a crash, the log of a member may end with blocks that have no certificate, and with a part of one. The snapshot after all others ran again
+/// is behind them, and they come once more.
+#[test]
+fn blocks_without_a_certificate_come_again_after_a_new_snapshot() {
+    let (genesis, blocks) = recorded("contracts");
+    let states = states(&genesis, &blocks);
+    let sizes = Sizes { piece: 300, blocks: 3, bytes: u64::MAX, ..Sizes::USUAL };
+    let shown = blocks.iter().filter_map(|block| Certificate::decode(block.header.extra().ok()?.certificate).ok());
+    let any = shown.filter(|proof| matches!(proof, Certificate::Of { .. })).last().unwrap();
+    for (whole, is_cut) in [(0, true), (1, false), (2, false), (2, true)] {
+        let disk = two(1);
+        let open = || Archive::open_proved(disk[0].clone(), Some(disk[1].clone()), start(&genesis), sizes).unwrap();
+        let go_on = |archive: &mut Archive<FaultyDisk>, chain: &mut Chain, end: usize| {
+            for block in &blocks[chain.head().number as usize..end] {
+                chain.add(block).unwrap();
+                let mut proof = any.clone();
+                if let Certificate::Of { block: of, .. } = &mut proof {
+                    *of = block.hash;
+                }
+                let fresh = chain.world().take_fresh();
+                archive.commit_with(&[block], &proof, &fresh, &mut || Ok((chain.encode(), Vec::new()))).unwrap();
+            }
+        };
+        let is_right = |archive: &Archive<FaultyDisk>, chain: &Chain, end: usize| {
+            assert!(chain.encode() == states[end]);
+            for (at, block) in blocks.iter().enumerate() {
+                assert!(archive.block(at as u64 + 1) == (at < end).then(|| body::write(block)), "{at} of {end}");
+            }
+        };
+        let (mut archive, mut chain, _) = open();
+        go_on(&mut archive, &mut chain, 5);
+        drop(archive);
+        make_other_version(&disk[0]);
+        let (mut log, _) = Log::open(disk[0].clone(), 1 << 20).unwrap();
+        for (at, block) in blocks[5..5 + whole + is_cut as usize].iter().enumerate() {
+            let bytes = body::write(block);
+            let pieces: Vec<&[u8]> = bytes.chunks(300).collect();
+            // The first piece has a 1, and the last a 2.
+            for (place, piece) in pieces[..pieces.len() - (at == whole) as usize].iter().enumerate() {
+                let kind = (place == 0) as u8 | ((place + 1 == pieces.len()) as u8) << 1;
+                log.append(&[&[kind][..], piece].concat()).unwrap();
+            }
+        }
+        log.commit().unwrap();
+        drop(log);
+        for expected in [(0, 5, whole as u64), (5, 0, 0)] {
+            let (archive, chain, found) = open();
+            assert_eq!((found.snapshot, found.again, found.unproved), expected);
+            is_right(&archive, &chain, 5);
+        }
+        let (mut archive, mut chain, _) = open();
+        go_on(&mut archive, &mut chain, blocks.len());
+        is_right(&archive, &chain, blocks.len());
+        drop(archive);
+        let (archive, chain, found) = open();
+        assert!(found.snapshot > 5);
+        is_right(&archive, &chain, blocks.len());
+        drop(archive);
+        // Now the blocks without a certificate are in the middle.
+        make_other_version(&disk[0]);
+        let (archive, chain, found) = open();
+        assert_eq!((found.snapshot, found.again), (0, blocks.len() as u64));
+        is_right(&archive, &chain, blocks.len());
     }
 }
 

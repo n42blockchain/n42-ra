@@ -6,6 +6,7 @@ use execute::block::Refusal;
 use execute::replay::{replay, Replayed};
 use execute::world::from_word;
 use profile::json::Json;
+use profile::number::U256;
 use profile::Hash;
 use store::disk::Disk;
 use verify::read::Recorded;
@@ -14,7 +15,7 @@ use crate::shape::{data, list, number, object, small};
 use crate::{calls, failed, input, member, then, Hands, Wrong, LONGEST_ANSWER};
 
 /// How many bytes of memory the calls in one answer may take, and their logs as many again. In hex they are twice as many.
-const ROOM: usize = 8 << 20;
+pub const ROOM: usize = 8 << 20;
 
 /// What is wanted of each transaction.
 #[derive(Clone, Copy)]
@@ -56,36 +57,67 @@ fn replayed<D: Disk + 'static>(hands: &Hands<'_, D>, block: Recorded, only: Opti
     })
 }
 
-/// The same as Parity shows them: one after the other, each with its place. Calls of precompiles aren't there unless ether moves.
-pub fn flat<D: Disk + 'static>(hands: &Hands<'_, D>, block: Recorded, only: Option<usize>) -> Result<String, Wrong> {
+/// The same as Parity shows them: one after the other, each with its place, or only the one at `wanted`.
+pub fn flat<D: Disk + 'static>(hands: &Hands<'_, D>, block: Recorded, only: Option<usize>, wanted: Option<&[u64]>) -> Result<Vec<String>, Wrong> {
     let (number, hash) = (block.header.number, block.hash);
     let hashes: Vec<Hash> = block.transactions.iter().map(|bytes| keccak256(bytes)).collect();
     let (mut all, mut length) = (Vec::new(), 0);
     for (at, Replayed { trace, .. }) in replayed(hands, block, only)?.iter().enumerate() {
-        whole(trace)?;
         let at = only.unwrap_or(at);
-        let calls: Vec<&Traced> = trace.calls.iter().filter(|call| call.depth == 0 || !call.value.is_zero() || precompile(&call.to).is_none()).collect();
-        let mut result = Ok(());
-        in_place(&calls.iter().map(|call| call.depth).collect::<Vec<usize>>(), |one, made, place| {
-            if length > LONGEST_ANSWER {
-                result = Err(failed("the calls take more than 16 MiB"));
-                return;
-            }
-            let mut fields = action(calls[one]);
-            fields.extend([
-                ("subtraces", made.to_string()),
-                ("traceAddress", list(place.iter().map(|part| part.to_string()))),
-                ("blockHash", data(&hash)),
-                ("blockNumber", number.to_string()),
-                ("transactionHash", data(&hashes[at])),
-                ("transactionPosition", at.to_string()),
-            ]);
-            all.push(object(&fields));
-            length += all.last().map_or(0, |one| one.len());
-        });
-        result?;
+        all.extend(listed(trace, &mut length, wanted, &[
+            ("blockHash", data(&hash)),
+            ("blockNumber", number.to_string()),
+            ("transactionHash", data(&hashes[at])),
+            ("transactionPosition", at.to_string()),
+        ])?);
     }
-    Ok(list(all.into_iter()))
+    Ok(all)
+}
+
+/// Those of one transaction, each with `more`. Calls of precompiles aren't there unless ether moves.
+fn listed(trace: &Trace, length: &mut usize, wanted: Option<&[u64]>, more: &[(&'static str, String)]) -> Result<Vec<String>, Wrong> {
+    whole(trace)?;
+    let calls: Vec<&Traced> = trace.calls.iter().filter(|call| call.depth == 0 || !call.value.is_zero() || precompile(&call.to).is_none()).collect();
+    let mut all = Vec::new();
+    in_place(&calls.iter().map(|call| call.depth).collect::<Vec<usize>>(), |one, made, place| {
+        if *length > LONGEST_ANSWER || wanted.is_some_and(|wanted| wanted != place) {
+            return;
+        }
+        let mut fields = action(calls[one]);
+        fields.extend([("subtraces", made.to_string()), ("traceAddress", list(place.iter().map(|part| part.to_string())))]);
+        fields.extend_from_slice(more);
+        all.push(object(&fields));
+        *length += all.last().map_or(0, |one| one.len());
+    });
+    if *length > LONGEST_ANSWER { Err(failed("the calls take more than 16 MiB")) } else { Ok(all) }
+}
+
+/// The answer of `trace_call`, and of `trace_replay*` with a transaction's hash.
+fn full(trace: &Trace, length: &mut usize, hash: Option<&Hash>) -> Result<String, Wrong> {
+    let all = listed(trace, length, None, &[])?;
+    let mut fields = vec![("output", data(&trace.calls[0].output)), ("stateDiff", "null".to_string()), ("trace", list(all.into_iter())), ("vmTrace", "null".to_string())];
+    fields.extend(hash.map(|hash| ("transactionHash", data(hash))));
+    Ok(object(&fields))
+}
+
+/// What is wanted besides calls would be missing without a word.
+fn only_calls(kinds: Option<&Json>) -> Result<(), Wrong> {
+    if kinds == Some(&Json::List(vec![Json::Text("trace".to_string())])) { Ok(()) } else { Err(input("only the kind [\"trace\"] is here")) }
+}
+
+pub fn replays<D: Disk + 'static>(hands: &Hands<'_, D>, block: Recorded, only: Option<usize>, kinds: Option<&Json>) -> Result<Vec<String>, Wrong> {
+    only_calls(kinds)?;
+    let hashes: Vec<Hash> = block.transactions.iter().skip(only.unwrap_or(0)).map(|bytes| keccak256(bytes)).collect();
+    let mut length = 0;
+    replayed(hands, block, only)?.iter().zip(&hashes).map(|(one, hash)| full(&one.trace, &mut length, Some(hash))).collect()
+}
+
+/// The parameters are the call, the kinds, and the others of `eth_call`.
+pub fn parity_call<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<String, Wrong> {
+    only_calls(params.get(1))?;
+    let params: Vec<Json> = [0, 2, 3, 4].iter().map(|at| params.get(*at).cloned().unwrap_or(Json::Null)).collect();
+    let done = calls::run(hands, &params, None, Some(Trace::new(ROOM)))?.0;
+    full(&done.trace.ok_or(failed("there is no trace"))?, &mut 0, None)
 }
 
 /// Gives for each call its number, how many calls it made, and its place: which call of its caller it is, after the place of that one.
@@ -138,13 +170,26 @@ fn action(call: &Traced) -> Vec<(&'static str, String)> {
     let mut fields = vec![("type", quoted(if is_new { "create" } else { "call" })), ("action", action)];
     match call.end {
         End::Good if is_new => fields.push(("result", object(&[("address", data(&call.to)), ("code", output), ("gasUsed", used)]))),
-        End::Halt => fields.extend([("error", quoted("execution halted")), ("result", null)]),
+        End::Halt(why) | End::Refused(why) => fields.extend([("error", quoted(in_paritys_words(why))), ("result", null)]),
         end => {
             fields.push(("result", object(&[("gasUsed", used), ("output", output)])));
             fields.extend((end == End::Revert).then(|| ("error", quoted("Reverted"))));
         }
     }
     fields
+}
+
+fn in_paritys_words(why: &str) -> &str {
+    match why {
+        "out of gas" | "contract creation code storage out of gas" | "max code size exceeded" => "Out of gas",
+        "invalid opcode" => "Bad instruction",
+        "invalid jump destination" => "Bad jump destination",
+        "stack underflow" => "Stack underflow",
+        "stack limit reached" => "Out of stack",
+        "return data out of bounds" => "Out of bounds",
+        "precompile failed" => "Built-in failed",
+        other => other,
+    }
 }
 
 /// The calls of a call that is in no block. The parameters are the first two of `eth_call`, and the options, which have the changes of the state.
@@ -215,23 +260,21 @@ fn one(call: &Traced, logs: &[String], gas: u64, used: u64) -> String {
     if !logs.is_empty() {
         fields.push(("logs", format!("[{}]", logs.join(","))));
     }
-    match call.end {
-        End::Good => {}
-        // The EVM here keeps no other reason than that one.
-        End::Halt => fields.push(("error", "\"execution halted\"".to_string())),
-        End::Revert => {
-            fields.push(("error", "\"execution reverted\"".to_string()));
-            fields.extend(reason(&call.output).map(|why| ("revertReason", format!("\"{why}\""))));
-        }
+    fields.extend(call.end.error().map(|why| ("error", format!("\"{why}\""))));
+    if call.end == End::Revert {
+        fields.extend(reason(&call.output).map(|why| ("revertReason", format!("\"{why}\""))));
     }
     object(&fields)
 }
 
-/// The text of Solidity's `Error(string)`, if it is a plain one.
-fn reason(output: &[u8]) -> Option<String> {
+/// The text of Solidity's `Error(string)`, or the number of its `Panic(uint256)`, for a place between quotes.
+pub fn reason(output: &[u8]) -> Option<String> {
+    if let Some(code) = output.strip_prefix(&[0x4e, 0x48, 0x7b, 0x71]) {
+        return Some(format!("panic {}", number(U256::from_bytes(code.get(..32)?)?).trim_matches('"')));
+    }
     let rest = output.strip_prefix(&[0x08, 0xc3, 0x79, 0xa0])?;
     let length = u32::from_be_bytes(rest.get(60..64)?.try_into().ok()?) as usize;
-    let text = rest.get(64..64usize.checked_add(length)?)?;
-    let is_plain = text.iter().all(|byte| (0x20..0x7f).contains(byte) && !matches!(byte, b'"' | b'\\'));
-    is_plain.then(|| text.iter().map(|byte| *byte as char).collect())
+    let text = std::str::from_utf8(rest.get(64..64usize.checked_add(length)?)?).ok()?;
+    let escaped = |letter: char| if letter < ' ' || matches!(letter, '"' | '\\') { format!("\\u{:04x}", letter as u32) } else { letter.to_string() };
+    (length > 0).then(|| text.chars().map(escaped).collect())
 }
