@@ -60,7 +60,7 @@ Two orders follow from the parts as they are:
 - **The archive keeps the certificate of each commit**, after its blocks. A start goes back to the last block that has one, and
   the rest comes again out of the log of blocks. A member that lost its record starts from the last one. Without a
   certificate it would have to begin at genesis, and its own state would be of no use.
-- **An archive may begin with the state of others** (`--import`). The state after block P has its root in the header of P + 1, and that header
+- **An archive may begin with the state of others** (`--import`, or `--take-state` from peers and only without a member's key). The state after block P has its root in the header of P + 1, and that header
   counts once a certificate of a commit leads to it. What the files say has to give that root, and each code by its hash. The snapshot is written last, with the
   number 0 in the log, so before it there is no archive. Block P + 1 is the first one here, and the known hashes begin at P - 255. It takes no record and no lock from anybody.
 
