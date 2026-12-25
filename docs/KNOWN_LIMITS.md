@@ -62,6 +62,7 @@
     there are no rewards. All calls together may use the gas of one `eth_call`, 2^24 for their work, and get the error -38026 beyond that. No more than 256 blocks, 8 MiB of outputs and logs, and 64 KiB
     in a code are allowed. `withdrawals`, `blobBaseFee`, a moved or replaced precompile, and another code for the four contracts that each block calls are refused.
   - Whoever subscribes to whole pending transactions misses some if more than 16 MiB of them came since its last turn, of which there are five a second.
+  - A block whose receipts aren't kept is left out for whoever subscribed to logs or receipts, or has a filter for logs, without a word. `eth_getLogs` has an error then.
   - A hash or a block that nobody knows is `null` for `debug_getRawTransaction`, and an error for the other `debug_getRaw*`.
   - Not there: `eth_coinbase` (a follower has no address; open until four clients are compared), `debug_getBadBlocks` (none are kept, and an empty list would mislead),
     `eth_getBlockAccessList` and `debug_getRawBlockAccessList` (no EIP-7928 here), `eth_sign`, `eth_signTransaction` and `eth_sendTransaction` (the node has no accounts' keys),
