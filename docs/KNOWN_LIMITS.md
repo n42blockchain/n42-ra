@@ -63,8 +63,9 @@
     in a code are allowed. `withdrawals`, `blobBaseFee`, a moved or replaced precompile, and another code for the four contracts that each block calls are refused.
   - Whoever subscribes to whole pending transactions misses some if more than 16 MiB of them came since its last turn, of which there are five a second.
   - A hash or a block that nobody knows is `null` for `debug_getRawTransaction`, and an error for the other `debug_getRaw*`.
-  - Not there: `eth_coinbase`, `eth_getBlockAccessList` and `debug_getRawBlockAccessList`,
-    `debug_getBadBlocks`, `trace_filter`, `eth_callMany`, and all that signs.
+  - Not there: `eth_coinbase` (a follower has no address; open until four clients are compared), `debug_getBadBlocks` (none are kept, and an empty list would mislead),
+    `eth_getBlockAccessList` and `debug_getRawBlockAccessList` (no EIP-7928 here), `eth_sign`, `eth_signTransaction` and `eth_sendTransaction` (the node has no accounts' keys),
+    `testing_buildBlockV1` and `testing_commitBlockV1` (for test data only, and the second goes round the consensus), `trace_filter` and `eth_callMany`.
 - **A question to `--http` can hold up a member's vote for a moment.** Calls and traces run on the thread that checks proposals. A proposal goes before all that wait, but not before the
   one that runs. A call gets at most 2^24 gas for its work, whatever it asks for. Of those tried, hashes of 4 KiB took longest, 0.26 s, and 120,000 small calls 0.03 s, without a trace.
   After each question the thread is free of them for four times as long as it took. A trace runs a whole block again, so a member refuses one that may take more than 30 million gas. A node without a key doesn't.
