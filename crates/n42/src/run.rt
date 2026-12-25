@@ -354,6 +354,7 @@ pub fn run(mut settings: Settings) -> Result<(), String> {
             }
             // A quiet minute isn't the end.
             let Some(event) = its_node.next(Instant::now() + Duration::from_secs(60)) else { continue };
+            let Some(event) = pass_block(event, &its_tasks, |id, peer| its_node.leave_out(id, peer)) else { continue };
             // Each of these may cost the engine several signatures. The others cost little, and each peer has only a few open.
             let peer = match &event {
                 peers::Event::Check { peer, .. } | peers::Event::Asked { peer, request: Request::Message(_), .. } => *peer,
@@ -388,7 +389,7 @@ pub fn run(mut settings: Settings) -> Result<(), String> {
                     continue;
                 }
             };
-            if let Err(message) = line_up(&its_engine, peer, event) {
+            if let Err(message) = its_engine.message(peer, Input::Network(event)) {
                 pass_by(&its_node, message);
                 if named.contains(&peer) {
                     left_out += 1;
@@ -493,10 +494,13 @@ fn is_whole(topic: Topic, data: &[u8], message: &Message, committee: &Committee)
     topic.unpack(data).is_ok_and(|bytes| bytes == if topic == Topic::Consensus { message.encode() } else { message.seal_for(committee) })
 }
 
-/// A block costs the engine nothing but to pass it on, and its vote waits for it. So it goes before what costs signatures.
-fn line_up(engine: &Queue<Input>, peer: Peer, event: peers::Event) -> Result<(), Input> {
-    let is_block = matches!(event, peers::Event::Check { topic: Topic::Block, .. });
-    if is_block { engine.urgent(peer, Input::Network(event)) } else { engine.message(peer, Input::Network(event)) }
+/// A block goes to the worker at once, and not through the engine's queue, as votes there cost signatures. Gives all else back.
+fn pass_block(event: peers::Event, tasks: &Queue<Task>, leave_out: impl Fn(&Id, Peer)) -> Option<peers::Event> {
+    let peers::Event::Check { topic: Topic::Block, id, data, peer } = event else { return Some(event) };
+    if tasks.urgent(peer, Task::Block { peer, id, data }).is_err() {
+        leave_out(&id, peer);
+    }
+    None
 }
 
 /// Nobody will look at this message of a peer. It counts again if somebody else brings it.
@@ -1200,11 +1204,6 @@ impl Engine {
                 }
             }
             peers::Event::Height { peer, height } => self.fetcher.height(peer, height),
-            peers::Event::Check { topic: Topic::Block, id, data, peer } => {
-                if self.to_worker.urgent(peer, Task::Block { peer, id, data }).is_err() {
-                    self.node.leave_out(&id, peer);
-                }
-            }
             peers::Event::Check { topic: Topic::Transactions, id, data, peer } => match Topic::Transactions.unpack(&data) {
                 Ok(message) if message.len() > LONGEST_MESSAGE => self.judge(&id, Verdict::Reject),
                 Ok(message) => {
@@ -1264,21 +1263,18 @@ mod tests {
     use member::member::{Link, Member};
     use profile::genesis::Genesis;
 
-    /// Its leader may have cost the engine the most lately, and all others have votes that wait.
     #[test]
-    fn a_block_goes_before_messages_that_cost_signatures() {
-        let engine = Queue::new(8);
-        let check = |topic, peer| peers::Event::Check { topic, id: [0; 20], data: Arc::new(Vec::new()), peer };
-        let next = || engine.next(Duration::ZERO, true);
-        assert!(line_up(&engine, 1, check(Topic::Consensus, 1)).is_ok());
-        assert!(next().is_some());
-        engine.took(1, Duration::from_millis(9));
-        for (topic, peer) in [(Topic::Consensus, 1), (Topic::Block, 1), (Topic::Consensus, 2)] {
-            assert!(line_up(&engine, peer, check(topic, peer)).is_ok());
-        }
-        for (topic, peer) in [(Topic::Block, 1), (Topic::Consensus, 2), (Topic::Consensus, 1)] {
-            assert!(matches!(next(), Some((Some(from), Input::Network(peers::Event::Check { topic: of, .. }))) if (of, from) == (topic, peer)));
-        }
+    fn a_block_goes_to_the_worker_and_all_else_to_the_engine() {
+        let (tasks, left_out) = (Queue::new(1), std::cell::RefCell::new(Vec::new()));
+        let pass = |topic, number| {
+            let event = peers::Event::Check { topic, id: [number; 20], data: Arc::new(Vec::new()), peer: 7 };
+            pass_block(event, &tasks, |id, peer| left_out.borrow_mut().push((id[0], peer)))
+        };
+        assert!(matches!(pass(Topic::Consensus, 1), Some(peers::Event::Check { topic: Topic::Consensus, .. })));
+        // Only one has room.
+        assert!(pass(Topic::Block, 2).is_none() && pass(Topic::Block, 3).is_none());
+        assert!(*left_out.borrow() == [(3, 7)]);
+        assert!(matches!(tasks.next(Duration::ZERO, true), Some((Some(7), Task::Block { peer: 7, id, .. })) if id[0] == 2));
     }
 
     /// Those that carry one are taken out before anything else sees them, and nobody is at fault.
