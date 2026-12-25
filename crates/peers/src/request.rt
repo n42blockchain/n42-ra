@@ -25,22 +25,10 @@ pub const CERTIFICATE: &str = "/rpc/view_cert/1/ssz_snappy";
 /// AM42. The request is a message as on gossip, and the answer is one byte.
 pub const MESSAGE: &str = "/rpc/consensus_msg/1/ssz_snappy";
 
-/// The state after a final block, in pieces (N42-SYNC-SPEC, 5.3): which blocks, pages of twigs, twigs, and codes. `host::give` answers them.
-pub const STATE: [&str; 4] = [STATE_BLOCKS, STATE_PAGE, STATE_TWIGS, STATE_CODES];
-pub const STATE_BLOCKS: &str = "/rpc/qmdb_status/1/ssz_snappy";
-pub const STATE_PAGE: &str = "/rpc/qmdb_manifest/1/ssz_snappy";
-pub const STATE_TWIGS: &str = "/rpc/qmdb_twigs/1/ssz_snappy";
-pub const STATE_CODES: &str = "/rpc/code_by_hash/1/ssz_snappy";
-
-/// The last part of an answer with twigs: which comes next, the next slot of the state, and why there are no more here.
-pub const END: u8 = 16;
-
 /// The most blocks that one request may name.
 pub const MOST_BLOCKS: u64 = 1024;
 /// The code for a block that the other side doesn't have.
 pub const UNAVAILABLE: u8 = 3;
-/// The reason says after how many milliseconds to ask again.
-pub const TOO_OFTEN: u8 = 4;
 pub const INVALID: u8 = 1;
 /// What becomes of a message: it was taken, or is of no use here; it is wrong; or it can't be looked at now.
 pub const TAKEN: u8 = 0;
@@ -49,10 +37,6 @@ pub const BUSY: u8 = 2;
 
 /// The longest chunk that isn't a block.
 const LONGEST_SMALL: usize = 1 << 20;
-/// A page of 16384 twigs, a twig of 2048 entries, and a code.
-const LONGEST_PAGE: usize = (1 << 20) + 8192;
-const LONGEST_TWIG: usize = 268 + 2048 * 134;
-const LONGEST_CODE: usize = 49_152;
 /// How much of a reason is kept.
 const LONGEST_REASON: usize = 256;
 /// The longest request, with room for frames that others make less short.
@@ -64,8 +48,6 @@ const NONCE_LENGTH: usize = 32;
 /// That of 4096 members.
 const LONGEST_REPORT: usize = 16_636;
 const VIEW_LENGTH: usize = 8;
-/// 256 hashes of codes.
-const LONGEST_OF_STATE: usize = 2 + 256 * 32;
 /// More than the longest message of a member with all around it.
 const LONGEST_MESSAGE: usize = 9 * 1024;
 /// A timeout certificate of 4096 members, with its kind, 32 bytes for a change of members, and its length.
@@ -91,8 +73,6 @@ pub enum Request {
     Certificate(u64),
     /// A message of a member, as the topic for decisions has it before compression.
     Message(Vec<u8>),
-    /// One of `STATE`, and what is asked.
-    State { protocol: &'static str, body: Vec<u8> },
 }
 
 /// A piece of an answer.
@@ -108,8 +88,6 @@ pub enum Part {
     /// What became of a message.
     Received { code: u8 },
     Refused { code: u8, reason: String },
-    /// Of the state, with a code of its own. An answer has as many as it takes.
-    State { code: u8, body: Vec<u8> },
 }
 
 /// Turns each group of 8 bytes around, there and back.
@@ -167,7 +145,6 @@ impl Request {
             Request::Report(_) => REPORT,
             Request::Certificate(_) => CERTIFICATE,
             Request::Message(_) => MESSAGE,
-            Request::State { protocol, .. } => protocol,
         }
     }
 
@@ -177,7 +154,7 @@ impl Request {
             Request::Block(hash) => hash.to_vec(),
             Request::Report(nonce) => chunk(nonce),
             Request::Certificate(view) => chunk(&view.to_le_bytes()),
-            Request::Message(message) | Request::State { body: message, .. } => chunk(message),
+            Request::Message(message) => chunk(message),
             Request::Range { start, count } => {
                 let mut ssz = vec![20, 0, 0, 0];
                 ssz.extend_from_slice(&count.to_le_bytes());
@@ -195,8 +172,7 @@ impl Request {
             let Some(start) = bytes.get(..32) else { return Ok(None) };
             return Ok(Some(Request::Block(start.try_into().map_err(|_| Error::Form)?)));
         }
-        let of_state = STATE.into_iter().find(|other| *other == protocol);
-        let longest = if protocol == MESSAGE || of_state.is_some() { LONGEST_MESSAGE + LONGEST_REQUEST } else { LONGEST_REQUEST };
+        let longest = if protocol == MESSAGE { LONGEST_MESSAGE + LONGEST_REQUEST } else { LONGEST_REQUEST };
         if bytes.len() > longest {
             return Err(Error::TooLong);
         }
@@ -207,8 +183,6 @@ impl Request {
             CERTIFICATE => VIEW_LENGTH,
             MESSAGE if length > LONGEST_MESSAGE as u64 => return Err(Error::TooLong),
             MESSAGE => length as usize,
-            _ if of_state.is_some() && length > LONGEST_OF_STATE as u64 => return Err(Error::TooLong),
-            _ if of_state.is_some() => length as usize,
             _ => RANGE_LENGTH,
         };
         if length != wanted as u64 {
@@ -220,9 +194,6 @@ impl Request {
             return Ok(None);
         }
         let ssz = frames.finish();
-        if let Some(protocol) = of_state {
-            return Ok(Some(Request::State { protocol, body: ssz }));
-        }
         Ok(Some(match protocol {
             STATUS => Request::Status(Status::decode(&ssz)?),
             REPORT => Request::Report(ssz.try_into().map_err(|_| Error::Form)?),
@@ -253,7 +224,6 @@ impl Part {
             Part::Report(body) | Part::Certificate(body) => [&[0], &chunk(body)[..]].concat(),
             Part::Block(block) => [&[0], &genesis[..4], &chunk(block)[..]].concat(),
             Part::Received { code } => vec![*code],
-            Part::State { code, body } => [&[*code], &chunk(body)[..]].concat(),
             Part::Refused { code, reason } => [&[*code], &chunk(reason.as_bytes())[..]].concat(),
         }
     }
@@ -281,14 +251,7 @@ pub struct Answer {
 
 impl Answer {
     pub fn new(request: &Request, genesis: [u8; 32]) -> Answer {
-        let named = |body: &[u8], at: usize, size: usize| body.get(at..at + size).map_or(0, number);
-        let left = match request {
-            Request::Range { count, .. } => *count,
-            // `END` comes after the twigs.
-            Request::State { protocol, body } if *protocol == STATE_TWIGS => named(body, 40, 4) + 1,
-            Request::State { protocol, body } if *protocol == STATE_CODES => named(body, 0, 2).max(1),
-            _ => 1,
-        };
+        let left = if let Request::Range { count, .. } = request { *count } else { 1 };
         Answer { genesis, protocol: request.protocol(), left, stage: Stage::Code, waiting: Vec::new() }
     }
 
@@ -341,9 +304,6 @@ impl Answer {
                     BLOCK | RANGE if *code == 0 => LONGEST,
                     REPORT if *code == 0 => LONGEST_REPORT,
                     CERTIFICATE if *code == 0 => LONGEST_CERTIFICATE,
-                    STATE_PAGE if *code == 0 => LONGEST_PAGE,
-                    STATE_TWIGS if *code == 0 => LONGEST_TWIG,
-                    STATE_CODES if *code == 0 => LONGEST_CODE,
                     _ => LONGEST_SMALL,
                 };
                 if length > longest as u64 {
@@ -364,16 +324,13 @@ impl Answer {
                 };
                 let data = frames.finish();
                 self.left -= 1;
-                // The other codes still come after one that isn't there.
-                if self.left == 0 || code != 0 && (self.protocol, code) != (STATE_CODES, UNAVAILABLE) {
+                if self.left == 0 || code != 0 {
                     self.stage = Stage::Done;
                 }
                 parts.push(match code {
                     0 if self.protocol == STATUS => Part::Status(Status::decode(&data)?),
                     0 if self.protocol == REPORT => Part::Report(data),
                     0 if self.protocol == CERTIFICATE => Part::Certificate(data),
-                    0 if STATE.contains(&self.protocol) => Part::State { code, body: data },
-                    END if self.protocol == STATE_TWIGS => Part::State { code, body: data },
                     0 => Part::Block(data),
                     _ => Part::Refused { code, reason: readable(&data) },
                 });
