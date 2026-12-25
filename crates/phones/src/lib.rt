@@ -1,11 +1,13 @@
 #![dialect(Rust)]
 
 //! What a member keeps for the phones that check blocks (rules I1 and I2 of N42's shared standard): which phones there
-//! are, what they said of a block, and the certificate that joins it. The answers are those of gov5's `/mobileverify`,
+//! are, what they said of a block, the certificate
+//! that joins it, and the packets from which they run it again. The answers are those of gov5's `/mobileverify`,
 //! byte for byte. Nothing here reads a socket, a clock or the chain.
 //!
 //! **No block may depend on this.** The certificates say how many registered keys signed, and anyone can register many.
 
+mod packets;
 mod registry;
 mod windows;
 
@@ -14,6 +16,7 @@ use profile::json::{parse, Json};
 use profile::number::hex_digit;
 use profile::Hash;
 
+pub use crate::packets::{Packets, Verdict};
 pub use crate::registry::Registry;
 pub use crate::windows::Windows;
 
@@ -23,17 +26,23 @@ const LONGEST_RECEIPT: usize = 8 << 10;
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Answer {
     pub status: u16,
-    pub body: String,
+    /// Lines of the head that say what the body is.
+    pub head: &'static str,
+    pub body: Vec<u8>,
 }
 
+const JSON: &str = "Content-Type: application/json\r\n";
+const NEWEST: &str = "Content-Type: application/json\r\nCache-Control: no-store\r\n";
+const PACKET: &str = "Content-Type: application/octet-stream\r\nCache-Control: public, max-age=31536000, immutable\r\n";
+
 impl Answer {
-    fn good(body: String) -> Answer {
-        Answer { status: 200, body: body + "\n" }
+    fn good(head: &'static str, body: String) -> Answer {
+        Answer { status: 200, head, body: (body + "\n").into_bytes() }
     }
 
     /// The reason is never a caller's own text, so nothing in it needs an escape.
     fn bad(status: u16, why: &str) -> Answer {
-        Answer { status, body: format!("{{\"error\":\"{why}\"}}\n") }
+        Answer { status, head: JSON, body: format!("{{\"error\":\"{why}\"}}\n").into_bytes() }
     }
 }
 
@@ -42,24 +51,30 @@ impl Answer {
 pub struct Phones {
     pub registry: Registry,
     pub windows: Windows,
+    pub packets: Packets,
 }
 
 impl Phones {
-    /// `None` for a path that isn't one of these. `number_of` gives the number of a block that this member has.
-    pub fn answer(&mut self, method: &str, path: &str, body: &[u8], number_of: impl Fn(&Hash) -> Option<u64>) -> Option<Answer> {
+    /// `None` for a path that isn't one of these. `head` is the newest block, and `number_of` gives the number of a block
+    /// that this member has.
+    pub fn answer(&mut self, method: &str, path: &str, body: &[u8], head: (u64, Hash), number_of: impl Fn(&Hash) -> Option<u64>) -> Option<Answer> {
         let path = path.strip_prefix("/mobileverify/")?;
         let result = match path {
             "register" | "receipt" if method != "POST" => Err((405, "POST only".to_string())),
-            "register" => self.register(body),
-            "receipt" => self.receipt(body, number_of),
-            "health" => Ok(self.health()),
-            _ => {
-                let block = path.strip_prefix("cert/")?;
-                if method != "GET" { Err((405, "GET only".to_string())) } else { self.certificate(block) }
+            "register" => self.register(body).map(|body| Answer::good(JSON, body)),
+            "receipt" => self.receipt(body, number_of).map(|body| Answer::good(JSON, body)),
+            "health" => Ok(Answer::good(JSON, self.health())),
+            _ if path != "latest" && !path.starts_with("cert/") && !path.starts_with("packet/") => return None,
+            _ if method != "GET" => Err((405, "GET only".to_string())),
+            "latest" => {
+                let (number, block) = head;
+                let has_packet = self.packets.get(&block).is_some();
+                Ok(Answer::good(NEWEST, format!("{{\"hash\":\"0x{}\",\"number\":{number},\"packet\":{has_packet}}}", hex(&block))))
             }
+            _ => self.of_block(path),
         };
         Some(match result {
-            Ok(body) => Answer::good(body),
+            Ok(answer) => answer,
             Err((status, why)) => Answer::bad(status, &why),
         })
     }
@@ -86,10 +101,15 @@ impl Phones {
         Ok(format!("{{\"index\":{index}}}"))
     }
 
-    fn certificate(&self, block: &str) -> Result<String, (u16, String)> {
+    fn of_block(&self, path: &str) -> Result<Answer, (u16, String)> {
+        let (kind, block) = path.split_once('/').unwrap_or_default();
         let block = bytes::<32>(block).ok_or((400, "bad block hash".to_string()))?;
+        if kind == "packet" {
+            let packet = self.packets.get(&block).ok_or((404, "packet not in window".to_string()))?;
+            return Ok(Answer { status: 200, head: PACKET, body: packet.to_vec() });
+        }
         let certificate = self.windows.certificate(&block).ok_or((404, "no certificates for block".to_string()))?;
-        Ok(format!("[{certificate}]"))
+        Ok(Answer::good(JSON, format!("[{certificate}]")))
     }
 
     fn health(&self) -> String {
@@ -152,6 +172,15 @@ fn bytes<const N: usize>(text: &str) -> Option<[u8; N]> {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Seven bits at a time, the lowest first.
+fn add_number(bytes: &mut Vec<u8>, mut number: u64) {
+    while number >= 0x80 {
+        bytes.push(number as u8 | 0x80);
+        number >>= 7;
+    }
+    bytes.push(number as u8);
 }
 
 /// Says what is wrong with a signature in gov5's words, after its own for the purpose.

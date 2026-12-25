@@ -38,6 +38,7 @@ and `tools/make-bls-testdata.sh` the others, except those that name another sour
 | `profile-views.txt` | The vectors V7, AM33, AM36, AM46 and AM48 of N42's shared standard, from n42-rs at 1025d576e, by `tools/make-views-testdata.sh` | MIT or Apache-2.0. V7 and AM33 come from N42-gov5, as in the next line |
 | `evidence.txt` | The evidence of the vector V2 of N42's shared standard, and a small pool of gov5's own tests, from n42-rs at 1025d576e, by `tools/make-evidence-testdata.sh` | MIT or Apache-2.0. Both come from N42-gov5, as in the last line |
 | `phones.txt` | Keys, requests and answers of gov5's `/mobileverify`, from `crates/n42/mobileverify/testdata/gov5_cross_client_v1` of n42-rs at 7b6acfee3, which N42-gov5 made, by `tools/make-phones-testdata.sh` | MIT or Apache-2.0 |
+| `phones-packets.txt` | Packets for the phones that N42-gov5 at 48b9ab057 made for the valid headers of `profile-headers.txt`. Their transactions and reads are made up. A small Go program made it, which isn't here | Our own |
 | `lost-records-view-1.json` | Two more, in the first view of a chain | Our own |
 | `folders-20261223.txt` | The folders of a member as the version of that day wrote them, with a made-up record. A later version has to read them too, so nobody ever makes this file anew | Our own |
 | `lost-records.json` | Ten cases in which members lose their records, for N42's shared standard. ra's own, by hand | Our own |
