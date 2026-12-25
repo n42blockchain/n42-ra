@@ -58,7 +58,8 @@
 - **`peers` has one lock for its router.** RPCs are read and hashed, and long messages framed, outside of it. A vote
   still can't overtake a block that is already on its way on the same stream.
 - **`n42` gives its state to others with `--give-state`.** It offers the last 256 final blocks at most, and only those that became final since its start.
-  An answer has about 1 MiB, as it is made on the thread that checks proposals. A peer gets 32 MiB a second after the first 128 MiB, but a new connection counts anew. No other client has read these pieces yet.
+  An answer has about 1 MiB, as it is made on the thread that checks proposals. A peer gets 32 MiB a second after the first 128 MiB, but a new connection counts anew.
+  All peers together get a fifth of that thread's time. So while somebody keeps asking, an honest node gets the state more slowly, or not at all from this giver. No other client has read these pieces yet.
 - **A node that began with `--import` relies on the committee for all before that.** It takes the state after a block from files that another client wrote, and what it can't check it names in its last line.
   It compares the root only after it wrote the state, so files with wrong contents can fill the disk before they are refused. Start with an empty folder again then.
   The body of the block after the state has to be among them. It holds the whole state in memory while it reads, about 2 GiB for 7 million slots. A member needs `--floor` for its first start there. If the others run, it waits for a commit above that. If all begin anew
