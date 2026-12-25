@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::os::fd::AsRawFd;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,6 +17,7 @@ use host::clock::Clock;
 use host::core::{work, Core, Done, Job, Order};
 use host::equivocations::{self, Equivocations};
 use host::fetch::{Fetcher, Want};
+use host::passed::Passed;
 use host::queue::{Queue, MOST_OF_ONE};
 use host::start::{start, Disks, Ready};
 use host::worker::Worker;
@@ -321,7 +322,9 @@ pub fn run(settings: Settings) -> Result<(), String> {
         }
     });
     let (its_node, its_engine, tasks) = (node.clone(), input.clone(), to_worker.clone());
-    spawn("blocks", move || work_on(worker, &tasks, &its_node, &its_engine, seal_key.as_ref()));
+    let view = Arc::new(AtomicU64::new(0));
+    let its_view = view.clone();
+    spawn("blocks", move || work_on(worker, &tasks, &its_node, &its_engine, seal_key.as_ref(), &its_view));
     if let Some(port) = settings.http {
         let address = rpc::http::listen(port, Programs { is_member: me.is_some(), tasks: to_worker.clone(), node: node.clone(), filters: rpc::Filters::default(), turn: Mutex::new(None), metrics: metrics.clone(), equivocations: equivocations.clone() }).unwrap_or_else(|error| again(&format!("the RPC: {error}")));
         println!("answers JSON-RPC on {address}");
@@ -351,7 +354,10 @@ pub fn run(settings: Settings) -> Result<(), String> {
         forged_there: HashMap::new(),
         forged_since: Instant::now(),
         left_out: 0,
+        view,
         passed_wrong: 0,
+        wrong_answers: 0,
+        refused_at: None,
         began: Instant::now(),
         said: Instant::now(),
         looked: Instant::now(),
@@ -402,7 +408,8 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
 /// Does what has to be done with blocks, one after the other. The engine's jobs come first, and the most that one of them waits
 /// for is one block of a peer, one message with transactions, or one answer of up to `RANGE_BYTES` from the disk. Then come
 /// blocks that peers send, and then transactions. Each peer gets its share of the time that is left.
-fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine: &Queue<Input>, key: Option<&bls::SecretKey>) {
+fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine: &Queue<Input>, key: Option<&bls::SecretKey>, view: &AtomicU64) {
+    let mut passed = Passed::new();
     loop {
         let Some((peer, task)) = tasks.next(Duration::from_secs(3600), true) else { continue };
         let began = Instant::now();
@@ -412,12 +419,16 @@ fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine:
             Task::Block { peer, id, data } => {
                 // Anybody can put a false body of any length behind an old header.
                 let start = unpack_start(Topic::Block, &data, body::START);
-                if start.as_ref().is_ok_and(|start| worker.is_final(start)) {
+                let named = start.as_ref().ok().and_then(|start| body::header(start).ok());
+                let named = named.map(|header| (header.extra().map_or(0, |extra| extra.view), header.hash()));
+                let is_left_out = named.is_some_and(|(of, hash)| !passed.may_pass(of, &hash, worker.last_final().view, view.load(Ordering::SeqCst)));
+                // Whoever needs one that is left out here asks for it by its hash.
+                if start.as_ref().is_ok_and(|start| worker.is_final(start)) || is_left_out {
                     node.judge(&id, Verdict::Ignore);
                     tasks.took(peer, began.elapsed());
                     continue;
                 }
-                from = Some((peer, id, start.is_ok_and(|start| worker.is_known(&start))));
+                from = Some((peer, id, start.is_ok_and(|start| worker.is_known(&start)), named));
                 // What can't be unpacked is no block either.
                 (Job::Arrived { block: expand(&data, worker.longest_block()).unwrap_or_default() }, 0)
             }
@@ -440,8 +451,11 @@ fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine:
         };
         // The engine's time never goes back, and the computer's may, by a little.
         let done = work(&mut worker, job, now().max(time), &|hash| key.expect("only a member seals").sign(hash));
-        if let Some((peer, id, was_known)) = from {
+        if let Some((peer, id, was_known, named)) = from {
             tasks.took(peer, began.elapsed());
+            if let (None, Some((of, hash))) = (&done.wrong, named) {
+                passed.add(of, hash);
+            }
             // It may go on before it ran, as its leader has sealed it.
             node.judge(&id, if done.wrong.is_some() { Verdict::Reject } else if was_known { Verdict::Ignore } else { Verdict::Accept });
         }
@@ -455,7 +469,7 @@ fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine:
         // Nothing that comes of a disk that failed may count.
         let answer = match (worker.problem(), from) {
             (Some(problem), _) => Input::Broken(problem.to_string()),
-            (None, Some((peer, _, _))) => Input::Brought { peer, done },
+            (None, Some((peer, ..))) => Input::Brought { peer, done },
             (None, None) => Input::Done(done),
         };
         engine.own(answer);
@@ -626,7 +640,12 @@ struct Engine {
     /// How many messages the network had no room for, as last told.
     left_out: u64,
     /// The same of wrong messages that came from peers with a name.
+    /// The view of the member, for the thread of the blocks.
+    view: Arc<AtomicU64>,
     passed_wrong: u64,
+    /// Of peers with a name, and when that was last told.
+    wrong_answers: u64,
+    refused_at: Option<Instant>,
     /// The clock of what is asked never goes back.
     began: Instant,
     said: Instant,
@@ -657,6 +676,7 @@ impl Engine {
         loop {
             let member = self.core.member();
             let is_over = self.core.durable().halted.is_some();
+            self.view.store(member.view(), Ordering::SeqCst);
             let steady = self.steady();
             if let Some(reports) = &mut self.reports {
                 reports.tick(steady, self.core.durable(), &*self.node);
@@ -813,6 +833,20 @@ impl Engine {
         }
     }
 
+    /// A wrong answer. One that the operator named stays, as it may only be of another version, and is asked last.
+    fn refuse(&mut self, peer: Peer, why: &str) {
+        if self.strangers.contains_key(&peer) {
+            self.expel(peer, why);
+            return;
+        }
+        self.fetcher.wrong(peer);
+        self.wrong_answers += 1;
+        if self.refused_at.is_none_or(|last| last.elapsed() >= REPORT) {
+            self.refused_at = Some(Instant::now());
+            println!("ERROR: {} wrong answers came from peers that have a name here, the last from peer {peer:?}: {why}", self.wrong_answers);
+        }
+    }
+
     /// A stranger from an address that has brought too much isn't heard at all.
     fn meet(&mut self, peer: Peer, id: PeerId, address: IpAddr) {
         if self.names.contains(&id) {
@@ -951,7 +985,7 @@ impl Engine {
         }
         match (&source, &wrong) {
             (Source::Gossip { peer }, Some(_)) => self.blame(*peer, WRONG_BLOCK),
-            (Source::Asked { peer: Some(peer), .. }, Some(_)) => self.expel(*peer, "it gave a wrong block"),
+            (Source::Asked { peer: Some(peer), .. }, Some(_)) => self.refuse(*peer, "it gave a wrong block"),
             _ => {}
         }
         if let (Some(Event::Checked { block: checked, .. }), Some((block, since, after))) = (&done.event, &mut self.proposed) {
@@ -1051,7 +1085,7 @@ impl Engine {
                 match (self.fetcher.part(steady, ticket, part), want) {
                     (Ok(Some(job)), Some(want)) => self.give(job, Source::Asked { peer: Some(peer), want })?,
                     (Ok(_), _) => {}
-                    (Err(fault), _) => self.expel(peer, fault),
+                    (Err(fault), _) => self.refuse(peer, fault),
                 }
             }
             peers::Event::Done { ticket, .. } => {
