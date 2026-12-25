@@ -9,9 +9,12 @@
   reports the bytes left out. Nothing may assume that the log holds all that another file refers to.
 - **A key is guarded by its folder.** The lock is on the folder and not on the key, so a copied or restored folder can
   sign twice. Never copy one, and never restore a backup of it.
+  A member that hears its own key in a later view than its record knows of stops for good. One that lost its record before
+  waits the first time for a commit above that, which doesn't show that no other process runs. That limits the harm and doesn't
+  prevent it. After a restart it doesn't compare the blocks that it signed before.
 - **A failed sync of a folder's names is trusted when the process starts again.** File systems with a journal stop after
   such a failure, but nothing here checks that.
-- **`n42` ends before the disk is full.** With less than 4 GiB left it says so every 10 s, and with less than 1 GiB, or what `--room` says, it signs no more and ends with 1. It looks every 10 s, so a disk that others fill faster can still make a write fail, which ends it too.
+- **`n42` ends before the disk is full.** With less than 10 GiB left it says so every 10 s, and with less than 5 GiB, or what `--room` says, it signs no more, ends with 1 and leaves the reason in `stop_reason.txt`. Without that room it doesn't start. It looks every 10 s, so a disk that others fill faster can still make a write fail, which ends it too.
 - **Old blocks stay on the disk, unless `--keep BLOCKS` says how many of the last ones are enough.** Then files of 64 MiB with only older blocks go, and so do their receipts, at a snapshot
   every 500 blocks. Peers can't get them here any more, and a question for one gets the error 4444. If the state is damaged later, the folder is of no use, as the first blocks can't
   run again. So some members of a chain should keep all. The hash of each final block, and where it began, stay in memory in any case.
@@ -81,11 +84,10 @@
 - **Strangers can still cost a member of `n42` some time.** Its answers to questions for certificates and reports cost signatures, and
   only their number is limited. How much that is hasn't been measured. Members have to be named in the command line, or false
   messages from their address, also of others there, shut them out for up to a minute.
-- **A record that an earlier version of `n42` made isn't taken, and none whose lock or last commit doesn't verify, or whose lock is older than its last vote to commit.** The member doesn't start then. The version that made it can go on with
-  one that is sound. To change to the new one, stop the member, move the folder `record` out of the member's folder, leave `blocks` and `archive`, and start without
-  `--new` and without `--floor`. It has then lost its record: it signs nothing until it has a commit above the floor that the others give it. So do it
-  with one member at a time, and with the next one only when that one votes again, as a quorum without records stops the chain. Never put the old record back. Never do it with a
-  member that has stopped for good, as only the old record says so: keep its folder and look for the cause.
+- **A record of the first form (`n42reco1`) isn't taken, and none whose lock or last commit doesn't verify, or whose lock is older than its last vote to commit.** The member doesn't start then. The version that made it can go on with
+  one that is sound. There is no way yet to take it over: a throwaway chain that needs the new version begins anew. Never move a record away, and never put an older one back.
+  With a member that has stopped for good, keep its folder as it is and look for the cause.
+  A record of the second form is taken over at the first start. After that there is no way back for the folder: an earlier version can't read the new form, and takes the record for a damaged one.
 - **An answer with blocks is unpacked up to 64 MiB a block,** though the chain's gas allows about 1 MB. `n42` has at most 16 such questions open at
   once, so peers that answer falsely can fill 1 GiB, beside the 256 MiB of whole blocks that may wait.
 - **`n42` ends if the computer's clock goes back by more than a second,** with 75, so a service starts it again. Its deadlines would be too far away. A start with the right time
