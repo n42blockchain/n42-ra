@@ -22,6 +22,8 @@
   after 70 days or 18. From three quarters of it on the node says so every 500 blocks. After that it goes on, but a start runs all blocks since the last snapshot again, and nothing old goes from the disk any more.
 - **A long snapshot holds up blocks.** The thread that runs them writes it, which took 0.5 s for 128 MiB, 0.9 s for 256 MiB and 4.8 s for 1 GiB when measured, with three times that in memory.
 - **The list of all blocks has one copy**, in `blocks` beside the state, with a check for each line. If one is damaged, all blocks run again. With `--keep` they can't, and the folder is of no use.
+- **There is no way back to a version with another form of the snapshot.** A folder without its first blocks, by `--keep` or an import, only starts with the version that wrote its snapshot. A later one
+  refuses it and leaves it as it was. But an earlier one may write genesis over its state before it stops.
 - **Evidence of double votes is incomplete.** A message with a false certificate isn't looked at, though its signature may be true. A member compares
   the votes that it passes on or collects, only if the view is one of the last twelve, and as a leader only if the first came in time. It keeps at most 16 cases of each member
   in `equivocations.jsonl`. Nothing acts on that.
