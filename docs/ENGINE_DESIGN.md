@@ -76,7 +76,8 @@ replaces a lost record has to be durable before the member votes again.
   its second vote, or a leader that collects them. A `Decide` does, and then no second vote is given.
 - A timeout certificate that is old moves nobody, but the certificate in it can.
 - The certificate in a timeout whose own signature is wrong still counts, and so does that of a refused proposal.
-- A proposal that is sent again with another certificate keeps the first one, as no signature covers it.
+- A proposal that is sent again with another certificate keeps both, one for each view, as no signature covers them. The
+  block's parent decides.
 - A certificate that wins against its timeout certificate resets the count of timeouts. On a tie it doesn't.
 - f + 1 timeouts for the current view make a member give up at once, however it came into the view.
 - The leader checks the views of a block that it proposes again when it sends it, and not when it chooses it.
@@ -117,7 +118,8 @@ replaces a lost record has to be durable before the member votes again.
 
 ## A member that lost its record
 
-`Record::lost` votes and proposes nothing, and says so to nobody. It gives up views, which is always safe. The node asks
+`Record::lost` votes and proposes nothing, and says so to nobody. It gives up views only for itself, and sends no Timeout. It waits for a floor of its
+operator, who finds it as `n42` says at `--floor`. Only on a test chain, with `--collect`, the node asks
 all other members with a new nonce every two seconds (`profile::report`). Once 2f + 1 of them have answered the same nonce,
 `Collection` gives the floor, and the member votes in later views only. The certificates in the reports count at once.
 This is the crate `ask`:
@@ -143,9 +145,8 @@ This is the crate `ask`:
   start with `Record::new`, as nobody would answer anybody after `Record::lost`.
 - Floor 0 says that the key never signed anything on this genesis block, Timeouts included. A chain whose members only
   waited isn't new any more: with new folders and floor 0 the old timeout certificate still verifies, while its signers
-  have forgotten it. If no key ever cast a vote there, only Timeouts, such a chain may start again with one floor for all
-  members, above every view that any of them reached or gave up. If one did, or nobody can prove that none did, only a
-  new genesis block is safe: new folders throw all locks away, and a floor doesn't replace a lock.
+  have forgotten it. If more than f members lost their records, stop: neither new folders nor one floor for all is safe, as the folders
+  had the locks, and a floor doesn't replace a lock.
 - With four members all three others have to answer. That is the standard's rule, and an operator can give the floor.
 - A report has no place for the lock of the member that sends it, which may be higher than what the certificate shows. So
   one who comes back this way may have too low a lock, and counts as faulty until it has a new one. With more than f such

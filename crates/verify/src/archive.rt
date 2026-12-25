@@ -79,8 +79,26 @@ fn text(error: LogError) -> String {
     format!("the archive: {error:?}")
 }
 
-fn of_state(error: DiskError) -> String {
+pub fn of_state(error: DiskError) -> String {
     format!("the files of the state: {error:?}")
+}
+
+/// The log of an archive that has nothing yet, also after a `begin` that a crash cut off.
+pub fn empty<D: Disk>(disk: D, sizes: Sizes) -> Result<Log<D>, String> {
+    let (log, recovered) = Log::open(disk, sizes.segment).map_err(text)?;
+    if log.last() > 0 || recovered.snapshot.is_some() {
+        return Err("this folder has a chain already".to_string());
+    }
+    Ok(log)
+}
+
+/// Makes it the archive of a chain whose blocks up to the last one aren't here, as others gave the state after that. The snapshot comes last, and
+/// without it a start finds nothing. `proof` is the certificate of the last block's commit.
+pub(crate) fn begin<D: Disk>(mut log: Log<D>, state: &State<D>, chain: &Chain, proof: &Certificate) -> Result<(), String> {
+    state.sync().map_err(of_state)?;
+    // No record has the number 0, so none of these blocks seems to be here.
+    let starts = vec![0; chain.head().number as usize];
+    log.snapshot(&write_snapshot(proof, &starts, &chain.encode())).map(|_| ()).map_err(text)
 }
 
 impl<D: Disk> Archive<D> {
@@ -111,22 +129,28 @@ impl<D: Disk> Archive<D> {
         let mut found = Found { snapshot: 0, again: 0, cut: recovered.cut, damaged: recovered.damaged_snapshots, unproved: 0 };
         let mut next = archive.log.first();
         let mut why = "there is no snapshot of the state";
+        // Only an archive that began with the state of others has a snapshot before its first record, and places of blocks that never were here.
+        let mut is_late = next > 1 || recovered.snapshot.as_ref().is_some_and(|snapshot| snapshot.number == 0);
+        const GONE: &str = "the first blocks aren't here, so they can't run again. This folder can't be used any more: keep it, and import a state into an empty one. A member needs a floor there above all that it may have signed, and never --new";
         if let (Some(snapshot), Some(state)) = (recovered.snapshot, &archive.state) {
             // One of another version of this program doesn't count, and one of another chain has other blocks beside it.
             why = "the snapshot is of another version of this program, or of another chain";
-            let parts = read_snapshot(&snapshot.state).and_then(|(rest, proof, starts)| Some((chain.later(rest)?, proof, starts)));
-            if let Some((mut later, proof, starts)) = parts {
+            let parts = read_snapshot(&snapshot.state);
+            // Below, genesis would be written over a state that can't be made again.
+            is_late |= parts.as_ref().is_some_and(|(_, _, starts)| starts.first() == Some(&0));
+            if let Some((mut later, proof, starts)) = parts.and_then(|(rest, proof, starts)| Some((chain.later(rest)?, proof, starts))) {
                 why = "the files of the state have less than the snapshot counts";
                 if state.has(later.2.slots(), later.2.codes().end()).map_err(of_state)? {
-                    let wrong = |slot| format!("the state after block {}: entry {slot} in the files of the state is wrong. Move their folder away, and the next start makes it again from the archive", snapshot.number);
+                    let way = if is_late { GONE } else { "Move their folder away, and the next start makes it again from the archive" };
+                    let wrong = |slot| format!("the state after block {}: entry {slot} in the files of the state is wrong. {way}", snapshot.number);
                     later.2.load(state.clone()).map_err(wrong)?;
                     (chain, archive.proof, archive.starts) = (chain.at(later), proof, starts);
                     (found.snapshot, next) = (chain.head().number, snapshot.number + 1);
                 }
             }
         }
-        if found.snapshot == 0 && next > 1 {
-            return Err(format!("{why}, and the first blocks were removed, so they can't run again. This folder can't be used any more"));
+        if found.snapshot == 0 && is_late {
+            return Err(format!("{why}, and {GONE}"));
         }
         if found.snapshot == 0 && next <= archive.log.last() {
             println!("all blocks of the archive run again, which takes long for many: {why}");
@@ -164,13 +188,16 @@ impl<D: Disk> Archive<D> {
                 block = Some(bytes);
                 continue;
             }
-            archive.begins(body::header(&bytes)?.number, start)?;
+            let number = body::header(&bytes)?.number;
+            if number > 1 && archive.starts.is_empty() {
+                return Err(format!("{why}, and {GONE}"));
+            }
+            archive.begins(number, start)?;
             if !is_proved {
                 archive.run_again(&mut chain, &bytes, &mut found)?;
                 continue;
             }
             // After a crash before their certificate, the same blocks came once more.
-            let number = body::header(&bytes)?.number;
             let first = chain.head().number + 1;
             let place = number.checked_sub(first).filter(|place| *place <= waiting.len() as u64);
             waiting.truncate(place.ok_or_else(|| format!("block {number} of the archive isn't after the one before it"))? as usize);
@@ -187,6 +214,11 @@ impl<D: Disk> Archive<D> {
         self.starts.truncate(place.ok_or_else(|| format!("block {number} of the archive isn't after the one before it"))? as usize);
         self.starts.push(record);
         Ok(())
+    }
+
+    /// Whether it began with the state of others. Then it has places of blocks that never were here.
+    pub fn began_late(&self) -> bool {
+        self.starts.first() == Some(&0)
     }
 
     /// The first block that is still here, or the one that comes next.
@@ -295,14 +327,7 @@ impl<D: Disk> Archive<D> {
     fn snapshot(&mut self, state: &[u8], dead: Vec<u64>) -> Result<(), String> {
         (self.new_blocks, self.new_bytes) = (0, 0);
         self.state.as_ref().map_or(Ok(()), |state| state.sync()).map_err(of_state)?;
-        let mut out = Writer::new();
-        out.bytes(&self.proof.encode());
-        out.count(self.starts.len());
-        for start in &self.starts {
-            out.u64(*start);
-        }
-        out.fixed(state);
-        match self.log.snapshot(&out.finish()) {
+        match self.log.snapshot(&write_snapshot(&self.proof, &self.starts, state)) {
             Ok(_) => {
                 // Both snapshots that are kept now can do without what was dead in the older one.
                 self.state.iter().for_each(|state| state.free(&self.dead, &self.freed));
@@ -318,6 +343,17 @@ impl<D: Disk> Archive<D> {
             Err(error) => Err(text(error)),
         }
     }
+}
+
+fn write_snapshot(proof: &Certificate, starts: &[u64], state: &[u8]) -> Vec<u8> {
+    let mut out = Writer::new();
+    out.bytes(&proof.encode());
+    out.count(starts.len());
+    for start in starts {
+        out.u64(*start);
+    }
+    out.fixed(state);
+    out.finish()
 }
 
 /// The state of the chain, and what is before it.

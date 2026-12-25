@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::os::fd::AsRawFd;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,18 +15,21 @@ use execute::transaction::TransactionError;
 use host::batch;
 use host::clock::Clock;
 use host::core::{work, Core, Done, Job, Order};
+use host::equivocations::{self, Equivocations};
 use host::fetch::{Fetcher, Want};
+use host::passed::Passed;
+use host::import::import;
 use host::queue::{Queue, MOST_OF_ONE};
 use host::start::{start, Disks, Ready};
 use host::worker::Worker;
 use keep::record::{Owner, RecordFile};
 use member::keys::{Bls, Keys};
 use member::member::{Config, Event, Time};
-use member::record::Record;
+use member::record::{Halt, Record};
 use pool::PoolError;
 use peers::request::{self, Part, Request, BUSY, UNAVAILABLE};
 use peers::{Node, Target};
-use profile::certificate::{Certificate, Committee};
+use profile::certificate::{Certificate, Committee, Phase};
 use profile::message::{Message, OpenError};
 use profile::report::read_view_certificate;
 use profile::views::{Schedule, Timers};
@@ -56,8 +59,8 @@ const MOST_BROKEN_OFF: usize = 1024;
 const PROGRAMS: Peer = Peer::MAX;
 /// How often the program says how it is.
 const REPORT: Duration = Duration::from_secs(10);
-/// With less room than this on its disk, the program says so with each report. It goes on until a write fails.
-const LITTLE_ROOM: u64 = 4 << 30;
+/// How often it looks how much room its disk has.
+const LOOK: Duration = Duration::from_secs(3);
 
 /// How much false a peer may bring in a minute. Whoever passes messages on has to check them first.
 const MOST_FORGED: u64 = 16;
@@ -110,18 +113,56 @@ fn room(folder: &str) -> Option<u64> {
     Some(word(8).saturating_mul(word(32)))
 }
 
+/// What the program says if it can't go on with so little room.
+fn no_room(folder: &str, least: u64) -> Option<String> {
+    let free = room(folder).filter(|free| *free < least)?;
+    Some(format!("STOPPED: disk space: {folder} has {} MiB free, limit {} MiB; make room and start again, nothing else", free >> 20, least >> 20))
+}
+
 fn now() -> Time {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as u64)
 }
 
-pub fn run(settings: Settings) -> Result<(), String> {
+/// What stands for no block in what is signed.
+const NO_BLOCK: profile::Hash = [0; 32];
+
+/// Says once what the key signs, after the record is durable and before it leaves.
+fn signs() -> impl Fn(Phase, u64, &profile::Hash) + Send {
+    let last = Mutex::new([(0, NO_BLOCK); 6]);
+    move |phase, view, block| {
+        let last = &mut last.lock().unwrap()[phase as usize];
+        if *last != (view, *block) {
+            *last = (view, *block);
+            let kind = match phase {
+                Phase::Proposal => "proposal",
+                Phase::Vote => "vote",
+                Phase::Commit => "commit_vote",
+                Phase::Timeout => "timeout",
+                Phase::NewView => "new_view",
+            };
+            let block = if *block == NO_BLOCK { "none".to_string() } else { format!("0x{}", text(block)) };
+            println!("own signature kind={kind} view={view} block={block}");
+        }
+    }
+}
+
+pub fn run(mut settings: Settings) -> Result<(), String> {
     let genesis = settings.genesis.header.hash();
     let secret = || settings.bls.map(|bytes| bls::SecretKey::from_bytes(&bytes).ok_or("the key for bls isn't one")).transpose();
+    // The word of a first start may still be in the command when the member starts again.
+    let started = |disk: Folder| RecordFile::was_made(&disk) == Ok(true);
+    let is_again = settings.first_head.is_some() && Folder::open(&format!("{}/record", settings.folder)).is_ok_and(started);
+    if is_again {
+        (settings.is_new, settings.first_head) = (false, None);
+    }
     let committee = || Committee::new(&settings.genesis).ok_or("a member's key isn't a point of the group");
     let seal_key = secret()?;
     let key = seal_key.as_ref().map(|key| key.public_key().to_bytes());
     let mut members = settings.genesis.settings.members.iter();
     let me = key.map(|key| members.position(|member| member.key == key).ok_or("the key isn't that of a member")).transpose()?;
+    if settings.is_new && settings.first_head.as_ref().is_some_and(|head| *head != format!("0:0x{}", text(&genesis))) {
+        return Err(format!("a first start without an import begins with 0:0x{}, and with no other block", text(&genesis)));
+    }
     let config = Config {
         me,
         genesis,
@@ -135,18 +176,24 @@ pub fn run(settings: Settings) -> Result<(), String> {
         (Some(me), Some(key)) => Some(ask::Bls { committee: committee()?, schedule: Schedule::new(&settings.genesis.settings), me, key }),
         _ => None,
     };
-    let keys = Bls { committee: committee()?, key: secret()? };
+    let keys = Bls { committee: committee()?, key: secret()?, tell: Some(Box::new(signs())) };
     let committee = committee()?;
     let chain = Chain::start(settings.genesis)?;
     // A folder that a crash could take away would seem to be that of a key that never signed.
     let make = |path: &str| Folder::create(path).map_err(|error| format!("{path}: {error:?}"));
-    match (std::path::Path::new(&settings.folder).exists(), settings.is_new) {
-        (true, true) => return Err(format!("{} is there, so this member isn't new: start it without --new. Only if no start ever got as far as to say that it is new, remove the folder and try again", settings.folder)),
-        (false, false) if me.is_some() && settings.floor.is_none() => {
-            return Err(format!("there is no {}. If this key never signed anything on this chain, start with --new. If the folder is lost, make an empty one", settings.folder));
+    match std::fs::read_dir(&settings.folder).map(|names| names.count()) {
+        Ok(1..) if settings.is_new => {
+            return Err(format!("{} isn't empty, so this member isn't new: start it without --new. Only if no start ever got as far as to say that it is new, make a new folder and try again", settings.folder));
         }
-        (false, _) => make(&settings.folder)?,
-        (true, false) => {}
+        Ok(_) => {}
+        // A word that was left in a command may not make up for a folder that is lost.
+        Err(error) if me.is_some() => {
+            return Err(format!("{}: {error}. No start makes the folder of a member. Make an empty one, for --new if this key never signed anything on this chain, or for a member that lost all", settings.folder));
+        }
+        Err(_) => make(&settings.folder)?,
+    }
+    if let Some(what) = no_room(&settings.folder, settings.room) {
+        return Err(what);
     }
     let open = |part: &str| {
         let path = format!("{}/{part}", settings.folder);
@@ -155,21 +202,59 @@ pub fn run(settings: Settings) -> Result<(), String> {
         }
         Folder::open(&path).map_err(|error| format!("{path}: {error:?}"))
     };
-    let disks = Disks { record: open("record")?, blocks: open("blocks")?, archive: open("archive")?, state: open("state")?, receipts: settings.http.map(|_| open("receipts")).transpose()? };
+    // The first record is only made once all folders are there.
+    let exists = |part: &str| std::path::Path::new(&format!("{}/{part}", settings.folder)).exists();
+    if settings.import.is_some() && exists("imported") {
+        return Err("--import: this folder has an import already. Make an empty one".to_string());
+    }
+    let (has_folder, has_others) = (exists("record"), exists("blocks") || exists("archive"));
+    let record = if has_folder || !has_others || me.is_none() { Some(open("record")?) } else { None };
+    let was_made = record.as_ref().map(RecordFile::was_made).transpose().map_err(|error| format!("the record: {error:?}"))?;
+    let Some(record) = record.filter(|_| was_made == Some(true) || !has_others || me.is_none() || (exists("imported") && !exists("started") && settings.floor.is_some())) else {
+        return Err(format!("{} has blocks, and nothing of a record. Nobody knows what this member signed, or whether it had stopped for good, so no floor helps here: keep the folder as it is, look for what took the record away, and give the member an empty folder, if it began with an import a new one of these too, and a higher floor. Never give --consensus.first-start-head again for its key. Only if its first start broke off before it said that the member is new, an empty folder and --new", settings.folder));
+    };
+    if was_made == Some(true) {
+        if let Some(part) = ["blocks", "archive"].iter().find(|part| !exists(part)) {
+            return Err(format!("{}/{part} is lost, though the record is there. No crash does this: stop here, keep the folder as it is, and look for a fault of the disk", settings.folder));
+        }
+    }
+    let disks = Disks { record, blocks: open("blocks")?, archive: open("archive")?, state: open("state")?, receipts: settings.http.map(|_| open("receipts")).transpose()? };
+    let equivocations = Arc::new(Mutex::new(Equivocations::open(open(".")?).map_err(|error| format!("the file of equivocations: {error:?}"))?));
+    let sizes = Sizes { keep: settings.keep, ..Sizes::USUAL };
+    if let Some(from) = settings.import {
+        println!("{}", import(disks, chain, sizes, &from).map_err(|error| format!("--import: {error}"))?);
+        // A member may start here with a floor. `start` looks for itself whether nothing else has.
+        make(&format!("{}/imported", settings.folder))?;
+        return Ok(());
+    }
     let (owner, floor) = (Owner { genesis, key: key.unwrap_or([0; 48]) }, if settings.is_new { Some(0) } else { settings.floor });
-    let ready = start(disks, chain, Sizes { keep: settings.keep, ..Sizes::USUAL }, config, keys, owner, floor)?;
+    let first_head = settings.first_head.as_deref().filter(|_| !settings.is_new);
+    let is_first = exists("imported") && !exists("started");
+    let ready = start(disks, chain, sizes, config, keys, owner, floor, first_head)?;
+    // Nothing is signed yet. Should the record be lost, this still tells that the folder is no fresh import.
+    if is_first {
+        make(&format!("{}/started", settings.folder))?;
+    }
     let Ready { core, worker, file, first, lost, is_repaired, moved } = ready;
     match lost {
         Some(_) if me.is_none() => {}
         Some(_) if settings.is_new => println!("this member is new on this chain"),
+        None if first_head.is_some() => println!("all members begin anew here, and this one votes only above view {}", core.durable().marks.floor),
         Some(lost) => println!("odd: this member goes on without its record: {lost:?}"),
         // It binds a member with its whole record too, which goes on above it with its own lock.
         None if settings.floor.is_some() => {
             let (given, record) = (settings.floor.unwrap_or(0), core.durable());
-            let what = if record.abstains { "it knows that it is lost" } else if given > record.signed() { "right only if it is this member's own and latest" } else { "so the floor is left out" };
+            let what = if record.abstains { "it knows that it is lost" } else if !record.has_passed(given) { "right only if it is this member's own and latest" } else { "so the floor is left out" };
             println!("the operator gives the floor {given}, and the record knows of signatures up to view {}: {what}", record.signed());
         }
         None => {}
+    }
+    if is_again {
+        let (signed, given) = (core.durable().signed(), settings.floor.unwrap_or(0));
+        println!("warning: this member has started here before, so --consensus.first-start-head is left out. Take it out of the command. Its record knows of signatures up to view {signed}, and the floor is {given}. If this folder is an older copy, or the key signed elsewhere since, stop this member: its record counts as lost");
+    }
+    if core.durable().halted.is_some() {
+        println!("{}", why(core.durable()));
     }
     if is_repaired {
         println!("odd: one of the two copies of the record was damaged");
@@ -178,10 +263,10 @@ pub fn run(settings: Settings) -> Result<(), String> {
     println!("{who} starts after block {}, and {moved} blocks went into the archive now", worker.last_final().number);
 
     let mut net = peers::Settings::new(settings.network, genesis);
-    net.topics = vec![Topic::Block, Topic::Consensus, Topic::Decisions, Topic::Transactions];
     net.is_closed = !settings.is_open;
-    net.listen = Some(settings.listen);
     net.targets = settings.peers.iter().map(|(address, id)| Target { address: *address, id: *id }).collect();
+    net.topics = vec![Topic::Block, Topic::Consensus, Topic::Decisions, Topic::Transactions];
+    net.listen = Some(settings.listen);
     const SERVED: &[&str] = &[request::BLOCK, request::RANGE, request::CERTIFICATE, request::MESSAGE, request::REPORT];
     // A report is signed, so only a member can give one.
     net.serves = if me.is_some() { SERVED } else { &SERVED[..SERVED.len() - 1] };
@@ -206,12 +291,17 @@ pub fn run(settings: Settings) -> Result<(), String> {
     let its_tasks = to_worker.clone();
     spawn("network", move || {
         let mut named: Vec<Peer> = Vec::new();
-        let mut complained: Option<Instant> = None;
+        let (mut complained, mut left_out, mut told, mut last_left_out): (Option<Instant>, u64, u64, Peer) = (None, 0, 0, 0);
         // Their tickets grow, so the oldest one is the first.
         let mut broken_off: BTreeSet<u64> = BTreeSet::new();
         loop {
-            // A quiet hour isn't the end.
-            let Some(event) = its_node.next(Instant::now() + Duration::from_secs(3600)) else { continue };
+            // At once, and then once a minute what came since.
+            if left_out > told && complained.is_none_or(|last| last.elapsed() >= Duration::from_secs(60)) {
+                (complained, told) = (Some(Instant::now()), left_out);
+                println!("ERROR: {left_out} messages of peers that have a name were left out unchecked, also those in this member's own name, the last of peer {last_left_out}: too many wait, or it was just sent away");
+            }
+            // A quiet minute isn't the end.
+            let Some(event) = its_node.next(Instant::now() + Duration::from_secs(60)) else { continue };
             // Each of these may cost the engine several signatures. The others cost little, and each peer has only a few open.
             let peer = match &event {
                 peers::Event::Check { peer, .. } | peers::Event::Asked { peer, request: Request::Message(_), .. } => *peer,
@@ -249,11 +339,9 @@ pub fn run(settings: Settings) -> Result<(), String> {
             if let Err(message) = its_engine.message(peer, Input::Network(event)) {
                 pass_by(&its_node, message);
                 if named.contains(&peer) {
+                    left_out += 1;
                     // It stays, unless it was sent away for something else. What is left out here counts if another one brings it.
-                    if complained.is_none_or(|last| last.elapsed() >= Duration::from_secs(60)) {
-                        complained = Some(Instant::now());
-                        println!("ERROR: messages of peer {peer}, which has a name, are left out: too many wait, or it was just sent away");
-                    }
+                    last_left_out = peer;
                 } else {
                     // It sends faster than anybody could check, or it was sent away already.
                     its_node.expel(peer, "it sent too many messages");
@@ -263,9 +351,11 @@ pub fn run(settings: Settings) -> Result<(), String> {
         }
     });
     let (its_node, its_engine, tasks) = (node.clone(), input.clone(), to_worker.clone());
-    spawn("blocks", move || work_on(worker, &tasks, &its_node, &its_engine, seal_key.as_ref()));
+    let view = Arc::new(AtomicU64::new(0));
+    let its_view = view.clone();
+    spawn("blocks", move || work_on(worker, &tasks, &its_node, &its_engine, seal_key.as_ref(), &its_view));
     if let Some(port) = settings.http {
-        let address = rpc::http::listen(port, Programs { is_member: me.is_some(), tasks: to_worker.clone(), node: node.clone(), filters: rpc::Filters::default(), turn: Mutex::new(None), metrics: metrics.clone() }).unwrap_or_else(|error| again(&format!("the RPC: {error}")));
+        let address = rpc::http::listen(port, Programs { is_member: me.is_some(), tasks: to_worker.clone(), node: node.clone(), filters: rpc::Filters::default(), turn: Mutex::new(None), metrics: metrics.clone(), equivocations: equivocations.clone() }).unwrap_or_else(|error| again(&format!("the RPC: {error}")));
         println!("answers JSON-RPC on {address}");
     }
     let its_engine = input.clone();
@@ -273,7 +363,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
 
     let mut engine = Engine {
         core,
-        reports: signer.map(|signer| Reports::new(signer, names.clone())),
+        reports: signer.map(|signer| Reports::new(signer, names.clone(), settings.may_collect)),
         ways: Ways::new(committee.len(), names.clone()),
         deliveries: Deliveries::new(base, names.clone()),
         fetcher: Fetcher::new(),
@@ -293,9 +383,13 @@ pub fn run(settings: Settings) -> Result<(), String> {
         forged_there: HashMap::new(),
         forged_since: Instant::now(),
         left_out: 0,
+        view,
         passed_wrong: 0,
+        wrong_answers: 0,
+        refused_at: None,
         began: Instant::now(),
         said: Instant::now(),
+        looked: Instant::now(),
         told: 0,
         told_at: Instant::now(),
         has_signed: false,
@@ -304,6 +398,8 @@ pub fn run(settings: Settings) -> Result<(), String> {
         folder,
         least,
         metrics,
+        equivocations,
+        may_collect: settings.may_collect,
     };
     for event in first {
         engine.step(event)?;
@@ -341,7 +437,8 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
 /// Does what has to be done with blocks, one after the other. The engine's jobs come first, and the most that one of them waits
 /// for is one block of a peer, one message with transactions, or one answer of up to `RANGE_BYTES` from the disk. Then come
 /// blocks that peers send, and then transactions. Each peer gets its share of the time that is left.
-fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine: &Queue<Input>, key: Option<&bls::SecretKey>) {
+fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine: &Queue<Input>, key: Option<&bls::SecretKey>, view: &AtomicU64) {
+    let mut passed = Passed::new();
     loop {
         let Some((peer, task)) = tasks.next(Duration::from_secs(3600), true) else { continue };
         let began = Instant::now();
@@ -351,12 +448,16 @@ fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine:
             Task::Block { peer, id, data } => {
                 // Anybody can put a false body of any length behind an old header.
                 let start = unpack_start(Topic::Block, &data, body::START);
-                if start.as_ref().is_ok_and(|start| worker.is_final(start)) {
+                let named = start.as_ref().ok().and_then(|start| body::header(start).ok());
+                let named = named.map(|header| (header.extra().map_or(0, |extra| extra.view), header.hash()));
+                let is_left_out = named.is_some_and(|(of, hash)| !passed.may_pass(of, &hash, worker.last_final().view, view.load(Ordering::SeqCst)));
+                // Whoever needs one that is left out here asks for it by its hash.
+                if start.as_ref().is_ok_and(|start| worker.is_final(start)) || is_left_out {
                     node.judge(&id, Verdict::Ignore);
                     tasks.took(peer, began.elapsed());
                     continue;
                 }
-                from = Some((peer, id, start.is_ok_and(|start| worker.is_known(&start))));
+                from = Some((peer, id, start.is_ok_and(|start| worker.is_known(&start)), named));
                 // What can't be unpacked is no block either.
                 (Job::Arrived { block: expand(&data, worker.longest_block()).unwrap_or_default() }, 0)
             }
@@ -379,10 +480,16 @@ fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine:
         };
         // The engine's time never goes back, and the computer's may, by a little.
         let done = work(&mut worker, job, now().max(time), &|hash| key.expect("only a member seals").sign(hash));
-        if let Some((peer, id, was_known)) = from {
+        if let Some((peer, id, was_known, named)) = from {
             tasks.took(peer, began.elapsed());
+            if let (None, Some((of, hash))) = (&done.wrong, named) {
+                passed.add(of, hash);
+            }
             // It may go on before it ran, as its leader has sealed it.
             node.judge(&id, if done.wrong.is_some() { Verdict::Reject } else if was_known { Verdict::Ignore } else { Verdict::Accept });
+        }
+        if let Some(Event::Built { view, block }) = &done.event {
+            println!("own signature kind=seal view={view} block=0x{}", text(&block.hash));
         }
         for refusal in worker.refusals.drain(..) {
             println!("odd: {refusal}");
@@ -391,7 +498,7 @@ fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine:
         // Nothing that comes of a disk that failed may count.
         let answer = match (worker.problem(), from) {
             (Some(problem), _) => Input::Broken(problem.to_string()),
-            (None, Some((peer, _, _))) => Input::Brought { peer, done },
+            (None, Some((peer, ..))) => Input::Brought { peer, done },
             (None, None) => Input::Done(done),
         };
         engine.own(answer);
@@ -424,6 +531,7 @@ struct Programs {
     filters: rpc::Filters,
     turn: Mutex<Option<Instant>>,
     metrics: Arc<Mutex<String>>,
+    equivocations: Arc<Mutex<Equivocations<Folder>>>,
 }
 
 impl Programs {
@@ -438,7 +546,8 @@ impl rpc::http::Service for Programs {
     }
 
     fn metrics(&self) -> String {
-        self.metrics.lock().unwrap().clone()
+        let total = self.equivocations.lock().unwrap().total();
+        format!("{}# TYPE n42_equivocations_total gauge\nn42_equivocations_total {total}\n", self.metrics.lock().unwrap())
     }
 
     fn news(&self, subscriptions: &mut rpc::Subscriptions) -> Vec<String> {
@@ -457,6 +566,10 @@ impl rpc::Outside for Programs {
 
     fn publish(&self, message: Vec<u8>) {
         self.node.publish(Topic::Transactions, message);
+    }
+
+    fn equivocations(&self) -> String {
+        self.equivocations.lock().unwrap().answer()
     }
 
     fn most_gas(&self) -> u64 {
@@ -486,6 +599,27 @@ fn serve(worker: &Worker<Folder>, request: Request) -> Vec<Part> {
         parts.push(Part::Refused { code: UNAVAILABLE, reason: String::new() });
     }
     parts
+}
+
+/// What people have to know about a member that has stopped for good.
+fn why(record: &Record) -> String {
+    let what = match record.halted {
+        Some(Halt::Refused) => "a quorum committed a block that is invalid here",
+        Some(Halt::Signer) => "this member's key signed elsewhere, above all that its record knows of. Find the other process or the copied folder first. The way back is an empty folder, and a floor above all that the key may have signed",
+        Some(Halt::Double) => "this member's key signed two blocks in one view",
+        _ => "two certificates that were checked here can't both be of one chain",
+    };
+    format!("ERROR: this member has stopped for good, and signs nothing: {what} ({}). The file record/halted has the evidence. Keep the whole folder as it is: \
+the member stays stopped at every start, also without its record. The owner of the chain decides what comes next", shown(record))
+}
+
+/// The certificates that the record has as evidence.
+fn shown(record: &Record) -> String {
+    let of = |proof: &Certificate| match proof {
+        Certificate::Start => "the genesis block".to_string(),
+        Certificate::Of { view, block, .. } => format!("view {view} block {}", text(block)),
+    };
+    record.proofs.iter().map(of).collect::<Vec<String>>().join(", ")
 }
 
 /// Writes the newest record, which stands for all before it.
@@ -540,9 +674,17 @@ struct Engine {
     left_out: u64,
     /// The same of wrong messages that came from peers with a name.
     passed_wrong: u64,
+    /// The view of the member, for the thread of the blocks.
+    view: Arc<AtomicU64>,
+    /// Of peers with a name, and when that was last told.
+    wrong_answers: u64,
+    refused_at: Option<Instant>,
     /// The clock of what is asked never goes back.
     began: Instant,
     said: Instant,
+    looked: Instant,
+    /// Whether this member may ask the others for the floor that it lost.
+    may_collect: bool,
     /// The last final block that a line told of.
     told: u64,
     told_at: Instant,
@@ -557,6 +699,8 @@ struct Engine {
     least: u64,
     /// What the last report said, for programs that watch this one.
     metrics: Arc<Mutex<String>>,
+    /// Only for the worker's thread, which adds to it. Nothing here may wait for its disk.
+    equivocations: Arc<Mutex<Equivocations<Folder>>>,
 }
 
 impl Engine {
@@ -565,6 +709,7 @@ impl Engine {
         loop {
             let member = self.core.member();
             let is_over = self.core.durable().halted.is_some();
+            self.view.store(member.view(), Ordering::SeqCst);
             let steady = self.steady();
             if let Some(reports) = &mut self.reports {
                 reports.tick(steady, self.core.durable(), &*self.node);
@@ -586,9 +731,16 @@ impl Engine {
                     }
                     Input::Brought { peer, done } => self.finish(Source::Gossip { peer }, done)?,
                     Input::Written { ticket } => {
-                        let was_silent = self.core.durable().abstains;
+                        let (was_silent, was_over) = (self.core.durable().abstains, is_over);
+                        let heard = self.core.durable().marks.floor;
                         self.step(Event::Recorded { ticket })?;
                         let durable = self.core.durable();
+                        if !was_over && durable.halted.is_some() {
+                            println!("{}", why(durable));
+                        }
+                        if durable.has_heard && durable.marks.floor > heard {
+                            println!("ERROR: this key has signed elsewhere ({}): look for a second process or a copied folder. The file record/heard has the evidence. Nothing is signed before a commit above view {}", shown(durable), durable.marks.floor);
+                        }
                         if was_silent && !durable.abstains {
                             println!("may sign above view {}, as it holds the commit of view {}", durable.marks.floor, durable.committed.view());
                         }
@@ -621,34 +773,51 @@ impl Engine {
                 self.left.clear();
                 self.forged_since = Instant::now();
             }
+            if self.looked.elapsed() >= LOOK {
+                self.looked = Instant::now();
+                // While there is room, all that it wrote is whole. The record itself needs no more room than it has.
+                if let Some(what) = no_room(&self.folder, self.least) {
+                    println!("{what}");
+                    // For people only. No start reads it.
+                    let path = format!("{}/stop_reason.txt", self.folder);
+                    let written = std::fs::write(&path, &what).and_then(|_| std::fs::File::open(&path)?.sync_all());
+                    return Err(written.map_or_else(|error| format!("{what} ({path}: {error})"), |_| what.clone()));
+                }
+            }
             if self.said.elapsed() >= REPORT {
                 self.said = Instant::now();
                 let member = self.core.member();
                 let (last, peers) = (member.committed(), self.node.peers().len());
                 println!("view {}, final block {} of view {}, {peers} peers, {} votes sent", member.view(), last.number, last.view, self.votes);
                 let room = room(&self.folder);
-                if let Some(room) = room.filter(|room| *room < LITTLE_ROOM.max(self.least)) {
+                if let Some(room) = room.filter(|room| *room / 2 < self.least) {
                     println!("ERROR: only {} MiB are left on the disk of {}", room >> 20, self.folder);
-                    // While there is room, all that it wrote is whole. The record itself needs no more room than it has.
-                    if room < self.least {
-                        return Err("it ends before the disk is full: make room, and start again".to_string());
-                    }
+                }
+                let record = self.core.durable();
+                if self.reports.is_some() && record.abstains {
+                    let floor = record.marks.floor;
+                    let has_own = record.has_heard && record.is_given;
+                    let what = if has_own { format!("its key signed elsewhere, and it waits for a commit above view {floor}") } else if record.is_given { format!("it waits for a commit above view {floor}, which its operator gave") } else if self.may_collect { "it asks the others for a floor".to_string() } else { format!("it needs a floor of its operator above view {floor}. See --floor") };
+                    println!("ERROR: signs nothing, as {}{what}", if has_own { "" } else { "it lost its record: " });
                 }
                 let still = self.told_at.elapsed().as_secs();
                 if still >= 60 {
                     println!("ERROR: stands still, as no block became final for {still} s");
                 }
                 // Whoever watches sees by the time if this thread stands still.
+                // By gossip, and on the direct road.
+                let left_out = [self.node.left_out(), self.deliveries.left_out()].into_iter().flatten();
+                let (left_out, last_from) = left_out.fold((0, None), |(sum, _), (count, who)| (sum + count, Some(who)));
                 let gauges = [
                     ("report_time_seconds", now() / 1000), ("view", member.view()), ("final_block", last.number), ("final_view", last.view), ("seconds_without_final_block", still),
-                    ("peers", peers as u64), ("votes_sent", self.votes), ("messages_without_room", self.node.left_out()),
+                    ("peers", peers as u64), ("votes_sent", self.votes), ("messages_without_room", left_out),
                     ("wrong_messages_from_named_peers", self.node.passed_wrong().map_or(0, |(count, _)| count)),
                 ];
                 let gauges = gauges.into_iter().chain(room.map(|room| ("disk_free_bytes", room)));
                 *self.metrics.lock().unwrap() = gauges.map(|(name, value)| format!("# TYPE n42_{name} gauge\nn42_{name} {value}\n")).collect();
-                if self.node.left_out() > self.left_out {
-                    self.left_out = self.node.left_out();
-                    println!("odd: {} messages had no room, as peers send faster than they are checked", self.left_out);
+                if let Some(who) = last_from.filter(|_| left_out > self.left_out) {
+                    self.left_out = left_out;
+                    println!("ERROR: {left_out} messages were left out unchecked, also those in this member's own name, one of the last from {}: peers send faster than they are checked", who.to_text());
                 }
                 if let Some((count, who)) = self.node.passed_wrong().filter(|(count, _)| *count > self.passed_wrong) {
                     self.passed_wrong = count;
@@ -700,6 +869,20 @@ impl Engine {
         }
     }
 
+    /// A wrong answer. One that the operator named stays, as it may only be of another version, and is asked last.
+    fn refuse(&mut self, peer: Peer, why: &str) {
+        if self.strangers.contains_key(&peer) || self.left.contains_key(&peer) {
+            self.expel(peer, why);
+            return;
+        }
+        self.fetcher.wrong(peer);
+        self.wrong_answers += 1;
+        if self.refused_at.is_none_or(|last| last.elapsed() >= REPORT) {
+            self.refused_at = Some(Instant::now());
+            println!("ERROR: {} wrong answers came from peers that have a name here, the last from peer {peer:?}: {why}", self.wrong_answers);
+        }
+    }
+
     /// A stranger from an address that has brought too much isn't heard at all.
     fn meet(&mut self, peer: Peer, id: PeerId, address: IpAddr) {
         if self.names.contains(&id) {
@@ -725,7 +908,7 @@ impl Engine {
     }
 
     fn step(&mut self, event: Event) -> Result<(), String> {
-        if let Event::Received { message: Message::Proposal { block, .. } } = &event {
+        if let Event::Received { message: Message::Proposal { block, .. } } | Event::Passed { message: Message::Proposal { block, .. } } = &event {
             if self.proposed.as_ref().is_none_or(|(last, _, _)| last != block) {
                 self.proposed = Some((*block, Instant::now(), 0));
             }
@@ -766,8 +949,13 @@ impl Engine {
                 Order::FetchRange { from } => self.seek(Want::From(from))?,
                 Order::Undecided { proof } => println!("odd: view {} made a block final that isn't known here", proof.view()),
                 Order::Accuse { member, phase, view, first, second } => {
-                    let line = format!("member {member} signed {} and {} as {phase:?} of view {view}", text(&first.0), text(&second.0));
-                    println!("odd: {line}: {} {}", text(&first.1), text(&second.1));
+                    let Some(line) = equivocations::line(&self.committee, member, phase, view, [first, second], now() / 1000) else { continue };
+                    let all = self.equivocations.clone();
+                    self.to_worker.own(Task::Errand(Box::new(move |_| match all.lock().unwrap().add(line.clone()) {
+                        Ok(true) => println!("odd: a member signed two things: {line}"),
+                        Ok(false) => {}
+                        Err(error) => println!("ERROR: this can't be kept: {error:?}: {line}"),
+                    })));
                 }
                 Order::Halt { reason } => println!("odd: this member has stopped for good: {reason:?}"),
             }
@@ -833,7 +1021,7 @@ impl Engine {
         }
         match (&source, &wrong) {
             (Source::Gossip { peer }, Some(_)) => self.blame(*peer, WRONG_BLOCK),
-            (Source::Asked { peer: Some(peer), .. }, Some(_)) => self.expel(*peer, "it gave a wrong block"),
+            (Source::Asked { peer: Some(peer), .. }, Some(_)) => self.refuse(*peer, "it gave a wrong block"),
             _ => {}
         }
         if let (Some(Event::Checked { block: checked, .. }), Some((block, since, after))) = (&done.event, &mut self.proposed) {
@@ -920,8 +1108,9 @@ impl Engine {
                 if !self.node.judge(&id, verdict) || goes_on == Ok(None) {
                     return Ok(());
                 }
+                let has_passed = goes_on == Ok(Some(true));
                 if let Ok(message) = message {
-                    self.step(Event::Received { message })?;
+                    self.step(if has_passed { Event::Passed { message } } else { Event::Received { message } })?;
                 }
             }
             peers::Event::Part { ticket, peer, part } => {
@@ -932,7 +1121,7 @@ impl Engine {
                 match (self.fetcher.part(steady, ticket, part), want) {
                     (Ok(Some(job)), Some(want)) => self.give(job, Source::Asked { peer: Some(peer), want })?,
                     (Ok(_), _) => {}
-                    (Err(fault), _) => self.expel(peer, fault),
+                    (Err(fault), _) => self.refuse(peer, fault),
                 }
             }
             peers::Event::Done { ticket, .. } => {
