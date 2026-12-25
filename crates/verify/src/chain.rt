@@ -16,8 +16,9 @@ use profile::number::U256;
 use profile::Address;
 use profile::Hash;
 
-use crate::checks::{Checks, Evidence, Problem, Results, Signatures, Tip};
+use crate::checks::{view_of, Checks, Evidence, Problem, Results, Signatures, Tip};
 use crate::read::{text, Recorded};
+use crate::taken::NEEDED;
 
 pub struct Chain {
     checks: Checks,
@@ -32,8 +33,8 @@ pub struct Chain {
 
 pub type Known = BTreeMap<Hash, (u64, u64)>;
 
-/// Goes up with each change of what `encode` writes.
-const FORM: u64 = 6;
+/// Goes up with each change of what `encode` writes, or the archive beside it.
+pub(crate) const FORM: u64 = 7;
 
 impl Chain {
     pub fn new(genesis: &str) -> Result<Chain, String> {
@@ -56,6 +57,10 @@ impl Chain {
         &mut self.world
     }
 
+    pub(crate) fn known(&self) -> &Known {
+        &self.known
+    }
+
     /// For a program that goes on with several blocks for one height.
     pub fn into_parts(self) -> (Checks, Tip, Known, World) {
         (self.checks, self.tip, self.known, self.world)
@@ -68,8 +73,8 @@ impl Chain {
 
     /// This chain, which is at genesis, as it was when `encode` made these bytes. Nothing if they are of another chain, or
     /// have another form, or don't fit together. That finds no wrong view, and no wrong hash of a block before the last 256:
-    /// against damage the archive has a checksum. `blocks` gives those from one number to another. The entries of the state have to come next, from elsewhere.
-    pub fn restore(self, bytes: &[u8], blocks: impl FnOnce(u64, u64) -> Option<Known>) -> Option<Chain> {
+    /// against damage the archive has a checksum. `blocks` gives those up to a number, with genesis if they begin with it. The entries of the state have to come next, from elsewhere.
+    pub fn restore(self, bytes: &[u8], blocks: impl FnOnce(u64) -> Option<Known>) -> Option<Chain> {
         let later = self.later(bytes, blocks)?;
         Some(self.at(later))
     }
@@ -79,7 +84,7 @@ impl Chain {
     }
 
     /// What `restore` puts into this chain.
-    pub(crate) fn later(&self, bytes: &[u8], blocks: impl FnOnce(u64, u64) -> Option<Known>) -> Option<(Tip, Known, World)> {
+    pub(crate) fn later(&self, bytes: &[u8], blocks: impl FnOnce(u64) -> Option<Known>) -> Option<(Tip, Known, World)> {
         const MOST: usize = u32::MAX as usize;
         let mut input = Reader::new(bytes);
         if input.u64().ok()? != FORM || input.array::<32>().ok()? != self.genesis() {
@@ -98,13 +103,13 @@ impl Chain {
             requests.push(input.bytes(MOST).ok()?.to_vec());
         }
         let newest = (input.u64().ok()?, input.u64().ok()?);
-        let mut known = self.known.clone();
-        known.extend(blocks(1, head.number)?);
+        let known = blocks(head.number)?;
         let details = String::from_utf8(input.bytes(MOST).ok()?.to_vec()).ok()?;
         let world = World::decode(&mut input, &results.state_root)?;
         input.finish().ok()?;
-        // One block for each number.
-        let is_whole = known.len() as u64 == head.number.checked_add(1)?;
+        // One block for each number, from genesis on or from one of the last 256 on.
+        let first = known.values().map(|(number, _)| *number).min()?;
+        let is_whole = known.len() as u64 == head.number.checked_sub(first)?.checked_add(1)? && (first == 0 || known.len() >= NEEDED);
         let has_head = known.get(&head.hash()).is_some_and(|(number, _)| *number == head.number);
         // `BLOCKHASH` needs those of the last 256 blocks.
         let is_recent = |number: u64| number < head.number && head.number - number <= 256;
@@ -221,7 +226,10 @@ impl Chain {
 
     pub fn add(&mut self, block: &Recorded) -> Result<(), Problem> {
         let header = &block.header;
-        let shown = self.checks.check_on(&self.tip, block, &|hash| self.known.get(hash).copied())?;
+        // A chain that began with the state of others doesn't know its first blocks. Whoever has this block in its archive has seen its commit, so an
+        // older one that the committee made final too is an ancestor.
+        let older = (!self.has(&self.genesis())).then_some((0, 0));
+        let shown = self.checks.check_on(&self.tip, block, &|hash| self.known.get(hash).copied().or(older))?;
         // Leaders show the newest one they have, but one can have lost it (rule B1).
         if shown < self.tip.newest {
             let what = "shows an older certificate than a block before it, or none";
@@ -233,10 +241,6 @@ impl Chain {
         self.tip = self.tip.after(block, shown, outcome);
         Ok(())
     }
-}
-
-pub fn view_of(header: &Header) -> u64 {
-    header.extra().map_or(0, |extra| extra.view)
 }
 
 /// A chain up to the block of `tip`, as `Chain::restore` reads it. `world` is the state after that block. The

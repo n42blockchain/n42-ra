@@ -7,23 +7,23 @@ it in places. `table.sh` checks that each function below is at the line given, a
 
 | Paper | Code |
 |---|---|
-| (1) Enter a view, once that is on the disk | member/member.rt:942 `enter`, member/member.rt:979 `begin_view` |
-| (2) Propose on the highest certified block, with the certificate of the last commit | member/member.rt:2154 `build`, member/member.rt:2170 `built` |
-| (3) Take the valid proposal of the leader | member/member.rt:1652 `take_proposal` |
-| (3) Vote if its certificate ranks no lower than the lock, or its block extends the lock's | member/member.rt:2079 `may_vote_for`, member/member.rt:2114 `vote_first` |
-| (3) Raise the lock to the proposal's certificate | member/member.rt:1290 `adopt`, member/member.rt:1162 `raise` |
-| (3) Commit the block with a certificate of the second round, and its ancestors | member/member.rt:2197 `settle`, member/member.rt:2241 `finalize` |
-| (4) Form `C_v(B_k)` from 2t+1 votes and send it to all | member/member.rt:1747 `count_vote` |
-| (5) Raise the lock to `C_v(B_k)`, then send the second vote | member/member.rt:2136 `vote_second`, member/member.rt:865 `release`, member/member.rt:926 `send_vote` |
+| (1) Enter a view, once that is on the disk | member/member.rt:945 `enter`, member/member.rt:982 `begin_view` |
+| (2) Propose on the highest certified block, with the certificate of the last commit | member/member.rt:2179 `build`, member/member.rt:2195 `built` |
+| (3) Take the valid proposal of the leader | member/member.rt:1677 `take_proposal` |
+| (3) Vote if its certificate ranks no lower than the lock, or its block extends the lock's | member/member.rt:2104 `may_vote_for`, member/member.rt:2139 `vote_first` |
+| (3) Raise the lock to the proposal's certificate | member/member.rt:1308 `adopt`, member/member.rt:1165 `raise` |
+| (3) Commit the block with a certificate of the second round, and its ancestors | member/member.rt:2222 `settle`, member/member.rt:2266 `finalize` |
+| (4) Form `C_v(B_k)` from 2t+1 votes and send it to all | member/member.rt:1772 `count_vote` |
+| (5) Raise the lock to `C_v(B_k)`, then send the second vote | member/member.rt:2161 `vote_second`, member/member.rt:868 `release`, member/member.rt:929 `send_vote` |
 
 ## Figure 2, the pacemaker
 
 | Paper | Code |
 |---|---|
-| (1) Timers | profile/views.rt:141 `deadline`, member/member.rt:1031 `pass_time` |
-| (2) After the timer, stop voting in the view; send a wish to enter the next | member/member.rt:1047 `give_up`, member/member.rt:1063 `send_timeout` |
-| (2) 2t+1 wishes form a TC | member/member.rt:1104 `count_timeout` |
-| (3) Enter on a TC or a certificate | member/member.rt:1341 `take_timeout`, member/member.rt:1310 `enter_after` |
+| (1) Timers | profile/views.rt:141 `deadline`, member/member.rt:1034 `pass_time` |
+| (2) After the timer, stop voting in the view; send a wish to enter the next | member/member.rt:1050 `give_up`, member/member.rt:1066 `send_timeout` |
+| (2) 2t+1 wishes form a TC | member/member.rt:1107 `count_timeout` |
+| (3) Enter on a TC or a certificate | member/member.rt:1359 `take_timeout`, member/member.rt:1328 `enter_after` |
 
 ## Lemma 4.1 (safety)
 
@@ -31,9 +31,9 @@ it in places. `table.sh` checks that each function below is at the line given, a
 |---|---|
 | Two certificates of one view share an honest voter | profile/certificate.rt:60 `quorum`, profile/certificate.rt:120 `quorum_has_signed` |
 | An honest member gives one first vote in a view | profile/views.rt:181 `may_vote`, profile/views.rt:198 `vote` |
-| The 2t+1 members behind the second certificate of `B` are locked on `B` | member/member.rt:2136 `vote_second`; the lock is durable with the vote, member/member.rt:865 `release` |
-| They stay locked on `B` or a descendant | member/member.rt:1162 `raise` |
-| They vote for no proposal with a lower certificate that doesn't extend the lock | member/member.rt:2079 `may_vote_for`, member/member.rt:2104 `extends_lock` |
+| The 2t+1 members behind the second certificate of `B` are locked on `B` | member/member.rt:2161 `vote_second`; the lock is durable with the vote, member/member.rt:868 `release` |
+| They stay locked on `B` or a descendant | member/member.rt:1165 `raise` |
+| They vote for no proposal with a lower certificate that doesn't extend the lock | member/member.rt:2104 `may_vote_for`, member/member.rt:2129 `extends_lock` |
 
 ## Where the code departs from the paper
 

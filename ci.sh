@@ -4,7 +4,8 @@ set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
 fail() { echo "CI FAILED: $*" >&2; exit 1; }
 
-scratch=$(mktemp -d); trap 'rm -rf "$scratch"' EXIT
+# What still runs here uses the build folder, so a failure waits for it too.
+scratch=$(mktemp -d); trap 'wait; rm -rf "$scratch"' EXIT
 
 # The guards run on copies, each with its own build folder, and against a lock of their own.
 export RATTLE_SOURCE=${RATTLE_SOURCE:-$(realpath ../rattle/rattle)}
@@ -58,6 +59,8 @@ check_guards() {
   return $bad
 }
 
+./table.sh
+./trial-mutants.sh lines || fail "a mutant has nothing to change"
 ./build.sh build
 # The tests and fleets open fixed ports, which the connections of nodes that were killed hold for a minute.
 for _ in {1..90}; do [ -n "$(ss -Htan 'sport >= :27000 and sport <= :27139')" ] || break; sleep 1; done
@@ -70,8 +73,6 @@ wait $releasing || { cat "$scratch/release"; fail "the release build"; }
 # The tests use the baseline code generator, so this checks the optimized cryptography.
 [ "$(./build/release/bench)" = "913 verdicts, 128 signatures, 10 of BLS, 2749 of ECDSA, 852 of links and 10 of evidence hold" ] || fail "the optimized cryptography is wrong"
 
-./table.sh
-./trial-mutants.sh lines || fail "a mutant has nothing to change"
 # Short runs, all at once. `./storm.sh`, `./trial.sh`, `./trial-mutants.sh` and `./fleet.sh 600` alone are the long ones.
 logs=$scratch/logs; mkdir "$logs"
 parts=("storm.sh 32000 640" "trial.sh 30000" "fleet.sh 40" "flood.sh fresh paupers" "lost.sh")

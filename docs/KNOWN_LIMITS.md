@@ -59,6 +59,16 @@
   After each question the thread is free of them for four times as long as it took. A trace runs a whole block again, so a member refuses one that may take more than 30 million gas. A node without a key doesn't.
 - **`peers` has one lock for its router.** RPCs are read and hashed, and long messages framed, outside of it. A vote
   still can't overtake a block that is already on its way on the same stream.
+- **A node that began with `--import` relies on the committee for all before that.** It takes the state after a block from files that another client wrote, and what it can't check it names in its last line.
+  It compares the root only after it wrote the state, so files with wrong contents can fill the disk before they are refused. Start with an empty folder again then.
+  The body of the block after the state has to be among them. It holds the whole state in memory while it reads, about 2 GiB for 7 million slots. A member needs `--floor` for its first start there. If the others run, it waits for a commit above that. If all begin anew
+  from the same files, or beside members that go on, under the conditions that the usage text of `n42` names, each has to say so with `--consensus.first-start-head`, or all wait for ever. The word is only taken while nothing has started in the folder. No program sees that the key started in another folder,
+  or in a copy of this one, so it may be given only once for each key, and after a loss the member has to wait for the others. Nothing tells whether the other members
+  really begin anew too, or hold the last commit: that is for the operators. They give up all views up to the floor first, which takes one time limit for each tenure.
+  It has no blocks up to that one, and never ran those that led there. If its state is damaged later, it needs a new import. It doesn't notice a commit in conflict with its blocks if that comes late, as it may be of a block from before.
+  A header may show the commit of a block more than 255 blocks before the state. Then this node waits until a header here, or its record, shows the commit of the block itself.
+  JSON-RPC gives the error 4444 for `latest` until the first final block after the state.
+- **A state that an earlier version kept is made again from the blocks.** So after `--keep` has removed the first ones, a folder of that version can't go on: a member needs an empty one, all blocks from a node that still has them, or an import, and a floor.
 - **A member that catches up gives no votes for blocks.** It votes only for what it ran itself. So it counts as one of the t members that may fail.
 - **`n42` and `follow` are for small states.** In memory are the hash of each contract code, and the place of each account and each storage slot, about 25 bytes for
   each, as measured with 700,000 of them. A start reads all of them from the disk: 7 seconds with these after 10 million writes, on a busy machine. If an entry turns out

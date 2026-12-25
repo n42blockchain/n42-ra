@@ -18,6 +18,7 @@ use host::core::{work, Core, Done, Job, Order};
 use host::equivocations::{self, Equivocations};
 use host::fetch::{Fetcher, Want};
 use host::passed::Passed;
+use host::import::import;
 use host::queue::{Queue, MOST_OF_ONE};
 use host::start::{start, Disks, Ready};
 use host::worker::Worker;
@@ -145,17 +146,22 @@ fn signs() -> impl Fn(Phase, u64, &profile::Hash) + Send {
     }
 }
 
-pub fn run(settings: Settings) -> Result<(), String> {
+pub fn run(mut settings: Settings) -> Result<(), String> {
     let genesis = settings.genesis.header.hash();
     let secret = || settings.bls.map(|bytes| bls::SecretKey::from_bytes(&bytes).ok_or("the key for bls isn't one")).transpose();
+    // The word of a first start may still be in the command when the member starts again.
+    let started = |disk: Folder| RecordFile::was_made(&disk) == Ok(true);
+    let is_again = settings.first_head.is_some() && Folder::open(&format!("{}/record", settings.folder)).is_ok_and(started);
+    if is_again {
+        (settings.is_new, settings.first_head) = (false, None);
+    }
     let committee = || Committee::new(&settings.genesis).ok_or("a member's key isn't a point of the group");
     let seal_key = secret()?;
     let key = seal_key.as_ref().map(|key| key.public_key().to_bytes());
     let mut members = settings.genesis.settings.members.iter();
     let me = key.map(|key| members.position(|member| member.key == key).ok_or("the key isn't that of a member")).transpose()?;
-    // This program can only begin at the genesis block.
-    if settings.first_head.as_ref().is_some_and(|head| *head != format!("0:0x{}", text(&genesis))) {
-        return Err(format!("a first start begins here with 0:0x{}, and with no other block", text(&genesis)));
+    if settings.is_new && settings.first_head.as_ref().is_some_and(|head| *head != format!("0:0x{}", text(&genesis))) {
+        return Err(format!("a first start without an import begins with 0:0x{}, and with no other block", text(&genesis)));
     }
     let config = Config {
         me,
@@ -198,11 +204,14 @@ pub fn run(settings: Settings) -> Result<(), String> {
     };
     // The first record is only made once all folders are there.
     let exists = |part: &str| std::path::Path::new(&format!("{}/{part}", settings.folder)).exists();
+    if settings.import.is_some() && exists("imported") {
+        return Err("--import: this folder has an import already. Make an empty one".to_string());
+    }
     let (has_folder, has_others) = (exists("record"), exists("blocks") || exists("archive"));
     let record = if has_folder || !has_others || me.is_none() { Some(open("record")?) } else { None };
     let was_made = record.as_ref().map(RecordFile::was_made).transpose().map_err(|error| format!("the record: {error:?}"))?;
-    let Some(record) = record.filter(|_| was_made == Some(true) || !has_others || me.is_none()) else {
-        return Err(format!("{} has blocks, and nothing of a record. Nobody knows what this member signed, or whether it had stopped for good, so no floor helps here: keep the folder as it is, look for what took the record away, and give the member an empty folder and a floor. Only if its first start broke off before it said that the member is new, an empty folder and --new", settings.folder));
+    let Some(record) = record.filter(|_| was_made == Some(true) || !has_others || me.is_none() || (exists("imported") && !exists("started") && settings.floor.is_some())) else {
+        return Err(format!("{} has blocks, and nothing of a record. Nobody knows what this member signed, or whether it had stopped for good, so no floor helps here: keep the folder as it is, look for what took the record away, and give the member an empty folder, if it began with an import a new one of these too, and a higher floor. Never give --consensus.first-start-head again for its key. Only if its first start broke off before it said that the member is new, an empty folder and --new", settings.folder));
     };
     if was_made == Some(true) {
         if let Some(part) = ["blocks", "archive"].iter().find(|part| !exists(part)) {
@@ -211,12 +220,26 @@ pub fn run(settings: Settings) -> Result<(), String> {
     }
     let disks = Disks { record, blocks: open("blocks")?, archive: open("archive")?, state: open("state")?, receipts: settings.http.map(|_| open("receipts")).transpose()? };
     let equivocations = Arc::new(Mutex::new(Equivocations::open(open(".")?).map_err(|error| format!("the file of equivocations: {error:?}"))?));
+    let sizes = Sizes { keep: settings.keep, ..Sizes::USUAL };
+    if let Some(from) = settings.import {
+        println!("{}", import(disks, chain, sizes, &from).map_err(|error| format!("--import: {error}"))?);
+        // A member may start here with a floor. `start` looks for itself whether nothing else has.
+        make(&format!("{}/imported", settings.folder))?;
+        return Ok(());
+    }
     let (owner, floor) = (Owner { genesis, key: key.unwrap_or([0; 48]) }, if settings.is_new { Some(0) } else { settings.floor });
-    let ready = start(disks, chain, Sizes { keep: settings.keep, ..Sizes::USUAL }, config, keys, owner, floor)?;
+    let first_head = settings.first_head.as_deref().filter(|_| !settings.is_new);
+    let is_first = exists("imported") && !exists("started");
+    let ready = start(disks, chain, sizes, config, keys, owner, floor, first_head)?;
+    // Nothing is signed yet. Should the record be lost, this still tells that the folder is no fresh import.
+    if is_first {
+        make(&format!("{}/started", settings.folder))?;
+    }
     let Ready { core, worker, file, first, lost, is_repaired, moved } = ready;
     match lost {
         Some(_) if me.is_none() => {}
         Some(_) if settings.is_new => println!("this member is new on this chain"),
+        None if first_head.is_some() => println!("all members begin anew here, and this one votes only above view {}", core.durable().marks.floor),
         Some(lost) => println!("odd: this member goes on without its record: {lost:?}"),
         // It binds a member with its whole record too, which goes on above it with its own lock.
         None if settings.floor.is_some() => {
@@ -225,6 +248,10 @@ pub fn run(settings: Settings) -> Result<(), String> {
             println!("the operator gives the floor {given}, and the record knows of signatures up to view {}: {what}", record.signed());
         }
         None => {}
+    }
+    if is_again {
+        let (signed, given) = (core.durable().signed(), settings.floor.unwrap_or(0));
+        println!("warning: this member has started here before, so --consensus.first-start-head is left out. Take it out of the command. Its record knows of signatures up to view {signed}, and the floor is {given}. If this folder is an older copy, or the key signed elsewhere since, stop this member: its record counts as lost");
     }
     if core.durable().halted.is_some() {
         println!("{}", why(core.durable()));
@@ -236,10 +263,10 @@ pub fn run(settings: Settings) -> Result<(), String> {
     println!("{who} starts after block {}, and {moved} blocks went into the archive now", worker.last_final().number);
 
     let mut net = peers::Settings::new(settings.network, genesis);
-    net.topics = vec![Topic::Block, Topic::Consensus, Topic::Decisions, Topic::Transactions];
     net.is_closed = !settings.is_open;
-    net.listen = Some(settings.listen);
     net.targets = settings.peers.iter().map(|(address, id)| Target { address: *address, id: *id }).collect();
+    net.topics = vec![Topic::Block, Topic::Consensus, Topic::Decisions, Topic::Transactions];
+    net.listen = Some(settings.listen);
     const SERVED: &[&str] = &[request::BLOCK, request::RANGE, request::CERTIFICATE, request::MESSAGE, request::REPORT];
     // A report is signed, so only a member can give one.
     net.serves = if me.is_some() { SERVED } else { &SERVED[..SERVED.len() - 1] };
@@ -582,13 +609,17 @@ fn why(record: &Record) -> String {
         Some(Halt::Double) => "this member's key signed two blocks in one view",
         _ => "two certificates that were checked here can't both be of one chain",
     };
+    format!("ERROR: this member has stopped for good, and signs nothing: {what} ({}). The file record/halted has the evidence. Keep the whole folder as it is: \
+the member stays stopped at every start, also without its record. The owner of the chain decides what comes next", shown(record))
+}
+
+/// The certificates that the record has as evidence.
+fn shown(record: &Record) -> String {
     let of = |proof: &Certificate| match proof {
         Certificate::Start => "the genesis block".to_string(),
         Certificate::Of { view, block, .. } => format!("view {view} block {}", text(block)),
     };
-    let proofs: Vec<String> = record.proofs.iter().map(of).collect();
-    format!("ERROR: this member has stopped for good, and signs nothing: {what} ({}). The file record/halted has the evidence. Keep the whole folder as it is: \
-the member stays stopped at every start, also without its record. The owner of the chain decides what comes next", proofs.join(", "))
+    record.proofs.iter().map(of).collect::<Vec<String>>().join(", ")
 }
 
 /// Writes the newest record, which stands for all before it.
@@ -708,7 +739,7 @@ impl Engine {
                             println!("{}", why(durable));
                         }
                         if durable.has_heard && durable.marks.floor > heard {
-                            println!("ERROR: this key has signed elsewhere, in view {}: look for a second process or a copied folder. Nothing is signed before a commit above it", durable.marks.floor);
+                            println!("ERROR: this key has signed elsewhere ({}): look for a second process or a copied folder. The file record/heard has the evidence. Nothing is signed before a commit above view {}", shown(durable), durable.marks.floor);
                         }
                         if was_silent && !durable.abstains {
                             println!("may sign above view {}, as it holds the commit of view {}", durable.marks.floor, durable.committed.view());

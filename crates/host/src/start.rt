@@ -1,7 +1,7 @@
 //! The start of a member, by what its three folders have.
 
 use keep::record::{Owner, RecordError, RecordFile};
-use keep::start::{start as start_record, Lost, StartError};
+use keep::start::{first, start as start_record, Lost, StartError};
 use member::keys::Keys;
 use member::member::{Config, Event, Link, Member, Refused};
 use profile::certificate::{Certificate, Phase};
@@ -37,7 +37,8 @@ pub struct Ready<K, D> {
     pub moved: usize,
 }
 
-/// `chain` is at genesis. `floor` is the operator's word, as in `keep::start`.
+/// `chain` is at genesis. `floor` is the operator's word, as in `keep::start`. With `first_head` the operator says that all members begin anew
+/// after the same import, and which block is the next one there.
 pub fn start<K: Keys, D: Disk>(
     disks: Disks<D>,
     chain: Chain,
@@ -46,21 +47,41 @@ pub fn start<K: Keys, D: Disk>(
     keys: K,
     owner: Owner,
     floor: Option<u64>,
+    first_head: Option<&str>,
 ) -> Result<Ready<K, D>, String> {
     if chain.genesis() != owner.genesis || config.genesis != owner.genesis {
         return Err("the settings are of another chain".to_string());
     }
     let Opened { mut worker, blocks, .. } = Worker::open(disks.archive, disks.state, disks.blocks, chain, sizes)?;
+    let has_record = RecordFile::was_made(&disks.record).map_err(|error| format!("the record: {error:?}"))?;
+    let import = worker.untouched_import().filter(|_| !has_record);
+    // The state of others is only for a member if it is an import, and then its operator has to say what the key may have signed.
+    if config.me.is_some() && worker.began_late() && !has_record && (import.is_none() || floor.is_none()) {
+        return Err("this folder began with the state of others. It is of use to a member only right after --import, and with --floor. Else it needs a new import into an empty folder, and a floor above all that its key may have signed, also here. Never give --consensus.first-start-head again for a key that has started".to_string());
+    }
+    if first_head.is_some() && (config.me.is_none() || import.as_deref() != first_head) {
+        return Err(format!("this is no first start with that block: {}. Nothing was written", import.map_or("something started here before, or it is no import".to_string(), |head| format!("here it is {head}"))));
+    }
+    // The same least floor as the other clients take: an earlier signature may be of the view after the last certificate here.
+    let least = config.schedule.after_timeout(worker.proof().view().saturating_add(1)).unwrap_or(u64::MAX);
+    if import.is_some() && floor.is_some_and(|floor| floor < least) {
+        return Err(format!("the floor is too low for this import, and nothing was written. The least one is {least}, and it has to be above all that the key may have signed"));
+    }
     // Blocks may become final below.
     if let Some(disk) = disks.receipts {
         worker.keep_receipts(disk)?;
     }
     let parent_of = |bytes: &[u8]| body::header(bytes).ok().map(|header| header.parent);
     let is_commit = |certificate: &Certificate| keys.is_valid(certificate, Phase::Commit);
-    let started = start_record(disks.record, owner, &blocks, &parent_of, &is_commit, worker.proof(), floor)
+    let started = match (first_head, floor) {
+        (Some(_), Some(floor)) => first(disks.record, owner, worker.proof(), floor),
+        (Some(_), None) => return Err("a first start after an import needs a floor".to_string()),
+        (None, floor) => start_record(disks.record, owner, &blocks, &parent_of, &is_commit, worker.proof(), floor),
+    };
+    let started = started
         .map_err(|error| match error {
             StartError::Record(RecordError::OldForm) => "an earlier version made the record, and it can't be used. docs/KNOWN_LIMITS.md says what can be done. Never start with --new here, and keep the record of a member that has stopped for good".to_string(),
-            StartError::FloorTooLow { known } => format!("the floor is too low for what this folder shows, and nothing was written. The least one is {}", known.saturating_add(1)),
+            StartError::FloorTooLow { known } => format!("the floor is too low for what this folder shows, and nothing was written. The least one is {}. A member with its own and latest record may also start without --floor", known.saturating_add(1)),
             error => format!("the record: {error:?}"),
         })?;
     let record = started.file.record().clone();
@@ -68,6 +89,8 @@ pub fn start<K: Keys, D: Disk>(
     let mut moved = 0;
     if let (Certificate::Of { block, .. }, None) = (&record.committed, record.halted) {
         let path = path(&worker, block)?;
+        // The header that showed it may not be on the disk.
+        worker.committed = (worker.began_late() && is_commit(&record.committed)).then_some(*block);
         for hash in &path {
             if worker.run(hash) != member::member::Verdict::Good {
                 let why = worker.problem().map(|why| why.to_string()).or(worker.refusals.pop()).unwrap_or_default();
