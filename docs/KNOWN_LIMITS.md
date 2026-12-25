@@ -59,7 +59,7 @@
   still can't overtake a block that is already on its way on the same stream.
 - **A node that began with `--import` relies on the committee for all before that.** It takes the state after a block from files that another client wrote, and what it can't check it names in its last line.
   The body of the block after the state has to be among them. It holds the whole state in memory while it reads, about 2 GiB for 7 million slots. A member needs `--floor` for its first start there. If the others run, it waits for a commit above that. If all begin anew
-  from the same files, or if the others can't make a commit without the new ones, each has to say so with `--consensus.first-start-head`, or all wait for ever. The word is only taken while nothing has started in the folder. No program sees that the key started in another folder,
+  from the same files, or beside members that go on, under the conditions that the usage text of `n42` names, each has to say so with `--consensus.first-start-head`, or all wait for ever. The word is only taken while nothing has started in the folder. No program sees that the key started in another folder,
   or in a copy of this one, so it may be given only once for each key, and after a loss the member has to wait for the others. Nothing tells whether the other members
   really begin anew too, or hold the last commit: that is for the operators. They give up all views up to the floor first, which takes one time limit for each tenure.
   It has no blocks up to that one, and never ran those that led there. If its state is damaged later, it needs a new import. It doesn't notice a commit in conflict with its blocks if that comes late, as it may be of a block from before.
