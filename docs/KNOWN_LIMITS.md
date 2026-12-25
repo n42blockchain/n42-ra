@@ -59,8 +59,10 @@
   still can't overtake a block that is already on its way on the same stream.
 - **`n42` gives its state to others with `--give-state`.** It offers the last 256 final blocks at most, and only those that became final since its start.
   An answer has about 1 MiB, as it is made on the thread that checks proposals. A peer gets 32 MiB a second after the first 128 MiB, but a new connection counts anew. No other client has read these pieces yet.
-- **`--import` is only for a node without a member's key.** It begins with the state after a block that another client wrote into files, and relies on the committee for all before, as `--take-state` does.
-  What it can't check it names in its last line. It holds the whole state in memory while it reads, which nobody has measured with a large one.
+- **A node that began with `--import` relies on the committee for all before that.** It takes the state after a block from files that another client wrote, and what it can't check it names in its last line.
+  It holds the whole state in memory while it reads. A member needs `--floor` for its first start there. If the others run, it waits for a commit above that. If all begin anew
+  from the same files, each has to say so with `--consensus.first-start-head`, or all wait for ever. The word is only taken while nothing has started in the folder, and nothing tells whether the other members
+  really begin anew too: that is for the operators. They give up all views up to the floor first, which takes one time limit for each tenure.
 - **A node that began with `--take-state` relies on the committee for all before that.** It checks that the state is the one under the root in a header with a commit, and never ran the blocks that led there.
   It has no blocks up to that one. If its state is damaged later, it has to be fetched again into a new folder. It doesn't notice a commit in conflict with its blocks if that comes late, as it may be of a block from before.
   A header may show the commit of a block more than 255 blocks before the state. Then this node waits until a header here, or its record, shows the commit of the block itself. It asks one question at a time, and all of the state has to come while the givers still offer it after the same block, which is for their next 256 blocks at most; else it begins again.
