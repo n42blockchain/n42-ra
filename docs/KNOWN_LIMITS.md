@@ -15,11 +15,17 @@
 - **A failed sync of a folder's names is trusted when the process starts again.** File systems with a journal stop after
   such a failure, but nothing here checks that.
 - **`n42` ends before the disk is full.** With less than 10 GiB left it says so every 10 s, and with less than 5 GiB, or what `--room` says, it signs no more, ends with 1 and leaves the reason in `stop_reason.txt`. Without that room it doesn't start. It looks every 3 s, so a disk that others fill faster can still make a write fail, which ends it too.
+- **A leader's block may come straight from it** (`/rpc/block_push/1/ssz_snappy`), one at a time from each peer that has a name here, and up to 64 MiB. The names are what the operator gave: nothing here ties the
+  key of a connection to a member. This node itself gives its blocks only on the topic and to those who ask.
 - **Old blocks stay on the disk, unless `--keep BLOCKS` says how many of the last ones are enough.** Then files of 64 MiB with only older blocks go, and so do their receipts, at a snapshot
   every 500 blocks. Peers can't get them here any more, and a question for one gets the error 4444. If the state is damaged later, the folder is of no use, as the first blocks can't
-  run again. So some members of a chain should keep all. The hash of each final block, and where it began, stay in memory in any case.
-- **A snapshot has at most 256 MiB.** It takes 56 bytes for each block and 288 for each 2048 writes ever made, so it comes to that after about 90 days of 2 s blocks with 100 writes each. The node
-  goes on then, and says "the state is too large for a snapshot" every 500 blocks. But a start runs all blocks since the last snapshot again, and nothing old goes from the disk any more.
+  run again. So some members of a chain should keep all. The hash of each final block, and where it began, stay in memory in any case. That is about 70 bytes for each block, as reckoned from the sizes, and it never gets less.
+- **A snapshot has at most 1 GiB.** It takes 288 bytes for each 2048 writes ever made, so with 100 writes a block it comes to that after about 19 years of 8 s blocks, or 5 of 2 s, but with 10,000
+  after 70 days or 18. From three quarters of it on the node says so every 500 blocks. After that it goes on, but a start runs all blocks since the last snapshot again, and nothing old goes from the disk any more.
+- **A long snapshot holds up blocks.** The thread that runs them writes it, which took 0.5 s for 128 MiB, 0.9 s for 256 MiB and 4.8 s for 1 GiB when measured, with three times that in memory.
+- **The list of all blocks has one copy**, in `blocks` beside the state, with a check for each line. If one is damaged, all blocks run again. With `--keep` they can't, and the folder is of no use.
+- **There is no way back to a version with another form of the snapshot.** A folder without its first blocks, by `--keep` or an import, only starts with the version that wrote its snapshot. A later one
+  refuses it and leaves it as it was. But an earlier one may write genesis over its state before it stops.
 - **Evidence of double votes is incomplete.** A message with a false certificate isn't looked at, though its signature may be true. A member compares
   the votes that it passes on or collects, only if the view is one of the last twelve, and as a leader only if the first came in time. It keeps at most 16 cases of each member
   in `equivocations.jsonl`. Nothing acts on that.
@@ -74,6 +80,10 @@
   After each question the thread is free of them for four times as long as it took. A trace runs a whole block again, so a member refuses one that may take more than 30 million gas. A node without a key doesn't.
 - **`peers` has one lock for its router.** RPCs are read and hashed, and long messages framed, outside of it. A vote
   still can't overtake a block that is already on its way on the same stream.
+- **`n42` gives its state to others with `--give-state`.** It offers the last 256 final blocks at most, and only those that became final since its start.
+  An answer has about 1 MiB, as it is made on the thread that checks proposals. A peer gets 32 MiB a second after the first 128 MiB, but a new connection counts anew.
+  All peers together get a fifth of that thread's time. So while somebody keeps asking, an honest node gets the state more slowly, or not at all from this giver.
+  The first question about a block costs the most: a vote may wait 0.15 s for it with 100 million slots, and about 1 s with a billion. What was found is kept for one block, in 17 MiB or 166 MiB, so whoever asks about two in turn makes each question cost that. No other client has read these pieces yet.
 - **A node that began with `--import` relies on the committee for all before that.** It takes the state after a block from files that another client wrote, and what it can't check it names in its last line.
   It compares the root only after it wrote the state, so files with wrong contents can fill the disk before they are refused. Start with an empty folder again then.
   The body of the block after the state has to be among them. It holds the whole state in memory while it reads, about 2 GiB for 7 million slots. A member needs `--floor` for its first start there. If the others run, it waits for a commit above that. If all begin anew
@@ -84,6 +94,15 @@
   A header may show the commit of a block more than 255 blocks before the state. Then this node waits until a header here, or its record, shows the commit of the block itself.
   JSON-RPC gives the error 4444 for `latest` until the first final block after the state.
 - **A state that an earlier version kept is made again from the blocks.** So after `--keep` has removed the first ones, a folder of that version can't go on: a member needs an empty one, all blocks from a node that still has them, or an import, and a floor.
+- **A node that began with `--take-state` relies on the committee for all before that.** It checks that the state is the one under the root in a header with a commit, and never ran the blocks that led there.
+  It has no blocks up to that one. If its state is damaged later, it has to be fetched again into a new folder. It doesn't notice a commit in conflict with its blocks if that comes late, as it may be of a block from before.
+  A header may show the commit of a block more than 255 blocks before the state. Then this node waits until a header here, or its record, shows the commit of the block itself. It asks one question at a time, and all of the state has to come while the givers still offer it after the same block, which is for their next 256 blocks at most; else it begins again.
+  A giver has 15 minutes for its headers and pages together, which is enough with 400 KiB in a second. Without a peer that gives a whole state it tries for ever, and says so.
+  JSON-RPC gives the error 4444 for `latest` until the first final block after the state. Others can't take a state from it first until it has 256 blocks or more of its own, as they need that many headers.
+  What it has checked doesn't stay over a restart. The headers come with their whole blocks, up to 300 of them, as `commit_qc/1` isn't there yet. It was tried over TCP only with small states of ra's own.
+- **If all blocks run again, the state takes all its room again.** That is so after an upgrade that changes the form of the snapshot. The room of dead entries had been given back, and it comes back
+  only at the second snapshot after the last start, so after up to 1000 blocks. Until then it takes about 160 bytes for each write of an account or a slot so far: with 105 million of them the folder grew from 5.9 to 16.2 GB.
+  So look at the length of the files in `state` with `ls -l` before an upgrade, which is what they will take, and have that much room.
 - **A member that catches up gives no votes for blocks.** It votes only for what it ran itself. So it counts as one of the t members that may fail.
 - **`n42` and `follow` are for small states.** In memory are the hash of each contract code, and the place of each account and each storage slot, about 25 bytes for
   each, as measured with 700,000 of them. A start reads all of them from the disk: 7 seconds with these after 10 million writes, on a busy machine. If an entry turns out
