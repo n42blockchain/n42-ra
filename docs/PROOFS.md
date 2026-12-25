@@ -25,7 +25,11 @@ and writes only its own memory, with no use after free and no data race. That is
 - What `build.sh` builds. It uses the same sources, but skips the proofs, and so gives no guarantee.
 
 **Trusted**: what [Rattle's threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) lists, such as AnTT's
-kernel, the front end, the models of x86 and Linux, and the build. There are no axioms, and no `unsafe` code of our own.
+kernel, the front end, the models of x86 and Linux, and the build. There is no `unsafe` code of our own in Rattle.
+
+**One axiom**, in each program that recovers signers: that `n42_recover_eight`, which is C (`crates/secp/src/eight.c`), touches only the memory that it is given, may
+run on several threads at once, and returns. No proof checks that. If it is false, nothing above holds for these programs. Even if it holds, their verdict is about
+the code before the compiler's last steps, and not about the executable: the backend, the link, libc and the compiler of the C are trusted too. The proofs of the libraries don't need it.
 
 `bazel-rules.sh` writes the file of a new crate. Most crates need nothing by hand. Where the compiler leaves a goal, the crate's `proofs/Lib.antt` answers it. So far that is only
 the form of the request of `poll` in `stream` and `peers`.
