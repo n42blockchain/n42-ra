@@ -3,7 +3,7 @@
 use std::fs;
 
 use profile::pieces::Page;
-use profile::twigs::key_of;
+use profile::twigs::{key_of, Change, Twigs};
 use profile::views::Schedule;
 use verify::read::text;
 
@@ -209,6 +209,80 @@ fn twigs_without_anything_live_take_no_room() {
     assert!(disks[1].operations() < 50, "{}", disks[1].operations());
     // A start wants the whole length.
     assert_eq!(disks[1].length("leaves").unwrap(), 100 * 2048 * 32);
+}
+
+/// The same accounts in another tree, whose last twig is full and has nothing live. Its root stands in block 3, which runs after the import.
+#[test]
+fn the_last_twig_may_be_full_and_dead() {
+    let (pieces, blocks) = (nearly_full_pieces(), blocks_of_four());
+    let (mut tree, mut taken) = (Twigs::new(), 0);
+    for (page, twig) in pieces.pages.iter().zip(&pieces.twigs) {
+        let page = Page::read(page, &pieces.headers[2].state_root).unwrap();
+        taken = page.next as usize;
+        page.twig(twig).unwrap().1.entries.into_iter().for_each(|entry| tree.set(key_of(&entry.name), entry.name, entry.value));
+    }
+    // One key fills the rest and one twig more, and goes.
+    let end = tree.next_slot().next_multiple_of(2048) + 2048;
+    while tree.next_slot() < end {
+        tree.set(key_of(&[7; 20]), vec![7; 20], vec![7]);
+    }
+    tree.remove(&key_of(&[7; 20]));
+    let root = tree.root();
+
+    let then = tree.then(&[]);
+    let seen = then.seen().unwrap();
+    let (mut records, mut dead) = (Vec::new(), 0u64);
+    for at in 0..end / 2048 - 1 {
+        for (within, leaf) in seen.nodes(at).unwrap()[2048..].iter().enumerate() {
+            let slot = at * 2048 + within;
+            records.extend_from_slice(&(slot as u64).to_le_bytes());
+            if seen.live(at)[within / 8] >> (within % 8) & 1 == 1 {
+                let (name, value) = seen.entry(slot).unwrap();
+                records.extend([&[1][..], &key_of(&name), &(value.len() as u32).to_le_bytes(), &value].concat());
+            } else {
+                records.extend([&[2][..], leaf].concat());
+                dead += 1;
+            }
+        }
+    }
+    assert_eq!(seen.live(end / 2048 - 1), &[0; 256]);
+    records.extend([&(end as u64 - 2048).to_le_bytes()[..], &[3, 0, 8], &seen.leaves_root(end / 2048 - 1)].concat());
+
+    let swap = |bytes: &[u8], old: &[u8], new: &[u8]| {
+        let at = bytes.windows(old.len()).position(|part| part == old).unwrap();
+        [&bytes[..at], new, &bytes[at + old.len()..]].concat()
+    };
+    let (old_root, old_hash) = (pieces.headers[2].state_root, pieces.headers[2].hash());
+    let next = swap(&blocks[2].0, &old_root, &root);
+    let header = body::header(&next).unwrap();
+    let shown = proof(3, header.hash());
+    let mut others = files().clone();
+    let head = [&others["qmdb.bin"][..88], &root, &(end as u64).to_le_bytes(), &(end as u64).to_le_bytes(), &(dead + 1).to_le_bytes(), &records].concat();
+    others.insert("qmdb.bin", [&head[..], &crypto::blake3(&head)].concat());
+    others.insert("commit-qc.bin", swap(&swap(&others["commit-qc.bin"], &blocks[2].1.encode(), &shown.encode()), &pieces.headers[2].encode(), &header.encode()));
+    others.insert("state.jsonl", swap(&others["state.jsonl"], text(&old_root).as_bytes(), text(&root).as_bytes()));
+    let manifest = [(text(&old_root), text(&root)), (text(&old_hash), text(&header.hash())), (format!("next_slot\":{taken}"), format!("next_slot\":{end}"))];
+    others.insert("bundle.json", manifest.iter().fold(others["bundle.json"].clone(), |bytes, (old, new)| swap(&bytes, old.as_bytes(), new.as_bytes())));
+    others.insert("next-header.rlp", header.encode());
+    others.insert("next-block.rlp", next);
+
+    // What block 3 changes, in a tree that never was in a file.
+    let mut giver = nearly_full_giver();
+    let after = giver.then(3).unwrap();
+    let after = after.tree.seen().unwrap();
+    assert!(after.next > taken);
+    let changes = (taken..after.next).map(|slot| after.entry(slot).unwrap()).map(|(name, value)| Change::of(name, Some(value))).collect();
+    let expected = tree.apply(changes);
+
+    let (disks, record) = (three(1), FaultyDisk::new(50));
+    import_files(&others, &disks, &record).unwrap();
+    // The first start runs block 3, and the second one finds it.
+    for _ in 0..2 {
+        let worker = started(nearly_full(), &disks, &record, SIZES, None, None).unwrap().worker;
+        let last = worker.last_final();
+        assert_eq!((last.number, last.hash), (3, header.hash()));
+        assert_eq!(worker.tip(&last.hash).unwrap().results.state_root, expected);
+    }
 }
 
 /// A crash leaves nothing that starts after block 2, or all of it, and the same files can come again.
