@@ -60,8 +60,9 @@
 - **`n42` gives its state to others with `--give-state`.** It offers the last 256 final blocks at most, and only those that became final since its start.
   An answer has about 1 MiB, as it is made on the thread that checks proposals. A peer gets 32 MiB a second after the first 128 MiB, but a new connection counts anew. No other client has read these pieces yet.
 - **A node that began with `--import` relies on the committee for all before that.** It takes the state after a block from files that another client wrote, and what it can't check it names in its last line.
-  It holds the whole state in memory while it reads. A member needs `--floor` for its first start there. If the others run, it waits for a commit above that. If all begin anew
-  from the same files, each has to say so with `--consensus.first-start-head`, or all wait for ever. The word is only taken while nothing has started in the folder, and nothing tells whether the other members
+  The body of the block after the state has to be among them. It holds the whole state in memory while it reads, about 2 GiB for 7 million slots. A member needs `--floor` for its first start there. If the others run, it waits for a commit above that. If all begin anew
+  from the same files, each has to say so with `--consensus.first-start-head`, or all wait for ever. The word is only taken while nothing has started in the folder. No program sees that the key started in another folder,
+  or in a copy of this one, so it may be given only once for each key, and after a loss the member has to wait for the others. Nothing tells whether the other members
   really begin anew too: that is for the operators. They give up all views up to the floor first, which takes one time limit for each tenure.
 - **A node that began with `--take-state` relies on the committee for all before that.** It checks that the state is the one under the root in a header with a commit, and never ran the blocks that led there.
   It has no blocks up to that one. If its state is damaged later, it has to be fetched again into a new folder. It doesn't notice a commit in conflict with its blocks if that comes late, as it may be of a block from before.
