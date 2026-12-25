@@ -1,17 +1,24 @@
 //! A node that begins after a final block, with the state that another one gives.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::*;
 use crate::start::{start, Disks, Ready};
+use crate::take::{self, Patience};
 use member::keys::Bls;
 use member::member::Config;
-use profile::pieces::{write_page, write_twig};
+use peers::request::Request;
 use profile::views::{Schedule, Timers};
 use store::log::Log;
 use verify::archive::empty;
 use verify::state::State;
 use verify::taken::{Base, Taking};
+
+fn asked(worker: &mut Worker<FaultyDisk>, protocol: &str, body: &[u8]) -> Vec<Vec<u8>> {
+    let parts = give(worker, protocol, body).into_iter();
+    parts.filter_map(|part| if let Part::State { code: 0, body } = part { Some(body) } else { None }).collect()
+}
 
 fn headers(worker: &Worker<FaultyDisk>, from: u64) -> Vec<Header> {
     (from..=worker.last_final().number).map(|number| body::header(&worker.final_bytes(number).unwrap()).unwrap()).collect()
@@ -29,17 +36,19 @@ pub struct Pieces {
 fn pieces(giver: &mut Worker<FaultyDisk>, from: u64) -> Pieces {
     let (headers, newest) = (headers(giver, from), giver.last_final().number - 1);
     let base = Base::find(giver.checks(), &headers, newest).unwrap();
-    let (number, block) = (base.tip.head.number, base.tip.head.hash());
-    let all_codes = giver.world(&giver.last_final().hash).unwrap().codes().clone();
-    let past = giver.then(number).unwrap();
-    let seen = past.tree.seen().unwrap();
+    let block = base.tip.head.hash();
     let (mut pages, mut twigs, mut codes) = (Vec::new(), Vec::new(), Vec::new());
-    for first in 0..seen.count() as u64 {
-        pages.push(write_page(&seen, number, &block, first, 1).unwrap());
-        twigs.push(write_twig(&seen, first, 0).unwrap());
+    loop {
+        let first = pages.len() as u64;
+        let body = [&block[..], &first.to_le_bytes(), &[1, 0, 0, 0], &[0; 4]].concat();
+        pages.extend(asked(giver, STATE_PAGE, &body));
+        twigs.extend(asked(giver, STATE_TWIGS, &[&body[..44], &[0; 16]].concat()));
         let page = base.page(&pages[first as usize], first).unwrap();
         for entry in page.twig(&twigs[first as usize]).unwrap().1.entries.iter().filter(|entry| entry.name.len() == 20) {
-            codes.push(all_codes.get(&Account::decode(&entry.value).unwrap().code_hash));
+            codes.extend(asked(giver, STATE_CODES, &[&[1, 0][..], &Account::decode(&entry.value).unwrap().code_hash].concat()));
+        }
+        if page.count == pages.len() as u64 {
+            break;
         }
     }
     Pieces { headers, newest, pages, twigs, codes }
@@ -67,8 +76,8 @@ fn take(pieces: &Pieces, mut chain: Chain, archive: &FaultyDisk, state: &FaultyD
     let pages = pieces.pages.iter().enumerate().map(|(at, page)| base.page(page, at as u64).unwrap()).collect();
     let mut taking = Taking::new(&mut chain, state, base, pages)?;
     for twig in &pieces.twigs {
-        assert!(taking.twig(twig)?);
-        assert!(!taking.twig(twig)?);
+        assert!(taking.twig(twig)?.is_some());
+        assert!(taking.twig(twig)?.is_none());
     }
     for code in &pieces.codes {
         let is_missing = taking.lacks().contains(&crypto::keccak256(code));
@@ -191,6 +200,24 @@ fn contracts() -> &'static (String, Vec<Recorded>, Pieces) {
     })
 }
 
+/// Somebody who takes a state asks hundreds of times about the same block.
+#[test]
+fn a_block_is_looked_at_once_for_all_questions() {
+    let (genesis, blocks, _) = contracts();
+    let mut giver = open(&[FaultyDisk::new(1), FaultyDisk::new(2)], genesis).unwrap().worker;
+    giver.keep_past();
+    go_on(&mut giver, blocks, &mut Vec::new()).unwrap();
+    let numbers = [giver.last_final().number - 2, giver.last_final().number - 1];
+    let mut page = |giver: &mut Worker<FaultyDisk>, number: u64| giver.seen(number, |seen| profile::pieces::write_page(seen, 0, &[0; 32], 0, 1).unwrap()).unwrap();
+    let pages = numbers.map(|number| page(&mut giver, number));
+    assert!(pages[0] != pages[1] && numbers.map(|number| page(&mut giver, number)) == pages);
+    // What it found about one block is what it uses for that number.
+    giver.seen.as_mut().unwrap().0 = numbers[0];
+    assert!(page(&mut giver, numbers[0]) != pages[0]);
+    page(&mut giver, numbers[1]);
+    assert!(numbers.map(|number| page(&mut giver, number)) == pages);
+}
+
 /// The disks stop at some of the operations, and at each of the last ones, which say what counts. Then there is nothing, and it can begin again, or all of it.
 fn taken_after_a_crash(is_power: bool, which: usize) {
     let (genesis, blocks, pieces) = contracts();
@@ -272,8 +299,10 @@ fn half_of_a_state_isnt_used() {
     // Not in another order, and not with another byte.
     let mut wrong = pieces.twigs[0].clone();
     wrong[400] ^= 1;
-    assert!(!taking.twig(&pieces.twigs[1]).unwrap() && !taking.twig(&wrong).unwrap() && !taking.code(vec![1]).unwrap());
-    assert!(taking.twig(&pieces.twigs[0]).unwrap());
+    assert!(taking.twig(&pieces.twigs[1]).unwrap().is_none() && taking.twig(&wrong).unwrap().is_none() && !taking.code(vec![1]).unwrap());
+    // The hashes of what is dead don't count as something that it brought.
+    let entries = page(0).twig(&pieces.twigs[0]).unwrap().1.entries;
+    assert_eq!(taking.twig(&pieces.twigs[0]).unwrap(), Some(256 + entries.iter().map(|entry| entry.name.len() + entry.value.len()).sum::<usize>()));
     assert!(taking.finish(chain, empty(disks[0].clone(), SIZES).unwrap()).unwrap_err().contains("isn't whole"));
     let mut worker = open_nearly_full(&disks).worker;
     assert_eq!(worker.last_final().number, 0);
@@ -326,7 +355,7 @@ fn a_damaged_state_has_to_be_fetched_again() {
         disks[1].flip("blocks", 56 * 2 + 5);
         disks[1].flip("entries", 128 * 100 + 5);
         let damaged = again(&disks[1]);
-        assert!(damaged.contains("entry 100 in") && damaged.contains("import a state") && !damaged.contains("Move"), "{damaged}");
+        assert!(damaged.contains("entry 100 in") && damaged.contains("import a state") && damaged.contains("or take it from peers again") && !damaged.contains("Move"), "{damaged}");
         // The same without any snapshot that can be read, once there are blocks.
         for name in disks[0].list().unwrap().iter().filter(|name| name.starts_with("snapshot") && later > 0) {
             disks[0].flip(name, 60);
@@ -335,6 +364,19 @@ fn a_damaged_state_has_to_be_fetched_again() {
         let before = entries();
         assert!(later == 0 || again(&disks[1]).contains("import a state") && entries() == before);
     }
+}
+
+/// A start with the genesis of another chain is refused before it writes, as nothing here could make the state again.
+#[test]
+fn a_wrong_genesis_leaves_the_state_as_it_is() {
+    let disks = three(6);
+    take(nearly_full_pieces(), nearly_full_chain(), &disks[0], &disks[1]).unwrap();
+    let open = |chain: Chain| Worker::open(disks[0].clone(), disks[1].clone(), disks[2].clone(), chain, Sizes { blocks: 1, ..SIZES });
+    end_all(&mut open(nearly_full_chain()).unwrap().worker, blocks_of_four()).unwrap();
+    let mut other = own();
+    other.header.time += 1;
+    assert!(open(trusting_chain(other, |_, _, root| Some(*root))).err().unwrap().contains("another chain"));
+    assert_eq!(open(nearly_full_chain()).unwrap().worker.last_final().number, 4);
 }
 
 /// It begins after block 260, and knows the blocks from 5 on. A header may still show the commit of an older one.
@@ -356,6 +398,9 @@ fn blocks_from_before_the_state_arent_missed() {
         links.push(parent.hash);
         if [250, 262].contains(&number) {
             giver.commit(&links[giver.last_final().number as usize..], &proof(number, parent.hash)).unwrap();
+            // What was seen of a block goes once its state can't be given any more.
+            assert_eq!((giver.oldest() > 5, giver.seen.is_some()), (number == 262, false));
+            assert_eq!(giver.seen(5, |_| ()).is_some(), number == 250);
         }
     }
     // Too few of them, and just enough.
@@ -393,6 +438,30 @@ fn blocks_from_before_the_state_arent_missed() {
     assert_eq!(open(&disks).last_final().hash, old);
 }
 
+/// How a peer answers. All of them have the same state.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Way {
+    Honest,
+    /// It says nothing at all, or nothing any more after so many answers.
+    Silent { after: usize },
+    /// One bit of each answer of this kind is wrong, at this place from the end.
+    Liar { protocol: &'static str, at: usize },
+    /// Its pages name one slot more, which nothing in them shows.
+    NextSlot,
+    /// Its pages have one twig each, and may name one slot more from the second on.
+    Pages { is_wrong: bool },
+    /// Its answers take 60 ms, and have one page or nothing.
+    Slow { is_empty: bool },
+    /// It always says that it has given enough.
+    Closed,
+    /// It answers only every fourth question. To the others it says that it has given enough for a while.
+    Limited,
+    /// It offers the last numbers there are, and has a block for them.
+    Far { first: u64, newest: u64 },
+    /// It ends each answer after its first part.
+    Short,
+}
+
 pub fn nearly_full_giver() -> Worker<FaultyDisk> {
     let mut giver = open_nearly_full(&three(0)).worker;
     giver.keep_past();
@@ -400,15 +469,296 @@ pub fn nearly_full_giver() -> Worker<FaultyDisk> {
     giver
 }
 
-/// A start with the genesis of another chain is refused before it writes, as nothing here could make the state again.
+/// What came of all these peers, and how often each was asked.
+fn taken_from(giver: &mut Worker<FaultyDisk>, ways: &[Way], disks: &Three, rounds: usize) -> (Result<(), String>, Vec<usize>) {
+    taken_within(giver, ways, disks, rounds, Patience::USUAL)
+}
+
+fn taken_within(giver: &mut Worker<FaultyDisk>, ways: &[Way], disks: &Three, rounds: usize, patience: Patience) -> (Result<(), String>, Vec<usize>) {
+    let (mut asked, mut left, mut free) = (vec![0; ways.len()], rounds, std::time::Instant::now());
+    let mut peers = || {
+        left = left.saturating_sub(1);
+        if left == 0 { Vec::new() } else { (0..ways.len()).collect() }
+    };
+    let mut ask = |peer: usize, request: Request| {
+        asked[peer] += 1;
+        if let (Way::Far { first, newest }, STATE_BLOCKS | peers::request::RANGE) = (ways[peer], request.protocol()) {
+            let offer = [&first.to_le_bytes()[..], &[0; 8], &newest.to_le_bytes(), &[0; 32], &[3]].concat();
+            return vec![if request.protocol() == STATE_BLOCKS { Part::State { code: 0, body: offer } } else { Part::Block(giver.final_bytes(1).unwrap()) }];
+        }
+        let mut parts = match &request {
+            Request::State { protocol: STATE_PAGE, body } if matches!(ways[peer], Way::Pages { .. } | Way::Slow { .. }) => give(giver, STATE_PAGE, &[&body[..40], &[1, 0, 0, 0], &body[44..]].concat()),
+            Request::State { protocol, body } => give(giver, protocol, body),
+            Request::Range { start, count } => (*start..start + count).map_while(|number| giver.final_bytes(number)).map(Part::Block).collect(),
+            other => panic!("{other:?}"),
+        };
+        match ways[peer] {
+            Way::Honest | Way::Far { .. } => {}
+            Way::Slow { is_empty } => {
+                std::thread::sleep(Duration::from_millis(60));
+                parts.truncate(if is_empty { 0 } else { usize::MAX });
+            }
+            Way::Closed => return vec![Part::Refused { code: peers::request::TOO_OFTEN, reason: "1".to_string() }],
+            Way::Limited => {
+                let now = std::time::Instant::now();
+                assert!(now >= free, "it was asked too early");
+                if asked[peer] % 4 != 0 {
+                    free = now + std::time::Duration::from_millis(150);
+                    return vec![Part::Refused { code: peers::request::TOO_OFTEN, reason: "150".to_string() }];
+                }
+            }
+            Way::Silent { after } => parts.truncate(if asked[peer] > after { 0 } else { usize::MAX }),
+            Way::Short => parts.truncate(1),
+            Way::Liar { protocol, at } if protocol == request.protocol() => {
+                for part in &mut parts {
+                    if let Part::State { code: 0, body } | Part::Block(body) = part {
+                        let place = body.len().saturating_sub(at + 1);
+                        body[place] ^= 1;
+                    }
+                }
+            }
+            Way::Liar { .. } => {}
+            Way::Pages { is_wrong: false } => {}
+            Way::NextSlot | Way::Pages { .. } => {
+                if let (STATE_PAGE, Some(Part::State { body, .. })) = (request.protocol(), parts.first_mut()) {
+                    if ways[peer] != Way::NextSlot && body[88..96] == [0; 8] {
+                        return parts;
+                    }
+                    let next = u64::from_le_bytes(body[72..80].try_into().unwrap());
+                    body[72..80].copy_from_slice(&(next + 1).to_le_bytes());
+                }
+            }
+        }
+        parts
+    };
+    let disks = Disks { record: FaultyDisk::new(7), blocks: disks[2].clone(), archive: disks[0].clone(), state: disks[1].clone(), receipts: None };
+    let result = take::take(disks, nearly_full_chain(), SIZES, patience, &mut peers, &mut |peer, request| Ok(ask(peer, request)));
+    (result, asked)
+}
+
+/// Whoever lies, stops or says nothing is left alone, and one honest peer is enough. The other one begins, and helps once the honest one has begun.
 #[test]
-fn a_wrong_genesis_leaves_the_state_as_it_is() {
-    let disks = three(6);
-    take(nearly_full_pieces(), nearly_full_chain(), &disks[0], &disks[1]).unwrap();
-    let open = |chain: Chain| Worker::open(disks[0].clone(), disks[1].clone(), disks[2].clone(), chain, Sizes { blocks: 1, ..SIZES });
-    end_all(&mut open(nearly_full_chain()).unwrap().worker, blocks_of_four()).unwrap();
-    let mut other = own();
-    other.header.time += 1;
-    assert!(open(trusting_chain(other, |_, _, root| Some(*root))).err().unwrap().contains("another chain"));
-    assert_eq!(open(nearly_full_chain()).unwrap().worker.last_final().number, 4);
+fn one_honest_peer_is_enough() {
+    let liar = |protocol, at| Way::Liar { protocol, at };
+    let others = [
+        Way::Silent { after: 0 },
+        Way::Silent { after: 3 },
+        liar(STATE_BLOCKS, 45),
+        liar(peers::request::RANGE, 0),
+        liar(STATE_PAGE, 60),
+        liar(STATE_TWIGS, 9),
+        Way::Pages { is_wrong: false },
+        Way::Pages { is_wrong: true },
+        Way::Short,
+    ];
+    let mut giver = nearly_full_giver();
+    for other in others {
+        let disks = three(1);
+        let (result, asked) = taken_from(&mut giver, &[other, Way::Honest], &disks, 2);
+        assert_eq!(result, Ok(()), "{other:?}");
+        assert!(asked.iter().all(|count| *count < 16), "{other:?} {asked:?}");
+        assert_eq!(open_nearly_full(&disks).worker.last_final().number, 2);
+    }
+}
+
+/// The vector of the addendum: the first giver names a wrong next slot, and two others the right one. No twig fits the first page, and nobody can tell
+/// why. So another one begins, and the first is asked for a page last.
+#[test]
+fn a_wrong_next_slot_costs_one_attempt() {
+    let ways = [Way::NextSlot, Way::Honest, Way::Honest];
+    let mut giver = nearly_full_giver();
+    for at in 0..3 {
+        let mut ways = ways;
+        ways.rotate_right(at);
+        let disks = three(2);
+        // One round is enough.
+        assert_eq!(taken_from(&mut giver, &ways, &disks, 2).0, Ok(()));
+        assert_eq!(open_nearly_full(&disks).worker.last_final().number, 2);
+    }
+}
+
+/// One listed peer can't end the program with numbers that nothing comes after.
+#[test]
+fn an_offer_of_the_last_numbers_does_no_harm() {
+    let mut giver = nearly_full_giver();
+    for newest in [2, u64::MAX - 2, u64::MAX - 1] {
+        let ways = [Way::Far { first: u64::MAX, newest }, Way::Far { first: u64::MAX - 1, newest }, Way::Honest];
+        assert_eq!(taken_from(&mut giver, &ways, &three(8), 2).0, Ok(()));
+    }
+}
+
+/// A node whose genesis has this code, its disks, and a question that names it 256 times.
+fn giver_with(code: Vec<u8>) -> (Worker<FaultyDisk>, Three, Vec<u8>) {
+    let mut genesis = own();
+    let account = Account { nonce: 1, balance: U256::ZERO, code_hash: crypto::keccak256(&code) };
+    let question = [&[0, 1][..], &account.code_hash.repeat(256)].concat();
+    genesis.accounts.insert(numbered(0), Funded { account, code, storage: BTreeMap::new() });
+    let disks = three(0);
+    let giver = Worker::open(disks[0].clone(), disks[1].clone(), disks[2].clone(), trusting_chain(genesis, |_, _, root| Some(*root)), SIZES).unwrap().worker;
+    (giver, disks, question)
+}
+
+/// The first codes always come, so asking again helps.
+#[test]
+fn an_answer_with_codes_has_an_end() {
+    let (mut giver, _, question) = giver_with(vec![0; 24_576]);
+    let answers = give(&mut giver, STATE_CODES, &question);
+    let count = answers.iter().filter(|part| matches!(part, Part::State { .. })).count();
+    assert_eq!((answers.len(), count), (256, (1usize << 20).div_ceil(24_576)));
+}
+
+/// Anybody may ask for it, and that must not end the program.
+#[test]
+fn a_damaged_code_isnt_given() {
+    let (mut giver, mut disks, question) = giver_with(vec![0; 1000]);
+    disks[1].sync("codes").unwrap();
+    // Wherever it is among the others.
+    (0..disks[1].length("codes").unwrap()).step_by(500).for_each(|at| disks[1].flip("codes", at));
+    assert!(give(&mut giver, STATE_CODES, &question).iter().all(|part| matches!(part, Part::Refused { code: UNAVAILABLE, .. })));
+}
+
+/// Whoever asks, most of the thread's time is left for blocks. Packing these codes takes most of it here.
+#[test]
+fn the_state_takes_a_fifth_of_the_time() {
+    let (mut giver, _, question) = giver_with(vec![0; 24_576]);
+    let (began, mut free, mut given) = (std::time::Instant::now(), std::time::Instant::now(), Vec::new());
+    while given.len() < 4 {
+        let asked = std::time::Instant::now();
+        let mut is_given = false;
+        crate::give::give_in_turn(&mut giver, &mut free, STATE_CODES, &question, |parts| {
+            is_given = !matches!(&parts[0], Part::Refused { code: peers::request::TOO_OFTEN, reason } if reason.parse::<u64>().unwrap() > 0);
+            parts.iter().for_each(|part| drop(part.encode(&[0; 32])));
+        });
+        given.extend(is_given.then(|| asked.elapsed()));
+    }
+    // After each but the last it rested four times as long.
+    let (all, before) = (began.elapsed(), given[..3].iter().sum::<Duration>());
+    assert!(before * 4 < all, "{before:?} of {all:?}");
+}
+
+/// Three refusals in a row aren't three faults, and one that has given enough isn't asked before its time.
+#[test]
+fn a_giver_may_say_that_it_is_enough_for_now() {
+    let (mut giver, disks) = (nearly_full_giver(), three(6));
+    let (result, asked) = taken_from(&mut giver, &[Way::Limited], &disks, 2);
+    assert_eq!((result, asked[0] % 4), (Ok(()), 0));
+}
+
+/// However long the others take, the honest one is asked too. It is the last, as it gave the pages.
+#[test]
+fn slow_peers_dont_shut_out_an_honest_one() {
+    let mut giver = nearly_full_giver();
+    let patience = Patience { limited: Duration::from_millis(100), ..Patience::USUAL };
+    for slow in [Way::Slow { is_empty: true }, Way::Closed] {
+        assert_eq!(taken_within(&mut giver, &[slow, slow, Way::Honest], &three(9), 2, patience).0, Ok(()), "{slow:?}");
+    }
+    // One that never gives anything is given up in the end.
+    assert!(taken_within(&mut giver, &[Way::Closed], &three(9), 2, patience).0.is_err());
+}
+
+/// What a giver does when it is asked for this time: how long it takes, how much is of use, and what it refuses.
+type Does<'a> = &'a dyn Fn(usize) -> (u64, usize, Option<Part>);
+
+/// Asks two givers for ten answers, and says how often it asked each.
+fn asked_of(givers: [Does; 2]) -> [usize; 2] {
+    let (mut all, mut asked) = ([0, 1].map(take::Giver::new).into_iter().collect(), [0; 2]);
+    let (request, patience) = (Request::State { protocol: STATE_BLOCKS, body: Vec::new() }, Patience { limited: Duration::from_secs(1), ..Patience::USUAL });
+    for _ in 0..10 {
+        let mut ask = |peer: usize, _: Request| {
+            let (time, length, refusal) = givers[peer](asked[peer]);
+            asked[peer] += 1;
+            std::thread::sleep(Duration::from_millis(time));
+            Ok([vec![Part::State { code: 0, body: length.to_le_bytes().to_vec() }], refusal.into_iter().collect()].concat())
+        };
+        let mut read = |parts: Vec<Part>| Ok(parts.iter().find_map(|part| if let Part::State { body, .. } = part { Some(((), usize::from_le_bytes(body[..].try_into().unwrap()))) } else { None }).filter(|(_, bytes)| *bytes > 0));
+        assert_eq!(take::ask_all(&mut all, patience, &mut ask, &request, &mut read), Ok(Some(())));
+    }
+    asked
+}
+
+#[test]
+fn the_giver_that_brings_the_most_is_asked() {
+    let limited = || Some(Part::Refused { code: peers::request::TOO_OFTEN, reason: "100".to_string() });
+    let good: Does = &|_| (40, 1 << 20, None);
+    let of_one = |first: Does, second: Does| asked_of([first, second])[0];
+    assert_eq!(of_one(&|_| (200, 1 << 20, None), good), 1);
+    // One that is quick, and brings little.
+    let few = of_one(&|_| (20, 1000, None), good);
+    assert!(few <= 3, "{few}");
+    // One that refuses at once may be asked again after its rest, but nobody waits for it, also if the good one takes longer than that.
+    let few = of_one(&|_| (0, 0, limited()), &|_| (200, 1 << 20, None));
+    assert!(few <= 12, "{few}");
+    // One that takes long to refuse, also if the good one has to rest after each answer.
+    assert_eq!(of_one(&|_| (400, 0, limited()), good), 1);
+    assert_eq!(of_one(&|_| (400, 0, limited()), &|time| if time % 2 == 0 { (40, 1 << 20, None) } else { (0, 0, limited()) }), 1);
+    // One that brings something each third time, and is slow in between.
+    assert_eq!(of_one(&|time| if time % 3 == 2 { (1, 1000, None) } else { (400, 0, None) }, good), 1);
+    // One that was good for long, and isn't any more.
+    assert_eq!(of_one(&|time| if time < 7 { (1, 32 << 20, None) } else { (2000, 0, None) }, good), 8);
+    // The rest of an answer that was cut off may be refused, and then nobody has to wait.
+    let (cut, began): (Does, _) = (&|_| (1, 1 << 20, Some(Part::Refused { code: UNAVAILABLE, reason: String::new() })), std::time::Instant::now());
+    asked_of([cut, cut]);
+    assert!(began.elapsed() < Duration::from_secs(2));
+}
+
+/// Each of its answers is good, and still they may not go on for ever.
+#[test]
+fn pages_have_a_time_together() {
+    let mut giver = nearly_full_giver();
+    let slow = Way::Slow { is_empty: false };
+    // The offer, the headers and the first of two pages take 180 ms at least.
+    let patience = Patience { alone: Duration::from_millis(150), ..Patience::USUAL };
+    assert!(taken_within(&mut giver, &[slow], &three(10), 2, patience).0.is_err());
+    assert_eq!(taken_from(&mut giver, &[slow], &three(10), 2).0, Ok(()));
+}
+
+/// Without an honest peer it tries again in each round, and nothing on the disk counts.
+#[test]
+fn liars_alone_give_no_state() {
+    let ways = [Way::NextSlot, Way::Liar { protocol: STATE_BLOCKS, at: 45 }, Way::Silent { after: 0 }];
+    let disks = three(3);
+    let mut giver = nearly_full_giver();
+    let (result, asked) = taken_from(&mut giver, &ways, &disks, 3);
+    assert!(result.unwrap_err().contains("no peer"));
+    assert!(asked.iter().all(|count| (2..40).contains(count)), "{asked:?}");
+    assert_eq!(open_nearly_full(&disks).worker.last_final().number, 0);
+    // A log of blocks, or a record, isn't taken over.
+    let used = three(4);
+    used[2].clone().create("something").unwrap();
+    let (result, asked) = taken_from(&mut giver, &[Way::Honest], &used, 2);
+    assert!(result.unwrap_err().contains("has a chain") && asked == [0]);
+}
+
+/// The same over TCP, with a peer that doesn't know these protocols beside the one that gives.
+#[test]
+fn a_state_comes_over_the_network() {
+    use peers::{Event as Heard, Node, Settings, Target};
+    let genesis = own().header.hash();
+    let settings = move |key: u8| Settings::new(secp::SecretKey::from_bytes(&[key; 32]).unwrap(), genesis);
+    let listen = |key: u8, serves| Node::start(Settings { listen: Some("127.0.0.1:0".parse().unwrap()), serves, ..settings(key) }).unwrap();
+    let nodes = [listen(1, &[]), listen(2, &[STATE_BLOCKS, STATE_PAGE, STATE_TWIGS, STATE_CODES, peers::request::RANGE])];
+    let targets: Vec<_> = nodes.iter().map(|node| (node.address().unwrap(), node.id())).collect();
+    let disks = three(5);
+    let others = Disks { record: FaultyDisk::new(7), blocks: disks[2].clone(), archive: disks[0].clone(), state: disks[1].clone(), receipts: None };
+    let net = move || Settings { targets: targets.iter().map(|(address, id)| Target { address: *address, id: Some(*id) }).collect(), ..settings(3) };
+    // Once there is no room at its third question, and then there is.
+    let taker = std::thread::spawn(move || {
+        let left = AtomicUsize::new(2);
+        let stop = || (left.fetch_sub(1, Ordering::SeqCst) == 0).then(|| "no room".to_string());
+        let again = || Disks { record: others.record.clone(), blocks: others.blocks.clone(), archive: others.archive.clone(), state: others.state.clone(), receipts: None };
+        assert_eq!(take::take_from(net(), again(), nearly_full_chain(), SIZES, std::time::Duration::from_secs(1), &stop), Err("no room".to_string()));
+        take::take_from(net(), again(), nearly_full_chain(), SIZES, std::time::Duration::from_secs(1), &|| None)
+    });
+    let mut giver = nearly_full_giver();
+    while !taker.is_finished() {
+        let Some(Heard::Asked { ticket, peer, request }) = nodes[1].next(std::time::Instant::now() + std::time::Duration::from_millis(100)) else { continue };
+        let parts = match request {
+            Request::State { protocol, body } => give(&mut giver, protocol, &body),
+            Request::Range { start, count } => (start..start + count).map_while(|number| giver.final_bytes(number)).map(Part::Block).collect(),
+            other => panic!("{other:?}"),
+        };
+        nodes[1].answer(peer, ticket, &parts);
+    }
+    assert_eq!(taker.join().unwrap(), Ok(()));
+    assert_eq!(open_nearly_full(&disks).worker.last_final().number, 2);
 }

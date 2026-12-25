@@ -18,9 +18,11 @@ use host::core::{work, Core, Done, Job, Order};
 use host::equivocations::{self, Equivocations};
 use host::fetch::{Fetcher, Want};
 use host::passed::Passed;
+use host::give::give_in_turn;
 use host::import::import;
 use host::queue::{Queue, MOST_OF_ONE};
 use host::start::{start, Disks, Ready};
+use host::take::take_from;
 use host::worker::Worker;
 use keep::record::{Owner, RecordFile};
 use member::keys::{Bls, Keys};
@@ -61,6 +63,9 @@ const PROGRAMS: Peer = Peer::MAX;
 const REPORT: Duration = Duration::from_secs(10);
 /// How often it looks how much room its disk has.
 const LOOK: Duration = Duration::from_secs(3);
+
+/// Before it asks its peers for a state, and before it asks all of them again.
+const TAKE_PAUSE: Duration = Duration::from_secs(5);
 
 /// How much false a peer may bring in a minute. Whoever passes messages on has to check them first.
 const MOST_FORGED: u64 = 16;
@@ -117,6 +122,13 @@ fn room(folder: &str) -> Option<u64> {
 fn no_room(folder: &str, least: u64) -> Option<String> {
     let free = room(folder).filter(|free| *free < least)?;
     Some(format!("STOPPED: disk space: {folder} has {} MiB free, limit {} MiB; make room and start again, nothing else", free >> 20, least >> 20))
+}
+
+/// Leaves in the folder why the program ends, for people only. No start reads it.
+pub fn stopped(folder: &str, what: String) -> String {
+    let path = format!("{folder}/stop_reason.txt");
+    let written = std::fs::write(&path, &what).and_then(|_| std::fs::File::open(&path)?.sync_all());
+    written.err().map_or(what.clone(), |error| format!("{what} ({path}: {error})"))
 }
 
 fn now() -> Time {
@@ -221,10 +233,18 @@ pub fn run(mut settings: Settings) -> Result<(), String> {
     let disks = Disks { record, blocks: open("blocks")?, archive: open("archive")?, state: open("state")?, receipts: settings.http.map(|_| open("receipts")).transpose()? };
     let equivocations = Arc::new(Mutex::new(Equivocations::open(open(".")?).map_err(|error| format!("the file of equivocations: {error:?}"))?));
     let sizes = Sizes { keep: settings.keep, ..Sizes::USUAL };
+    let mut net = peers::Settings::new(settings.network, genesis);
+    net.is_closed = !settings.is_open;
+    net.targets = settings.peers.iter().map(|(address, id)| Target { address: *address, id: *id }).collect();
     if let Some(from) = settings.import {
         println!("{}", import(disks, chain, sizes, &from).map_err(|error| format!("--import: {error}"))?);
         // A member may start here with a floor. `start` looks for itself whether nothing else has.
         make(&format!("{}/imported", settings.folder))?;
+        return Ok(());
+    }
+    if settings.takes_state {
+        take_from(net, disks, chain, sizes, TAKE_PAUSE, &|| no_room(&settings.folder, settings.room).map(|what| stopped(&settings.folder, what))).map_err(|error| format!("--take-state: {error}"))?;
+        println!("has the whole state, and ends. Start it again without --take-state");
         return Ok(());
     }
     let (owner, floor) = (Owner { genesis, key: key.unwrap_or([0; 48]) }, if settings.is_new { Some(0) } else { settings.floor });
@@ -235,7 +255,7 @@ pub fn run(mut settings: Settings) -> Result<(), String> {
     if is_first {
         make(&format!("{}/started", settings.folder))?;
     }
-    let Ready { core, worker, file, first, lost, is_repaired, moved } = ready;
+    let Ready { core, mut worker, file, first, lost, is_repaired, moved } = ready;
     match lost {
         Some(_) if me.is_none() => {}
         Some(_) if settings.is_new => println!("this member is new on this chain"),
@@ -262,14 +282,25 @@ pub fn run(mut settings: Settings) -> Result<(), String> {
     let who = me.map_or("a node that is no member".to_string(), |me| format!("member {me}"));
     println!("{who} starts after block {}, and {moved} blocks went into the archive now", worker.last_final().number);
 
-    let mut net = peers::Settings::new(settings.network, genesis);
-    net.is_closed = !settings.is_open;
-    net.targets = settings.peers.iter().map(|(address, id)| Target { address: *address, id: *id }).collect();
     net.topics = vec![Topic::Block, Topic::Consensus, Topic::Decisions, Topic::Transactions];
     net.listen = Some(settings.listen);
-    const SERVED: &[&str] = &[request::BLOCK, request::PUSH, request::RANGE, request::CERTIFICATE, request::MESSAGE, request::REPORT];
+    const SERVED: &[&str] = &[
+        request::STATE_BLOCKS,
+        request::STATE_PAGE,
+        request::STATE_TWIGS,
+        request::STATE_CODES,
+        request::BLOCK,
+        request::PUSH,
+        request::RANGE,
+        request::CERTIFICATE,
+        request::MESSAGE,
+        request::REPORT,
+    ];
     // A report is signed, so only a member can give one.
-    net.serves = if me.is_some() { SERVED } else { &SERVED[..SERVED.len() - 1] };
+    net.serves = &SERVED[if settings.gives_state { 0 } else { request::STATE.len() }..SERVED.len() - me.is_none() as usize];
+    if settings.gives_state {
+        worker.keep_past();
+    }
     let node = Arc::new(Node::start(net).unwrap_or_else(|error| again(&format!("the network: {error}"))));
     node.set_height(worker.last_final().number);
     println!("listens on {}, as {}", settings.listen, node.id().to_text());
@@ -438,7 +469,7 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
 /// for is one block of a peer, one message with transactions, or one answer of up to `RANGE_BYTES` from the disk. Then come
 /// blocks that peers send, and then transactions. Each peer gets its share of the time that is left.
 fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine: &Queue<Input>, key: Option<&bls::SecretKey>, view: &AtomicU64) {
-    let mut passed = Passed::new();
+    let (mut passed, mut free) = (Passed::new(), Instant::now());
     loop {
         let Some((peer, task)) = tasks.next(Duration::from_secs(3600), true) else { continue };
         let began = Instant::now();
@@ -462,7 +493,10 @@ fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine:
                 (Job::Arrived { block: expand(&data, worker.longest_block()).unwrap_or_default() }, 0)
             }
             Task::Serve { peer, ticket, request } => {
-                node.answer(peer, ticket, &serve(&worker, request));
+                match request {
+                    Request::State { protocol, body } => give_in_turn(&mut worker, &mut free, protocol, &body, |parts| node.answer(peer, ticket, parts)),
+                    _ => node.answer(peer, ticket, &serve(&worker, request)),
+                }
                 continue;
             }
             Task::Errand(errand) => {
@@ -593,7 +627,7 @@ fn serve(worker: &Worker<Folder>, request: Request) -> Vec<Part> {
                 parts.push(Part::Block(block));
             }
         }
-        Request::Status(_) | Request::Report(_) | Request::Certificate(_) | Request::Message(_) => {}
+        Request::State { .. } | Request::Status(_) | Request::Report(_) | Request::Certificate(_) | Request::Message(_) => {}
     }
     if parts.is_empty() {
         parts.push(Part::Refused { code: UNAVAILABLE, reason: String::new() });
@@ -778,10 +812,7 @@ impl Engine {
                 // While there is room, all that it wrote is whole. The record itself needs no more room than it has.
                 if let Some(what) = no_room(&self.folder, self.least) {
                     println!("{what}");
-                    // For people only. No start reads it.
-                    let path = format!("{}/stop_reason.txt", self.folder);
-                    let written = std::fs::write(&path, &what).and_then(|_| std::fs::File::open(&path)?.sync_all());
-                    return Err(written.map_or_else(|error| format!("{what} ({path}: {error})"), |_| what.clone()));
+                    return Err(stopped(&self.folder, what));
                 }
             }
             if self.said.elapsed() >= REPORT {
