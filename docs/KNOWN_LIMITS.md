@@ -14,7 +14,7 @@
   prevent it. After a restart it doesn't compare the blocks that it signed before.
 - **A failed sync of a folder's names is trusted when the process starts again.** File systems with a journal stop after
   such a failure, but nothing here checks that.
-- **`n42` ends before the disk is full.** With less than 10 GiB left it says so every 10 s, and with less than 5 GiB, or what `--room` says, it signs no more, ends with 1 and leaves the reason in `stop_reason.txt`. Without that room it doesn't start. It looks every 10 s, so a disk that others fill faster can still make a write fail, which ends it too.
+- **`n42` ends before the disk is full.** With less than 10 GiB left it says so every 10 s, and with less than 5 GiB, or what `--room` says, it signs no more, ends with 1 and leaves the reason in `stop_reason.txt`. Without that room it doesn't start. It looks every 3 s, so a disk that others fill faster can still make a write fail, which ends it too.
 - **Old blocks stay on the disk, unless `--keep BLOCKS` says how many of the last ones are enough.** Then files of 64 MiB with only older blocks go, and so do their receipts, at a snapshot
   every 500 blocks. Peers can't get them here any more, and a question for one gets the error 4444. If the state is damaged later, the folder is of no use, as the first blocks can't
   run again. So some members of a chain should keep all. The hash of each final block, and where it began, stay in memory in any case.
