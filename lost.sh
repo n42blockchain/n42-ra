@@ -116,8 +116,9 @@ rm -r "$folder/member-3"; mv "$folder/kept/member-3" "$folder/member-3"
 # It ends in good order before the disk is full.
 start 3 log-full --room 1000000000; code "${members[3]}" 1; grep -q "STOPPED: disk space" "$folder/log-full" && [ ! -e "$folder/member-3/stop_reason.txt" ] || fail "it ended for another reason, or left something"
 free() { df -BM --output=avail "$folder" | tail -n 1 | tr -dc 0-9; }
-start 3 log-less --room $(($(free) - 300)); sleep 5; kill -0 "${members[3]}" || fail "it ended with room"
-fallocate -l 600M "$folder/filled"; code "${members[3]}" 1; rm "$folder/filled"; unset 'members[3]'
+# Others write to this disk too, so its room is counted in parts of what is free.
+room=$(free); start 3 log-less --room $((room - room / 20)); sleep 5; kill -0 "${members[3]}" || fail "it ended with room"
+fallocate -l $((room / 10))M "$folder/filled"; code "${members[3]}" 1; rm "$folder/filled"; unset 'members[3]'
 grep -q "STOPPED: disk space" "$folder/member-3/stop_reason.txt" || fail "it doesn't say why it ended"
 # No start reads that.
 start 3 log-room; sleep 5; kill -0 "${members[3]}" || fail "it doesn't start again"
