@@ -4,6 +4,7 @@ use bls::{verify_each, verify_joined, PublicKey};
 use prim::{DecodeError, Reader, Writer};
 
 use crate::genesis::Genesis;
+use crate::header::Header;
 use crate::{Address, Hash};
 
 const MARK: &[u8] = b"N42H2V4";
@@ -28,6 +29,50 @@ pub struct Committee {
     pub genesis: Hash,
     addresses: Vec<Address>,
     keys: Vec<PublicKey>,
+    pub void: Option<Void>,
+}
+
+/// Views of which no block, vote or certificate counts here, by the setting `--consensus.void-views` (docs/KNOWN_LIMITS.md).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Void {
+    /// The head before them, and the view of the certificate of its commit. The first of these views comes after that one.
+    pub number: u64,
+    pub head: Hash,
+    pub after: u64,
+    pub last: u64,
+    /// The folder has it already.
+    pub is_kept: bool,
+}
+
+impl Void {
+    /// Reads `NUMBER:0xHASH:VIEW:LAST`, which has one form.
+    pub fn read(text: &str) -> Option<Void> {
+        let [number, head, after, last] = text.split(':').collect::<Vec<_>>()[..] else { return None };
+        let head = head.strip_prefix("0x").filter(|head| head.len() == 64 && head.is_ascii())?;
+        let head = std::array::from_fn(|at| u8::from_str_radix(&head[2 * at..2 * at + 2], 16).unwrap_or(0));
+        let void = Void { number: number.parse().ok()?, head, after: after.parse().ok()?, last: last.parse().ok()?, is_kept: false };
+        let is_right = void.number > 0 && void.head != [0; 32] && 0 < void.after && void.after < void.last && void.last != NO_VIEW;
+        (is_right && void.to_string().eq_ignore_ascii_case(text)).then_some(void)
+    }
+
+    pub fn has(&self, view: u64) -> bool {
+        self.after < view && view <= self.last
+    }
+
+    /// The view of a header that is left out: its own, or that of its certificate.
+    pub fn of_header(&self, header: &Header) -> Option<u64> {
+        let extra = header.extra().ok()?;
+        let shown = Certificate::decode(extra.certificate).map_or(0, |certificate| certificate.view());
+        [extra.view, shown].into_iter().find(|view| self.has(*view))
+    }
+}
+
+impl std::fmt::Display for Void {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "{}:0x", self.number)?;
+        self.head.iter().try_for_each(|byte| write!(out, "{byte:02x}"))?;
+        write!(out, ":{}:{}", self.after, self.last)
+    }
 }
 
 impl Committee {
@@ -38,18 +83,18 @@ impl Committee {
             addresses.push(member.address);
             keys.push(PublicKey::from_bytes(&member.key)?);
         }
-        Some(Committee { chain: genesis.settings.chain, genesis: genesis.header.hash(), addresses, keys })
+        Some(Committee { chain: genesis.settings.chain, genesis: genesis.header.hash(), addresses, keys, void: genesis.void.clone() })
     }
 
     /// For tests, also those of other crates: nobody's address is known. Bazel compiles a crate below without its tests.
     pub fn of(chain: u64, genesis: Hash, keys: Vec<PublicKey>) -> Committee {
-        Committee { chain, genesis, addresses: Vec::new(), keys }
+        Committee { chain, genesis, addresses: Vec::new(), keys, void: None }
     }
 
     /// The same chain with other members, whose addresses are unknown.
     #[cfg(test)]
     pub fn with_keys(&self, keys: Vec<PublicKey>) -> Committee {
-        Committee { chain: self.chain, genesis: self.genesis, addresses: Vec::new(), keys }
+        Committee { chain: self.chain, genesis: self.genesis, addresses: Vec::new(), keys, void: self.void.clone() }
     }
 
     pub fn len(&self) -> usize {
@@ -96,10 +141,19 @@ impl Committee {
         bytes.finish()
     }
 
+    pub fn is_void(&self, view: u64) -> bool {
+        self.void.as_ref().is_some_and(|void| void.has(view))
+    }
+
+    /// Members may give such a view up all the same.
+    fn leaves_out(&self, phase: Phase, view: u64) -> bool {
+        !matches!(phase, Phase::Timeout | Phase::NewView) && self.is_void(view)
+    }
+
     pub fn has_signed(&self, member: usize, phase: Phase, view: u64, block: &Hash, signature: &[u8; 96]) -> bool {
         match self.key(member) {
-            Some(key) => key.verify(&self.signed_bytes(phase, view, block), signature),
-            None => false,
+            Some(key) if !self.leaves_out(phase, view) => key.verify(&self.signed_bytes(phase, view, block), signature),
+            _ => false,
         }
     }
 
@@ -118,6 +172,15 @@ impl Committee {
     }
 
     fn quorum_has_signed(&self, joined: &Joined, phase: Phase, view: u64, block: &Hash) -> bool {
+        !self.leaves_out(phase, view) && self.is_quorum(joined, phase, view, block)
+    }
+
+    /// Whether this is the certificate of a commit of the head before the void views, whatever its view is.
+    pub fn is_of_head(&self, certificate: &Certificate) -> bool {
+        matches!((certificate, &self.void), (Certificate::Of { view, block, joined }, Some(void)) if *block == void.head && self.is_quorum(joined, Phase::Commit, *view, block))
+    }
+
+    fn is_quorum(&self, joined: &Joined, phase: Phase, view: u64, block: &Hash) -> bool {
         if joined.members != self.len() || view == NO_VIEW {
             return false;
         }

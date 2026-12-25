@@ -29,7 +29,7 @@ it in places. `table.sh` checks that each function below is at the line given, a
 
 | What the proof uses | Code |
 |---|---|
-| Two certificates of one view share an honest voter | profile/certificate.rt:60 `quorum`, profile/certificate.rt:120 `quorum_has_signed` |
+| Two certificates of one view share an honest voter | profile/certificate.rt:105 `quorum`, profile/certificate.rt:174 `quorum_has_signed` |
 | An honest member gives one first vote in a view | profile/views.rt:181 `may_vote`, profile/views.rt:198 `vote` |
 | The 2t+1 members behind the second certificate of `B` are locked on `B` | member/member.rt:2161 `vote_second`; the lock is durable with the vote, member/member.rt:868 `release` |
 | They stay locked on `B` or a descendant | member/member.rt:1165 `raise` |
