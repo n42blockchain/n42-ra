@@ -59,13 +59,13 @@ pub struct Giver<P> {
     faults: u32,
     /// It isn't asked before.
     after: Instant,
-    /// How long its last answer took.
-    took: Duration,
+    /// How long it took for each MiB that was of use, the last time that something was.
+    pace: Duration,
 }
 
 impl<P> Giver<P> {
     pub fn new(peer: P) -> Giver<P> {
-        Giver { peer, faults: 0, after: Instant::now(), took: Duration::ZERO }
+        Giver { peer, faults: 0, after: Instant::now(), pace: Duration::ZERO }
     }
 }
 
@@ -168,7 +168,7 @@ fn attempt<P: Copy + Eq, D: Disk>(chain: &mut Chain, state: &Arc<State<D>>, orde
             out.u32(MOST_TWIGS as u32);
             out.u32(0);
         });
-        let Some(page) = ask_all(&mut first, patience, ask, &request, &mut |parts| Ok(bodies(parts).next().and_then(|body| base.page(&body, end))))? else { return Ok(Err("a page is missing")) };
+        let Some(page) = ask_all(&mut first, patience, ask, &request, &mut |parts| Ok(bodies(parts).next().and_then(|body| base.page(&body, end)).map(|page| (page, 1))))? else { return Ok(Err("a page is missing")) };
         if pages.first().is_some_and(|other| (other.next, other.count) != (page.next, page.count)) {
             return Ok(Err("its pages differ"));
         }
@@ -188,12 +188,14 @@ fn attempt<P: Copy + Eq, D: Disk>(chain: &mut Chain, state: &Arc<State<D>>, orde
             out.u32(BYTES);
         });
         let found = ask_all(&mut givers, patience, ask, &request, &mut |parts| {
+            let mut bytes = 0;
             for body in bodies(parts) {
                 if !taking.twig(&body)? {
                     break;
                 }
+                bytes += body.len();
             }
-            Ok(taking.left().is_none_or(|(now, _)| now > next).then_some(()))
+            Ok((bytes > 0).then_some(((), bytes)))
         })?;
         if found.is_none() {
             return Ok(Err("a twig is missing"));
@@ -206,13 +208,14 @@ fn attempt<P: Copy + Eq, D: Disk>(chain: &mut Chain, state: &Arc<State<D>>, orde
             wanted.iter().for_each(|hash| out.fixed(hash));
         });
         let found = ask_all(&mut givers, patience, ask, &request, &mut |parts| {
-            let mut found = None;
+            let mut bytes = 0;
             for code in bodies(parts) {
+                let length = code.len();
                 if taking.code(code)? {
-                    found = Some(());
+                    bytes += length;
                 }
             }
-            Ok(found)
+            Ok((bytes > 0).then_some(((), bytes)))
         })?;
         if found.is_none() {
             return Ok(Err("a code is missing"));
@@ -223,7 +226,7 @@ fn attempt<P: Copy + Eq, D: Disk>(chain: &mut Chain, state: &Arc<State<D>>, orde
 
 /// The newest block whose state this peer offers and whose next header is final too.
 fn base<P: Copy>(checks: &Checks, peer: &mut VecDeque<Giver<P>>, patience: Patience, until: Instant, ask: &mut Ask<'_, P>) -> Result<Option<Base>, String> {
-    let offer = ask_all(peer, patience, ask, &question(STATE_BLOCKS, |_| {}), &mut |parts| Ok(bodies(parts).next().and_then(|offer| read_offer(&offer))))?;
+    let offer = ask_all(peer, patience, ask, &question(STATE_BLOCKS, |_| {}), &mut |parts| Ok(bodies(parts).next().and_then(|offer| read_offer(&offer)).map(|offer| (offer, 1))))?;
     let Some((first_block, oldest, newest, end)) = offer else { return Ok(None) };
     let start = end.saturating_sub(HEADERS - 1).max(first_block).max(1);
     let mut headers: Vec<Header> = Vec::new();
@@ -234,7 +237,7 @@ fn base<P: Copy>(checks: &Checks, peer: &mut VecDeque<Giver<P>>, patience: Patie
         }
         let more = ask_all(peer, patience, ask, &Request::Range { start: next, count: end - next + 1 }, &mut |parts| {
             let blocks = parts.iter().filter_map(|part| if let Part::Block(block) = part { Some(body::header(block).ok()) } else { None });
-            Ok(blocks.collect::<Option<Vec<Header>>>().filter(|more| !more.is_empty()))
+            Ok(blocks.collect::<Option<Vec<Header>>>().filter(|more| !more.is_empty()).map(|more| (more, 1)))
         })?;
         let Some(more) = more else { break };
         headers.extend(more);
@@ -253,17 +256,17 @@ fn read_offer(offer: &[u8]) -> Option<(u64, u64, u64, u64)> {
     Some((first_block, oldest, newest, newest + 1))
 }
 
-/// Asks the one that should be done first, so that a slow one is asked again only if the others are slower or gone, until an answer is of use or each has made its faults.
-pub fn ask_all<P: Copy, T>(givers: &mut VecDeque<Giver<P>>, patience: Patience, ask: &mut Ask<'_, P>, request: &Request, read: &mut dyn FnMut(Vec<Part>) -> Result<Option<T>, String>) -> Result<Option<T>, String> {
+/// Asks the fastest that doesn't rest, and one that rests only if all do, until an answer is of use or each has made its faults. `read` says how many bytes were of use.
+pub fn ask_all<P: Copy, T>(givers: &mut VecDeque<Giver<P>>, patience: Patience, ask: &mut Ask<'_, P>, request: &Request, read: &mut dyn FnMut(Vec<Part>) -> Result<Option<(T, usize)>, String>) -> Result<Option<T>, String> {
     let began = Instant::now();
     loop {
         let now = Instant::now();
-        let first = (0..givers.len()).min_by_key(|at| givers[*at].after.max(now) + givers[*at].took);
+        let first = (0..givers.len()).min_by_key(|at| (givers[*at].after.max(now), givers[*at].pace));
         let Some(mut giver) = first.and_then(|at| givers.remove(at)) else { return Ok(None) };
         std::thread::sleep(giver.after.saturating_duration_since(now));
         let asked = Instant::now();
         let parts = ask(giver.peer, request.clone())?;
-        giver.took = asked.elapsed();
+        let took = asked.elapsed();
         let refused = parts.iter().find_map(|part| match part {
             Part::Refused { code, reason } => Some((*code, reason.parse::<u64>().unwrap_or(REST).clamp(100, MOST_REST))),
             _ => None,
@@ -273,11 +276,14 @@ pub fn ask_all<P: Copy, T>(givers: &mut VecDeque<Giver<P>>, patience: Patience, 
         // That it has given enough is no fault for a while.
         let is_limited = began.elapsed() < patience.limited && refused.is_some_and(|(code, _)| code == TOO_OFTEN);
         giver.faults = if found.is_some() { 0 } else { giver.faults + !is_limited as u32 };
+        if let Some((_, bytes)) = &found {
+            giver.pace = took * (1 << 20) / *bytes as u32;
+        }
         if giver.faults < MOST_FAULTS {
             givers.push_back(giver);
         }
-        if found.is_some() {
-            return Ok(found);
+        if let Some((found, _)) = found {
+            return Ok(Some(found));
         }
     }
 }
