@@ -1,0 +1,187 @@
+//! A chain that begins after a recent final block, with the state that others give in pieces (N42-SYNC-SPEC, 5.3). The blocks up to that one never run
+//! here, so that they led to this state is the committee's word. Nothing goes to the disk that wasn't checked, and nothing there counts before `finish`.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use crypto::keccak256;
+use execute::world::World;
+use prim::{Reader, Writer};
+use profile::account::{Account, NO_CODE};
+use profile::certificate::{Certificate, Phase};
+use profile::header::Header;
+use profile::pieces::Page;
+use profile::twigs::{Fresh, Twigs};
+use profile::Hash;
+use store::disk::Disk;
+use store::log::Log;
+
+use crate::archive::{begin, of_state};
+use crate::chain::{Chain, Known};
+use crate::checks::{shown, view_of, Checks, Results, Tip};
+use crate::state::State;
+
+/// `BLOCKHASH` needs so many of the last blocks.
+pub const NEEDED: usize = 256;
+const TWIG: usize = 2048;
+
+/// The block after which the state is taken, as final headers show it.
+pub struct Base {
+    pub tip: Tip,
+    /// The certificate of its commit.
+    proof: Certificate,
+    known: Known,
+}
+
+impl Base {
+    /// The newest block up to `newest` with a certificate of its commit in these headers, and with a later one that has that too. Only the header after a
+    /// block has the root of its state, and only a commit says that this header counts. Each of them has to be the parent of the next.
+    pub fn find(checks: &Checks, headers: &[Header], newest: u64) -> Option<Base> {
+        let (first, genesis) = (headers.first()?, checks.genesis.header.hash());
+        let hashes: Vec<Hash> = headers.iter().map(|header| header.hash()).collect();
+        let is_next = |at: usize| headers[at].parent == hashes[at - 1] && headers[at].number.checked_sub(first.number) == Some(at as u64);
+        if first.number == 0 || (first.number == 1 && first.parent != genesis) || !(1..headers.len()).all(is_next) {
+            return None;
+        }
+        // The last of them that is final for sure, and with it all before it.
+        let mut last = None;
+        for at in (0..headers.len()).rev() {
+            let Some(proof) = shown(&headers[at]) else { continue };
+            let Certificate::Of { block, .. } = &proof else { continue };
+            let Some(named) = hashes[..at].iter().position(|hash| hash == block).filter(|named| last != Some(*named)) else { continue };
+            if !proof.is_valid(Phase::Commit, &checks.committee) {
+                continue;
+            }
+            if last.is_none_or(|last| named > last) {
+                last = Some(named);
+                continue;
+            }
+            if headers[named].number > newest || (first.number > 1 && named + 1 < NEEDED) {
+                continue;
+            }
+            let from = (named + 1).saturating_sub(NEEDED);
+            let mut known: Known = (from..=named).map(|at| (hashes[at], (headers[at].number, view_of(&headers[at])))).collect();
+            if first.number == 1 && named + 1 < NEEDED {
+                known.insert(genesis, (0, 0));
+            }
+            let newest = match shown(&headers[named]) {
+                Some(Certificate::Of { view, block, .. }) => (view, known.get(&block).map_or(0, |(number, _)| *number)),
+                _ => (0, 0),
+            };
+            let results = Results::in_header(&headers[named + 1]);
+            let tip = Tip { head: headers[named].clone(), results, requests: Vec::new(), receipts: Vec::new(), details: String::new(), newest };
+            return Some(Base { tip, proof, known });
+        }
+        None
+    }
+
+    /// A page of the state after this block that begins with this twig. Its number and hash of the block aren't under the root.
+    pub fn page(&self, bytes: &[u8], first: u64) -> Option<Page> {
+        let is_right = |page: &Page| (page.first, page.number, page.block) == (first, self.tip.head.number, self.tip.head.hash());
+        Page::read(bytes, &self.tip.results.state_root).filter(is_right)
+    }
+}
+
+pub struct Taking<D> {
+    state: Arc<State<D>>,
+    base: Base,
+    pages: Vec<Page>,
+    /// It has the codes. Its tree and hashes are those of genesis.
+    world: World,
+    /// As `Twigs::encode` writes it.
+    tree: Writer,
+    /// The twig that comes next.
+    next: u64,
+    lacks: BTreeSet<Hash>,
+}
+
+impl<D: Disk> Taking<D> {
+    /// `chain` is at genesis. The pages have to show all twigs in their order, and that there are no more, all with the same numbers.
+    pub fn new(chain: &mut Chain, state: Arc<State<D>>, base: Base, pages: Vec<Page>) -> Result<Taking<D>, String> {
+        let (slots, count) = pages.first().map(|page| (page.next, page.count)).ok_or("there is no page")?;
+        let mut end = 0;
+        for page in &pages {
+            if (page.first, page.next, page.count) != (end, slots, count) {
+                return Err("the pages don't fit together".to_string());
+            }
+            end += page.twigs.len() as u64;
+        }
+        if end != count {
+            return Err("no page shows the end of the state".to_string());
+        }
+        let mut world = chain.world().clone();
+        world.keep_in(state.clone());
+        let mut tree = Writer::new();
+        tree.u64(slots);
+        let mut taking = Taking { state, base, pages, world, tree, next: 0, lacks: BTreeSet::new() };
+        taking.write_codes()?;
+        Ok(taking)
+    }
+
+    /// The first twig that isn't here, and the number of all.
+    pub fn left(&self) -> Option<(u64, u64)> {
+        Some((self.next, self.pages[0].count)).filter(|(next, count)| next < count)
+    }
+
+    /// `false` if this isn't the next twig.
+    pub fn twig(&mut self, bytes: &[u8]) -> Result<bool, String> {
+        let found = self.pages.iter().find_map(|page| page.twig(bytes).map(|(at, piece)| (at, page.twigs[(at - page.first) as usize].0, piece)));
+        let Some((at, leaves_root, mut piece)) = found.filter(|(at, _, _)| *at == self.next) else { return Ok(false) };
+        let (slots, mut fresh) = (self.pages[0].next as usize, Fresh::default());
+        self.tree.fixed(&piece.live);
+        if slots / TWIG > at as usize {
+            self.tree.fixed(&leaves_root);
+            // Nobody has those of a twig without anything live, and nobody needs them. But the files have no gaps.
+            piece.leaves.resize(TWIG, [0; 32]);
+            fresh.filled.push((at as usize, piece.leaves));
+        } else {
+            piece.leaves.iter().for_each(|leaf| self.tree.fixed(leaf));
+        }
+        for entry in piece.entries {
+            let account = if entry.name.len() == 20 { Account::decode(&entry.value) } else { None };
+            self.lacks.extend(account.map(|account| account.code_hash).filter(|code| *code != NO_CODE && self.world.codes().length(code).is_none()));
+            fresh.entries.insert(entry.slot as usize, (entry.name, entry.value));
+        }
+        self.next += 1;
+        if self.left().is_none() {
+            // The file goes up to the last slot, also if that is dead.
+            fresh.entries.entry(slots - 1).or_default();
+        }
+        self.state.write(&fresh).map_err(of_state)?;
+        Ok(true)
+    }
+
+    /// The codes that the twigs so far name, and that aren't here.
+    pub fn lacks(&self) -> &BTreeSet<Hash> {
+        &self.lacks
+    }
+
+    /// `false` if it isn't one of them.
+    pub fn code(&mut self, code: Vec<u8>) -> Result<bool, String> {
+        let hash = keccak256(&code);
+        if !self.lacks.remove(&hash) {
+            return Ok(false);
+        }
+        self.world.add_code(hash, code);
+        self.write_codes()?;
+        Ok(true)
+    }
+
+    fn write_codes(&mut self) -> Result<(), String> {
+        self.state.write(&Fresh { codes: self.world.take_fresh().codes, ..Fresh::default() }).map_err(of_state)
+    }
+
+    /// Makes all of it durable, and only then an archive that begins after the block. `chain` is at genesis, and `log` is from `archive::empty`.
+    pub fn finish(self, chain: Chain, log: Log<D>) -> Result<(), String> {
+        if self.left().is_some() || !self.lacks.is_empty() {
+            return Err("the state isn't whole".to_string());
+        }
+        let Base { tip, proof, known } = self.base;
+        let mut tree = Twigs::decode(&mut Reader::new(&self.tree.finish())).ok_or("the state can't be read again")?;
+        if tree.root() != tip.results.state_root {
+            return Err("the state has another root than its pieces".to_string());
+        }
+        let hashes = known.iter().filter(|(_, (number, _))| *number < tip.head.number).map(|(hash, (number, _))| (*number, *hash)).collect();
+        begin(log, &self.state, &chain.at((tip, known, self.world.at(hashes, tree))), &proof)
+    }
+}

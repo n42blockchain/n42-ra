@@ -57,6 +57,14 @@
   After each question the thread is free of them for four times as long as it took. A trace runs a whole block again, so a member refuses one that may take more than 30 million gas. A node without a key doesn't.
 - **`peers` has one lock for its router.** RPCs are read and hashed, and long messages framed, outside of it. A vote
   still can't overtake a block that is already on its way on the same stream.
+- **`n42` gives its state to others with `--give-state`.** It offers the last 256 final blocks at most, and only those that became final since its start.
+  An answer has about 1 MiB, as it is made on the thread that checks proposals. A peer gets 32 MiB a second after the first 128 MiB, but a new connection counts anew. No other client has read these pieces yet.
+- **A node that began with `--take-state` relies on the committee for all before that.** It checks that the state is the one under the root in a header with a commit, and never ran the blocks that led there.
+  It has no blocks up to that one. If its state is damaged later, it has to be fetched again into a new folder. It doesn't notice a commit in conflict with its blocks if that comes late, as it may be of a block from before.
+  A header may show the commit of a block more than 255 blocks before the state. Then this node waits until a header here, or its record, shows the commit of the block itself. It asks one question at a time, and all of the state has to come while the givers still offer it after the same block, which is for their next 256 blocks at most; else it begins again.
+  A giver has 15 minutes for its headers and pages together, which is enough with 400 KiB in a second. Without a peer that gives a whole state it tries for ever, and says so.
+  JSON-RPC gives the error 4444 for `latest` until the first final block after the state. Others can't take a state from it first until it has 256 blocks or more of its own, as they need that many headers.
+  What it has checked doesn't stay over a restart. The headers come with their whole blocks, up to 300 of them, as `commit_qc/1` isn't there yet. It was tried over TCP only with small states of ra's own.
 - **A member that catches up gives no votes for blocks.** It votes only for what it ran itself. So it counts as one of the t members that may fail.
 - **`n42` and `follow` are for small states.** In memory are the hash of each contract code, and the place of each account and each storage slot, about 25 bytes for
   each, as measured with 700,000 of them. A start reads all of them from the disk: 7 seconds with these after 10 million writes, on a busy machine. If an entry turns out
