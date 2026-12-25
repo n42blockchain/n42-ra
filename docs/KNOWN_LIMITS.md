@@ -19,7 +19,7 @@
   key of a connection to a member. This node itself gives its blocks only on the topic and to those who ask.
 - **Old blocks stay on the disk, unless `--keep BLOCKS` says how many of the last ones are enough.** Then files of 64 MiB with only older blocks go, and so do their receipts, at a snapshot
   every 500 blocks. Peers can't get them here any more, and a question for one gets the error 4444. If the state is damaged later, the folder is of no use, as the first blocks can't
-  run again. So some members of a chain should keep all. The hash of each final block, and where it began, stay in memory in any case.
+  run again. So some members of a chain should keep all. The hash of each final block, and where it began, stay in memory in any case. That is about 70 bytes for each block, as reckoned from the sizes, and it never gets less.
 - **A snapshot has at most 1 GiB.** It takes 288 bytes for each 2048 writes ever made, so with 100 writes a block it comes to that after about 19 years of 8 s blocks, or 5 of 2 s, but with 10,000
   after 70 days or 18. From three quarters of it on the node says so every 500 blocks. After that it goes on, but a start runs all blocks since the last snapshot again, and nothing old goes from the disk any more.
 - **A long snapshot holds up blocks.** The thread that runs them writes it, which took 0.5 s for 128 MiB, 0.9 s for 256 MiB and 4.8 s for 1 GiB when measured, with three times that in memory.
