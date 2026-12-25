@@ -84,7 +84,7 @@ gov5 and n42-rs refuse. AM39 has such a slot as an example, so the clients shoul
 Joined signatures are only sound if each member has proved that it holds its key. Otherwise a member can choose its key
 as its own minus all the others, and then its signature alone passes for one of everybody; blst accepts that too, and
 `crates/bls` has such cases in its tests. The standard has only a draft for proofs of possession in the genesis file. ra
-can check them, but until the draft is adopted, whoever writes a genesis file must have checked the keys.
+checks them if the file has `requireKeyPop`. In any other file, whoever writes it must have checked the keys.
 
 ## Changes to propose
 

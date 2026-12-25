@@ -20,8 +20,8 @@
 - **Evidence of double votes is incomplete.** A message with a false certificate isn't looked at, though its signature may be true. A member compares
   the votes that it passes on or collects, only if the view is one of the last twelve, and as a leader only if the first came in time. It keeps at most 16 cases of each member
   in `equivocations.jsonl`. Nothing acts on that.
-- **Profile 1's genesis files don't prove that members hold their BLS keys.** Without that one member can forge joined
-  signatures. The standard's draft 2 of `blsPop` fixes it; `bls` can make and check such proofs, `profile` can't read them.
+- **Profile 1's genesis files prove that members hold their BLS keys only with `requireKeyPop`.** Without that one member can forge joined
+  signatures. No chain has the flag yet.
 - **`stream` has fixed windows.** A stream gets at most a window for each round trip. `peers` takes 16 MiB, and the
   smaller default is 256 KiB. The other clients let theirs grow.
 - **`stream` ends no silent connection by itself.** `peers` does, after 40 s, but only quick tests exist: none waits for

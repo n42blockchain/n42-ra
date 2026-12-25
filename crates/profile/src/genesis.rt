@@ -18,6 +18,8 @@ use crate::{Address, Hash};
 const PROFILE: u64 = 1;
 const DIGEST_MARK: &[u8] = b"N42P1CFG";
 const DIGEST_VERSION: u8 = 1;
+/// Of settings with `requireKeyPop`.
+const PROVED_VERSION: u8 = 2;
 const LEAST_MEMBERS: usize = 4;
 const LEAST_GAS_LIMIT: u64 = 5000;
 /// The only values that the standard has so far.
@@ -46,6 +48,8 @@ pub struct Settings {
     /// only enter the digest.
     pub blobs: [[u64; 3]; 3],
     pub members: Vec<Member>,
+    /// With `requireKeyPop`, each member's proof that it holds its key, in their order. Else none.
+    pub proofs: Vec<[u8; 96]>,
     pub leader_tenure: u64,
     pub base_timeout_ms: u64,
     pub max_timeout_ms: u64,
@@ -84,7 +88,7 @@ impl Settings {
     /// The canonical bytes under the digest.
     pub fn encode(&self) -> Vec<u8> {
         let mut bytes = DIGEST_MARK.to_vec();
-        bytes.push(DIGEST_VERSION);
+        bytes.push(if self.proofs.is_empty() { DIGEST_VERSION } else { PROVED_VERSION });
         bytes.extend_from_slice(&self.chain.to_be_bytes());
         bytes.push(PROFILE as u8);
         // Every fork is active from block 0 on, and `terminalTotalDifficulty` is 0 and passed.
@@ -119,6 +123,13 @@ impl Settings {
         }
         bytes.extend_from_slice(&self.reward.to_bytes());
         bytes.extend_from_slice(&self.faucet);
+        if !self.proofs.is_empty() {
+            bytes.push(1);
+            bytes.extend_from_slice(&(self.proofs.len() as u16).to_be_bytes());
+            for proof in &self.proofs {
+                bytes.extend_from_slice(proof);
+            }
+        }
         bytes
     }
 
@@ -157,14 +168,20 @@ impl Settings {
         let hotstuff = Fields::read(config.get("hotstuff")?, "hotstuff", &[
             "validators", "leaderTenure", "baseTimeoutMs", "maxTimeoutMs", "blockIntervalMs", "epochLength",
             "deferredExecutionDepth", "gasLimit", "maxBlockBytes", "committeePool", "devBlockReward", "devFaucetAddress",
-        ], &[])?;
+        ], &["requireKeyPop"])?;
+        let is_proved = hotstuff.has("requireKeyPop");
+        if is_proved {
+            hotstuff.must_be("requireKeyPop", &Json::Bool(true))?;
+        }
+        let (members, proofs) = read_members(hotstuff.get("validators")?, is_proved)?;
         let pool = Fields::read(
             hotstuff.get("committeePool")?, "committeePool", &["seedHex", "poolSize", "committeeSize", "rampBlocks"], &[],
         )?;
         let settings = Settings {
             chain,
             blobs,
-            members: read_members(hotstuff.get("validators")?)?,
+            members,
+            proofs,
             leader_tenure: hotstuff.positive("leaderTenure")?,
             base_timeout_ms: hotstuff.positive("baseTimeoutMs")?,
             max_timeout_ms: hotstuff.positive("maxTimeoutMs")?,
@@ -290,31 +307,37 @@ fn state_of(accounts: &BTreeMap<Address, Funded>) -> Twigs {
     state
 }
 
-fn read_members(list: &Json) -> Result<Vec<Member>, String> {
+fn read_members(list: &Json, is_proved: bool) -> Result<(Vec<Member>, Vec<[u8; 96]>), String> {
     let Json::List(list) = list else { return Err("validators isn't a list".to_string()) };
     // A certificate can't list the signers of more.
     if list.len() < LEAST_MEMBERS || list.len() > MOST_MEMBERS {
         return Err(format!("{} validators, where {LEAST_MEMBERS} to {MOST_MEMBERS} are allowed", list.len()));
     }
-    let mut members = Vec::new();
+    let needed: &[&str] = if is_proved { &["address", "blsKey", "blsPop"] } else { &["address", "blsKey"] };
+    let (mut members, mut proofs) = (Vec::new(), Vec::new());
     let mut addresses = BTreeSet::new();
     let mut keys = BTreeSet::new();
     for item in list {
-        let item = Fields::read(item, "validator", &["address", "blsKey"], &[])?;
+        let item = Fields::read(item, "validator", needed, &[])?;
         let member = Member { address: item.bytes::<20>("address")?, key: item.bytes::<48>("blsKey")? };
         if member.address == [0; 20] {
             return Err("a validator has the address 0".to_string());
         }
         // Not only the compressed form: also that it is a point of the group, and not infinity.
-        if bls::PublicKey::from_bytes(&member.key).is_none() {
-            return Err("a blsKey isn't a key".to_string());
+        let Some(key) = bls::PublicKey::from_bytes(&member.key) else { return Err("a blsKey isn't a key".to_string()) };
+        if is_proved {
+            let proof = item.bytes::<96>("blsPop")?;
+            if !key.is_possessed(&proof) {
+                return Err(format!("the blsPop of validator {} doesn't prove its key", members.len()));
+            }
+            proofs.push(proof);
         }
         if !addresses.insert(member.address) || !keys.insert(member.key) {
             return Err("a validator is there twice".to_string());
         }
         members.push(member);
     }
-    Ok(members)
+    Ok((members, proofs))
 }
 
 /// The reward is paid as a withdrawal, whose amount is a number of gwei in 64 bits.
