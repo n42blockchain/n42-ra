@@ -61,6 +61,8 @@
     simulated block isn't computed, so from the second one on `stateRoot` is zero, and `hash` is that of such a header. `mixHash` stays zero, also with another `prevRandao`, `parentBeaconBlockRoot` is zero, and
     there are no rewards. All calls together may use the gas of one `eth_call`, 2^24 for their work, and get the error -38026 beyond that. So does a call that names more gas than is left, and one that names none has what is left. No more than 256 blocks, 8 MiB of outputs and logs, and 64 KiB
     in a code are allowed. `withdrawals`, `blobBaseFee`, a moved or replaced precompile, and another code for the four contracts that each block calls are refused.
+  - `eth_simulateV1` takes no notice of `traceTransfers`, as each transfer of ether has a log here anyway (EIP-7708), and its calls have no `maxUsedGas`.
+  - With another `number` for its block, `eth_call` still gets only the hashes of blocks that are there from BLOCKHASH, and zero for all others.
   - Whoever subscribes to whole pending transactions misses some if more than 16 MiB of them came since its last turn, of which there are five a second.
   - A block whose receipts aren't kept is left out for whoever subscribed to logs or receipts, or has a filter for logs, without a word. `eth_getLogs` has an error then.
   - A hash or a block that nobody knows is `null` for `debug_getRawTransaction`, and an error for the other `debug_getRaw*`.
