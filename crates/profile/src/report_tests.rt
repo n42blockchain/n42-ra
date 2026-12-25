@@ -5,7 +5,7 @@ use crypto::keccak256;
 
 use crate::certificate::{Certificate, Committee, Joined, Phase, TimeoutCertificate};
 use crate::report::{
-    read_report, read_view_certificate, write_report, write_view_certificate, Collection, JoinFault, Proof, Refusal, Report,
+    read_report, read_view_certificate, void_view, write_report, write_view_certificate, Collection, JoinFault, Proof, Refusal, Report,
 };
 use crate::tests::{array, hex, lines};
 use crate::views::Schedule;
@@ -222,4 +222,120 @@ fn a_floor_needs_enough_different_members() {
         }
         assert_eq!(all.count(&report(3, 1), 4, &schedule(tenure)), Some(floor));
     }
+}
+
+/// Each way in which a vote, a proposal or a certificate comes, with true signatures, which take long. The test below has the other end. A new kind of message has to be
+/// added in `void_view` to compile, and here.
+#[test]
+fn void_views_count_on_no_road() {
+    use crate::certificate::Void;
+    use crate::message::{Message, Vote};
+    let mut committee = committee(4);
+    let with = |committee: &Committee, phase, view| Certificate::Of { view, block: [5; 32], joined: votes(committee, phase, view, &[5; 32], 3) };
+    let ended = |view, highest, joined: &Joined| TimeoutCertificate { view, joined: joined.clone(), highest };
+    let over = votes(&committee, Phase::Timeout, 30, &[0; 32], 3);
+    // Nobody checks this one.
+    let before = || Certificate::Of { view: 9, block: [5; 32], joined: over.clone() };
+    let void = Void::read(&format!("7:0x{}:10:20", "05".repeat(32))).unwrap();
+    committee.void = Some(void);
+    for (view, is_void) in [(10, false), (11, true)] {
+        let (vote, commit) = (with(&committee, Phase::Vote, view), with(&committee, Phase::Commit, view));
+        assert_eq!((vote.is_valid(Phase::Vote, &committee), commit.is_valid(Phase::Commit, &committee)), (!is_void, !is_void));
+        for phase in [Phase::Proposal, Phase::Vote, Phase::Commit, Phase::Timeout] {
+            let signature = secret(1).sign(&committee.signed_bytes(phase, view, &[5; 32]));
+            assert_eq!(committee.has_signed(1, phase, view, &[5; 32], &signature), phase == Phase::Timeout || !is_void);
+        }
+        let signature = [1; 96];
+        if is_void {
+            // Members give such a view up all the same.
+            let (highest, given_up) = (with(&committee, Phase::Vote, 10), votes(&committee, Phase::Timeout, view, &[0; 32], 3));
+            let gives_up = Message::Timeout { view, highest: highest.clone(), sender: 1, signature, timeout: None };
+            let new_view = Message::NewView { view: view + 1, timeout: ended(view, highest, &given_up), leader: 1, signature };
+            assert!([gives_up, new_view].iter().all(|message| message.void_view(&committee).is_none() && message.is_certified(&committee)));
+        }
+
+        let late = || Some(ended(30, vote.clone(), &over));
+        let single = |view, timeout| Vote { view, block: [5; 32], voter: 1, signature, timeout };
+        let proposal = |view, justify, prepared| Message::Proposal { view, block: [5; 32], justify, proposer: 1, signature, prepared, transactions: [0; 32] };
+        let roads = [
+            proposal(view, before(), None),
+            proposal(31, vote.clone(), None),
+            proposal(31, before(), Some(vote.clone())),
+            Message::Vote(single(view, None)),
+            Message::Vote(single(31, late())),
+            Message::Commit(single(view, None)),
+            Message::Commit(single(31, late())),
+            Message::Prepared { view, block: [5; 32], certificate: vote.clone() },
+            Message::Decide { view, block: [5; 32], certificate: commit.clone() },
+            Message::Timeout { view: 31, highest: vote.clone(), sender: 1, signature, timeout: None },
+            Message::Timeout { view: 31, highest: before(), sender: 1, signature, timeout: late() },
+            Message::NewView { view: 31, timeout: ended(30, vote.clone(), &over), leader: 1, signature },
+        ];
+        for message in roads {
+            assert_eq!(message.void_view(&committee), is_void.then_some(view), "{message:?}");
+        }
+        for proof in [Proof::Vote(vote.clone()), Proof::Commit(commit.clone()), Proof::Timeout(ended(30, vote.clone(), &over))] {
+            let answer = write_view_certificate(&proof);
+            assert_eq!((void_view(&answer, false, &committee), read_view_certificate(&answer, &committee).is_err()), (is_void.then_some(view), is_void));
+            let report = write_report(&committee, 1, 1, &proof, &[3; 32], |bytes| secret(1).sign(bytes));
+            assert_eq!((void_view(&report, true, &committee), read_report(&report, &[3; 32], 2, &committee, &schedule(8)).is_err()), (is_void.then_some(view), is_void));
+        }
+    }
+}
+
+/// Of the four clients. Nobody checks the signatures here.
+#[test]
+fn void_views_are_as_in_the_shared_vectors() {
+    use crate::certificate::Void;
+    use crate::json::{parse, Json};
+    use crate::message::{Message, Vote};
+    let all = parse(&std::fs::read_to_string("testdata/void-views.json").unwrap()).unwrap();
+    let field = |object: &Json, name: &str| match object {
+        Json::Object(fields) => fields.iter().find(|(other, _)| other == name).map(|(_, value)| value.clone()),
+        other => panic!("{other:?}"),
+    };
+    let list = |object: &Json, name: &str| match field(object, name) {
+        Some(Json::List(list)) => list,
+        other => panic!("{name}: {other:?}"),
+    };
+    let setting = field(&all, "setting").unwrap();
+    for (name, is_good) in [("good", true), ("bad", false)] {
+        for text in list(&setting, name) {
+            let Json::Text(text) = text else { panic!("{text:?}") };
+            assert_eq!(Void::read(&text).map(|void| void.to_string()), is_good.then(|| text.clone()), "{text}");
+        }
+    }
+    let mut committee = committee(4);
+    committee.void = Void::read(&format!("7:0x{}:10:20", "ab".repeat(32)));
+    for case in list(&all, "views") {
+        let Some(Json::Number(view)) = field(&case, "view") else { panic!("{case:?}") };
+        assert_eq!(field(&case, "void"), Some(Json::Bool(committee.is_void(view))));
+    }
+    let joined = votes(&committee, Phase::Vote, 1, &[5; 32], 1);
+    let (block, signature) = ([5; 32], [1; 96]);
+    let messages = list(&all, "messages");
+    for case in &messages {
+        let number = |name: &str| match field(case, name) {
+            Some(Json::Number(number)) => Some(number),
+            None => None,
+            other => panic!("{name}: {other:?}"),
+        };
+        let certificate = |name: &str| Certificate::Of { view: number(name).unwrap(), block, joined: joined.clone() };
+        let timeout = || Some(TimeoutCertificate { view: number("tc")?, joined: joined.clone(), highest: certificate("tc_high_qc") });
+        let view = number("view").unwrap();
+        let vote = || Vote { view, block, voter: 1, signature, timeout: timeout() };
+        let Some(Json::Text(kind)) = field(case, "kind") else { panic!("{case:?}") };
+        let message = match kind.as_str() {
+            "proposal" => Message::Proposal { view, block, justify: certificate("justify"), proposer: 1, signature, prepared: None, transactions: [0; 32] },
+            "vote" => Message::Vote(vote()),
+            "commit_vote" => Message::Commit(vote()),
+            "decide" => Message::Decide { view, block, certificate: certificate("qc") },
+            "prepare_qc" => Message::Prepared { view, block, certificate: certificate("qc") },
+            "timeout" => Message::Timeout { view, highest: certificate("high_qc"), sender: 1, signature, timeout: timeout() },
+            "new_view" => Message::NewView { view, timeout: timeout().unwrap(), leader: 1, signature },
+            other => panic!("{other}"),
+        };
+        assert_eq!(field(case, "refused"), Some(Json::Bool(message.void_view(&committee).is_some())), "{case:?}");
+    }
+    assert_eq!(messages.len(), 44);
 }
