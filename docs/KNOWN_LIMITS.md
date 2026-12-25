@@ -101,3 +101,6 @@
   the address of a member can take the 8 places for callers from there.
 - **`n42` works best in a full mesh.** It passes on blocks, transactions and messages of others that it has checked. But one that lost its record asks only
   those that it is connected with, and needs a quorum of them.
+- **A phone's registration can get lost between members.** Gossip sends it once, after all else, and nobody can ask for it again. Then the phone
+  counts only at the members that heard it: any other answers its receipts with 403 `mobileverify: verifier not registered`. It has to register
+  there again, which is harmless as often as it likes. No node has the service for phones yet.

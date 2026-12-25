@@ -3,8 +3,9 @@
 use std::collections::BTreeMap;
 use std::fs::read_to_string;
 
+use crate::packets::Packets;
 use crate::windows::mask;
-use crate::{bytes, hex, Packets, Phones, Registry, Verdict};
+use crate::{bytes, hex, Phones, Registry};
 
 /// Does what each line says, from top to bottom:
 /// new | block HASH NUMBER | commit MS ROOT SNAPSHOT | height NUMBER MS | mask HEX [INDEX...]
@@ -33,7 +34,7 @@ fn answers_are_those_of_gov5() {
             "mask" => assert_eq!(hex(&mask(&words[2..].iter().map(|index| index.parse().unwrap()).collect::<Vec<u32>>())), words[1]),
             "ask" => {
                 let body = if words[3] == "-" { "" } else { words[3] };
-                let answer = phones.answer(words[1], words[2], body.as_bytes(), (0, [0; 32]), |block| blocks.get(block).copied()).unwrap();
+                let answer = phones.answer(words[1], words[2], body.as_bytes(), false, (0, [0; 32]), |block| blocks.get(block).copied()).unwrap();
                 assert_eq!((answer.status.to_string(), String::from_utf8(answer.body).unwrap()), (words[4].to_string(), words[5..].join(" ") + "\n"), "{line}");
                 asked += 1;
             }
@@ -47,7 +48,7 @@ fn answers_are_those_of_gov5() {
 const ASKED: usize = 54;
 
 fn ask(phones: &mut Phones, body: &str) -> u16 {
-    phones.answer("POST", "/mobileverify/receipt", body.as_bytes(), (0, [0; 32]), |block| Some(block[0] as u64)).unwrap().status
+    phones.answer("POST", "/mobileverify/receipt", body.as_bytes(), false, (0, [0; 32]), |block| Some(block[0] as u64)).unwrap().status
 }
 
 /// The first phone of gov5's file, which is in, and what it says of a block with this number and this root.
@@ -130,14 +131,19 @@ fn packets_of_gov5_come_out_as_they_came() {
     let all = packets();
     assert_eq!(all.len(), 3);
     for (block, number, packet) in &all {
-        let ask = |phones: &mut Phones, method: &str, path: &str| phones.answer(method, &format!("/mobileverify/{path}"), &[], (*number, *block), |_| None).unwrap();
-        let newest = |is_there: bool| format!("{{\"hash\":\"0x{}\",\"number\":{number},\"packet\":{is_there}}}\n", hex(block)).into_bytes();
+        let mut ask = |method: &str, path: &str, body: &[u8], is_local: bool, is_known: bool| {
+            let answer = phones.answer(method, &format!("/mobileverify/{path}"), body, is_local, (*number, *block), |hash| if is_known && hash == block { Some(*number) } else { None }).unwrap();
+            (answer.status, answer.body)
+        };
+        let newest = |is_there: bool| (200, format!("{{\"hash\":\"0x{}\",\"number\":{number},\"packet\":{is_there}}}\n", hex(block)).into_bytes());
+        let taken = |is_new: bool| (200, format!("{{\"hash\":\"0x{}\",\"new\":{is_new},\"number\":{number}}}\n", hex(block)).into_bytes());
         let path = format!("packet/{}", hex(block));
-        assert_eq!((ask(&mut phones, "GET", "latest").body, ask(&mut phones, "GET", &path).status), (newest(false), 404));
-        assert_eq!(phones.packets.take(packet, *number), Verdict::Kept);
-        assert_eq!(phones.packets.take(packet, *number), Verdict::Useless);
-        assert_eq!((ask(&mut phones, "GET", "latest").body, ask(&mut phones, "GET", &path).body), (newest(true), packet.clone()));
-        assert_eq!((ask(&mut phones, "POST", &path).status, ask(&mut phones, "GET", "packet/00").status), (405, 400));
+        // Only from this computer, and only for a block that is here.
+        assert_eq!((ask("PUT", "packet", packet, false, true).0, ask("PUT", "packet", packet, true, false).0, ask("PUT", "packet", &[], true, true).0), (403, 404, 400));
+        assert_eq!((ask("GET", "latest", &[], false, true), ask("GET", &path, &[], false, true).0), (newest(false), 404));
+        assert_eq!((ask("PUT", "packet", packet, true, true), ask("PUT", "packet", packet, true, true)), (taken(true), taken(false)));
+        assert_eq!((ask("GET", "latest", &[], false, true), ask("GET", &path, &[], false, true)), (newest(true), (200, packet.clone())));
+        assert_eq!((ask("POST", &path, &[], false, true).0, ask("GET", "packet/00", &[], false, true).0, ask("GET", "packet", &[], true, true).0), (405, 400, 405));
     }
 }
 
@@ -145,28 +151,28 @@ fn packets_of_gov5_come_out_as_they_came() {
 #[test]
 fn a_changed_packet_is_bad() {
     let (_, _, packet) = &packets()[1];
+    let is_bad = |packet: &[u8]| Packets::default().put(packet, 1, |_| Some(1)).is_err_and(|(status, _)| status == 400);
     let header = 40 + u32::from_le_bytes(packet[36..40].try_into().unwrap()) as usize;
     for at in 0..header {
         for bit in 0..8u32 {
             let mut changed = packet.clone();
             changed[at] ^= 1 << bit;
-            assert_eq!(Packets::default().take(&changed, 1), Verdict::Bad, "bit {bit} of byte {at}");
+            assert!(is_bad(&changed), "bit {bit} of byte {at}");
         }
     }
     for length in 0..packet.len() {
-        assert_eq!(Packets::default().take(&packet[..length], 1), Verdict::Bad, "{length} bytes");
+        assert!(is_bad(&packet[..length]), "{length} bytes");
     }
-    assert_eq!(Packets::default().take(&[&packet[..], &[0]].concat(), 1), Verdict::Bad);
+    assert!(is_bad(&[&packet[..], &[0]].concat()) && !is_bad(packet));
 }
 
 #[test]
-fn packets_far_from_the_head_are_useless() {
+fn old_packets_make_room() {
     let all = packets();
-    let take = |packets: &mut Packets, at: usize, head: u64| packets.take(&all[at].2, head);
     let mut packets = Packets::default();
-    assert_eq!((take(&mut packets, 0, 257), take(&mut packets, 1, 257), take(&mut packets, 2, 0)), (Verdict::Useless, Verdict::Kept, Verdict::Kept));
-    // The next one drives out what is too old by then.
-    let mut packets = Packets::default();
-    assert_eq!((take(&mut packets, 0, 0), take(&mut packets, 2, 257)), (Verdict::Kept, Verdict::Kept));
-    assert!(packets.get(&all[0].0).is_none() && packets.get(&all[2].0).is_some());
+    for (at, head) in [(0, 256), (2, 257)] {
+        assert!(packets.put(&all[at].2, head, |_| Some(0)).is_ok());
+        assert!(packets.get(all[at].1, &all[at].0).is_some());
+    }
+    assert!(packets.get(all[0].1, &all[0].0).is_none());
 }

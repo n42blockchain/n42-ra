@@ -58,10 +58,10 @@ Each ends with the vectors named, the mutants or attacks that belong to it, and 
    timers, which votes are still allowed, and the view to restart in, with the vectors V7, AM33, AM36, AM46a and AM48.
    The engine is `crates/member`, by the design in [ENGINE_DESIGN.md](ENGINE_DESIGN.md), which says what it lacks.*
 6. **Phones.** The registry and the service for them, which each member must run. *`crates/phones` has the registry, the
-   receipts, the certificates and the packets that phones check, with gov5's own requests and answers. The two topics
-   have their own room in `crates/gossip`, and no node subscribes to them yet. Still missing: the listener.
-   ra can't make the packets, as they list the reads of gov5's state in its order. gov5's `mobileverify-packetd` makes them
-   beside a node. Until then a leader repeats its parent's registry root, as AM21 allows.*
+   receipts, the certificates and the packets that phones check, with gov5's own requests and answers. Registrations
+   have their own room in `crates/gossip`, and no node subscribes to them yet. Still missing: the listener. ra can't make the
+   packets, as they list the reads of gov5's state in its order. gov5's `mobileverify-packetd` makes them beside each member,
+   which takes them from this computer only. So ra doesn't subscribe to their topic, where long ones would hold up votes. Until then a leader repeats its parent's registry root, as AM21 allows.*
 7. **A mixed round** on a new test genesis with throwaway keys: first ra follows, then it votes, then it leads.
 
 ra must not vote in a network with others before step 7, and no real key may ever be given to it: Rattle is a research
