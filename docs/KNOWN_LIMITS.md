@@ -61,7 +61,7 @@
   - `eth_createAccessList` doesn't name the block's maker unless its slots are read, as every call reads that account to pay it.
   - `debug_trace*` without a tracer is refused. Ethereum's default there is the log of all opcodes.
   - `eth_capabilities` counts a transaction as gone if its receipt is, as nobody finds it by its hash then. The state is there for 256 blocks, or for fewer if these changed much, as `oldestBlock` shows.
-  - `eth_config` gives the genesis file's numbers for blobs, though no block may have any, and leaves out the contract for deposits, as nobody can deposit here.
+  - `eth_config` gives the genesis file's numbers for blobs, though no block may have any, and leaves out the contract for deposits, as only a genesis file could put one there.
   - `eth_sendRawTransactionSync` waits 20 s at most, and takes one of the 32 places for callers as long. A nonce with a gap before it waits too, and has no error of its own.
   - `eth_simulateV1` shows blocks as this chain has them, so `stateRoot`, `gasUsed`, `receiptsRoot`, `logsBloom` and `requestsHash` of each are those after the block before it. The state's root after a
     simulated block isn't computed, so from the second one on `stateRoot` is zero, and `hash` is that of such a header. `mixHash` stays zero, also with another `prevRandao`, `parentBeaconBlockRoot` is zero, and
