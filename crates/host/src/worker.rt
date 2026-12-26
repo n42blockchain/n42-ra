@@ -34,6 +34,8 @@ use crate::receipts::Receipts;
 const MOST_AHEAD: u64 = 2;
 /// The most bytes of transactions in a block of its own. A block may have more, but has to be with the others in time.
 const MOST_BYTES: usize = 16 << 20;
+/// How many blocks a leader makes to find one without a deposit in a bad form, before it makes an empty one.
+const TRIES: usize = 3;
 
 /// Signs the hash of a header with the member's key.
 pub type Seal<'a> = dyn Fn(&Hash) -> [u8; SEAL_BYTES] + 'a;
@@ -436,6 +438,12 @@ impl<D: Disk> Worker<D> {
                     self.problem = Some(format!("block {} needs {what}, which this program can't do", text(hash)));
                     return Verdict::NotYet;
                 }
+                Err(BranchError::Refused(Refusal::Deposits(bad))) if is_draft => {
+                    for at in &bad {
+                        self.pool.refuse(&keccak256(&block.transactions[*at]));
+                    }
+                    return self.refuse(hash, &format!("it can't run: {:?}", Refusal::Deposits(bad)));
+                }
                 Err(BranchError::Refused(refusal)) => return self.refuse(hash, &format!("it can't run: {refusal:?}")),
                 Err(error) => return self.failed(error),
             };
@@ -607,22 +615,26 @@ impl<D: Disk> Worker<D> {
     /// lead the view. It isn't on the disk yet.
     /// `proof` is the certificate of the newest commit that the leader knows. The time is the start of the slot at `now`.
     pub fn build(&mut self, view: u64, parent: &Hash, proof: &Certificate, now: Time, seal: &Seal<'_>) -> Result<Link, String> {
-        let transactions = self.choose(parent)?;
-        if transactions.is_empty() {
-            return self.build_with(Vec::new(), view, parent, proof, now, seal);
-        }
-        let hashes: Vec<Hash> = transactions.iter().map(|bytes| keccak256(bytes)).collect();
-        let link = self.build_with(transactions, view, parent, proof, now, seal)?;
-        // The pool follows the rules of a block, so this only fails if there is a fault. A view without a block would be worse.
-        if self.execute(&link.hash, true) == Verdict::Good {
-            return Ok(link);
-        }
-        self.here.remove(&link.hash);
-        if let Some(problem) = &self.problem {
-            return Err(problem.clone());
-        }
-        for hash in &hashes {
-            self.pool.take_out(hash);
+        for _ in 0..TRIES {
+            let transactions = self.choose(parent)?;
+            if transactions.is_empty() {
+                break;
+            }
+            let hashes: Vec<Hash> = transactions.iter().map(|bytes| keccak256(bytes)).collect();
+            let link = self.build_with(transactions, view, parent, proof, now, seal)?;
+            // The pool follows the rules of a block, so but for a deposit in a bad form this only fails if there is a fault. A
+            // view without a block would be worse.
+            if self.execute(&link.hash, true) == Verdict::Good {
+                return Ok(link);
+            }
+            self.here.remove(&link.hash);
+            if let Some(problem) = &self.problem {
+                return Err(problem.clone());
+            }
+            // If it is known which ones were bad, they are gone already, and the others get another block.
+            if hashes.iter().all(|hash| self.pool.get(hash).is_some()) {
+                hashes.iter().for_each(|hash| drop(self.pool.take_out(hash)));
+            }
         }
         self.build_with(Vec::new(), view, parent, proof, now, seal)
     }
