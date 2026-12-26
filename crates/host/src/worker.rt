@@ -11,7 +11,7 @@ use execute::block::{read_all, Read, Refusal};
 use execute::branches::{BranchError, Branches};
 use execute::include;
 use execute::receipt::rewards_root;
-use execute::world::{Then, World};
+use execute::world::{Before, Then, World};
 use keep::blocks::{Blocks, Found, Origin};
 use member::member::{Link, Time, Verdict};
 use member::record::Record;
@@ -20,7 +20,7 @@ use pool::{Limits, Pool, PoolError, State};
 use profile::certificate::{Certificate, Void};
 use profile::header::{Header, SEAL_BYTES};
 use profile::trie::list_root;
-use profile::twigs::{Old, Seen};
+use profile::twigs::{Fresh, Old, Seen};
 use profile::Hash;
 use store::disk::Disk;
 use verify::archive::{self, Archive, Sizes};
@@ -66,6 +66,8 @@ pub struct Worker<D> {
     line: Option<Line>,
     /// The transactions of its newest block from the line, with their senders. The block's hash stands for each of them.
     own_reads: Option<(Hash, Vec<Read>)>,
+    /// Final blocks that the archive and the history lack, only with a line.
+    late: Option<Late>,
     log: Blocks<D>,
     archive: Archive<D>,
     /// Only for programs that ask by RPC.
@@ -81,6 +83,27 @@ pub struct Worker<D> {
     early: u64,
     /// A block that the record shows as final at the start.
     pub committed: Option<Hash>,
+}
+
+/// What is written while the next block runs. Until then the blocks stay in `here` and in the log, where a start finds them after a crash.
+struct Late {
+    blocks: Vec<Hash>,
+    before: Vec<(u64, Vec<Before>)>,
+    proof: Certificate,
+    fresh: Fresh,
+}
+
+impl Late {
+    fn write<D: Disk>(&self, archive: &mut Archive<D>, history: &mut Option<History<D>>, here: &BTreeMap<Hash, Recorded>) -> Result<(), String> {
+        if let Some(history) = history {
+            for (number, before) in &self.before {
+                history.add(*number, before)?;
+            }
+            history.commit()?;
+        }
+        let blocks: Vec<&Recorded> = self.blocks.iter().filter_map(|hash| here.get(hash)).collect();
+        archive.commit_with(&blocks, &self.proof, &self.fresh, &mut || Err("a snapshot is due too early".to_string()))
+    }
 }
 
 pub struct Opened<D> {
@@ -109,6 +132,7 @@ impl<D: Disk> Worker<D> {
             pool,
             line: None,
             own_reads: None,
+            late: None,
             log,
             archive,
             receipts: None,
@@ -459,7 +483,17 @@ impl<D: Disk> Worker<D> {
                 Ok(shown) => shown,
                 Err(problem) => return self.refuse(hash, &format!("{}\n{}", problem.what, problem.details)),
             };
-            let outcome = match self.branches.run(&self.checks.to_run(block), reads) {
+            let late = self.late.take();
+            let (ran, written) = std::thread::scope(|scope| {
+                let writing = late.as_ref().map(|late| scope.spawn(|| late.write(&mut self.archive, &mut self.history, &self.here)));
+                let ran = self.branches.run(&self.checks.to_run(block), reads);
+                (ran, writing.map_or(Ok(()), |writing| writing.join().unwrap_or(Err("the thread that writes failed".to_string()))))
+            });
+            if let Err(what) = written {
+                self.problem = Some(what);
+                return Verdict::NotYet;
+            }
+            let outcome = match ran {
                 Ok(outcome) => outcome,
                 // Nobody knows here what comes of it, so nothing that comes after it can be judged either.
                 Err(BranchError::Refused(Refusal::NotSupported(what))) if !is_draft => {
@@ -481,6 +515,12 @@ impl<D: Disk> Worker<D> {
                 return Verdict::NotYet;
             }
             self.tips.insert(*hash, tip);
+            for hash in late.iter().flat_map(|late| &late.blocks) {
+                if let Err(what) = self.drop_block(hash) {
+                    self.problem = Some(what);
+                    return Verdict::NotYet;
+                }
+            }
         }
         Verdict::Good
     }
@@ -526,7 +566,21 @@ impl<D: Disk> Worker<D> {
 
     fn try_commit(&mut self, blocks: &[Hash], proof: &Certificate) -> Result<(), String> {
         let Some(last) = blocks.last() else { return Ok(()) };
-        if let Some(history) = &mut self.history {
+        // One at most waits.
+        if let Some(late) = self.late.take() {
+            late.write(&mut self.archive, &mut self.history, &self.here)?;
+            for hash in &late.blocks {
+                self.drop_block(hash)?;
+            }
+        }
+        let new: Vec<&Recorded> = blocks.iter().filter_map(|hash| self.here.get(hash)).collect();
+        let mut late = (self.line.is_some() && !self.archive.may_be_due(&new))
+            .then(|| Late { blocks: blocks.to_vec(), before: Vec::new(), proof: proof.clone(), fresh: Fresh::default() });
+        if let (Some(late), true) = (&mut late, self.history.is_some()) {
+            for (hash, block) in blocks.iter().zip(&new) {
+                late.before.push((block.header.number, self.branches.before(hash).ok_or("a final block ran without its history")?.clone()));
+            }
+        } else if let Some(history) = &mut self.history {
             for hash in blocks {
                 let number = self.here.get(hash).ok_or("a final block is missing")?.header.number;
                 history.add(number, self.branches.before(hash).ok_or("a final block ran without its history")?)?;
@@ -565,7 +619,11 @@ impl<D: Disk> Worker<D> {
             Err(error) => Err(format!("the state after a final block: {error:?}")),
         };
         let first = self.archive.first();
-        self.archive.commit_with(&moved, proof, &fresh, &mut state)?;
+        if let Some(late) = &mut late {
+            late.fresh = fresh;
+        } else {
+            self.archive.commit_with(&moved, proof, &fresh, &mut state)?;
+        }
         if let Some(receipts) = self.receipts.as_mut().filter(|_| self.archive.first() > first) {
             receipts.forget(self.archive.first()).map_err(|error| format!("the receipts: {error:?}"))?;
         }
@@ -579,6 +637,10 @@ impl<D: Disk> Worker<D> {
             line.leave(blocks.iter().filter_map(|hash| self.here.get(hash)).map(|block| block.transactions.len()).sum());
         }
         self.tips.retain(|hash, _| *hash == last || !self.known.contains_key(hash));
+        if late.is_some() {
+            self.late = late;
+            return Ok(());
+        }
         for hash in blocks {
             self.drop_block(hash)?;
         }
@@ -695,7 +757,7 @@ impl<D: Disk> Worker<D> {
         if let Some(line) = &self.line {
             // All blocks here that aren't final are its own.
             let (mut after, mut at) = (0, parent);
-            while let Some(block) = self.here.get(at) {
+            while let Some(block) = self.here.get(at).filter(|_| !self.known.contains_key(at)) {
                 (after, at) = (after + block.transactions.len(), &block.header.parent);
             }
             return Ok(line.choose(after, self.checks.genesis.settings.gas_limit));
