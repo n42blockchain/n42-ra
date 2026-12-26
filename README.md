@@ -80,6 +80,7 @@ move, if `n42_disk_free_bytes` is under 4 GiB, or if `n42_equivocations_total` g
 | `peers` | A node among many peers: connections, gossip, and requests for blocks |
 | `ask` | Asks other members for reports of their views and for ways out of a view, and answers them, as state machines |
 | `trial`, `storm`, `bench` | The simulator of the engine, the crash test of the store, and the check of the optimized cryptography |
+| `tally` | Counts what a member did in a range of blocks, and compares its history index with a replay |
 
 ## How it is checked
 

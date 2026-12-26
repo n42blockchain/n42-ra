@@ -1,0 +1,94 @@
+//! Reads the history index: a log whose records say what the accounts that a block changed were before it.
+//!
+//! A record has the block's number (u64), how many records of the same block still come (u32), and entries: an address, a nonce (u64) and a balance.
+//! The numbers are little endian, but the balance is big endian. The entries of a block are sorted by address over all of its records.
+
+use profile::number::U256;
+use profile::Address;
+use store::disk::Disk;
+use store::log::Log;
+
+const HEAD: usize = 12;
+const ENTRY: usize = 60;
+
+pub struct History<D> {
+    log: Log<D>,
+    /// The first and the last block that it has whole.
+    pub first: u64,
+    pub finished: u64,
+    /// The last record of that block. Those after it belong to a block that isn't finished.
+    end: u64,
+}
+
+pub type Entry = (Address, u64, U256);
+
+struct Record {
+    number: u64,
+    later: u32,
+    entries: Vec<Entry>,
+}
+
+impl<D: Disk> History<D> {
+    pub fn new(log: Log<D>) -> Result<History<D>, String> {
+        let mut history = History { first: 0, finished: 0, end: log.last(), log };
+        if history.end < history.log.first() {
+            return Err("the index is empty".to_string());
+        }
+        history.first = history.record(history.log.first())?.number;
+        loop {
+            let record = history.record(history.end)?;
+            if record.later == 0 {
+                history.finished = record.number;
+                return Ok(history);
+            }
+            if history.end == history.log.first() {
+                return Err("the index has no whole block".to_string());
+            }
+            history.end -= 1;
+        }
+    }
+
+    pub fn has_unfinished(&self) -> bool {
+        self.end < self.log.last()
+    }
+
+    fn record(&self, at: u64) -> Result<Record, String> {
+        let bytes = self.log.read(at).map_err(|error| format!("record {at} of the index: {error:?}"))?;
+        let odd = || format!("record {at} of the index has another form");
+        let entries = bytes.get(HEAD..).filter(|entries| entries.len() % ENTRY == 0).ok_or_else(odd)?;
+        let mut all = Vec::new();
+        for entry in entries.chunks_exact(ENTRY) {
+            let nonce = u64::from_le_bytes(entry[20..28].try_into().unwrap());
+            all.push((entry[..20].try_into().unwrap(), nonce, U256::from_bytes(&entry[28..]).ok_or_else(odd)?));
+        }
+        let number = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        Ok(Record { number, later: u32::from_le_bytes(bytes[8..HEAD].try_into().unwrap()), entries: all })
+    }
+
+    /// Gives each block with its entries, in order. A gap or a wrong order is an error.
+    pub fn read(&self, mut each: impl FnMut(u64, &[Entry]) -> Result<(), String>) -> Result<(), String> {
+        let mut number = self.first;
+        let (mut later, mut entries) = (0, Vec::new());
+        for at in self.log.first()..=self.end {
+            let mut record = self.record(at)?;
+            if record.number != number {
+                return Err(format!("the index has a gap before block {}", record.number.max(number)));
+            }
+            // After a crash in the middle of a block, all of its records come again.
+            if record.later + 1 != later {
+                entries.clear();
+            }
+            later = record.later;
+            entries.append(&mut record.entries);
+            if later == 0 {
+                if entries.windows(2).any(|two| two[0].0 >= two[1].0) {
+                    return Err(format!("the index has the accounts of block {number} in a wrong order"));
+                }
+                each(number, &entries)?;
+                entries.clear();
+                number += 1;
+            }
+        }
+        Ok(())
+    }
+}
