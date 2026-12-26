@@ -16,12 +16,12 @@ for me in 0 1 2 3; do
   "$n42" "$folder/genesis.json" "$folder/member-$me" "$folder/keys-$me" "127.0.0.1:$((base + me))" --open --new --give-state $(others $me) > "$folder/log-$me" 2>&1 & pids+=($!)
 done
 "$n42" load --work "$folder" 20 600 0 "127.0.0.1:$base" "127.0.0.1:$((base + 1))" > "$folder/work" 2> "$folder/load" & pids+=($!)
-last() { awk '$1 == "final" { n = $2 } END { print n + 0 }' "$folder/$1"; }
+last() { awk '$2 == "final" { n = $3 } END { print n + 0 }' "$folder/$1"; }
 fail() { echo "FAILED: $1"; tail -n 8 "$folder/${2:-log-0}"; exit 1; }
 reach() { # LOG BLOCK SECONDS
   local until=$((SECONDS + $3)); until [ "$(last "$1")" -ge "$2" ]; do [ $SECONDS -lt $until ] || fail "$1 is at $(last "$1") and not at $2" "$1"; sleep 0.5; done
 }
-same() { local n; n=$(last "$1"); reach log-1 "$n" 10; [ "$(grep "^final $n " "$folder/$1" | tail -n 1)" = "$(grep "^final $n " "$folder/log-1")" ] || fail "another block $n" "$1"; echo "$1: the same block $n as the members"; }
+same() { local n; n=$(last "$1"); reach log-1 "$n" 10; [ "$(grep -o "Z final $n .*" "$folder/$1" | tail -n 1)" = "$(grep -o "Z final $n .*" "$folder/log-1")" ] || fail "another block $n" "$1"; echo "$1: the same block $n as the members"; }
 key() { echo "network $(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" > "$folder/keys-$1"; chmod 600 "$folder/keys-$1"; }
 begin() { # NAME PORT LOG WORD...: a node without a member's key
   local name=$1 port=$2 log=$3; shift 3
@@ -42,7 +42,7 @@ begin first $((base + 4)) log-again --take-state $(others 9); refused log-again
 { grep "^bls" "$folder/keys-0"; cat "$folder/keys-first"; } > "$folder/keys-member"; chmod 600 "$folder/keys-member"; cp -r "$folder/first" "$folder/member"
 begin member $((base + 5)) log-member --new $(others 9); refused log-member
 begin first $((base + 4)) log-after $(others 9); reach log-after $((from + 20)) 60; same log-after
-least=$(awk '$1 == "final" { print $2; exit }' "$folder/log-after"); [ "$least" -gt $((from - 10)) ] || fail "it ran old blocks, from $least" log-after
+least=$(awk '$2 == "final" { print $3; exit }' "$folder/log-after"); [ "$least" -gt $((from - 10)) ] || fail "it ran old blocks, from $least" log-after
 kill "$new"; wait "$new" || true
 begin first $((base + 4)) log-later $(others 9); reach log-later $(($(last log-0) + 5)) 60; same log-later
 echo "passed in $SECONDS s: the first block that it ran is $least"
