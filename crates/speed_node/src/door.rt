@@ -1,0 +1,116 @@
+//! Takes transactions from a program on this computer, over one TCP connection. All numbers are little endian.
+//!
+//! The program sends frames: the length of the frame as 4 bytes, how many transactions it has as 4, and the frame. That has a head of 36 bytes,
+//! which nobody reads here, each transaction with its length as 2 bytes before it, and a signature of 65, which nobody reads either. For each
+//! frame, in order, 4 bytes say how many transactions the pool took, and 4 more how many it refused. That waits while the pool is full, so it is
+//! for the program to have no more frames under way than it wants to wait here.
+
+use std::io::{BufReader, BufWriter, Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::time::Duration;
+
+use execute::block::{read_all, Read};
+
+use crate::settings::Give;
+
+const LONGEST: usize = 1 << 20;
+const HEAD: usize = 36;
+const SIGNATURE: usize = 65;
+/// So many are recovered at once, if they are there. It is the most that a step brings beside one frame.
+const BATCH: usize = 16_384;
+/// For the pool to have room.
+const PAUSE: Duration = Duration::from_millis(5);
+
+type Batch = (Vec<usize>, Vec<(Vec<u8>, Read)>);
+
+/// The transactions of a frame, if it has so many and nothing else.
+pub fn open(frame: &[u8], count: usize) -> Option<Vec<Vec<u8>>> {
+    let mut rest = frame.get(HEAD..frame.len().checked_sub(SIGNATURE)?)?;
+    let mut all = Vec::new();
+    while let Some((length, after)) = rest.split_first_chunk::<2>() {
+        let length = u16::from_le_bytes(*length) as usize;
+        all.push(after.get(..length)?.to_vec());
+        rest = &after[length..];
+    }
+    (rest.is_empty() && all.len() == count).then_some(all)
+}
+
+fn number(input: &mut BufReader<TcpStream>) -> std::io::Result<usize> {
+    let mut bytes = [0u8; 4];
+    input.read_exact(&mut bytes)?;
+    Ok(u32::from_le_bytes(bytes) as usize)
+}
+
+/// Serves one program after the other. `give` is the way to the worker.
+pub fn serve(listener: TcpListener, chain: u64, give: Give) {
+    for stream in listener.incoming() {
+        let result = stream.map_err(|error| error.to_string()).and_then(|stream| take(stream, chain, &give));
+        println!("speed: the transactions end: {}", result.err().unwrap_or("all were answered".to_string()));
+    }
+}
+
+/// Recovery goes on beside the pool, which has at most one batch before it.
+fn take(stream: TcpStream, chain: u64, give: &Give) -> Result<(), String> {
+    let output = stream.try_clone().map_err(|error| error.to_string())?;
+    let (to_pool, batches) = sync_channel::<Batch>(1);
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(move || recover(BufReader::with_capacity(1 << 20, stream), chain, &to_pool));
+        let written = hand_over(&batches, output, give);
+        drop(batches);
+        let read = reader.join().map_err(|_| "the reader failed".to_string())?;
+        written.and(read)
+    })
+}
+
+fn recover(mut input: BufReader<TcpStream>, chain: u64, to_pool: &SyncSender<Batch>) -> Result<(), String> {
+    let text = |error: std::io::Error| error.to_string();
+    loop {
+        let (mut counts, mut all) = (Vec::new(), Vec::new());
+        // It waits for the first frame, and takes what else is there.
+        while counts.is_empty() || (all.len() < BATCH && !input.buffer().is_empty()) {
+            if input.buffer().is_empty() && std::io::BufRead::fill_buf(&mut input).map_err(text)?.is_empty() {
+                break;
+            }
+            let (length, count) = (number(&mut input).map_err(text)?, number(&mut input).map_err(text)?);
+            if length > LONGEST {
+                return Err(format!("a frame of {length} bytes"));
+            }
+            let mut frame = vec![0u8; length];
+            input.read_exact(&mut frame).map_err(text)?;
+            all.extend(open(&frame, count).ok_or("a frame doesn't fit its count")?);
+            counts.push(count);
+        }
+        if counts.is_empty() {
+            return Ok(());
+        }
+        let reads = read_all(&all, chain);
+        if to_pool.send((counts, all.into_iter().zip(reads).collect())).is_err() {
+            return Ok(());
+        }
+    }
+}
+
+fn hand_over(batches: &Receiver<Batch>, output: TcpStream, give: &Give) -> Result<(), String> {
+    let mut output = BufWriter::new(output);
+    while let Ok((counts, mut all)) = batches.recv() {
+        let taken = loop {
+            let (answer, answered) = sync_channel(1);
+            give(Box::new(move |worker| drop(answer.send(worker.add_many(all)))));
+            match answered.recv().map_err(|_| "the node takes no more errands")? {
+                Ok(taken) => break taken,
+                Err(back) => all = back,
+            }
+            std::thread::sleep(PAUSE);
+        };
+        let mut rest = &taken[..];
+        for count in counts {
+            let (own, after) = rest.split_at(count);
+            rest = after;
+            let good = own.iter().filter(|is_taken| **is_taken).count() as u32;
+            output.write_all(&[good.to_le_bytes(), (count as u32 - good).to_le_bytes()].concat()).map_err(|error| error.to_string())?;
+        }
+        output.flush().map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
