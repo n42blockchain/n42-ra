@@ -7,6 +7,7 @@ use std::fmt::{Display, Formatter};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::Instant;
 
 /// How many transactions of a frame the node took, and how many it refused.
 type Answer = Result<(u32, u32), String>;
@@ -37,6 +38,8 @@ struct Way<'a> {
     /// How many transactions each frame has that is on the way, the oldest first.
     open: VecDeque<u32>,
     counts: Counts,
+    /// From then on no frame is sent.
+    until: Option<Instant>,
 }
 
 /// Reads all answers, also while a frame is being written: otherwise both sides could wait for each other.
@@ -70,7 +73,8 @@ impl Way<'_> {
         self.count(answer)
     }
 
-    fn give(&mut self, frame: &Frame, backlog: u64) -> Result<(), String> {
+    /// Whether it sent the frame: not if the time was up, also while it waited for room.
+    fn give(&mut self, frame: &Frame, backlog: u64) -> Result<bool, String> {
         let count = u64::from(frame.count);
         if count > backlog {
             return Err(format!("a frame of {count} transactions is more than the backlog"));
@@ -78,22 +82,25 @@ impl Way<'_> {
         while self.counts.open() + count > backlog {
             self.wait()?;
         }
+        if self.until.is_some_and(|until| Instant::now() >= until) {
+            return Ok(false);
+        }
         // If this fails, the node doesn't have the whole frame, and so can't take anything of it.
         let mut socket = self.socket;
         socket.write_all(&frame.bytes).map_err(|error| format!("the node doesn't read: {error}"))?;
         self.open.push_back(frame.count);
         self.counts.sent += count;
-        Ok(())
+        Ok(true)
     }
 }
 
-/// Sends one frame of each file in turn, until all are through. The counts are right even if it ends with an error. It never connects again: nobody
-/// knows what the node took of the frames without an answer, and they could be sent twice.
-pub fn send<R: Read>(socket: &TcpStream, files: &mut [Frames<R>], backlog: u64) -> (Counts, Result<(), String>) {
+/// Sends one frame of each file in turn, until all are through or the time is up. The counts are right even if it ends with an error. It never
+/// connects again: nobody knows what the node took of the frames without an answer, and they could be sent twice.
+pub fn send<R: Read>(socket: &TcpStream, files: &mut [Frames<R>], backlog: u64, until: Option<Instant>) -> (Counts, Result<(), String>) {
     std::thread::scope(|scope| {
         let (to, answers) = channel();
         scope.spawn(move || listen(socket, to));
-        let mut way = Way { socket, answers, open: VecDeque::new(), counts: Counts::default() };
+        let mut way = Way { socket, answers, open: VecDeque::new(), counts: Counts::default(), until };
         let mut end = all(&mut way, files, backlog);
         let _ = socket.shutdown(Shutdown::Write);
         // Also after an error, what the node still says counts.
@@ -115,7 +122,9 @@ fn all<R: Read>(way: &mut Way<'_>, files: &mut [Frames<R>], backlog: u64) -> Res
         let mut is_done = true;
         for file in files.iter_mut() {
             if let Some(frame) = file.next()? {
-                way.give(&frame, backlog)?;
+                if !way.give(&frame, backlog)? {
+                    return Ok(());
+                }
                 is_done = false;
             }
         }
