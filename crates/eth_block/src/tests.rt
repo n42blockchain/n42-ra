@@ -6,9 +6,9 @@ use std::fs::read_to_string;
 use crypto::keccak256;
 use profile::account::{Account, NO_CODE};
 use profile::number::{hex_digit, U256};
-use profile::rlp::Reader;
 use profile::Address;
 
+use crate::body::Block;
 use crate::header::Header;
 use crate::state::{root, Whole};
 
@@ -37,6 +37,15 @@ fn add(accounts: &mut BTreeMap<Address, Whole>, words: &[&str]) {
     accounts.insert(hex(words[0]).try_into().unwrap(), (account, slots));
 }
 
+/// What Ethereum's tests call wrong, and the rule here that has to refuse it.
+const RULES: [(&str, &str); 5] = [
+    ("INCORRECT_EXCESS_BLOB_GAS", "excess blob gas"),
+    ("INVALID_BASEFEE_PER_GAS", "base fee"),
+    ("INVALID_GASLIMIT", "gas limit"),
+    ("RLP_BLOCK_LIMIT_EXCEEDED", "block size"),
+    ("INVALID_WITHDRAWALS_ROOT", "withdrawals root"),
+];
+
 /// What is wrong with a test, if anything is.
 fn check(lines: &[Vec<&str>]) -> Result<(), String> {
     let (mut before, mut after) = (BTreeMap::new(), BTreeMap::new());
@@ -45,22 +54,27 @@ fn check(lines: &[Vec<&str>]) -> Result<(), String> {
         match words[0] {
             "before" => add(&mut before, &words[1..]),
             "after" => add(&mut after, &words[1..]),
-            // The header comes first in a block, and the genesis block is written as one too.
+            // The genesis block is written as one too.
             "genesis" | "block" => {
-                let bytes = hex(words[2]);
-                let mut block = Reader::new(&bytes).list().map_err(|error| format!("a block: {error:?}"))?;
-                let header = Header::read(&mut block).map_err(|error| format!("a header: {error:?}"))?;
-                if header.hash().to_vec() != hex(words[1]) {
-                    return Err(format!("block {} has another hash", header.number));
+                let block = Block::read(&hex(words[2]))?;
+                if block.header.hash().to_vec() != hex(words[1]) {
+                    return Err(format!("block {} has another hash", block.header.number));
                 }
-                if last.as_ref().is_some_and(|last: &Header| last.hash() != header.parent) {
-                    return Err(format!("block {} has another parent", header.number));
+                if let Some(last) = &last {
+                    block.header.check_after(last)?;
                 }
-                first = first.or(Some(header.state_root));
-                last = Some(header);
+                first = first.or(Some(block.header.state_root));
+                last = Some(block.header);
             }
-            // Nothing runs here yet that could refuse these.
-            "wrong" => {}
+            // Those that only a run of the transactions can refuse aren't refused yet.
+            "wrong" => {
+                let parent = last.as_ref().ok_or("nothing is before a wrong block")?;
+                let found = Block::read(&hex(words[2])).and_then(|block| block.header.check_after(parent));
+                let known = RULES.iter().find(|(reason, _)| words[1].contains(reason));
+                if known.is_some_and(|(_, rule)| found != Err(*rule)) {
+                    return Err(format!("{} is {found:?}", words[1]));
+                }
+            }
             word => return Err(format!("what is {word}?")),
         }
     }
@@ -117,6 +131,44 @@ fn a_slot_changes_the_root() {
     let roots = [with(&[]), with(&[(1, 1)]), with(&[(1, 2)]), with(&[(2, 1)]), with(&[(1, 1), (2, 1)])];
     for (at, one) in roots.iter().enumerate() {
         assert!(!roots[..at].contains(one));
+    }
+}
+
+/// Each rule refuses a header that breaks it alone.
+#[test]
+fn a_header_follows_its_parent() {
+    let parent = Header {
+        parent: [0; 32], ommers: keccak256(&[0xc0]), maker: [0; 20],
+        state_root: [0; 32], transactions_root: [0; 32], receipts_root: [0; 32], bloom: [0; 256], difficulty: U256::ZERO, number: 6, gas_limit: 60_000_000,
+        gas_used: 30_000_000, time: 100, extra: Vec::new(), random: [0; 32], nonce: [0; 8], base_fee: U256::from_u64(1000), withdrawals_root: [0; 32],
+        blob_gas_used: 21 << 17, excess_blob_gas: 0, beacon_root: [0; 32], requests_hash: [0; 32], access_list_hash: [0; 32], slot: 9,
+    };
+    // The base fee is above what the blobs cost, so the excess grows by a third of the blob gas, by EIP-7918.
+    let good = Header { parent: parent.hash(), number: 7, time: 101, excess_blob_gas: 7 << 17, ..parent.clone() };
+    assert_eq!(good.check_after(&parent), Ok(()));
+    let low = Header { base_fee: U256::from_u64(16), ..parent.clone() };
+    assert_eq!((low.next_excess_blob_gas(), low.blob_price()), (Some(7 << 17), Some(U256::from_u64(1))));
+    let fewer = Header { blob_gas_used: 18 << 17, ..low };
+    assert_eq!(fewer.next_excess_blob_gas(), Some(4 << 17));
+    let bad: [(&str, fn(&mut Header)); 13] = [
+        ("parent", |header| header.parent[0] ^= 1),
+        ("number", |header| header.number = 8),
+        ("time", |header| header.time = 100),
+        ("gas limit", |header| header.gas_limit += 60_000_000 / 1024),
+        ("gas limit", |header| header.gas_limit -= 60_000_000 / 1024),
+        ("gas used", |header| header.gas_used = 60_000_001),
+        ("base fee", |header| header.base_fee = U256::from_u64(1001)),
+        ("blob gas used", |header| header.blob_gas_used = 22 << 17),
+        ("excess blob gas", |header| header.excess_blob_gas += 1),
+        ("extra", |header| header.extra = vec![0; 33]),
+        ("fields of proof of work", |header| header.nonce[7] = 1),
+        ("fields of proof of work", |header| header.difficulty = U256::from_u64(1)),
+        ("fields of proof of work", |header| header.ommers = [0; 32]),
+    ];
+    for (rule, change) in bad {
+        let mut header = good.clone();
+        change(&mut header);
+        assert_eq!(header.check_after(&parent), Err(rule));
     }
 }
 
