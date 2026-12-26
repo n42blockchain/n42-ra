@@ -1,0 +1,84 @@
+use std::collections::BTreeSet;
+
+use super::*;
+use crate::history::{read, History};
+use execute::world::Before;
+
+type Found = Vec<(u64, Vec<Before>)>;
+
+/// All blocks of the log, as a reader has to put them together.
+fn all(disk: &FaultyDisk) -> Found {
+    let (log, _) = Log::open(disk.clone(), 2000).unwrap();
+    let (mut found, mut expected) = (Found::new(), 0);
+    for at in log.first()..=log.last() {
+        let record = log.read(at).unwrap();
+        let (number, later, accounts) = read(&record).unwrap();
+        if found.last().is_none_or(|(last, _)| *last != number) || later + 1 != expected {
+            found.retain(|(last, _)| *last != number);
+            found.push((number, Vec::new()));
+        }
+        expected = later;
+        for one in accounts.chunks(60) {
+            let (nonce, balance) = (u64::from_le_bytes(one[20..28].try_into().unwrap()), U256::from_bytes(&one[28..]).unwrap());
+            found.last_mut().unwrap().1.push((one[..20].try_into().unwrap(), nonce, balance));
+        }
+    }
+    assert_eq!(expected, 0);
+    found
+}
+
+/// Whatever block somebody asks about, the history has the account as it was then, also over starts in between.
+#[test]
+fn the_history_has_each_account_before_each_block() {
+    for name in ["requests", "contracts"] {
+        let (genesis, blocks) = recorded(name);
+        let (disks, disk) = ([FaultyDisk::new(1), FaultyDisk::new(2)], FaultyDisk::new(3));
+        for count in (1..=blocks.len()).step_by(4) {
+            let mut worker = open(&disks, &genesis).unwrap().worker;
+            worker.keep_history(disk.clone(), 1).unwrap();
+            go_on(&mut worker, &blocks[..count], &mut Vec::new()).unwrap();
+        }
+        let found = all(&disk);
+        assert!(found.iter().map(|(number, _)| *number).eq(1..=found.len() as u64) && found.len() > 2, "{name}");
+        assert!(found.iter().all(|(_, accounts)| accounts.windows(2).all(|two| two[0].0 < two[1].0)));
+        assert!(found.iter().any(|(_, accounts)| accounts.len() > 1));
+        let mut addresses: BTreeSet<[u8; 20]> = found.iter().flat_map(|(_, accounts)| accounts.iter().map(|one| one.0)).collect();
+        addresses.extend(Genesis::read(&genesis).unwrap().accounts.keys().copied());
+        let states: Vec<Vec<Before>> = (0..=found.len()).map(|count| {
+            let mut chain = alone(&genesis, &blocks[..count]);
+            addresses.iter().map(|address| { let account = chain.world().account(address); (*address, account.nonce, account.balance) }).collect()
+        }).collect();
+        for (at, state) in states.iter().enumerate() {
+            for (own, end) in state.iter().zip(&states[found.len()]) {
+                let first = found[at..].iter().find_map(|(_, accounts)| accounts.iter().find(|one| one.0 == own.0));
+                assert_eq!(first.unwrap_or(end), own, "{name}, before block {}", at + 1);
+            }
+            // Nothing is there that didn't change.
+            let next = states.get(at + 1).map(|next| next.iter().zip(state).filter(|(new, old)| new != old).count());
+            assert_eq!(next, found.get(at).map(|(_, accounts)| accounts.len()));
+        }
+    }
+}
+
+#[test]
+fn a_block_that_a_crash_cut_comes_again_whole() {
+    let disk = FaultyDisk::new(1);
+    let accounts: Vec<Before> = (0..7u8).map(|at| ([at; 20], at as u64, U256::from_u64(9))).collect();
+    let mut history = History::open(disk.clone(), 2000, 3).unwrap();
+    history.add(5, &[]).unwrap();
+    history.add(6, &accounts).unwrap();
+    history.commit().unwrap();
+    // Only the first two records of the next one.
+    let (mut log, _) = Log::open(disk.clone(), 2000).unwrap();
+    for later in [2u32, 1] {
+        log.append(&[&7u64.to_le_bytes()[..], &later.to_le_bytes(), &[8; 180]].concat()).unwrap();
+    }
+    log.commit().unwrap();
+    let mut history = History::open(disk.clone(), 2000, 3).unwrap();
+    assert_eq!(history.last(), 6);
+    for number in 5..=8 {
+        history.add(number, &accounts).unwrap();
+    }
+    history.commit().unwrap();
+    assert_eq!(all(&disk), [(5, Vec::new()), (6, accounts.clone()), (7, accounts.clone()), (8, accounts)]);
+}
