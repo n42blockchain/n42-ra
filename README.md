@@ -91,7 +91,7 @@ move, if `n42_disk_free_bytes` is under 4 GiB, or if `n42_equivocations_total` g
 | `fleet.sh` | Runs 4 real members, or `MEMBERS`, and a node that is none, under load, kills them at random, and compares their blocks |
 | `flood.sh` | Runs 4 real members while strangers send false messages, and checks that blocks still come fast enough |
 | `lost.sh` | Runs 4 members of Profile 1, takes the record of one away, and checks when it signs again |
-| `take.sh` | Runs 4 members, and a node without a member's key that takes their state, follows them and starts again |
+| `take.sh` | Runs 4 members, and a node without a member's key that takes their state, follows them and starts again. Then a member comes back that way |
 | `rpc-compare.sh` | Asks two nodes the same and compares each field; `rpc-compare-check.sh` shows that it notices a changed answer |
 
 They need `./build.sh release` first. `storm.sh` writes to `/data2/n42-build/ra` unless `STORM_FOLDER`

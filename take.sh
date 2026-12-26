@@ -1,6 +1,6 @@
 #!/bin/bash
 # take.sh: a throwaway chain of four members of ra that give their state. A node without a member's key takes it after 60 blocks, and goes on.
-# It ends then, starts without the flag, and once more. Then member 3 stops for good, takes the state into an empty folder, and votes again with a floor.
+# It ends then, starts without the flag, and once more. Then member 3 stops for good, takes the state into an empty folder, with one try cut off, and votes again with a floor.
 # Refused have to be: the flag again, and a member without a floor, or on the folder of another node.
 # BASE is the first of six ports (27141). It needs `./build.sh release`. All stays in the folder that it prints.
 set -euo pipefail
@@ -50,6 +50,9 @@ kill "${pids[3]}"; wait "${pids[3]}" || true
 signed() { sed -n 's/.*own signature .* view=\([0-9]*\) .*/\1/p' "$folder/$1" | sort -n; }
 floor=$(($(signed log-3 | tail -n 1) + 24))
 mkdir "$folder/back"; cp "$folder/keys-3" "$folder/keys-back"
+# The first try is cut off before anybody answers, and the second one goes on in the same folder.
+begin back $((base + 3)) log-back-cut --take-state $(others 3); until [ -d "$folder/back/state" ]; do sleep 0.02; done; kill -9 "$new"; wait "$new" || true
+[ ! -e "$folder/back/imported" ] || fail "the first try wasn't cut off" log-back-cut
 begin back $((base + 3)) log-back-takes --take-state $(others 3); wait "$new" || fail "member 3 got no state" log-back-takes
 begin back $((base + 3)) log-back-refused $(others 3); refused log-back-refused
 begin back $((base + 3)) log-back --floor "$floor" $(others 3)

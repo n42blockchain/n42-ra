@@ -97,7 +97,7 @@
 - **A node that began with `--take-state` relies on the committee for all before that.** For its start, a member's floor and `--consensus.first-start-head` the same holds as for `--import` above. It checks that the state is the one under the root in a header with a commit, and never ran the blocks that led there.
   It has no blocks up to that one. If its state is damaged later, it has to be fetched again into a new folder. It doesn't notice a commit in conflict with its blocks if that comes late, as it may be of a block from before.
   A header may show the commit of a block more than 255 blocks before the state. Then this node waits until a header here, or its record, shows the commit of the block itself. It asks one question at a time, and all of the state has to come while the givers still offer it after the same block, which is for their next 256 blocks at most; else it begins again.
-  A giver has 15 minutes for its headers and pages together, which is enough with 400 KiB in a second. Without a peer that gives a whole state it tries for ever, and says so. If it is cut off in the moment between the block after the state and the state itself, it needs an empty folder.
+  A giver has 15 minutes for its headers and pages together, which is enough with 400 KiB in a second. Without a peer that gives a whole state it tries for ever, and says so. If it is cut off it can begin again in the same folder, but not in the short moment from the block after the state to the end: then it needs an empty one. The peer chooses after which block the state is, and it may be an old one: compare the block and view that are shown with those of others before a member starts there.
   JSON-RPC gives the error 4444 for `latest` until the first final block after the state. Others can't take a state from it first until it has 256 blocks or more of its own, as they need that many headers.
   What it has checked doesn't stay over a restart. The headers come with their whole blocks, up to 300 of them, as `commit_qc/1` isn't there yet. It was tried over TCP only with small states of ra's own.
 - **If all blocks run again, the state takes all its room again.** That is so after an upgrade that changes the form of the snapshot. The room of dead entries had been given back, and it comes back
@@ -130,7 +130,7 @@
 - **Strangers can still cost a member of `n42` some time.** Its answers to questions for certificates and reports cost signatures, and
   only their number is limited. How much that is hasn't been measured. Members have to be named in the command line, or false
   messages from their address, also of others there, shut them out for up to a minute.
-- **A wrong `--consensus.void-views` can't be mended in a folder.** The first start or `--import` checks it, unless the head comes only later or
+- **A wrong `--consensus.void-views` can't be mended in a folder.** The first start, `--import` or `--take-state` checks it, unless the head comes only later or
   lies below the folder's first block, and says so. All nodes have to have the same one: compare the line `void views`. `follow` doesn't know it.
 - **A record of the first form (`n42reco1`) isn't taken, and none whose lock or last commit doesn't verify, or whose lock is older than its last vote to commit.** The member doesn't start then. The version that made it can go on with
   one that is sound. There is no way yet to take it over: a throwaway chain that needs the new version begins anew. Never move a record away, and never put an older one back.
