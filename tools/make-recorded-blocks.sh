@@ -2,7 +2,7 @@
 # make-recorded-blocks.sh BLOCKS.jsonl: writes the blocks for `follow` to the standard output, in the form that is
 # described in crates/follow/src/read.rt. Each line of BLOCKS.jsonl is what a client gives for eth_getBlockByNumber
 # with all transactions. n42-26 leaves the root of the registry out, which is taken as zero. If that is wrong, the
-# block's hash shows it. Genesis is left out, as the genesis file has it.
+# block's hash shows it. Genesis is left out, as the genesis file has it. Rewards have to be in wei here, but ra shows them in gwei.
 set -euo pipefail
 [ $# = 1 ] || { echo "usage: $0 BLOCKS.jsonl" >&2; exit 2; }
 exec jq -r '
