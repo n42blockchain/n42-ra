@@ -1,24 +1,33 @@
-//! Gives the state after one of the last final blocks to another node, in the pieces of `profile::pieces` (N42-SYNC-SPEC, 5.3). Whoever takes them
+//! Gives the state after one of the last final blocks to another node, in the pieces of `profile::pieces` (N42-SYNC-SPEC, 5.1 to 5.3). Whoever takes them
 //! checks each by itself, so nothing here is signed.
 
 use std::time::Instant;
 
 use evm::Source;
-use peers::request::{Part, END, INVALID, STATE_BLOCKS, STATE_CODES, STATE_PAGE, STATE_TWIGS, TOO_OFTEN, UNAVAILABLE};
+use peers::request::{Part, COMMIT, END, INVALID, MOST_BLOCKS, RANGE_2, STATE_BLOCKS, STATE_CODES, STATE_PAGE, STATE_TWIGS, TOO_OFTEN, UNAVAILABLE};
 use prim::{Reader, Writer};
+use profile::certificate::Certificate;
 use profile::pieces::{write_page, write_twig, MOST_TWIGS};
 use profile::Hash;
 use store::disk::Disk;
+use verify::body;
+use verify::checks::shown;
 
 use crate::worker::Worker;
 
-/// Why an answer with twigs ends.
+/// Why an answer with twigs or blocks ends.
 const ALL: u8 = 0;
 const ENOUGH: u8 = 1;
+/// The next block isn't final yet.
+const LAST: u8 = 3;
 const NO_MORE: u8 = 4;
 /// No more twigs or codes begin after so many bytes, as blocks wait meanwhile. The other side may want less.
 const MOST_BYTES: usize = 1 << 20;
 const MOST_CODES: usize = 256;
+/// With a certificate.
+const MOST_HEADERS: usize = 256;
+/// No more blocks are read for one answer after so many bytes.
+pub const RANGE_BYTES: usize = 32 << 20;
 
 /// The same as `give`, but all peers together get a fifth of this thread's time, as a new name costs nothing. It is free again at `free`.
 /// `send` counts too, as packing an answer can take longer than finding it.
@@ -40,6 +49,8 @@ pub fn give<D: Disk>(worker: &mut Worker<D>, protocol: &str, body: &[u8]) -> Vec
         STATE_PAGE => page(worker, body),
         STATE_TWIGS => twigs(worker, body),
         STATE_CODES => codes(worker, body),
+        COMMIT => commit(worker, body),
+        RANGE_2 => range(worker, body),
         _ => Err(INVALID),
     }).unwrap_or_else(|code| vec![Part::Refused { code, reason: String::new() }])
 }
@@ -133,4 +144,80 @@ fn codes<D: Disk>(worker: &mut Worker<D>, body: &[u8]) -> Result<Vec<Part>, u8> 
             None => Part::Refused { code: UNAVAILABLE, reason: String::new() },
         })
     }).collect())
+}
+
+/// The first certificate here of the commit of this final block or a later one, and the headers from there down to it.
+fn commit<D: Disk>(worker: &Worker<D>, body: &[u8]) -> Result<Vec<Part>, u8> {
+    let read = |mut input: Reader| Some((input.u64().ok()?, input.array::<32>().ok()?, input.finish().ok()?));
+    let (number, hash, ()) = read(Reader::new(body)).ok_or(INVALID)?;
+    let last = worker.last_final().number;
+    let first = if (number, hash) == (0, [0; 32]) { last } else { number };
+    let (mut headers, mut hashes, mut bytes) = (Vec::new(), Vec::new(), 0);
+    let mut found = None;
+    for number in first..=last {
+        // Then there is only the newest one, without headers.
+        if headers.len() == MOST_HEADERS || bytes >= RANGE_BYTES {
+            hashes.clear();
+            break;
+        }
+        let block = worker.final_bytes(number).ok_or(UNAVAILABLE)?;
+        bytes += block.len();
+        let header = body::header(&block).map_err(|_| UNAVAILABLE)?;
+        found = shown(&header).and_then(|proof| Some((place(&proof, &hashes)?, proof)));
+        if found.is_some() {
+            break;
+        }
+        hashes.push(header.hash());
+        headers.push(header);
+    }
+    if hash != [0; 32] && headers.first().map(|header| header.hash()) != Some(hash) {
+        return Err(UNAVAILABLE);
+    }
+    let newest = worker.proof();
+    let is_far = hashes.is_empty() && !headers.is_empty();
+    let (count, proof) = match found.or_else(|| Some((place(newest, &hashes)?, newest.clone()))) {
+        Some((at, proof)) => (at + 1, proof),
+        None if is_far && place(newest, &[worker.last_final().hash]).is_some() => (0, newest.clone()),
+        None => return Err(UNAVAILABLE),
+    };
+    let mut out = Writer::new();
+    out.bytes(&proof.encode());
+    out.u16(count as u16);
+    headers[..count].iter().rev().for_each(|header| out.bytes(&header.encode()));
+    Ok(vec![Part::State { code: 0, body: out.finish() }])
+}
+
+fn place(proof: &Certificate, hashes: &[Hash]) -> Option<usize> {
+    hashes.iter().position(|hash| matches!(proof, Certificate::Of { block, .. } if block == hash))
+}
+
+/// Final blocks that follow each other, or only their headers.
+fn range<D: Disk>(worker: &Worker<D>, body: &[u8]) -> Result<Vec<Part>, u8> {
+    let read = |mut input: Reader| {
+        let (start, count, most, only_headers) = (input.u64().ok()?, input.u64().ok()?, input.u64().ok()?, input.u64().ok()?);
+        input.finish().ok().filter(|_| (1..=MOST_BLOCKS).contains(&count) && only_headers <= 1)?;
+        Some((start, start.checked_add(count)?, if most == 0 { u64::MAX } else { most }, only_headers == 1))
+    };
+    let (start, end, most, only_headers) = read(Reader::new(body)).ok_or(INVALID)?;
+    let (mut parts, mut sent, mut bytes, mut why) = (Vec::new(), 0, 0, ALL);
+    for number in start..end {
+        // The first is one that the other side may have already, so a second one always comes too, if it takes that.
+        if number > worker.last_final().number || (parts.len() > 1 && bytes >= RANGE_BYTES) {
+            why = if number > worker.last_final().number { LAST } else { ENOUGH };
+            break;
+        }
+        let Some(mut block) = worker.final_bytes(number) else { why = NO_MORE; break };
+        bytes += block.len();
+        if only_headers {
+            block = body::header(&block).map_err(|_| UNAVAILABLE)?.encode();
+        }
+        if !parts.is_empty() && (sent + block.len()) as u64 > most {
+            why = ENOUGH;
+            break;
+        }
+        sent += block.len();
+        parts.push(Part::Block(block));
+    }
+    let next = start + parts.len() as u64;
+    Ok(ended(parts, next, sent, why))
 }
