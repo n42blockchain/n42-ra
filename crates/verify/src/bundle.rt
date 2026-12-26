@@ -4,10 +4,10 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Take};
 use std::sync::Arc;
 
-use crypto::{blake3, keccak256, sha256, Sha256};
+use crypto::{keccak256, sha256, Blake3, Sha256};
 use execute::receipt::rewards_root;
 use prim::Reader;
 use profile::account::{slot_name, Account, NO_CODE};
@@ -15,7 +15,7 @@ use profile::certificate::{Certificate, Phase, LONGEST_CERTIFICATE};
 use profile::header::Header;
 use profile::json::{parse, parse_escaped, Json};
 use profile::number::U256;
-use profile::pieces::read_twig;
+use profile::pieces::{read_twig, LONGEST_TWIG};
 use profile::trie::list_root;
 use profile::twigs::key_of;
 use profile::Hash;
@@ -42,8 +42,8 @@ const FILES: [&str; 8] = [BLOCK, PROOF, NEXT_BLOCK, NEXT_HEADER, TREE, ROWS, HEA
 const EMPTY: [&str; 4] = ["empty_counts_complete", "empty_accounts", "empty_accounts_with_storage", "retained_empty"];
 const LONGEST_HEADER: usize = 1 << 20;
 const TWIG: u64 = 2048;
-/// The start of the file with the tree, and the hash at its end.
-const FRAME: usize = 144 + 32;
+/// The start of the file with the tree.
+const START: usize = 144;
 
 /// All that was checked, but for the root of the tree, which `Taking::finish` compares.
 pub struct Bundle<D> {
@@ -118,9 +118,8 @@ pub fn read<D: Disk>(folder: &str, chain: &mut Chain, state: Arc<State<D>>) -> R
     let next = blocks.remove(1);
 
     let mut rows = read_rows(folder, &after.state_root)?;
-    let tree = whole(folder, TREE)?;
     let count = rows.all.len() as u64;
-    let slots = next_slot(&tree, chain.checks().genesis.settings.chain, &genesis, &head, &after.state_root)?;
+    let (slots, dead_there) = next_slot(folder, chain.checks().genesis.settings.chain, &genesis, &head, &after.state_root)?;
     let numbers = [
         ("chain_id", chain.checks().genesis.settings.chain), ("pivot_number", head.number), ("deferred_depth", 1), ("anchor_qc_view", *view),
         ("anchor_block_number", after.number), ("anchor_lowest_header", headers[0].number), ("accounts", rows.accounts),
@@ -144,14 +143,27 @@ pub fn read<D: Disk>(folder: &str, chain: &mut Chain, state: Arc<State<D>>) -> R
         return Err("root_label, anchor_domain or next_state_root is missing or wrong".to_string());
     }
 
-    let mut input = Reader::new(&tree[144..tree.len() - 32]);
+    // Only a few MiB of the records are in memory, as all together can be gigabytes. `part` has at least a whole twig from `from` on, or all that is left.
+    let (mut records, mut part, mut from) = (records_of(folder)?.1, Vec::new(), 0);
+    let mut fill = |part: &mut Vec<u8>, from: &mut usize| -> Result<(), String> {
+        if part.len() - *from < LONGEST_TWIG {
+            part.drain(..std::mem::take(from));
+            let room = 16 * LONGEST_TWIG - part.len();
+            records.by_ref().take(room as u64).read_to_end(part).map_err(|error| format!("{TREE}: {error}"))?;
+        }
+        Ok(())
+    };
     let (mut dead, base) = (0, Base::after(genesis, &headers, at, proof.clone()));
     let mut taking = Taking::empty(chain, state, base, slots)?;
     while let Some((at, _)) = taking.left() {
+        fill(&mut part, &mut from)?;
+        let mut input = Reader::new(&part[from..]);
         let (leaves_root, piece) = read_twig(&mut input, at, slots, &mut |key| rows.all.remove(key), &mut dead)?;
+        from = part.len() - input.remaining();
         taking.put(leaves_root, piece)?;
     }
-    if input.remaining() > 0 || tree[136..144] != dead.to_le_bytes() {
+    fill(&mut part, &mut from)?;
+    if from < part.len() || dead_there != dead {
         return Err("the tree has more than its entries, or another number of dead ones".to_string());
     }
     if !rows.all.is_empty() {
@@ -306,17 +318,35 @@ impl Rows {
     }
 }
 
-/// How many slots the tree has, by the start of its file, which has to be about this chain and block.
-fn next_slot(tree: &[u8], chain: u64, genesis: &Hash, head: &Header, root: &Hash) -> Result<u64, String> {
+/// The start of the file with the tree, its records, and how many bytes these have. The hash behind them is left out.
+fn records_of(folder: &str) -> Result<([u8; START], Take<BufReader<File>>, u64), String> {
+    let (mut file, mut start, failed) = (open(folder, TREE)?, [0; START], |error| format!("{TREE}: {error}"));
+    let length = file.get_ref().metadata().map_err(failed)?.len();
+    let count = length.checked_sub(START as u64 + 32).ok_or("the tree is of another block or form")?;
+    file.read_exact(&mut start).map_err(failed)?;
+    Ok((start, file.take(count), count))
+}
+
+/// How many slots the tree has, and how many are dead, by the start of its file, which has to be about this chain and block.
+fn next_slot(folder: &str, chain: u64, genesis: &Hash, head: &Header, root: &Hash) -> Result<(u64, u64), String> {
+    let (tree, mut records, count) = records_of(folder)?;
     let start = [b"N42QMDB\x03", &chain.to_le_bytes()[..], genesis, &head.number.to_le_bytes(), &head.hash(), root].concat();
-    if tree.len() < FRAME || tree[..120] != start || tree[120..128] != tree[128..136] {
+    if tree[..120] != start || tree[120..128] != tree[128..136] {
         return Err("the tree is of another block or form".to_string());
     }
-    let end = tree.len() - 32;
-    if blake3(&tree[..end]) != tree[end..] {
+    let (mut hash, mut part, mut given) = (Blake3::new(), vec![0; 1 << 20], [0; 32]);
+    hash.update(&tree);
+    loop {
+        match records.read(&mut part).map_err(|error| format!("{TREE}: {error}"))? {
+            0 => break,
+            count => hash.update(&part[..count]),
+        }
+    }
+    records.into_inner().read_exact(&mut given).map_err(|error| format!("{TREE}: {error}"))?;
+    if hash.finish() != given {
         return Err("the tree has another hash than its file says".to_string());
     }
-    let slots = u64::from_le_bytes(tree[120..128].try_into().unwrap());
+    let [slots, dead] = [120usize, 136].map(|at| u64::from_le_bytes(tree[at..at + 8].try_into().unwrap()));
     // The shortest record has 41 bytes for one slot, or 43 for a whole twig.
-    Some(slots).filter(|slots| *slots > 0 && *slots <= TWIG * ((end - 144) as u64 / 41 + 1)).ok_or_else(|| "the tree has fewer records than slots".to_string())
+    Some((slots, dead)).filter(|_| slots > 0 && slots <= TWIG * (count / 41 + 1)).ok_or_else(|| "the tree has fewer records than slots".to_string())
 }
