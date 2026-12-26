@@ -21,6 +21,8 @@ It uses no library but Rattle's own: cryptography, storage, consensus and networ
 - **It is a normal node that answers questions.** With `--http` it has a part of Ethereum's JSON-RPC, with the state after each of the last 256
   final blocks, and `n42_getProof` with proofs of the binary state tree, the same bytes as those of gov5 and n42-rs. A node without a
   member's key follows the chain and answers too.
+- **A new node can take the state from its peers.** `--give-state` and `--take-state` are off by default, and only for nodes without a member's key.
+  Don't take a state on a chain that has `--consensus.void-views`: what is taken isn't checked against that setting yet.
 - **`n42` is only for throwaway chains.** [PROFILE1.md](docs/PROFILE1.md) has the steps to more, and [NODE_DESIGN.md](docs/NODE_DESIGN.md) the design
   of the node.
 
