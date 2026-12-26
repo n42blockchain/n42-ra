@@ -1,0 +1,128 @@
+//! Runs a block and compares all that its header says of it, but for the hash of its access list.
+
+use execute::block::{begin, collect, head_of, transact, BlockGas, Refusal, CONSOLIDATIONS, DEPOSITS, WITHDRAWALS};
+use execute::receipt::{bloom, requests_hash, Receipt};
+use execute::transaction::Transaction;
+use execute::world::{to_word, World};
+use profile::number::U256;
+use profile::rlp::{Reader, RlpError};
+use profile::trie::list_root;
+use profile::{Address, Hash};
+
+use crate::body::Block;
+use crate::header::{BLOB_GAS, MOST_BLOBS};
+use crate::state::State;
+
+/// EIP-7594.
+const MOST_BLOBS_OF_ONE: usize = 6;
+/// EIP-8282.
+const BUILDER_DEPOSITS: Address = execute::block::address(0x0000bff4, 0x6984e3725691fa540a8c7589300d8282);
+const BUILDER_EXITS: Address = execute::block::address(0x000064d6, 0x78505ad48f8ccb093bc65613800e8282);
+const DEPOSIT_EVENT: Hash = [
+    0x64, 0x9b, 0xbc, 0x62, 0xd0, 0xe3, 0x13, 0x42, 0xaf, 0xea, 0x4e, 0x5c, 0xd8, 0x2d, 0x40, 0x49, 0xe7, 0xe1, 0xee, 0x91, 0x2f, 0xc0, 0x88, 0x9a, 0xa7,
+    0x90, 0x80, 0x3b, 0xe3, 0x90, 0x38, 0xc5,
+];
+
+/// Why a block isn't good. `Refused(NotSupported)` is no verdict.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Wrong {
+    Refused(Refusal),
+    Blobs(usize),
+    DepositLayout,
+    Withdrawal,
+    /// The header has another one of these.
+    Header(&'static str),
+}
+
+impl From<Refusal> for Wrong {
+    fn from(refusal: Refusal) -> Wrong {
+        Wrong::Refused(refusal)
+    }
+}
+
+/// Runs a block whose header was checked on the one before it. If it isn't good, the state is as before.
+pub fn run(state: &mut State, block: &Block, chain: u64) -> Result<(), Wrong> {
+    let result = run_it(&mut state.world, block, chain);
+    if result.is_err() {
+        state.world.undo();
+        return result;
+    }
+    if state.finish() == block.header.state_root { Ok(()) } else { Err(Wrong::Header("state root")) }
+}
+
+fn run_it(world: &mut World, block: &Block, chain: u64) -> Result<(), Wrong> {
+    let header = &block.header;
+    world.follow(header.number - 1, header.parent);
+    let known = execute::block::Block {
+        chain,
+        parent: header.parent,
+        number: header.number,
+        time: header.time,
+        maker: header.maker,
+        gas_limit: header.gas_limit,
+        base_fee: header.base_fee,
+        evidence_root: header.beacon_root,
+        random: header.random,
+        transactions: &[],
+        rewards: &[],
+    };
+    let blob_price = header.blob_price().ok_or(Wrong::Header("excess blob gas"))?;
+    let head = evm::Block { slot: header.slot, blob_price: to_word(blob_price), ..head_of(&known) };
+    begin(world, &known, &head)?;
+
+    let (mut receipts, mut gas, mut blobs) = (Vec::new(), BlockGas::default(), 0);
+    for (at, transaction) in Transaction::read_with_blobs(&block.transactions, chain).into_iter().enumerate() {
+        if let Ok(Transaction { kind: 3, to, blobs: its, .. }) = &transaction {
+            blobs += its.hashes.len() as u64;
+            let is_count_good = (1..=MOST_BLOBS_OF_ONE).contains(&its.hashes.len()) && blobs <= MOST_BLOBS;
+            if to.is_none() || !is_count_good || its.fee.subtract(blob_price).is_none() || its.hashes.iter().any(|hash| hash[0] != 1) {
+                return Err(Wrong::Blobs(at));
+            }
+        }
+        receipts.push(transact(world, &known, &head, &mut gas, at, transaction)?);
+    }
+    for withdrawal in &block.withdrawals {
+        let (address, amount) = read_withdrawal(withdrawal).map_err(|_| Wrong::Withdrawal)?;
+        let mut account = world.account(&address);
+        account.balance = amount.multiply(1_000_000_000).and_then(|amount| account.balance.add(amount)).ok_or(Wrong::Withdrawal)?;
+        world.set_account(address, account);
+    }
+    let mut requests = deposits(&receipts)?;
+    requests.extend(collect(world, &head, &[(1, WITHDRAWALS), (2, CONSOLIDATIONS), (3, BUILDER_DEPOSITS), (4, BUILDER_EXITS)])?);
+
+    let encoded: Vec<Vec<u8>> = receipts.iter().zip(&block.transactions).map(|(receipt, bytes)| receipt.typed(bytes[0])).collect();
+    let rules = [
+        (gas.regular.max(gas.state) == header.gas_used, "gas used"),
+        (blobs * BLOB_GAS == header.blob_gas_used, "blob gas used"),
+        (list_root(&encoded) == header.receipts_root, "receipts root"),
+        (bloom(&receipts) == header.bloom, "bloom"),
+        (requests_hash(&requests) == header.requests_hash, "requests hash"),
+    ];
+    rules.iter().find(|(holds, _)| !holds).map_or(Ok(()), |(_, what)| Err(Wrong::Header(what)))
+}
+
+fn read_withdrawal(bytes: &[u8]) -> Result<(Address, U256), RlpError> {
+    let mut fields = Reader::new(bytes).list()?;
+    let (_, _) = (fields.u64()?, fields.u64()?);
+    let withdrawal = (fields.array()?, U256::from_u64(fields.u64()?));
+    fields.finish()?;
+    Ok(withdrawal)
+}
+
+/// EIP-6110: one request of all deposits, if there are any. An event holds five strings, each behind its length, and first where they are.
+fn deposits(receipts: &[Receipt]) -> Result<Vec<Vec<u8>>, Wrong> {
+    const LAYOUT: [(usize, u64); 10] = [(0, 160), (32, 256), (64, 320), (96, 384), (128, 512), (160, 48), (256, 32), (320, 8), (384, 96), (512, 8)];
+    let mut request = vec![0];
+    for log in receipts.iter().flat_map(|receipt| &receipt.logs) {
+        if log.address != DEPOSITS || log.topics.first() != Some(&DEPOSIT_EVENT) {
+            continue;
+        }
+        if log.data.len() != 576 || LAYOUT.iter().any(|(at, value)| log.data[*at..at + 32] != U256::from_u64(*value).to_bytes()) {
+            return Err(Wrong::DepositLayout);
+        }
+        for (at, length) in &LAYOUT[5..] {
+            request.extend_from_slice(&log.data[at + 32..at + 32 + *length as usize]);
+        }
+    }
+    Ok(if request.len() > 1 { vec![request] } else { Vec::new() })
+}
