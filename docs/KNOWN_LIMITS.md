@@ -44,7 +44,7 @@
   with made-up blocks of 4,000 and of 40,000 writes, and not yet with other clients. Full blocks of 480 million
   gas with the cheapest writes leave only about 8 states. Receipts and logs are kept only while `--http` is on, and not of a block with
   more than 8 MiB of them, which needs over 60 million gas. The others are missing, and a question about them gets an error too, or `null` if it names a transaction. They are never
-  removed, all their places are in memory, and a start reads them all. On disk they take about 160 bytes a transaction, by 3232 small ones
+  removed but by `--keep`. The places of the last 262,144 transactions are in memory, those of older ones in files, and a start reads all receipts and makes these files again. On disk they take about 160 bytes a transaction, by 3232 small ones
   in 237 blocks. A fault of their disk stops the member, as any other does.
   Questions run on the thread that runs the blocks: one of them can hold it for a call of a block's gas, and all together for a
   fifth of the time. Under a flood of such calls an answer took up to 15 s, and the member still led in time. There are at most 32 callers, and others are refused, 1 MiB in a question, 100,000 blocks, 10,000 logs and about 16 MiB in an answer.
