@@ -1,6 +1,7 @@
 #!/bin/bash
 # take.sh: a throwaway chain of four members of ra that give their state. A node without a member's key takes it after 60 blocks, and goes on.
-# It ends then, starts without the flag, and once more. Refused have to be: a member's key with the flag, the flag again, and a member's key later.
+# It ends then, starts without the flag, and once more. Then member 3 stops for good, takes the state into an empty folder, and votes again with a floor.
+# Refused have to be: the flag again, and a member without a floor, or on the folder of another node.
 # BASE is the first of six ports (27141). It needs `./build.sh release`. All stays in the folder that it prints.
 set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
@@ -32,17 +33,28 @@ refused() { # LOG: whether the one that has just begun ends by itself, and not w
   if kill -0 "$new" 2> /dev/null || wait "$new"; then fail "it wasn't refused" "$1"; fi; echo "refused: $(tail -n 1 "$folder/$1" | cut -c1-160)"
 }
 reach log-0 60 240; key first
-cp "$folder/keys-0" "$folder/keys-asmember"; begin asmember $((base + 5)) log-asmember --take-state $(others 9); refused log-asmember
 from=$(last log-0) since=$SECONDS; begin first $((base + 4)) log-first --take-state $(others 9)
 for _ in {1..180}; do kill -0 "$new" 2> /dev/null || break; sleep 0.5; done
 kill -0 "$new" 2> /dev/null && fail "it has no state after 90 s" log-first; wait "$new" || fail "it didn't end well" log-first
 echo "the state was here after $((SECONDS - since)) s: $(($(stat -c %s "$folder/first/state/entries") / 128)) entries"; cat "$folder/log-first"
 begin first $((base + 4)) log-again --take-state $(others 9); refused log-again
-# With a member's key it may not go on from there, whatever is said of the floor.
+# With a member's key it may not go on from there once it has started, and never as a new one.
 { grep "^bls" "$folder/keys-0"; cat "$folder/keys-first"; } > "$folder/keys-member"; chmod 600 "$folder/keys-member"; cp -r "$folder/first" "$folder/member"
 begin member $((base + 5)) log-member --new $(others 9); refused log-member
 begin first $((base + 4)) log-after $(others 9); reach log-after $((from + 20)) 60; same log-after
 least=$(awk '$2 == "final" { print $3; exit }' "$folder/log-after"); [ "$least" -gt $((from - 10)) ] || fail "it ran old blocks, from $least" log-after
 kill "$new"; wait "$new" || true
 begin first $((base + 4)) log-later $(others 9); reach log-later $(($(last log-0) + 5)) 60; same log-later
+# The three others go on without member 3. The least floor is two tenures of 8 views above all that it may have signed.
+kill "${pids[3]}"; wait "${pids[3]}" || true
+signed() { sed -n 's/.*own signature .* view=\([0-9]*\) .*/\1/p' "$folder/$1" | sort -n; }
+floor=$(($(signed log-3 | tail -n 1) + 24))
+mkdir "$folder/back"; cp "$folder/keys-3" "$folder/keys-back"
+begin back $((base + 3)) log-back-takes --take-state $(others 3); wait "$new" || fail "member 3 got no state" log-back-takes
+begin back $((base + 3)) log-back-refused $(others 3); refused log-back-refused
+begin back $((base + 3)) log-back --floor "$floor" $(others 3)
+since=$SECONDS; until [ -n "$(signed log-back)" ]; do [ $((SECONDS - since)) -lt 120 ] || fail "member 3 never signs again" log-back; sleep 0.5; done
+[ "$(signed log-back | head -n 1)" -gt "$floor" ] || fail "member 3 signed below its floor $floor" log-back
+awk '/may sign above view/ { may = 1 } /own signature/ { exit !may }' "$folder/log-back" || fail "member 3 signed before a commit above its floor" log-back
+same log-back; echo "member 3 signed up to view $((floor - 24)), and with the floor $floor again from view $(signed log-back | head -n 1) on"
 echo "passed in $SECONDS s: the first block that it ran is $least"

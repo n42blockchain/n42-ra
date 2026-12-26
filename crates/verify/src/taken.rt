@@ -18,7 +18,7 @@ use store::log::Log;
 
 use crate::archive::{begin, of_state};
 use crate::chain::{Chain, Known};
-use crate::checks::{shown, view_of, Checks, Results, Tip};
+use crate::checks::{shown, view_of, Checks, Results, Tip, VOID};
 use crate::state::State;
 
 /// `BLOCKHASH` needs so many of the last blocks.
@@ -28,56 +28,60 @@ const TWIG: usize = 2048;
 /// The block after which the state is taken, as final headers show it.
 pub struct Base {
     pub tip: Tip,
+    /// The next one. It is final too, and its header has the root of the state.
+    pub next: Header,
     /// The certificate of its commit.
     proof: Certificate,
     known: Known,
+    /// What the operator has to know.
+    pub warning: Option<String>,
 }
 
 impl Base {
-    /// The newest block up to `newest` with a certificate of its commit in these headers, and with a later one that has that too. Only the header after a
-    /// block has the root of its state, and only a commit says that this header counts. Each of them has to be the parent of the next.
-    pub fn find(checks: &Checks, headers: &[Header], newest: u64) -> Option<Base> {
-        let (first, genesis) = (headers.first()?, checks.genesis.header.hash());
+    /// The newest block up to `newest` whose next one has a certificate of its commit in these headers. Each of them has to be the parent of the next.
+    /// An error is about final blocks, so no other peer can help.
+    pub fn find(checks: &Checks, headers: &[Header], newest: u64) -> Result<Option<Base>, String> {
+        let Some(first) = headers.first() else { return Ok(None) };
         let hashes: Vec<Hash> = headers.iter().map(|header| header.hash()).collect();
         let is_next = |at: usize| headers[at].parent == hashes[at - 1] && headers[at].number.checked_sub(first.number) == Some(at as u64);
-        if first.number == 0 || (first.number == 1 && first.parent != genesis) || !(1..headers.len()).all(is_next) {
-            return None;
+        if first.number == 0 || (first.number == 1 && first.parent != checks.genesis.header.hash()) || !(1..headers.len()).all(is_next) {
+            return Ok(None);
         }
-        // The last of them that is final for sure, and with it all before it.
-        let mut last = None;
-        for at in (0..headers.len()).rev() {
-            let Some(proof) = shown(&headers[at]) else { continue };
-            let Certificate::Of { block, .. } = &proof else { continue };
-            let Some(named) = hashes[..at].iter().position(|hash| hash == block).filter(|named| last != Some(*named)) else { continue };
-            if !proof.is_valid(Phase::Commit, &checks.committee) {
-                continue;
-            }
-            if last.is_none_or(|last| named > last) {
-                last = Some(named);
-                continue;
-            }
-            if headers[named].number > newest || (first.number > 1 && named + 1 < NEEDED) {
-                continue;
-            }
-            return Some(Base::after(genesis, headers, named, proof));
-        }
-        None
+        let least = if first.number > 1 { NEEDED } else { 1 };
+        let place = |proof: &Certificate| hashes.iter().position(|hash| matches!(proof, Certificate::Of { block, .. } if block == hash));
+        let mut shown: Vec<(usize, Certificate)> = headers.iter().filter_map(shown).filter_map(|proof| Some((place(&proof)?, proof))).collect();
+        shown.retain(|(at, _)| *at >= least && headers[*at - 1].number <= newest);
+        shown.sort_by_key(|(at, _)| *at);
+        let found = shown.into_iter().rev().find(|(_, proof)| proof.is_valid(Phase::Commit, &checks.committee));
+        found.map(|(at, proof)| Base::under(checks, &headers[..=at], proof)).transpose()
     }
 
-    /// The block at this place, with the next one behind it. All of them were checked, each is the parent of the next, and `proof` is for this one or that.
-    pub(crate) fn after(genesis: Hash, headers: &[Header], named: usize, proof: Certificate) -> Base {
-        let from = (named + 1).saturating_sub(NEEDED);
-        let mut known: Known = (from..=named).map(|at| (headers[at].hash(), (headers[at].number, view_of(&headers[at])))).collect();
-        if headers[0].number == 1 && named + 1 < NEEDED {
-            known.insert(genesis, (0, 0));
+    /// The block before the last of these headers, which `proof` names. All before were checked, and each is the parent of the next.
+    pub(crate) fn under(checks: &Checks, headers: &[Header], proof: Certificate) -> Result<Base, String> {
+        let [.., head, next] = headers else { return Err("there are too few headers".to_string()) };
+        if let Some(void) = &checks.committee.void {
+            if let Some(view) = headers.iter().find_map(|header| void.of_header(header)).or(Some(proof.view()).filter(|view| void.has(*view))) {
+                return Err(format!("{VOID}{view}"));
+            }
         }
-        let newest = match shown(&headers[named]) {
+        if !proof.is_valid(Phase::Commit, &checks.committee) {
+            return Err("the committee of this chain didn't sign the certificate".to_string());
+        }
+        let first = headers[0].number;
+        let header = |number: u64| headers.get(number.checked_sub(first)? as usize).cloned();
+        let warning = checks.take_void(&header, view_of(&headers[0]), next.number, &proof)?;
+        let before = &headers[..headers.len() - 1];
+        let mut known: Known = before[before.len().saturating_sub(NEEDED)..].iter().map(|header| (header.hash(), (header.number, view_of(header)))).collect();
+        if first == 1 && before.len() < NEEDED {
+            known.insert(checks.genesis.header.hash(), (0, 0));
+        }
+        let newest = match shown(head) {
             Some(Certificate::Of { view, block, .. }) => (view, known.get(&block).map_or(0, |(number, _)| *number)),
             _ => (0, 0),
         };
-        let results = Results::in_header(&headers[named + 1]);
-        let tip = Tip { head: headers[named].clone(), results, requests: Vec::new(), receipts: Vec::new(), details: String::new(), newest };
-        Base { tip, proof, known }
+        let results = Results::in_header(next);
+        let tip = Tip { head: head.clone(), results, requests: Vec::new(), receipts: Vec::new(), details: String::new(), newest };
+        Ok(Base { tip, next: next.clone(), proof, known, warning })
     }
 
     /// A page of the state after this block that begins with this twig. Its number and hash of the block aren't under the root.
@@ -196,7 +200,7 @@ impl<D: Disk> Taking<D> {
         if self.left().is_some() || !self.lacks.is_empty() {
             return Err("the state isn't whole".to_string());
         }
-        let Base { tip, proof, known } = self.base;
+        let Base { tip, proof, known, .. } = self.base;
         let mut tree = Twigs::decode(&mut Reader::new(&self.tree.finish())).ok_or("the state can't be read again")?;
         if tree.root() != tip.results.state_root {
             return Err("the state has another root than its pieces".to_string());
