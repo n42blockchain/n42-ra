@@ -141,6 +141,8 @@
   A record of the second form is taken over at the first start. After that there is no way back for the folder: an earlier version can't read the new form, and takes the record for a damaged one.
 - **An answer with blocks is unpacked up to 64 MiB a block,** though the chain's gas allows about 1 MB. `n42` has at most 16 such questions open at
   once, so peers that answer falsely can fill 1 GiB, beside the 256 MiB of whole blocks that may wait.
+- **A block whose transactions all depend on each other gains nothing from several threads.** With 2000 calls that write the same slot, one
+  took about 4.3 microseconds on a busy computer, against about 2 for calls that don't meet. The gas limit bounds this as before.
 - **`n42` ends if the computer's clock goes back by more than a second,** with 75, so a service starts it again. Its deadlines would be too far away. A start with the right time
   goes on. If it jumps forward, the member gives up its view once.
 - **The same message can't go out twice by gossip within 30 s,** as the standard has it. A member that connects

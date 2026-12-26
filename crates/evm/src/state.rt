@@ -1,11 +1,12 @@
 //! What a transaction reads and changes. Every change can be taken back, down to a mark.
 
-use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 
-use crypto::keccak256;
+use crypto::{keccak256, NO_CODE};
 
+use crate::precompile;
 use crate::word::Word;
 use crate::{Address, Hash, Log};
 
@@ -13,7 +14,8 @@ use crate::{Address, Hash, Log};
 pub trait Source {
     /// An account that doesn't exist is an empty one.
     fn account(&self, address: &Address) -> Account;
-    fn code(&self, hash: &Hash) -> Vec<u8>;
+    /// It is shared, so that the places for jumps are found once for all transactions.
+    fn code(&self, hash: &Hash) -> Arc<Code>;
     fn slot(&self, address: &Address, slot: &Hash) -> Word;
     /// Whether this account has storage, but neither a nonce nor a code.
     fn has_only_storage(&self, address: &Address) -> bool;
@@ -30,8 +32,8 @@ pub struct Account {
 }
 
 impl Account {
-    pub fn is_empty(&self, no_code: &Hash) -> bool {
-        self.nonce == 0 && self.balance.is_zero() && self.code_hash == *no_code
+    pub fn is_empty(&self) -> bool {
+        self.nonce == 0 && self.balance.is_zero() && self.code_hash == NO_CODE
     }
 }
 
@@ -39,12 +41,12 @@ impl Account {
 pub struct Code {
     pub bytes: Vec<u8>,
     /// Found at the first jump, as many codes are only read.
-    targets: OnceCell<Vec<u64>>,
+    targets: OnceLock<Vec<u64>>,
 }
 
 impl Code {
     pub fn new(bytes: Vec<u8>) -> Code {
-        Code { bytes, targets: OnceCell::new() }
+        Code { bytes, targets: OnceLock::new() }
     }
 
     fn find_targets(bytes: &[u8]) -> Vec<u64> {
@@ -86,6 +88,8 @@ pub fn delegation(to: &Address) -> Vec<u8> {
 
 #[derive(Clone)]
 struct Known {
+    /// Before the transaction.
+    first: Account,
     account: Account,
     is_warm: bool,
     /// Created and destroyed in this transaction (EIP-6780).
@@ -115,14 +119,16 @@ pub struct Mark {
 
 pub struct State<'a, S: Source> {
     pub source: &'a S,
+    /// The maker of the block in a transaction, where its account and the precompiles are warm from the start.
+    pub maker: Option<Address>,
     accounts: BTreeMap<Address, Known>,
     slots: BTreeMap<(Address, Hash), Slot>,
     /// EIP-1153: these last for the transaction only.
     passing: BTreeMap<(Address, Hash), Word>,
-    codes: BTreeMap<Hash, Rc<Code>>,
+    /// Each with a count of this transaction's own, as threads that all count at one place wait for each other.
+    codes: BTreeMap<Hash, Rc<Arc<Code>>>,
     changes: Vec<Change>,
     pub logs: Vec<Log>,
-    pub no_code: Hash,
 }
 
 /// What a store found: the values before the transaction and before the store.
@@ -136,13 +142,13 @@ impl<'a, S: Source> State<'a, S> {
     pub fn new(source: &'a S) -> State<'a, S> {
         State {
             source,
+            maker: None,
             accounts: BTreeMap::new(),
             slots: BTreeMap::new(),
             passing: BTreeMap::new(),
             codes: BTreeMap::new(),
             changes: Vec::new(),
             logs: Vec::new(),
-            no_code: keccak256(&[]),
         }
     }
 
@@ -173,7 +179,8 @@ impl<'a, S: Source> State<'a, S> {
             return known.clone();
         }
         let account = self.source.account(address);
-        let known = Known { account, is_warm: false, is_new: false, is_destroyed: false };
+        let is_warm = self.maker.is_some_and(|maker| *address == maker || precompile::number(address).is_some());
+        let known = Known { first: account.clone(), account, is_warm, is_new: false, is_destroyed: false };
         self.accounts.insert(*address, known.clone());
         known
     }
@@ -188,8 +195,7 @@ impl<'a, S: Source> State<'a, S> {
     }
 
     pub fn is_empty(&mut self, address: &Address) -> bool {
-        let account = self.account(address);
-        account.is_empty(&self.no_code)
+        self.account(address).is_empty()
     }
 
     /// Returns whether the account was cold.
@@ -242,7 +248,7 @@ impl<'a, S: Source> State<'a, S> {
     /// Begins a contract. Returns `false`, with nothing changed, if its address is taken, which storage alone does too (EIP-7610).
     pub fn begin(&mut self, address: &Address) -> bool {
         let known = self.known(address);
-        if known.account.nonce != 0 || known.account.code_hash != self.no_code || self.source.has_only_storage(address) {
+        if known.account.nonce != 0 || known.account.code_hash != NO_CODE || self.source.has_only_storage(address) {
             return false;
         }
         let mut after = known.clone();
@@ -252,17 +258,16 @@ impl<'a, S: Source> State<'a, S> {
         true
     }
 
-    pub fn code(&mut self, hash: &Hash) -> Rc<Code> {
+    pub fn code(&mut self, hash: &Hash) -> Rc<Arc<Code>> {
         if let Some(code) = self.codes.get(hash) {
             return code.clone();
         }
-        let bytes = if *hash == self.no_code { Vec::new() } else { self.source.code(hash) };
-        let code = Rc::new(Code::new(bytes));
+        let code = Rc::new(if *hash == NO_CODE { Arc::new(Code::new(Vec::new())) } else { self.source.code(hash) });
         self.codes.insert(*hash, code.clone());
         code
     }
 
-    pub fn code_of(&mut self, address: &Address) -> Rc<Code> {
+    pub fn code_of(&mut self, address: &Address) -> Rc<Arc<Code>> {
         let hash = self.account(address).code_hash;
         self.code(&hash)
     }
@@ -270,7 +275,7 @@ impl<'a, S: Source> State<'a, S> {
     pub fn set_code(&mut self, address: &Address, code: Vec<u8>) {
         let hash = keccak256(&code);
         if !self.codes.contains_key(&hash) {
-            self.codes.insert(hash, Rc::new(Code::new(code)));
+            self.codes.insert(hash, Rc::new(Arc::new(Code::new(code))));
         }
         let known = self.known(address);
         let mut after = known.clone();
@@ -344,12 +349,12 @@ impl<'a, S: Source> State<'a, S> {
             let mut account = known.account;
             if known.is_destroyed {
                 account.nonce = 0;
-                account.code_hash = self.no_code;
+                account.code_hash = NO_CODE;
                 destroyed.insert(address, ());
             }
-            let old = self.source.account(&address);
+            let old = known.first;
             if account != old {
-                if account.code_hash != old.code_hash && account.code_hash != self.no_code {
+                if account.code_hash != old.code_hash && account.code_hash != NO_CODE {
                     if let Some(code) = self.codes.remove(&account.code_hash) {
                         result.codes.push((account.code_hash, code.bytes.clone()));
                     }

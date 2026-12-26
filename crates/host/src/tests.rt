@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs::read_to_string;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use bls::SecretKey;
 use keep::blocks::Origin;
@@ -25,6 +25,7 @@ use profile::views::Marks;
 use profile::Hash;
 use store::disk::Disk;
 use store::faulty::FaultyDisk;
+use store::log::Log;
 use verify::archive::Sizes;
 use verify::body;
 use verify::chain::Chain;
@@ -518,6 +519,43 @@ fn a_true_seal_brings_no_wrong_block_in() {
     assert_eq!(other.arrived(&whole), Ok(link));
 }
 
+/// A header doesn't make up for transactions that aren't its own, whether the block is sent or asked for, comes in a range or from a file,
+/// or was on the disk. None of them is looked at again before it runs.
+#[test]
+fn wrong_transactions_come_in_on_no_way() {
+    let (mut worker, _, genesis, start) = fresh(17);
+    let now = start + own().settings.interval_ms;
+    let link = worker.build(4, &genesis, &Certificate::Start, now, &sealer(4)).unwrap();
+    let whole = worker.bytes(&link.hash).unwrap();
+    let block = worker.checks().read(&whole, body::header(&whole).unwrap()).unwrap();
+    let wrong = Recorded { transactions: vec![vec![2; 9]], ..block };
+    let bytes = body::write(&wrong);
+    const WHY: &str = "transactions have another root";
+
+    let (mut other, ..) = fresh(18);
+    for job in [Job::Arrived { block: bytes.clone() }, Job::Range { blocks: vec![bytes.clone()] }] {
+        let done = work(&mut other, job, now, &sealer(4));
+        assert!(done.wrong.unwrap().contains(WHY) && done.arrived.is_empty());
+        assert_eq!(other.counts(), (0, 0));
+    }
+    let mut chain = Chain::start(own()).unwrap();
+    assert!(chain.add(&wrong).unwrap_err().what.contains(WHY));
+    assert_eq!(chain.head().number, 0);
+
+    let start = |archive: &FaultyDisk, blocks: &FaultyDisk| Worker::open(archive.clone(), FaultyDisk::new(99), blocks.clone(), Chain::start(own()).unwrap(), SIZES).err();
+    let disk = FaultyDisk::new(1);
+    keep::blocks::Blocks::open(disk.clone()).unwrap().0.put(link.hash, 4, Origin::Check, &bytes).unwrap();
+    assert!(start(&FaultyDisk::new(2), &disk).unwrap().contains(WHY));
+    // A whole block in one record, and the certificate of its commit.
+    let disk = FaultyDisk::new(3);
+    let (mut log, _) = Log::open(disk.clone(), SIZES.segment).unwrap();
+    log.append(&[&[3][..], &bytes].concat()).unwrap();
+    log.append(&[&[4][..], &proof(4, link.hash).encode()].concat()).unwrap();
+    log.commit().unwrap();
+    drop(log);
+    assert!(start(&disk, &FaultyDisk::new(4)).unwrap().contains(WHY));
+}
+
 /// What a crash between the archive and the log leaves, and a file whose content is another block than its name says.
 #[test]
 fn a_start_cleans_the_log() {
@@ -863,6 +901,64 @@ fn a_commit_and_blocks_are_given() {
         assert_eq!(give(&mut worker, RANGE_2, &wrong), refused(INVALID));
     }
     assert_eq!(give(&mut worker, COMMIT, &[0; 39]), refused(INVALID));
+}
+
+/// Contracts, writes, failures, requests and transfers side by side: the block ends as if they had run one after the other.
+#[test]
+fn a_block_that_runs_side_by_side_ends_the_same() {
+    let genesis = Genesis::read(&std::fs::read_to_string("testdata/recorded/contracts-genesis.json").unwrap()).unwrap();
+    let chain = genesis.settings.chain;
+    let mut world = execute::world::World::new(&genesis);
+    let mut accounts = Vec::new();
+    for number in 1..=40u8 {
+        let account = crate::transfer::Account::new(secp::SecretKey::from_bytes(&[number; 32]).unwrap()).unwrap();
+        world.set_account(account.address, Account { nonce: 0, balance: U256::from_u64(u64::MAX), code_hash: profile::account::NO_CODE });
+        accounts.push(account);
+    }
+    let mut root = world.finish().0;
+    let mut other = world.clone();
+    let state = Arc::new(verify::state::State::open(FaultyDisk::new(1)).unwrap());
+    world.keep_in(state.clone());
+    let shared = accounts[0].contract(0);
+    for number in 1..=9u64 {
+        // The last block has only writes to one slot, and each costs what the one before it left there.
+        let mut transactions: Vec<Vec<u8>> = accounts.iter_mut().zip(1u8..).flat_map(|(account, value)| {
+            let mut input = [0u8; 64];
+            input[63] = value % 2;
+            if number < 9 { account.work(chain).unwrap() } else { vec![account.send(chain, &shared, 0, 600_000, &input).unwrap()] }
+        }).collect();
+        // The second one of the same sender has to wait for the first.
+        if number == 6 {
+            transactions.extend(accounts.iter_mut().flat_map(|account| account.work(chain).unwrap()));
+        }
+        let gas: u64 = execute::block::read_all(&transactions, chain).iter().map(|read| read.as_ref().unwrap().gas).sum();
+        let run = |world: &mut execute::world::World, gas_limit: u64| {
+            execute::block::execute(world, &execute::block::Block {
+                chain,
+                number,
+                time: number,
+                parent: [number as u8; 32],
+                maker: if number % 2 == 0 { [0xaa; 20] } else { crate::transfer::Account::new(secp::SecretKey::from_bytes(&[40; 32]).unwrap()).unwrap().address },
+                gas_limit,
+                base_fee: U256::from_u64(7),
+                evidence_root: [0; 32],
+                random: [0; 32],
+                transactions: &transactions,
+                rewards: &[],
+            })
+            .unwrap()
+        };
+        // Those that declare more than the block has run one after the other.
+        // This one comes from the disk before each block, so several threads read there.
+        state.write(&world.take_fresh()).unwrap();
+        let mut out = prim::Writer::new();
+        world.encode(&mut out);
+        world = execute::world::World::decode(&mut prim::Reader::new(&out.finish()), &genesis, &root).unwrap();
+        world.load(state.clone()).unwrap();
+        let outcome = run(&mut world, 480_000_000);
+        root = outcome.state_root;
+        assert_eq!(outcome, run(&mut other, gas - 1));
+    }
 }
 
 /// Another node asks for all of the state, as the bytes of the common protocol have it, and checks each piece against the header.

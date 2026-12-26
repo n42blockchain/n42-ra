@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crypto::keccak256;
-use execute::block::{read_all, Refusal};
+use execute::block::{read_all, Read, Refusal};
 use execute::branches::{BranchError, Branches};
 use execute::include;
 use execute::receipt::rewards_root;
@@ -376,18 +376,19 @@ impl<D: Disk> Worker<D> {
             }
             return Verdict::NotYet;
         }
+        let mut reads = Vec::new();
         if !self.may_get_vote.contains(hash) {
             let world = match self.branches.world(&block.header.parent) {
                 Ok(world) => world,
                 Err(error) => return self.failed(error),
             };
-            let reads = read_all(&block.transactions, self.checks.genesis.settings.chain);
+            reads = read_all(&block.transactions, self.checks.genesis.settings.chain);
             if let Err(include::Problem { rule, at }) = include::check(world, &reads, block.header.base_fee, block.header.gas_limit) {
                 let at = at.map_or(String::new(), |at| format!(" of transaction {at}"));
                 return self.refuse(hash, &format!("no vote by the rule {rule}{at}"));
             }
         }
-        let verdict = self.import(hash, Origin::Check);
+        let verdict = self.import(hash, Origin::Check, &reads);
         if verdict == Verdict::Good {
             self.may_get_vote.insert(*hash);
         }
@@ -396,14 +397,14 @@ impl<D: Disk> Worker<D> {
 
     /// Runs a block that a quorum has signed, or one before it.
     pub fn run(&mut self, hash: &Hash) -> Verdict {
-        self.import(hash, Origin::Run)
+        self.import(hash, Origin::Run, &[])
     }
 
-    fn import(&mut self, hash: &Hash, origin: Origin) -> Verdict {
+    fn import(&mut self, hash: &Hash, origin: Origin, reads: &[Read]) -> Verdict {
         if self.problem.is_some() {
             return Verdict::NotYet;
         }
-        let verdict = self.execute(hash, false);
+        let verdict = self.execute(hash, false, reads);
         if verdict != Verdict::Good {
             return verdict;
         }
@@ -417,8 +418,8 @@ impl<D: Disk> Worker<D> {
     }
 
     /// Runs a block if it hasn't run, and keeps nothing of it on the disk. One that this member is making can still be
-    /// given up if it needs what this program can't do.
-    fn execute(&mut self, hash: &Hash, is_draft: bool) -> Verdict {
+    /// given up if it needs what this program can't do. `reads` is as `Branches::run` has it.
+    fn execute(&mut self, hash: &Hash, is_draft: bool, reads: &[Read]) -> Verdict {
         let Some(block) = self.here.get(hash) else { return Verdict::NotYet };
         if !self.tips.contains_key(hash) {
             let Some(parent) = self.tips.get(&block.header.parent) else { return Verdict::NotYet };
@@ -431,7 +432,7 @@ impl<D: Disk> Worker<D> {
                 Ok(shown) => shown,
                 Err(problem) => return self.refuse(hash, &format!("{}\n{}", problem.what, problem.details)),
             };
-            let outcome = match self.branches.run(&self.checks.to_run(block)) {
+            let outcome = match self.branches.run(&self.checks.to_run(block), reads) {
                 Ok(outcome) => outcome,
                 // Nobody knows here what comes of it, so nothing that comes after it can be judged either.
                 Err(BranchError::Refused(Refusal::NotSupported(what))) if !is_draft => {
@@ -616,7 +617,7 @@ impl<D: Disk> Worker<D> {
     /// `proof` is the certificate of the newest commit that the leader knows. The time is the start of the slot at `now`.
     pub fn build(&mut self, view: u64, parent: &Hash, proof: &Certificate, now: Time, seal: &Seal<'_>) -> Result<Link, String> {
         for _ in 0..TRIES {
-            let transactions = self.choose(parent)?;
+            let (transactions, reads) = self.choose(parent)?;
             if transactions.is_empty() {
                 break;
             }
@@ -624,7 +625,7 @@ impl<D: Disk> Worker<D> {
             let link = self.build_with(transactions, view, parent, proof, now, seal)?;
             // The pool follows the rules of a block, so but for a deposit in a bad form this only fails if there is a fault. A
             // view without a block would be worse.
-            if self.execute(&link.hash, true) == Verdict::Good {
+            if self.execute(&link.hash, true, &reads) == Verdict::Good {
                 return Ok(link);
             }
             self.here.remove(&link.hash);
@@ -640,9 +641,9 @@ impl<D: Disk> Worker<D> {
         self.build_with(Vec::new(), view, parent, proof, now, seal)
     }
 
-    fn choose(&mut self, parent: &Hash) -> Result<Vec<Vec<u8>>, String> {
+    fn choose(&mut self, parent: &Hash) -> Result<(Vec<Vec<u8>>, Vec<Read>), String> {
         if self.pool.len() == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let head = &self.tips.get(parent).ok_or("the parent hasn't run")?.head;
         let base_fee = head.next_base_fee().ok_or("there is no next base fee")?;
@@ -656,11 +657,12 @@ impl<D: Disk> Worker<D> {
             }
         };
         let mut pick = self.pool.pick(world, number, base_fee, self.checks.genesis.settings.gas_limit, MOST_BYTES);
-        let mut transactions = Vec::new();
+        let (mut transactions, mut reads) = (Vec::new(), Vec::new());
         while let Some(waiting) = pick.next() {
             transactions.push(waiting.bytes.clone());
+            reads.push(Ok(waiting.transaction.clone()));
         }
-        Ok(transactions)
+        Ok((transactions, reads))
     }
 
     fn build_with(

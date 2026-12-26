@@ -3,8 +3,13 @@
 //! What this can't run yet is refused as not supported. That isn't a verdict on the block, and a caller must stop
 //! there.
 
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use crypto::keccak256;
-use evm::{run_system, End, NotSupported, Source, Trace};
+use evm::{run_system, End, NotSupported, Source, Trace, Word};
+use prim::parts::{both, by_parts, in_parts};
 use profile::number::U256;
 use profile::twigs::Change;
 use profile::{Address, Hash};
@@ -41,7 +46,7 @@ pub struct Outcome {
     pub gas_used: u64,
     pub receipts: Vec<Receipt>,
     /// For a report if a root is wrong.
-    pub changes: Vec<Change>,
+    pub changes: Arc<Vec<Change>>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -100,44 +105,52 @@ const fn address(high: u32, low: u128) -> Address {
 /// This is the rule for importing a block, and not enough to vote for it: before the first round a member has to check
 /// more (rule AM19). For instance, no sender may need ether that it only gets in the same block.
 pub fn execute(world: &mut World, block: &Block<'_>) -> Result<Outcome, Refusal> {
-    let ran = run_or_undo(world, block)?;
-    let (state_root, changes) = world.finish();
-    Ok(outcome(ran, state_root, changes))
+    let ran = run_or_undo(world, block, &[])?;
+    let ((state_root, changes), hashes) = beside(&ran.receipts, || world.finish());
+    Ok(outcome(ran, hashes, state_root, Arc::new(changes)))
 }
 
-/// The same for a block that isn't final, so that it can be taken back later.
-pub fn execute_for_now(world: &mut World, block: &Block<'_>) -> Result<(Outcome, Step), Refusal> {
-    let ran = run_or_undo(world, block)?;
-    let step = world.finish_for_now();
-    Ok((outcome(ran, step.root(), step.changes().to_vec()), step))
+/// The same for a block that isn't final, so that it can be taken back later. `reads` has what `read_all` gives for its transactions, or nothing.
+pub fn execute_for_now(world: &mut World, block: &Block<'_>, reads: &[Read]) -> Result<(Outcome, Step), Refusal> {
+    let ran = run_or_undo(world, block, reads)?;
+    let (step, hashes) = beside(&ran.receipts, || world.finish_for_now());
+    Ok((outcome(ran, hashes, step.root(), step.changes().clone()), step))
 }
 
-fn run_or_undo(world: &mut World, block: &Block<'_>) -> Result<Ran, Refusal> {
-    let result = run(world, block);
+/// Ends the state, and makes the root of the receipts and their bloom filter at the same time.
+fn beside<T>(receipts: &[Receipt], finish: impl FnOnce() -> T) -> (T, (Hash, [u8; 256])) {
+    let is_worth = receipts.len() >= 32;
+    both(is_worth, finish, || both(is_worth, || receipts_root(receipts), || bloom(receipts)))
+}
+
+fn run_or_undo(world: &mut World, block: &Block<'_>, reads: &[Read]) -> Result<Ran, Refusal> {
+    let result = run(world, block, reads);
     if result.is_err() {
         world.undo();
     }
     result
 }
 
-fn outcome(ran: Ran, state_root: Hash, changes: Vec<Change>) -> Outcome {
-    let Ran { receipts, requests, gas_used } = ran;
+fn outcome(ran: Ran, (receipts_root, bloom): (Hash, [u8; 256]), state_root: Hash, changes: Arc<Vec<Change>>) -> Outcome {
+    let Ran { receipts, requests, gas_used, .. } = ran;
     Outcome {
         state_root,
-        receipts_root: receipts_root(&receipts),
+        receipts_root,
         requests_hash: requests_hash(&requests),
         requests,
-        bloom: bloom(&receipts),
+        bloom,
         gas_used,
         receipts,
         changes,
     }
 }
 
-struct Ran {
-    receipts: Vec<Receipt>,
+pub(crate) struct Ran {
+    pub receipts: Vec<Receipt>,
     requests: Vec<Vec<u8>>,
     gas_used: u64,
+    /// How many transactions did in their turn what they had done before it.
+    pub ahead: usize,
 }
 
 /// What the EVM knows of a block.
@@ -155,7 +168,7 @@ pub fn head_of(block: &Block<'_>) -> evm::Block {
     }
 }
 
-fn run(world: &mut World, block: &Block<'_>) -> Result<Ran, Refusal> {
+pub(crate) fn run(world: &mut World, block: &Block<'_>, known: &[Read]) -> Result<Ran, Refusal> {
     let before = block.number.checked_sub(1).ok_or(Refusal::NotSupported("genesis"))?;
     world.follow(before, block.parent);
     let head = head_of(block);
@@ -165,13 +178,23 @@ fn run(world: &mut World, block: &Block<'_>) -> Result<Ran, Refusal> {
         world.apply(changes);
     }
 
-    let mut receipts = Vec::new();
-    let mut gas = BlockGas::default();
+    let (mut receipts, mut ahead) = (Vec::new(), 0);
+    let (mut gas, mut to_try) = (BlockGas::default(), block.gas_limit);
     // A batch is read when all before it is good, so a bad transaction at the start doesn't make this read a large block.
-    for batch in block.transactions.chunks(BATCH) {
-        for transaction in read_all(batch, block.chain) {
-            let at = receipts.len();
-            receipts.push(transact(world, block, &head, &mut gas, at, transaction)?);
+    let is_known = known.len() == block.transactions.len();
+    for (number, batch) in block.transactions.chunks(BATCH).enumerate() {
+        let new = if is_known { Vec::new() } else { read_all(batch, block.chain) };
+        let reads = if is_known { &known[number * BATCH..][..batch.len()] } else { &new[..] };
+        world.begin_batch();
+        for (transaction, tried) in reads.iter().zip(try_all(world, block, &head, reads, &mut to_try)) {
+            let done = match tried {
+                Some(tried) if has_room(block, &gas, tried.gas) && !tried.read.iter().any(|(address, slot)| world.is_new(address, slot)) => {
+                    ahead += 1;
+                    tried.done
+                }
+                _ => run_one(world, block, &head, &gas, receipts.len(), transaction.clone())?,
+            };
+            receipts.push(settle(world, block, &mut gas, done)?);
         }
     }
 
@@ -196,7 +219,7 @@ fn run(world: &mut World, block: &Block<'_>) -> Result<Ran, Refusal> {
         account.balance = account.balance.add(*amount).unwrap_or(U256::MOST);
         world.set_account(*address, account);
     }
-    Ok(Ran { receipts, requests, gas_used: gas.regular.max(gas.state) })
+    Ok(Ran { receipts, requests, gas_used: gas.regular.max(gas.state), ahead })
 }
 
 /// EIP-6110: the request with all deposits of a block, if there are any. Each has the parts of its log's data, without their places and lengths.
@@ -227,40 +250,80 @@ pub fn deposits(receipts: &[Receipt]) -> Result<Vec<Vec<u8>>, Refusal> {
 pub type Read = Result<Transaction, TransactionError>;
 
 /// How many transactions are read at once.
-const BATCH: usize = 512;
-/// How many threads read a batch, unless it has fewer than `FEW`.
-const THREADS: usize = 8;
-const FEW: usize = 32;
+const BATCH: usize = 2048;
+/// How many of them one thread runs at least. Some take much longer than a transfer.
+const FEW: usize = 8;
 
 /// Reads transactions, and recovers their senders, which takes most of the time of a simple one. No result depends on
 /// another transaction, so several threads can do it.
 pub fn read_all(transactions: &[Vec<u8>], chain: u64) -> Vec<Read> {
-    in_parts(transactions, |bytes| Transaction::read(bytes, chain))
+    by_parts(transactions, 8, |part| Transaction::read_some(part, chain))
 }
 
-/// Does the same with each of many things, in several threads if there are more than a few.
-pub fn in_parts<T: Sync, R: Send>(things: &[T], each: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let do_part = |part: &[T]| -> Vec<R> { part.iter().map(|thing| each(thing)).collect() };
-    if things.len() < FEW {
-        return do_part(things);
+/// An account, or one of its slots.
+type Place = (Address, Option<Hash>);
+
+/// The state, and what a transaction has read of it.
+struct Watched<'a> {
+    world: &'a World,
+    read: RefCell<BTreeSet<Place>>,
+}
+
+impl Source for Watched<'_> {
+    fn account(&self, address: &Address) -> evm::Account {
+        self.read.borrow_mut().insert((*address, None));
+        Source::account(self.world, address)
     }
-    let do_part = &do_part;
-    std::thread::scope(|scope| {
-        let mut parts = Vec::new();
-        for part in things.chunks(things.len().div_ceil(THREADS)) {
-            parts.push((part, std::thread::Builder::new().spawn_scoped(scope, move || do_part(part))));
+
+    fn code(&self, hash: &Hash) -> Arc<evm::Code> {
+        Source::code(self.world, hash)
+    }
+
+    fn slot(&self, address: &Address, slot: &Hash) -> Word {
+        self.read.borrow_mut().insert((*address, Some(*slot)));
+        Source::slot(self.world, address, slot)
+    }
+
+    /// It is the same in every block, so nobody waits for it.
+    fn has_only_storage(&self, address: &Address) -> bool {
+        self.world.has_only_storage(address)
+    }
+
+    fn block_hash(&self, number: u64) -> Option<Hash> {
+        Source::block_hash(self.world, number)
+    }
+}
+
+/// What a transaction does on the state before its batch. It does the same in its turn if nothing that it read has been written until then.
+pub(crate) struct Tried {
+    done: evm::Done,
+    gas: u64,
+    read: BTreeSet<Place>,
+}
+
+/// Runs the transactions of a batch side by side, and changes nothing. `None` says that one has to run in its turn, whatever the reason.
+/// `left` is the gas for this of the whole block. A block that members vote for declares no more, and a bad one could take much longer without it.
+pub(crate) fn try_all(world: &World, block: &Block<'_>, head: &evm::Block, reads: &[Read], left: &mut u64) -> Vec<Option<Tried>> {
+    if reads.len() <= FEW {
+        return reads.iter().map(|_| None).collect();
+    }
+    // Many declare much more than they use. Those that don't fit any more leave the rest to others.
+    let mut fits = |read: &Read| {
+        let rest = read.as_ref().ok().and_then(|transaction| left.checked_sub(transaction.gas));
+        *left = rest.unwrap_or(*left);
+        rest.is_some()
+    };
+    let reads: Vec<(&Read, bool)> = reads.iter().map(|read| (read, fits(read))).collect();
+    in_parts(&reads, FEW, |(read, fits)| {
+        if !fits {
+            return None;
         }
-        let mut all = Vec::with_capacity(things.len());
-        for (part, thread) in parts {
-            all.extend(match thread {
-                Ok(thread) => match thread.join() {
-                    Ok(done) => done,
-                },
-                // The system gives no more threads.
-                Err(_) => do_part(part),
-            });
-        }
-        all
+        let transaction = check(world, block, &BlockGas::default(), Read::clone(read)).ok()?;
+        let watched = Watched { world, read: RefCell::new(BTreeSet::new()) };
+        let mut done = evm::run(&watched, head, &transaction, None).ok()?;
+        // Nobody asks for it, and a batch of them can be long.
+        done.output = Vec::new();
+        Some(Tried { done, gas: transaction.gas, read: watched.read.into_inner() })
     })
 }
 
@@ -283,23 +346,40 @@ pub fn transact(
     at: usize,
     transaction: Read,
 ) -> Result<Receipt, Refusal> {
+    let done = run_one(world, block, head, gas, at, transaction)?;
+    settle(world, block, gas, done)
+}
+
+fn run_one(world: &World, block: &Block<'_>, head: &evm::Block, gas: &BlockGas, at: usize, transaction: Read) -> Result<evm::Done, Refusal> {
     let transaction = check(world, block, gas, transaction).map_err(|reason| Refusal::Transaction(at, reason))?;
-    let done = evm::run(world, head, &transaction, None)?;
+    Ok(evm::run(world, head, &transaction, None)?)
+}
+
+/// Writes what a transaction did.
+fn settle(world: &mut World, block: &Block<'_>, gas: &mut BlockGas, mut done: evm::Done) -> Result<Receipt, Refusal> {
     gas.paid += done.paid;
     gas.regular += done.regular;
     gas.state += done.state;
-    let logs = done.changes.logs.clone();
+    let logs = std::mem::take(&mut done.changes.logs);
     world.apply(done.changes);
+    if !done.reward.is_zero() {
+        let mut maker = world.account(&block.maker);
+        maker.balance = maker.balance.add(from_word(done.reward)).unwrap_or(U256::MOST);
+        world.set_account(block.maker, maker);
+    }
     Ok(Receipt { is_good: done.end == End::Good, gas_used: gas.paid, logs })
+}
+
+/// Whether the rest of the block has room for a transaction with this much gas.
+fn has_room(block: &Block<'_>, gas: &BlockGas, wanted: u64) -> bool {
+    wanted.min(gas::MOST_REGULAR) <= block.gas_limit.saturating_sub(gas.regular) && wanted <= block.gas_limit.saturating_sub(gas.state)
 }
 
 /// Checks all that must hold before it runs.
 fn check(world: &World, block: &Block<'_>, gas: &BlockGas, transaction: Read) -> Result<evm::Transaction, Invalid> {
     let transaction = transaction.map_err(Invalid::Alone)?;
     transaction.check(block.base_fee, block.gas_limit).map_err(Invalid::Alone)?;
-    let has_room = transaction.gas.min(gas::MOST_REGULAR) <= block.gas_limit.saturating_sub(gas.regular)
-        && transaction.gas <= block.gas_limit.saturating_sub(gas.state);
-    if !has_room {
+    if !has_room(block, gas, transaction.gas) {
         return Err(Invalid::BlockGas);
     }
     let sender = world.account(&transaction.sender);
@@ -330,7 +410,7 @@ pub(crate) fn ready(transaction: Transaction, balance: U256, base_fee: U256) -> 
     let (price, tip) = transaction.price(base_fee).ok_or(Invalid::Alone(TransactionError::Fee))?;
 
     // A block can have 60,000 of them, and each takes as long as a sender.
-    let authorizations = in_parts(&transaction.authorizations, |one| evm::Authorization {
+    let authorizations = in_parts(&transaction.authorizations, 8, |one| evm::Authorization {
         chain: to_word(one.chain),
         address: one.address,
         nonce: one.nonce,

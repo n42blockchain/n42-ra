@@ -8,7 +8,9 @@ whose programs can be proved correct down to the machine code.
 > It is not for real networks, and not for a member with a real key. Never use it with real value. See
 > [the known limits](docs/KNOWN_LIMITS.md).
 
-It uses no library but Rattle's own: cryptography, storage, consensus and networking are all in this repository.
+It uses no library but Rattle's own: cryptography, storage, consensus and networking are all in this repository. One file is
+in C, [eight.c](crates/secp/src/eight.c): it recovers eight signers at once with instructions that Rattle doesn't have. So a
+program also has the parts of libc that start it.
 
 ## Where it stands
 
@@ -28,7 +30,7 @@ It uses no library but Rattle's own: cryptography, storage, consensus and networ
 
 ## Building
 
-You need x86-64 Linux and a Rattle compiler built from source, in `../rattle/rattle` or where `RATTLE_SOURCE` says.
+You need x86-64 Linux, a C compiler with its static libc, and a Rattle compiler built from source, in `../rattle/rattle` or where `RATTLE_SOURCE` says.
 Bazel isn't needed.
 
 ```sh

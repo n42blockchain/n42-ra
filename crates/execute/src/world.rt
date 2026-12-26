@@ -1,9 +1,11 @@
 //! All accounts and slots, and what a block has changed in them.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::RandomState;
 use std::sync::Arc;
 
-use evm::{Changes, Source, Word};
+use evm::{Changes, Code, Source, Word};
+use prim::parts::in_parts;
 use prim::{Reader, Writer};
 use profile::account::{account_key, slot_key, slot_name, Account, NO_CODE};
 use profile::genesis::Genesis;
@@ -19,7 +21,7 @@ pub struct Step {
     hashes: Vec<(u64, Option<Hash>, Option<Hash>)>,
     /// Those that weren't there before.
     codes: Vec<(Hash, Vec<u8>)>,
-    tree: Vec<Change>,
+    tree: Arc<Vec<Change>>,
     root: Hash,
     /// Only while the block is in the state.
     back: Option<Back>,
@@ -36,7 +38,7 @@ impl Step {
     }
 
     /// Those of the tree.
-    pub fn changes(&self) -> &[Change] {
+    pub fn changes(&self) -> &Arc<Vec<Change>> {
         &self.tree
     }
 }
@@ -66,7 +68,7 @@ impl Source for Then<'_> {
         plain(Then::account(self, address))
     }
 
-    fn code(&self, hash: &Hash) -> Vec<u8> {
+    fn code(&self, hash: &Hash) -> Arc<Code> {
         self.world.code(hash)
     }
 
@@ -87,11 +89,15 @@ fn plain(account: Account) -> evm::Account {
     evm::Account { nonce: account.nonce, balance: to_word(account.balance), code_hash: account.code_hash }
 }
 
+/// Whoever writes a contract picks its slots, so the hasher has random keys.
+pub(crate) type Table<K, V> = HashMap<K, V, RandomState>;
+
 #[derive(Clone)]
 pub struct World {
-    /// What the block that is running has set. All else is in the tree.
-    accounts: BTreeMap<Address, Option<Account>>,
-    slots: BTreeMap<(Address, Hash), U256>,
+    /// What the block that is running has set, each with the batch of transactions that did it last. All else is in the tree.
+    accounts: Table<Address, (u64, Option<Account>)>,
+    slots: Table<(Address, Hash), (u64, U256)>,
+    batch: u64,
     /// None is ever removed, but for those of a block that is taken back.
     codes: Codes,
     /// Of the last blocks, by their number.
@@ -116,8 +122,9 @@ fn only_storage(genesis: &Genesis) -> Arc<BTreeSet<Address>> {
 impl World {
     pub fn empty() -> World {
         World {
-            accounts: BTreeMap::new(),
-            slots: BTreeMap::new(),
+            accounts: Table::default(),
+            slots: Table::default(),
+            batch: 0,
             codes: Codes::new(),
             hashes: BTreeMap::new(),
             tree: Twigs::new(),
@@ -204,27 +211,41 @@ impl World {
 
     /// An account that doesn't exist is an empty one.
     pub fn account(&self, address: &Address) -> Account {
-        let set = self.accounts.get(address).cloned();
+        let set = self.accounts.get(address).map(|(_, account)| account.clone());
         set.unwrap_or_else(|| self.tree.get(&account_key(address)).and_then(|bytes| Account::decode(&bytes))).unwrap_or_else(no_account)
     }
 
     /// EIP-161: this removes an account that is empty.
     pub fn set_account(&mut self, address: Address, account: Account) {
-        self.accounts.insert(address, (!account.is_empty()).then_some(account));
+        self.accounts.insert(address, (self.batch, (!account.is_empty()).then_some(account)));
     }
 
     /// Whether a code only names the account whose code runs instead (EIP-7702).
     pub fn is_delegated(&self, code: &Hash) -> bool {
-        self.codes.length(code) == Some(23) && self.codes.get(code)[..3] == [0xef, 0x01, 0x00]
+        self.codes.length(code) == Some(23) && self.codes.get(code).bytes[..3] == [0xef, 0x01, 0x00]
     }
 
     pub fn slot(&self, address: &Address, slot: &Hash) -> U256 {
-        let set = self.slots.get(&(*address, *slot)).copied();
+        let set = self.slots.get(&(*address, *slot)).map(|(_, value)| *value);
         set.or_else(|| self.tree.get(&slot_key(address, slot)).and_then(|bytes| U256::from_bytes(&bytes))).unwrap_or(U256::from_u64(0))
     }
 
     pub fn set_slot(&mut self, address: Address, slot: Hash, value: U256) {
-        self.slots.insert((address, slot), value);
+        self.slots.insert((address, slot), (self.batch, value));
+    }
+
+    /// Another batch of transactions begins.
+    pub fn begin_batch(&mut self) {
+        self.batch += 1;
+    }
+
+    /// Whether this batch has set an account, or one of its slots.
+    pub fn is_new(&self, address: &Address, slot: &Option<Hash>) -> bool {
+        let batch = match slot {
+            Some(slot) => self.slots.get(&(*address, *slot)).map(|(batch, _)| *batch),
+            None => self.accounts.get(address).map(|(batch, _)| *batch),
+        };
+        batch == Some(self.batch)
     }
 
     #[cfg(test)]
@@ -275,7 +296,7 @@ impl World {
         }
     }
 
-    /// Ends the block. Returns the root and the changes of the tree, in no special order.
+    /// Ends the block. Returns the root and the changes of the tree, sorted by key.
     ///
     /// Only what differs from the block's start is written (rules A9 and D5). An account is also written when just its
     /// storage has changed: gov5 does that, though its value stays the same, and the root depends on it.
@@ -283,7 +304,7 @@ impl World {
         self.old_hashes.clear();
         self.new_codes.clear();
         let changes = self.changes();
-        let root = self.tree.apply(changes.clone());
+        let (root, _) = self.tree.apply_for_now(&changes);
         (root, changes)
     }
 
@@ -296,9 +317,9 @@ impl World {
                 hashes.push((number, old, self.hashes.get(&number).copied()));
             }
         }
-        let codes = std::mem::take(&mut self.new_codes).into_iter().map(|hash| (hash, self.codes.get(&hash))).collect();
-        let tree = self.changes();
-        let (root, back) = self.tree.apply_for_now(tree.clone());
+        let codes = std::mem::take(&mut self.new_codes).into_iter().map(|hash| (hash, self.codes.get(&hash).bytes.clone())).collect();
+        let tree = Arc::new(self.changes());
+        let (root, back) = self.tree.apply_for_now(&tree);
         Step { hashes, codes, tree, root, back: Some(back) }
     }
 
@@ -327,7 +348,7 @@ impl World {
         for (number, _, new) in &step.hashes {
             put(&mut self.hashes, *number, *new);
         }
-        let (root, back) = self.tree.apply_for_now(step.tree.clone());
+        let (root, back) = self.tree.apply_for_now(&step.tree);
         step.back = Some(back);
         root == step.root
     }
@@ -336,16 +357,25 @@ impl World {
     fn changes(&mut self) -> Vec<Change> {
         let mut changes = Vec::new();
         let mut written: BTreeMap<Address, ()> = BTreeMap::new();
-        for ((address, slot), value) in std::mem::take(&mut self.slots) {
-            let change = Change::of(slot_name(&address, &slot), (!value.is_zero()).then(|| value.to_bytes().to_vec()));
-            if self.tree.get(&change.key) != change.value {
+        let slots: Vec<((Address, Hash), (u64, U256))> = std::mem::take(&mut self.slots).into_iter().collect();
+        let tree = &self.tree;
+        let compared = in_parts(&slots, 64, |((address, slot), (_, value))| {
+            let change = Change::of(slot_name(address, slot), (!value.is_zero()).then(|| value.to_bytes().to_vec()));
+            (tree.get(&change.key) != change.value).then_some(change)
+        });
+        for (((address, _), _), change) in slots.iter().zip(compared) {
+            if let Some(change) = change {
                 changes.push(change);
-                written.insert(address, ());
+                written.insert(*address, ());
             }
         }
-        for (address, account) in std::mem::take(&mut self.accounts) {
-            let change = Change::of(address.to_vec(), account.map(|account| account.encode()));
-            if written.remove(&address).is_some() || self.tree.get(&change.key) != change.value {
+        let accounts: Vec<(Address, (u64, Option<Account>))> = std::mem::take(&mut self.accounts).into_iter().collect();
+        let compared = in_parts(&accounts, 64, |(address, (_, account))| {
+            let change = Change::of(address.to_vec(), account.as_ref().map(|account| account.encode()));
+            (tree.get(&change.key) != change.value, change)
+        });
+        for ((address, _), (is_other, change)) in accounts.iter().zip(compared) {
+            if written.remove(address).is_some() || is_other {
                 changes.push(change);
             }
         }
@@ -353,6 +383,7 @@ impl World {
         for address in written.keys() {
             changes.push(Change::of(address.to_vec(), self.tree.get(&account_key(address))));
         }
+        changes.sort_by(|left, right| left.key.cmp(&right.key));
         changes
     }
 
@@ -393,7 +424,7 @@ impl Source for World {
         plain(World::account(self, address))
     }
 
-    fn code(&self, hash: &Hash) -> Vec<u8> {
+    fn code(&self, hash: &Hash) -> Arc<Code> {
         self.codes.get(hash)
     }
 

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::read_to_string;
+use std::hash::BuildHasher;
 use std::sync::{Arc, Mutex};
 
 use evm::{Log, Source};
@@ -13,11 +14,12 @@ use profile::twigs::Fresh;
 use profile::{Address, Hash};
 
 use crate::branches::{BranchError, Branches};
-use crate::block::{execute, Block, Invalid, Outcome, Refusal, WITHDRAWALS};
+use crate::block::{execute, execute_for_now, head_of, read_all, transact, try_all, Block, BlockGas, Invalid, Outcome, Read, Refusal, WITHDRAWALS};
 use crate::gas;
+use crate::replay::replay;
 use crate::receipt::{bloom, receipts_root, rewards_root, Receipt};
 use crate::transaction::{Authorization, Transaction, TransactionError};
-use crate::world::{to_word, World};
+use crate::world::{to_word, Table, World};
 
 const CHAIN: u64 = 1144;
 /// Of all transactions of the vectors.
@@ -200,8 +202,8 @@ fn blocks_have_the_write_sets_of_gov5() {
             expected.insert(hex(&line[1]), if line[2] == "-" { None } else { Some(hex(&line[2])) });
         }
         let mut changes = BTreeMap::new();
-        for change in run(&mut world, case, &genesis).unwrap().changes {
-            changes.insert(change.key.to_vec(), change.value);
+        for change in run(&mut world, case, &genesis).unwrap().changes.iter() {
+            changes.insert(change.key.to_vec(), change.value.clone());
         }
         assert_eq!(changes, expected, "{}", case.name);
     }
@@ -771,7 +773,7 @@ fn a_refused_block_takes_no_older_code_away() {
     create(&mut world, 2);
     world.undo();
     assert_eq!((world.account(&[1; 20]).code_hash, world.account(&[2; 20]).nonce), (hash, 0));
-    assert_eq!(world.code(&hash), code);
+    assert_eq!(world.code(&hash).bytes, code);
 }
 
 /// Several threads read a longer list, and each result stays in its place.
@@ -786,7 +788,7 @@ fn transactions_are_read_in_their_order() {
     transactions.insert(2, Vec::new());
     let all: Vec<Vec<u8>> = transactions.iter().cycle().take(100).cloned().collect();
     for length in [0usize, 1, 31, 32, 33, 63, 65, 100] {
-        let read = crate::block::read_all(&all[..length], CHAIN);
+        let read = read_all(&all[..length], CHAIN);
         assert_eq!(read.len(), length);
         for (bytes, read) in all.iter().zip(&read) {
             assert_eq!(*read, Transaction::read(bytes, CHAIN));
@@ -822,19 +824,26 @@ fn long_blocks_run_batch_by_batch() {
             transactions,
             rewards: &[],
         };
-        execute(&mut world, &block).map(|outcome| outcome.receipts.len())
+        let mut other = world.clone();
+        let read = execute_for_now(&mut other, &block, &read_all(transactions, chain)).map(|(outcome, _)| outcome);
+        let outcome = execute(&mut world, &block);
+        assert_eq!(read, outcome);
+        // These are made beside the state.
+        assert!(outcome.as_ref().map_or(true, |outcome| outcome.receipts_root == receipts_root(&outcome.receipts) && outcome.bloom == bloom(&outcome.receipts)));
+        outcome.map(|outcome| outcome.receipts.len())
     };
     let mut transactions = Vec::new();
-    for end in 0..1100u16 {
+    for end in 0..2100u16 {
         let mut bytes = transfer.clone();
         let length = bytes.len();
         bytes[length - 2..].copy_from_slice(&end.to_be_bytes());
         transactions.push(bytes);
     }
-    assert_eq!(result(CHAIN, &transactions), Ok(1100));
+    assert_eq!(result(CHAIN, &transactions), Ok(2100));
+    assert_eq!(result(CHAIN, &transactions[..2049]), Ok(2049));
     let refused = |at: usize, error| Err(Refusal::Transaction(at, Invalid::Alone(error)));
     assert_eq!(result(CHAIN + 1, &transactions[..1]), refused(0, TransactionError::Chain));
-    for at in [0usize, 511, 512, 1099] {
+    for at in [0usize, 2047, 2048, 2099] {
         let mut transactions = transactions.clone();
         transactions[at] = vec![3];
         assert_eq!(result(CHAIN, &transactions), refused(at, TransactionError::Type));
@@ -913,7 +922,7 @@ fn branches_give_what_a_single_chain_gives() {
             // Some accounts get their first ether on one branch only.
             let rewards = vec![([dice.below(9) as u8 + 1; 20], U256::from_u64(time))];
             past.push((time, rewards.clone()));
-            let outcome = branches.run(&block_on(number, time, parent, &rewards)).unwrap();
+            let outcome = branches.run(&block_on(number, time, parent, &rewards), &[]).unwrap();
             if dice.below(4) == 0 {
                 // It isn't kept, as if its header had other results.
                 continue;
@@ -996,7 +1005,7 @@ fn the_leaves_of_a_full_twig_are_those_of_the_final_branch() {
     kept.lock().unwrap().extend(branches.take_fresh());
     let rewards: Vec<Vec<(Address, U256)>> = (0..2u8).map(|branch| (1..20u8).map(|name| ([name + 40 * branch; 20], U256::from_u64(9))).collect()).collect();
     for branch in [0usize, 1] {
-        branches.run(&block_on(1, branch as u64 + 1, genesis, &rewards[branch])).unwrap();
+        branches.run(&block_on(1, branch as u64 + 1, genesis, &rewards[branch]), &[]).unwrap();
         assert!(branches.keep([branch as u8 + 2; 32]));
         let fresh = branches.take_fresh();
         assert_eq!(fresh.filled.len(), 1);
@@ -1020,14 +1029,14 @@ fn a_branch_refuses_what_it_cannot_run() {
     let mut branches = Branches::new(world_with_requests(BUSY), genesis, 0);
     let before = state_of(branches.world(&genesis).unwrap());
     assert!(!branches.keep([2; 32]));
-    assert_eq!(branches.run(&block_on(1, 1, [9; 32], &[])).err(), Some(BranchError::Unknown));
-    assert_eq!(branches.run(&block_on(2, 1, genesis, &[])).err(), Some(BranchError::Number));
+    assert_eq!(branches.run(&block_on(1, 1, [9; 32], &[]), &[]).err(), Some(BranchError::Unknown));
+    assert_eq!(branches.run(&block_on(2, 1, genesis, &[]), &[]).err(), Some(BranchError::Number));
     let bad = vec![vec![1u8, 2, 3]];
-    let refused = branches.run(&Block { transactions: &bad, ..block_on(1, 1, genesis, &[]) });
+    let refused = branches.run(&Block { transactions: &bad, ..block_on(1, 1, genesis, &[]) }, &[]);
     assert!(matches!(refused, Err(BranchError::Refused(Refusal::Transaction(0, _)))));
     assert!(state_of(branches.world(&genesis).unwrap()) == before);
     // One that isn't kept leaves nothing, also not if a final block is named next.
-    branches.run(&block_on(1, 1, genesis, &[])).unwrap();
+    branches.run(&block_on(1, 1, genesis, &[]), &[]).unwrap();
     assert_eq!(branches.finalize(&genesis), Ok((Vec::new(), Vec::new())));
     assert!(!branches.keep([2; 32]));
     assert!(state_of(branches.world(&genesis).unwrap()) == before);
@@ -1086,7 +1095,7 @@ fn steps_go_back_and_come_again() {
             again.load(kept.clone()).unwrap();
             for code in (1..=60).map(|length| vec![0x5fu8; length]) {
                 let hash = crypto::keccak256(&code);
-                assert!(again.codes().length(&hash).is_none_or(|_| again.code(&hash) == code && world.code(&hash) == code));
+                assert!(again.codes().length(&hash).is_none_or(|_| again.code(&hash).bytes == code && world.code(&hash).bytes == code));
             }
         }
         // The end of a block that wrote nothing gives the root.
@@ -1103,7 +1112,7 @@ fn nothing_runs_on_a_broken_state() {
     let mut branches = Branches::new(world_with_requests(BUSY), genesis, 0);
     let mut parent = genesis;
     for number in 1..3u64 {
-        branches.run(&block_on(number, number, parent, &rewards)).unwrap();
+        branches.run(&block_on(number, number, parent, &rewards), &[]).unwrap();
         parent = name_of(number, number, parent);
         assert!(branches.keep(parent));
     }
@@ -1113,5 +1122,151 @@ fn nothing_runs_on_a_broken_state() {
         assert_eq!(branches.world(&block).err(), Some(BranchError::Broken));
         assert_eq!(branches.finalize(&block).err(), Some(BranchError::Broken));
     }
-    assert_eq!(branches.run(&block_on(1, 9, genesis, &[])).err(), Some(BranchError::Broken));
+    assert_eq!(branches.run(&block_on(1, 9, genesis, &[]), &[]).err(), Some(BranchError::Broken));
+}
+
+/// A block may declare more gas than its limit, as long as it uses less. What fits runs ahead, and one that declares all of it doesn't
+/// keep the others from that.
+#[test]
+fn declared_gas_limits_what_runs_ahead() {
+    let mut world = world_with_requests(BUSY);
+    let name = |at: usize| -> Address { [at as u8 + 1; 20] };
+    for at in 0..100usize {
+        world.set_account(name(at), Account { nonce: 0, balance: number(1 << 60), code_hash: crypto::keccak256(&[]) });
+    }
+    world.finish();
+    let block = Block { gas_limit: 1_000_000, ..block_on(1, 1, [9; 32], &[]) };
+    let ahead = |gas: &dyn Fn(usize) -> u64| {
+        let transfer = |at: usize| Transaction {
+            kind: 2,
+            hash: [0; 32],
+            sender: name(at),
+            nonce: 0,
+            tip: number(0),
+            fee: number(50),
+            gas: gas(at),
+            to: Some([0xee; 20]),
+            value: number(1),
+            data: Vec::new(),
+            access: Vec::new(),
+            authorizations: Vec::new(),
+            names_chain: true,
+        };
+        let reads: Vec<Read> = (0..100usize).map(|at| Ok(transfer(at))).collect();
+        let mut left = block.gas_limit;
+        let tried = try_all(&world, &block, &head_of(&block), &reads, &mut left);
+        (tried.iter().map(|one| one.is_some() as usize).sum::<usize>(), left)
+    };
+    assert_eq!(ahead(&|_| 25_000), (40, 0));
+    assert_eq!(ahead(&|at| if at == 0 { 990_001 } else { 100_000 }), (1, 9_999));
+    assert_eq!(ahead(&|at| if at == 0 { 1_000_001 } else { 100_000 }), (10, 0));
+}
+
+/// Random transactions that often read what others in the block wrote, the maker's balance too, do the same as one after the other.
+#[test]
+fn conflicts_run_as_if_one_by_one() {
+    // They go round three times and count in a slot, write down the balance of an address, or that of the maker, or end themselves.
+    let codes = ["60035b6001900380600257505f3580546001019055", "5f35315f355500", "41315f355500", "5f35ff"];
+    let name = |at: u64| -> Address { if at == 0 { [0xaa; 20] } else { [at as u8; 20] } };
+    let mut dice = Dice(3);
+    for count in [9u64, 60, 200, 2100] {
+        let mut world = world_with_requests("00");
+        // Eight contracts of each kind, and then accounts where one of them runs.
+        let delegations: Vec<String> = (0..10).map(|at| format!("ef0100{}", format!("{:02x}", 0xc0 + at * 4 % 32).repeat(20))).collect();
+        let accounts = (0..32).map(|at| (0xc0 + at as u8, hex(codes[at % 4]))).chain((160..).zip(delegations.iter().map(|code| hex(code))));
+        for (at, code) in accounts {
+            world.add([at; 20], Account { nonce: 1, balance: number(5), code_hash: crypto::keccak256(&code) }, code);
+        }
+        for at in 0..160u64 {
+            world.set_account(name(at), Account { nonce: 0, balance: number(1 << 60), code_hash: crypto::keccak256(&[]) });
+        }
+        world.finish();
+        // New accounts where the code of a contract runs. Each signature belongs to somebody.
+        let mut named: Vec<Address> = Vec::new();
+        let mut nonces = [0u64; 160];
+        let mut reads: Vec<Read> = Vec::new();
+        for _ in 0..count {
+            let (from, mut about) = (dice.below(160), name(dice.below(170)));
+            if !named.is_empty() && dice.below(4) == 0 {
+                about = named[dice.below(named.len() as u64) as usize];
+            }
+            let kind = dice.below(40) as u8;
+            let to = if kind < 24 { Some([0xc0 + kind % 3 + 4 * dice.below(8) as u8; 20]) } else if kind == 24 { Some([0xc3; 20]) } else if kind < 30 { None } else { Some(about) };
+            let data = if to.is_none() { hex("60015f5360015ff3") } else { [&[0u8; 12][..], &about].concat() };
+            let mut authorizations = Vec::new();
+            if to.is_some() && dice.below(8) == 0 {
+                let r = U256::from_bytes(&hex("04d5208331eff58fa9430ef360d7e51d70d19fa8a1213fae4fef6e143c06f618")).unwrap();
+                let one = Authorization { chain: number(0), address: [0xc0 + dice.below(3) as u8; 20], nonce: 0, parity: 0, r, s: number(1 + dice.below(1000)) };
+                named.push(one.signer().unwrap());
+                authorizations.push(one);
+            }
+            reads.push(Ok(Transaction {
+                kind: if authorizations.is_empty() { 2 } else { 4 },
+                hash: [0; 32],
+                sender: name(from),
+                nonce: nonces[from as usize],
+                tip: number(dice.below(2)),
+                fee: number(50),
+                gas: 800_000,
+                to,
+                // One that brings nothing leaves the contract's account as it is, so others can run ahead.
+                value: number(dice.below(2) * dice.below(1000)),
+                data,
+                access: Vec::new(),
+                authorizations,
+                names_chain: true,
+            }));
+            nonces[from as usize] += 1;
+        }
+        let raw = vec![Vec::new(); reads.len()];
+        let empty = Block { gas_limit: 2_000_000_000, ..block_on(1, 1, [9; 32], &[]) };
+        let block = Block { transactions: &raw, ..empty };
+        let mut other = world.clone();
+        crate::block::run(&mut other, &empty, &[]).unwrap();
+        let mut gas = BlockGas::default();
+        let one_by_one: Vec<Receipt> =
+            reads.iter().enumerate().map(|(at, read)| transact(&mut other, &block, &head_of(&block), &mut gas, at, read.clone()).unwrap()).collect();
+        let ran = crate::block::run(&mut world, &block, &reads).unwrap();
+        assert!(ran.receipts == one_by_one, "{count}");
+        // Of each sender only the first one in a batch can.
+        assert!(ran.ahead * 10 > count.min(160) as usize && ran.ahead < count as usize, "{} of {count} ran ahead", ran.ahead);
+        assert_eq!(world.difference(&other), None);
+        assert!(world.finish() == other.finish());
+    }
+}
+
+/// The maker spends the tip that it got earlier in the block, also when the block runs again to be seen.
+#[test]
+fn a_replay_gives_the_maker_its_tips() {
+    let genesis = genesis("state");
+    let mut world = World::new(&genesis);
+    let mut transactions = vec![cases("state")[1].transactions[0].clone(); 2];
+    let end = transactions[1].len() - 1;
+    transactions[1][end] ^= 1;
+    let [one, other] = [0, 1].map(|at: usize| Transaction::read(&transactions[at], CHAIN).unwrap());
+    assert!(!one.tip.is_zero() && one.sender != other.sender);
+    let cost = other.fee.multiply(other.gas).and_then(|fee| fee.add(other.value)).unwrap();
+    for (sender, balance) in [(one.sender, cost), (other.sender, cost.subtract(number(1)).unwrap())] {
+        world.set_account(sender, Account { nonce: 0, balance, code_hash: crypto::NO_CODE });
+    }
+    world.finish();
+    let empty = Block { maker: other.sender, parent: genesis.header.hash(), base_fee: genesis.header.base_fee, ..block_on(1, genesis.header.time + 8, [0; 32], &[]) };
+    let block = Block { transactions: &transactions, ..empty };
+    let paid = execute(&mut world.clone(), &block).unwrap().receipts[1].gas_used;
+    let again = replay(world.then(&[]), &block, None, 1 << 20, u64::MAX).unwrap();
+    assert_eq!((again.len(), again.iter().map(|one| one.paid).sum::<u64>()), (2, paid));
+}
+
+/// Nobody can pick slots that all come to the same place of a table. With the usual hasher all of these do.
+#[test]
+fn the_places_of_slots_are_random() {
+    let table = Table::<(Address, Hash), ()>::default();
+    let mut places = BTreeMap::new();
+    for number in 0..100u64 {
+        let mut slot = [0; 32];
+        slot[16..24].copy_from_slice(&number.to_be_bytes());
+        slot[24..].copy_from_slice(&[0x15, 0x7c, 0x4a, 0x7f, 0xb9, 0x79, 0x37, 0x9e]);
+        places.insert(table.hasher().hash_one(([1; 20], slot)), ());
+    }
+    assert_eq!(places.len(), 100);
 }

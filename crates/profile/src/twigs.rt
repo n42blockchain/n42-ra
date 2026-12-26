@@ -5,11 +5,11 @@
 //! two. So the root depends on the order of all writes ever made, and members must apply the same ones in the same
 //! order: those of a block together, sorted by key.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crypto::blake3;
+use prim::parts::{both, by_parts, in_parts};
 use prim::{Reader, Writer};
 
 use crate::Hash;
@@ -17,6 +17,8 @@ use crate::Hash;
 pub(crate) const SLOTS: usize = 2048;
 /// How many entries are kept in memory at least, of those that were read or written last. There are never more than twice as many, of about 200 bytes.
 const LATELY: usize = 1 << 16;
+/// So many of them that a block writes one after the other are under one lock.
+const TOGETHER: usize = 64;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Change {
@@ -46,10 +48,12 @@ struct Entry {
 }
 
 #[derive(Clone)]
-struct Twig {
+pub(crate) struct Twig {
     /// The heap of the leaves' tree: 1 is its root, and the leaves start at `SLOTS`. Empty once every slot is taken,
     /// as the leaves never change after that.
     nodes: Vec<Hash>,
+    /// Over how many leaves the nodes above are right. The rest waits for the end of the block, so that each node is hashed once in it.
+    hashed: usize,
     leaves_root: Hash,
     live: [u8; SLOTS / 8],
     root: Hash,
@@ -61,6 +65,7 @@ pub struct Back {
     next: usize,
     /// The twig that wasn't full, as it was.
     last: Option<Twig>,
+    /// Sorted by key.
     old: Vec<(Hash, Option<Entry>)>,
 }
 
@@ -72,8 +77,7 @@ pub struct Past {
 }
 
 impl Back {
-    pub fn into_past(mut self) -> Past {
-        self.old.sort_by(|left, right| left.0.cmp(&right.0));
+    pub fn into_past(self) -> Past {
         Past { next: self.next, old: self.old }
     }
 }
@@ -142,7 +146,7 @@ impl Kept for Mutex<Fresh> {
 
 /// What was read or written last. When there is enough of it that is new, all goes that nobody asked for since the last time.
 #[derive(Clone)]
-pub struct Lately<K: Ord, V> {
+struct Lately<K: Ord, V> {
     least: usize,
     size: usize,
     new: BTreeMap<K, V>,
@@ -151,7 +155,7 @@ pub struct Lately<K: Ord, V> {
 
 impl<K: Ord + Copy, V: Clone> Lately<K, V> {
     /// Of all sizes together it keeps `least`, and never more than twice as much and one.
-    pub fn new(least: usize) -> Lately<K, V> {
+    fn new(least: usize) -> Lately<K, V> {
         Lately { least, size: 0, new: BTreeMap::new(), old: BTreeMap::new() }
     }
 
@@ -164,13 +168,49 @@ impl<K: Ord + Copy, V: Clone> Lately<K, V> {
         self.size += size;
     }
 
-    pub fn get(&mut self, key: &K, size: usize, read: impl FnOnce() -> Option<V>) -> Option<V> {
+    fn get(&mut self, key: &K, size: usize) -> Option<V> {
         if let Some(value) = self.new.get(key) {
             return Some(value.clone());
         }
-        let value = self.old.remove(key).or_else(read)?;
+        let value = self.old.remove(key)?;
         self.put(*key, size, value.clone());
         Some(value)
+    }
+}
+
+/// In parts with a lock each, as threads that read wait for each other at one lock, too.
+pub struct Shared<K: Ord, V>(Vec<RwLock<Lately<K, V>>>);
+
+impl<K: Ord + Copy, V: Clone> Shared<K, V> {
+    /// All parts together keep as much as one `Lately` does.
+    pub fn new(parts: usize, least: usize) -> Shared<K, V> {
+        Shared((0..parts).map(|_| RwLock::new(Lately::new(least / parts))).collect())
+    }
+
+    fn put(&mut self, part: usize, key: K, size: usize, value: V) {
+        let parts = self.0.len();
+        self.0[part % parts].get_mut().unwrap().put(key, size, value);
+    }
+
+    /// Others needn't wait while this one reads. If two read the same, both put the same value there.
+    pub fn get(&self, part: usize, key: &K, size: usize, read: impl FnOnce() -> Option<V>) -> Option<V> {
+        let part = &self.0[part % self.0.len()];
+        // Most are here, and several can look at the same time.
+        if let Some(value) = part.read().unwrap().new.get(key) {
+            return Some(value.clone());
+        }
+        let known = part.write().unwrap().get(key, size);
+        known.or_else(|| {
+            let value = read()?;
+            part.write().unwrap().put(*key, size, value.clone());
+            Some(value)
+        })
+    }
+}
+
+impl<K: Ord + Copy, V: Clone> Clone for Shared<K, V> {
+    fn clone(&self) -> Shared<K, V> {
+        Shared(self.0.iter().map(|part| RwLock::new(part.read().unwrap().clone())).collect())
     }
 }
 
@@ -181,7 +221,7 @@ pub struct Twigs {
     table: BTreeSet<(u64, u64)>,
     next: usize,
     fresh: Fresh,
-    lately: RefCell<Lately<usize, (Hash, Vec<u8>)>>,
+    lately: Shared<usize, (Hash, Vec<u8>)>,
     /// Without it all entries stay in `fresh`.
     kept: Option<Arc<dyn Kept>>,
 }
@@ -192,7 +232,7 @@ fn short(key: &Hash) -> u64 {
 
 impl Twigs {
     pub fn new() -> Twigs {
-        Twigs { twigs: Vec::new(), table: BTreeSet::new(), next: 0, fresh: Fresh::default(), lately: RefCell::new(Lately::new(LATELY)), kept: None }
+        Twigs { twigs: Vec::new(), table: BTreeSet::new(), next: 0, fresh: Fresh::default(), lately: Shared::new(16, LATELY), kept: None }
     }
 
     /// A tree that took so many twigs of slots, all dead now.
@@ -210,7 +250,7 @@ impl Twigs {
 
     /// Keeps other than `LATELY` entries in memory.
     pub fn remember(&mut self, least: usize) {
-        self.lately.get_mut().least = least;
+        self.lately = Shared::new(1, least);
     }
 
     /// What is new since the last time, if there is a place for it.
@@ -239,7 +279,7 @@ impl Twigs {
         if let Some(entry) = self.fresh.entries.get(&slot) {
             return by_key(entry.clone());
         }
-        let entry = self.lately.borrow_mut().get(&slot, 1, || self.kept.as_ref()?.entry(slot).map(by_key));
+        let entry = self.lately.get(slot / TOGETHER, &slot, 1, || self.kept.as_ref()?.entry(slot).map(by_key));
         entry.unwrap_or_else(|| panic!("entry {slot} in the files of the state is wrong. Move their folder away, and the next start makes it again from the archive, or says what to do"))
     }
 
@@ -257,7 +297,7 @@ impl Twigs {
         self.next / SLOTS
     }
 
-    /// All but the entries: how many slots were taken, which are live, and the hashes of what was in them.
+    /// All but the entries: how many slots were taken, which are live, and the hashes of what was in them. `root` comes first.
     pub fn encode(&self, out: &mut Writer) {
         out.u64(self.next as u64);
         for twig in &self.twigs {
@@ -292,23 +332,31 @@ impl Twigs {
             let hashes = (0..count).map(|_| input.array::<32>().ok()).collect::<Option<Vec<Hash>>>()?;
             let nodes = if at < full { Vec::new() } else { heap(&hashes) };
             let leaves_root = if at < full { hashes[0] } else { nodes[1] };
-            tree.twigs.push(Twig { nodes, leaves_root, live, root: [0; 32], is_changed: true });
+            tree.twigs.push(Twig { nodes, hashed: left, leaves_root, live, root: [0; 32], is_changed: true });
         }
         Some(tree)
     }
 
     /// Finds the live entries where `fresh` went. Each has to be the one whose hash is in the tree, or this gives its slot.
     pub fn load(&mut self, kept: Arc<dyn Kept>) -> Result<(), usize> {
-        for (at, twig) in self.twigs.iter().enumerate() {
+        let twigs: Vec<(usize, &Twig)> = self.twigs.iter().enumerate().collect();
+        let found = |(at, twig): &(usize, &Twig)| -> Result<Vec<(u64, u64)>, usize> {
             let live: Vec<usize> = (0..SLOTS).filter(|slot| twig.live[slot / 8] >> (slot % 8) & 1 == 1).collect();
-            let Some(first) = live.first() else { continue };
-            let nodes = if twig.nodes.is_empty() { kept.leaves(at).map(|leaves| heap(&leaves)) } else { Some(twig.nodes.clone()) };
+            let Some(first) = live.first() else { return Ok(Vec::new()) };
+            let nodes = if twig.nodes.is_empty() { kept.leaves(*at).map(|leaves| heap(&leaves)) } else { Some(twig.nodes.clone()) };
             let nodes = nodes.filter(|nodes| nodes[1] == twig.leaves_root).ok_or(at * SLOTS + first)?;
-            for within in live {
+            let place = |within: usize| {
                 let slot = at * SLOTS + within;
                 let (name, value) = kept.entry(slot).ok_or(slot)?;
                 let key = Some(key_of(&name)).filter(|key| leaf(key, &value) == nodes[SLOTS + within]).ok_or(slot)?;
-                self.table.insert((short(&key), slot as u64));
+                Ok((short(&key), slot as u64))
+            };
+            live.into_iter().map(place).collect()
+        };
+        // Not all at once, as each takes room until it is in the table.
+        for twigs in twigs.chunks(1024) {
+            for places in in_parts(twigs, 1, found) {
+                self.table.extend(places?);
             }
         }
         self.kept = Some(kept);
@@ -316,23 +364,59 @@ impl Twigs {
     }
 
     /// Applies the changes of one block, each key at most once, and returns the new root.
-    pub fn apply(&mut self, mut changes: Vec<Change>) -> Hash {
-        changes.sort_by(|left, right| left.key.cmp(&right.key));
-        for change in changes {
-            match change.value {
-                Some(value) => self.set(change.key, change.name, value),
-                None => self.remove(&change.key),
-            }
-        }
-        self.root()
+    pub fn apply(&mut self, changes: Vec<Change>) -> Hash {
+        self.apply_for_now(&changes).0
     }
 
-    /// The same, and how to take it back.
-    pub fn apply_for_now(&mut self, changes: Vec<Change>) -> (Hash, Back) {
+    /// The same, and how to take it back. That would go wrong if a key came twice.
+    pub fn apply_for_now(&mut self, changes: &[Change]) -> (Hash, Back) {
+        self.change(changes, root_of)
+    }
+
+    /// `hash` is `root_of`, but in a test with too many twigs for that.
+    pub(crate) fn change(&mut self, changes: &[Change], hash: fn(&mut [Twig], usize) -> (Hash, Vec<(usize, Vec<Hash>)>)) -> (Hash, Back) {
         let last = if self.next % SLOTS == 0 { None } else { self.twigs.last().cloned() };
-        let old = changes.iter().map(|change| (change.key, self.find(&change.key))).collect();
-        let back = Back { next: self.next, last, old };
-        (self.apply(changes), back)
+        let mut back = Back { next: self.next, last, old: Vec::new() };
+        let mut changes: Vec<&Change> = changes.iter().collect();
+        changes.sort_by(|left, right| left.key.cmp(&right.key));
+        // Each key comes once, so what it had is the same before all of them.
+        let found = in_parts(&changes, 256, |change| (self.find(&change.key), change.value.as_ref().map(|value| leaf(&change.key, value))));
+        for (old, leaf) in &found {
+            if let Some(entry) = old {
+                self.twigs[entry.slot / SLOTS].kill(entry.slot % SLOTS);
+            }
+            if let Some(leaf) = leaf {
+                if self.next / SLOTS == self.twigs.len() {
+                    self.twigs.push(Twig::new());
+                }
+                self.twigs[self.next / SLOTS].fill(self.next % SLOTS, *leaf);
+                self.next += 1;
+            }
+        }
+        // The rest is hashing, the table of the keys, and the entries themselves. None of these needs another.
+        let new = || changes.iter().filter_map(|change| Some((*change, change.value.as_ref()?))).zip(back.next..);
+        let (table, entries) = (Mutex::new(&mut self.table), Mutex::new((&mut self.fresh.entries, &mut self.lately)));
+        let find_again = || {
+            let mut table = table.lock().unwrap();
+            for (change, (old, _)) in changes.iter().zip(&found) {
+                if let Some(entry) = old {
+                    table.remove(&(short(&change.key), entry.slot as u64));
+                }
+            }
+            table.extend(new().map(|((change, _), slot)| (short(&change.key), slot as u64)));
+        };
+        let keep = || {
+            let (fresh, lately) = &mut *entries.lock().unwrap();
+            for ((change, value), slot) in new() {
+                fresh.insert(slot, (change.name.clone(), value.clone()));
+                lately.put(slot / TOGETHER, slot, 1, (change.key, value.clone()));
+            }
+        };
+        let is_worth = changes.len() >= 512;
+        let ((root, filled), _) = both(is_worth, || hash(&mut self.twigs, self.next), || both(is_worth, find_again, keep));
+        self.fresh.filled.extend(filled);
+        back.old = changes.iter().map(|change| change.key).zip(found.into_iter().map(|(old, _)| old)).collect();
+        (root, back)
     }
 
     /// Forgets the changes of the last block that aren't forgotten yet.
@@ -353,31 +437,17 @@ impl Twigs {
     }
 
     pub fn set(&mut self, key: Hash, name: Vec<u8>, value: Vec<u8>) {
-        self.remove(&key);
-        let slot = self.next;
-        self.next += 1;
-        if slot / SLOTS == self.twigs.len() {
-            self.twigs.push(Twig::new());
-        }
-        let leaves = self.twigs[slot / SLOTS].fill(slot % SLOTS, leaf(&key, &value));
-        self.fresh.filled.extend(leaves.map(|leaves| (slot / SLOTS, leaves)));
-        self.fresh.entries.insert(slot, (name, value.clone()));
-        self.lately.get_mut().put(slot, 1, (key, value));
-        self.table.insert((short(&key), slot as u64));
+        self.apply_for_now(&[Change { key, name, value: Some(value) }]);
     }
 
     pub fn remove(&mut self, key: &Hash) {
-        if let Some(entry) = self.find(key) {
-            self.table.remove(&(short(key), entry.slot as u64));
-            self.twigs[entry.slot / SLOTS].kill(entry.slot % SLOTS);
-        }
+        self.apply_for_now(&[Change { key: *key, name: Vec::new(), value: None }]);
     }
 
     pub fn root(&mut self) -> Hash {
-        for twig in self.twigs.iter_mut() {
-            (twig.root, twig.is_changed) = (twig.root(), false);
-        }
-        top(&levels(self.twigs.iter().map(|twig| twig.root).collect()))
+        let (root, filled) = root_of(&mut self.twigs, self.next);
+        self.fresh.filled.extend(filled);
+        root
     }
 
     pub fn then<'a>(&'a self, past: &'a [Past]) -> Then<'a> {
@@ -528,13 +598,30 @@ fn levels(mut level: Vec<Hash>) -> Vec<Vec<Hash>> {
     level.resize(level.len().next_power_of_two(), [0; 32]);
     let mut all = vec![level];
     while all[all.len() - 1].len() > 1 {
-        all.push(all[all.len() - 1].chunks(2).map(|two| node(&two[0], &two[1])).collect());
+        // An even number for each thread, and few levels are long enough for more than one.
+        all.push(by_parts(&all[all.len() - 1], 8192, |part| part.chunks(2).map(|two| node(&two[0], &two[1])).collect()));
     }
     all
 }
 
 fn top(levels: &[Vec<Hash>]) -> Hash {
     levels[levels.len() - 1][0]
+}
+
+/// Hashes what has changed. The second is the leaves of each twig that became full.
+fn root_of(twigs: &mut [Twig], next: usize) -> (Hash, Vec<(usize, Vec<Hash>)>) {
+    let changed: Vec<(usize, Mutex<&mut Twig>)> =
+        twigs.iter_mut().enumerate().filter(|(_, twig)| twig.is_changed).map(|(at, twig)| (at, Mutex::new(twig))).collect();
+    let leaves: usize = changed.iter().map(|(at, twig)| twig.lock().unwrap().wait_for(next - at * SLOTS)).sum();
+    let least = if leaves + changed.len() < 1024 { changed.len().max(1) } else { 1 };
+    let filled = in_parts(&changed, least, |(at, twig)| {
+        let twig = &mut *twig.lock().unwrap();
+        let leaves = twig.climb(next - at * SLOTS);
+        (twig.root, twig.is_changed) = (twig.root(), false);
+        leaves.map(|leaves| (*at, leaves))
+    });
+    drop(changed);
+    (top(&levels(twigs.iter().map(|twig| twig.root).collect())), filled.into_iter().flatten().collect())
 }
 
 /// The tree over these leaves, with zeros in the slots that aren't taken: 1 is its root, and the leaves start at `SLOTS`.
@@ -550,22 +637,39 @@ pub(crate) fn heap(leaves: &[Hash]) -> Vec<Hash> {
 
 impl Twig {
     fn new() -> Twig {
-        let nodes = heap(&[]);
-        Twig { leaves_root: nodes[1], nodes, live: [0; SLOTS / 8], root: [0; 32], is_changed: true }
+        // One is enough for all, as its 2047 hashes are always the same.
+        static EMPTY: OnceLock<Vec<Hash>> = OnceLock::new();
+        let nodes = EMPTY.get_or_init(|| heap(&[])).clone();
+        Twig { leaves_root: nodes[1], nodes, hashed: 0, live: [0; SLOTS / 8], root: [0; 32], is_changed: true }
     }
 
-    /// Slots are filled in order, each once. The last one returns all leaves.
-    fn fill(&mut self, slot: usize, leaf: Hash) -> Option<Vec<Hash>> {
-        let mut at = SLOTS + slot;
-        self.nodes[at] = leaf;
-        while at > 1 {
-            at /= 2;
-            self.nodes[at] = node(&self.nodes[2 * at], &self.nodes[2 * at + 1]);
-        }
-        self.leaves_root = self.nodes[1];
+    /// Slots are filled in order, each once.
+    fn fill(&mut self, slot: usize, leaf: Hash) {
+        self.nodes[SLOTS + slot] = leaf;
         self.live[slot / 8] |= 1 << (slot % 8);
         self.is_changed = true;
-        (slot == SLOTS - 1).then(|| std::mem::take(&mut self.nodes).split_off(SLOTS))
+    }
+
+    /// How many leaves came since `climb`, if this number of them is taken or all are.
+    fn wait_for(&self, taken: usize) -> usize {
+        if self.nodes.is_empty() { 0 } else { taken.min(SLOTS).saturating_sub(self.hashed) }
+    }
+
+    /// Hashes what is above the leaves that came since the last time. If all are taken now, it returns them.
+    fn climb(&mut self, taken: usize) -> Option<Vec<Hash>> {
+        if self.wait_for(taken) == 0 {
+            return None;
+        }
+        let taken = taken.min(SLOTS);
+        let (mut from, mut to) = (SLOTS + self.hashed, SLOTS + taken - 1);
+        while to > 1 {
+            (from, to) = (from / 2, to / 2);
+            for at in from..=to {
+                self.nodes[at] = node(&self.nodes[2 * at], &self.nodes[2 * at + 1]);
+            }
+        }
+        (self.leaves_root, self.hashed) = (self.nodes[1], taken);
+        (taken == SLOTS).then(|| std::mem::take(&mut self.nodes).split_off(SLOTS))
     }
 
     fn kill(&mut self, slot: usize) {
