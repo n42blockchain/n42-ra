@@ -57,7 +57,7 @@
   Estimates may differ between clients: some give the least gas that suffices, some allow 1.5 % more, some give at least 21000.
   Calls with blobs, a price for them, or a moved or replaced precompile get an error. Nothing here signs, and nothing will.
 - **JSON-RPC follows Ethereum's [execution-apis](https://github.com/ethereum/execution-apis),** and geth or reth where that says nothing. It differs on purpose in this:
-  - A block shows its header's own fields, so that anybody can compute its hash: `sha3Uncles` is zero, `mobileRegistryRoot` is one more, and `withdrawals` are rewards in wei.
+  - A block shows its header's own fields, so that anybody can compute its hash: `sha3Uncles` is zero, `mobileRegistryRoot` is one more, and `withdrawals` are rewards, in gwei and with twice the block's number and the place as `index`, so that no two in the chain have the same.
   - `eth_createAccessList` doesn't name the block's maker unless its slots are read, as every call reads that account to pay it.
   - `debug_trace*` without a tracer is refused. Ethereum's default there is the log of all opcodes.
   - `eth_capabilities` counts a transaction as gone if its receipt is, as nobody finds it by its hash then. The state is there for 256 blocks, or for fewer if these changed much, as `oldestBlock` shows.
