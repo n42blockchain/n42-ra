@@ -1,0 +1,99 @@
+//! Reads the frames of a file one by one. All numbers are little endian.
+//!
+//! The file begins with `TXFC0002`, a number of peers (u32), a flag (u8), how many transactions (u64) and frames (u64) there are, and 32 bytes that
+//! don't matter here. For each frame follow its length (u32), its number of transactions (u32) and the frame: a head, the transactions, each after
+//! its length (u16), and a signature. The head has a version, a type, an address, a sequence number (u64), the number of transactions (u16) and the
+//! length of all of them (u32).
+
+use std::fs::File;
+use std::io::{BufReader, Read};
+
+const MAGIC: &[u8] = b"TXFC0002";
+const START: usize = 61;
+const HEAD: usize = 36;
+const SIGNATURE: usize = 65;
+/// The node closes the connection at a longer one.
+pub const LONGEST: usize = 1 << 20;
+
+/// The rest of the frames that are wanted of one file.
+pub struct Frames<R> {
+    name: String,
+    from: R,
+    left: u64,
+}
+
+/// A frame with its length and its number of transactions before it, as it's sent.
+pub struct Frame {
+    pub count: u32,
+    pub bytes: Vec<u8>,
+}
+
+fn word(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+/// Opens all files, before anything is sent. The same file twice would send everything in it twice.
+pub fn open(paths: &[String], frames: u64) -> Result<Vec<Frames<BufReader<File>>>, String> {
+    let mut places = Vec::new();
+    let mut files = Vec::new();
+    for path in paths {
+        let place = std::fs::canonicalize(path).map_err(|error| format!("{path}: {error}"))?;
+        if places.contains(&place) {
+            return Err(format!("{path} is named twice"));
+        }
+        places.push(place);
+        let file = File::open(path).map_err(|error| format!("{path}: {error}"))?;
+        files.push(Frames::new(path, BufReader::with_capacity(LONGEST, file), frames)?);
+    }
+    if files.is_empty() { Err("no file is named".to_string()) } else { Ok(files) }
+}
+
+impl<R: Read> Frames<R> {
+    pub fn new(name: &str, mut from: R, wanted: u64) -> Result<Frames<R>, String> {
+        let mut start = [0; START];
+        from.read_exact(&mut start).map_err(|error| format!("{name}: {error}"))?;
+        if !start.starts_with(MAGIC) {
+            return Err(format!("{name} isn't a file of frames"));
+        }
+        let frames = u64::from(word(&start, 21)) | u64::from(word(&start, 25)) << 32;
+        if frames < wanted {
+            return Err(format!("{name} has only {frames} frames"));
+        }
+        Ok(Frames { name: name.to_string(), from, left: wanted })
+    }
+
+    /// The next one, or nothing if all that are wanted were read.
+    pub fn next(&mut self) -> Result<Option<Frame>, String> {
+        if self.left == 0 {
+            return Ok(None);
+        }
+        let mut sizes = [0; 8];
+        self.from.read_exact(&mut sizes).map_err(|error| format!("{}: {error}", self.name))?;
+        let (length, count) = (word(&sizes, 0) as usize, word(&sizes, 4));
+        if !(HEAD + SIGNATURE..=LONGEST).contains(&length) {
+            return Err(format!("{}: a frame of {length} bytes", self.name));
+        }
+        let mut bytes = vec![0; 8 + length];
+        bytes[..8].copy_from_slice(&sizes);
+        self.from.read_exact(&mut bytes[8..]).map_err(|error| format!("{}: {error}", self.name))?;
+        if !is_whole(&bytes[8..], count) {
+            return Err(format!("{}: a frame whose transactions don't fit its numbers", self.name));
+        }
+        self.left -= 1;
+        Ok(Some(Frame { count, bytes }))
+    }
+}
+
+/// Whether the frame has so many transactions, and nothing between or after them but the signature.
+fn is_whole(frame: &[u8], count: u32) -> bool {
+    let payload = &frame[HEAD..frame.len() - SIGNATURE];
+    if count == 0 || u32::from(u16::from_le_bytes([frame[30], frame[31]])) != count || word(frame, 32) as usize != payload.len() {
+        return false;
+    }
+    let mut at = 0;
+    for _ in 0..count {
+        let Some(size) = payload.get(at..at + 2) else { return false };
+        at += 2 + usize::from(u16::from_le_bytes([size[0], size[1]]));
+    }
+    at == payload.len()
+}

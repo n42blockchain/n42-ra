@@ -1,0 +1,168 @@
+use crate::file::{self, Frame, Frames};
+use crate::send::{send, Counts};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
+
+/// A file with frames of so many transactions each. A transaction is the file's number, the frame's and its own.
+fn file(number: u8, frames: &[u16]) -> Vec<u8> {
+    let transactions: u64 = frames.iter().map(|count| u64::from(*count)).sum();
+    let mut all = [&b"TXFC0002"[..], &7u32.to_le_bytes(), &[1], &transactions.to_le_bytes(), &(frames.len() as u64).to_le_bytes(), &[9; 32]].concat();
+    for (at, count) in frames.iter().enumerate() {
+        let payload: Vec<u8> = (0..*count).flat_map(|own| [4, 0, number, at as u8, own as u8, (own >> 8) as u8]).collect();
+        let head = [&[1, 0][..], &[number; 20], &(at as u64).to_le_bytes(), &count.to_le_bytes(), &(payload.len() as u32).to_le_bytes()].concat();
+        let frame = [head, payload, vec![3; 65]].concat();
+        all.extend([&(frame.len() as u32).to_le_bytes()[..], &u32::from(*count).to_le_bytes(), &frame].concat());
+    }
+    all
+}
+
+fn files(all: &[Vec<u8>], wanted: u64) -> Vec<Frames<&[u8]>> {
+    all.iter().map(|bytes| Frames::new("a file", &bytes[..], wanted).unwrap()).collect()
+}
+
+/// What the stand-in for the node saw.
+#[derive(Default)]
+struct Seen {
+    /// The file and the number of each frame, in their order.
+    frames: Vec<(u8, u8)>,
+    /// The most transactions that waited for an answer.
+    most: u64,
+}
+
+/// A node that refuses each transaction with an odd number, answers only when `late` transactions wait or the sender is done, and cuts the connection
+/// after `cut` answers.
+fn node(listener: TcpListener, late: u64, pause: Duration, cut: usize) -> Seen {
+    let mut socket = listener.accept().unwrap().0;
+    let (mut seen, mut waiting, mut answered) = (Seen::default(), Vec::new(), 0);
+    loop {
+        let mut sizes = [0; 8];
+        let is_over = socket.read_exact(&mut sizes).is_err();
+        if !is_over {
+            let mut frame = vec![0; u32::from_le_bytes(sizes[..4].try_into().unwrap()) as usize];
+            socket.read_exact(&mut frame).unwrap();
+            seen.frames.push((frame[2], frame[22]));
+            waiting.push(u32::from_le_bytes(sizes[4..].try_into().unwrap()));
+        }
+        let open: u64 = waiting.iter().map(|count| u64::from(*count)).sum();
+        seen.most = seen.most.max(open);
+        if is_over || open >= late {
+            for count in waiting.drain(..) {
+                if answered == cut {
+                    return seen;
+                }
+                std::thread::sleep(pause);
+                socket.write_all(&[(count - count / 2).to_le_bytes(), (count / 2).to_le_bytes()].concat()).unwrap();
+                answered += 1;
+            }
+        }
+        if is_over {
+            return seen;
+        }
+    }
+}
+
+fn run(all: &[Vec<u8>], wanted: u64, backlog: u64, late: u64, pause: Duration, cut: usize) -> (Counts, Result<(), String>, Seen) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let there = std::thread::spawn(move || node(listener, late, pause, cut));
+    let socket = TcpStream::connect(address).unwrap();
+    let (counts, end) = send(&socket, &mut files(all, wanted), backlog);
+    drop(socket);
+    (counts, end, there.join().unwrap())
+}
+
+const NOW: Duration = Duration::ZERO;
+
+#[test]
+fn all_frames_arrive_once_and_in_turn() {
+    let all = [file(1, &[5, 6, 7, 1]), file(2, &[5, 5, 5]), file(3, &[2, 2, 2])];
+    let (counts, end, seen) = run(&all, 3, 1000, 1, NOW, usize::MAX);
+    assert_eq!(end, Ok(()));
+    assert_eq!(seen.frames, [(1, 0), (2, 0), (3, 0), (1, 1), (2, 1), (3, 1), (1, 2), (2, 2), (3, 2)]);
+    assert_eq!((counts.sent, counts.taken, counts.refused, counts.open()), (39, 22, 17, 0));
+    assert_eq!(counts.to_string(), "sent 39 taken 22 refused 17 unanswered 0");
+}
+
+#[test]
+fn the_backlog_holds_at_a_node_that_answers_late() {
+    let all: Vec<Vec<u8>> = (0..4).map(|number| file(number, &[100; 50])).collect();
+    // It answers nothing before the whole backlog is there, so all of it is used, and never more.
+    let (counts, end, seen) = run(&all, 50, 700, 700, Duration::from_micros(200), usize::MAX);
+    assert_eq!((end, counts), (Ok(()), Counts { sent: 20_000, taken: 10_000, refused: 10_000 }));
+    assert_eq!((seen.most, seen.frames.len()), (700, 200));
+}
+
+#[test]
+fn many_answers_never_block_the_way() {
+    // The answers alone are more than the sockets hold, and nothing makes the sender wait for them.
+    let all: Vec<Vec<u8>> = (0..4).map(|number| file(number, &[1; 100_000])).collect();
+    let (counts, end, seen) = run(&all, 100_000, 1_000_000, 1, NOW, usize::MAX);
+    assert_eq!((end, counts), (Ok(()), Counts { sent: 400_000, taken: 400_000, refused: 0 }));
+    assert_eq!(seen.frames.len(), 400_000);
+}
+
+#[test]
+fn a_cut_connection_ends_the_run_with_counts_that_add_up() {
+    let all = [file(1, &[10; 200]), file(2, &[10; 200])];
+    let (counts, end, seen) = run(&all, 200, 50, 1, NOW, 30);
+    assert!(end.is_err());
+    assert_eq!((counts.taken, counts.refused), (150, 150));
+    assert!(counts.open() > 0 && counts.open() <= 50, "{counts}");
+    assert!(seen.frames.len() as u64 * 10 <= counts.sent, "{counts}");
+}
+
+#[test]
+fn a_node_that_miscounts_is_an_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let mut other = listener.accept().unwrap().0;
+    other.write_all(&[5, 0, 0, 0, 1, 0, 0, 0]).unwrap();
+    let (counts, end) = send(&socket, &mut files(&[file(1, &[5])], 1), 5);
+    assert!(end.unwrap_err().contains("took 5 and refused 1 of 5"));
+    assert_eq!((counts.sent, counts.open()), (5, 5));
+}
+
+#[test]
+fn a_frame_beyond_the_backlog_is_an_error() {
+    let (counts, end, seen) = run(&[file(1, &[4, 9])], 2, 8, 1, NOW, usize::MAX);
+    assert!(end.unwrap_err().contains("more than the backlog"));
+    assert_eq!((counts.sent, counts.open(), seen.frames.len()), (4, 0, 1));
+}
+
+#[test]
+fn broken_files_are_noticed() {
+    let good = file(1, &[3, 4]);
+    let read = |bytes: &[u8], wanted: u64| -> Result<Vec<u32>, String> {
+        let mut frames = Frames::new("it", bytes, wanted)?;
+        let mut counts = Vec::new();
+        while let Some(Frame { count, .. }) = frames.next()? {
+            counts.push(count);
+        }
+        Ok(counts)
+    };
+    assert_eq!(read(&good, 2), Ok(vec![3, 4]));
+    assert_eq!(read(&good, 1), Ok(vec![3]));
+    assert!(read(&good, 3).unwrap_err().contains("only 2 frames"));
+    assert!(read(b"TXFC0001", 1).is_err());
+    for length in 0..good.len() {
+        assert!(read(&good[..length], 2).is_err(), "{length}");
+    }
+    // The length and the count of the first frame, the count and the length of the payload in its head, and the length of its first transaction.
+    for at in [61, 64, 65, 69 + 30, 69 + 32, 69 + 36] {
+        let mut bad = good.clone();
+        bad[at] ^= 1;
+        assert!(read(&bad, 2).is_err(), "{at}");
+    }
+}
+
+#[test]
+fn the_same_file_twice_is_refused() {
+    let path = std::env::temp_dir().join(format!("n42-ra-sender-{}", std::process::id())).to_str().unwrap().to_string();
+    std::fs::write(&path, file(1, &[2])).unwrap();
+    let once = file::open(&[path.clone()], 1).map(|files| files.len());
+    let twice = file::open(&[path.clone(), path.clone()], 1).map(|files| files.len());
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(once, Ok(1));
+    assert!(twice.unwrap_err().contains("named twice"));
+}

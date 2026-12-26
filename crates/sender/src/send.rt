@@ -1,0 +1,126 @@
+//! Sends frames and counts the answers. For each frame, in their order, the node says how many of its transactions it took (u32) and how many it
+//! refused (u32), both little endian. If it has no room it answers later, and so this program waits.
+
+use crate::file::{Frame, Frames};
+use std::collections::VecDeque;
+use std::fmt::{Display, Formatter};
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+/// How many transactions of a frame the node took, and how many it refused.
+type Answer = Result<(u32, u32), String>;
+
+/// All are transactions. Those that were sent are taken, refused or still open.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Counts {
+    pub sent: u64,
+    pub taken: u64,
+    pub refused: u64,
+}
+
+impl Counts {
+    pub fn open(&self) -> u64 {
+        self.sent - self.taken - self.refused
+    }
+}
+
+impl Display for Counts {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "sent {} taken {} refused {} unanswered {}", self.sent, self.taken, self.refused, self.open())
+    }
+}
+
+struct Way<'a> {
+    socket: &'a TcpStream,
+    answers: Receiver<Answer>,
+    /// How many transactions each frame has that is on the way, the oldest first.
+    open: VecDeque<u32>,
+    counts: Counts,
+}
+
+/// Reads all answers, also while a frame is being written: otherwise both sides could wait for each other.
+fn listen(mut socket: &TcpStream, to: Sender<Answer>) {
+    loop {
+        let mut bytes = [0; 8];
+        let answer = socket.read_exact(&mut bytes).map_err(|error| format!("the node doesn't answer: {error}"));
+        let [a, b, c, d, e, f, g, h] = bytes;
+        let is_over = answer.is_err();
+        if to.send(answer.map(|()| (u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h])))).is_err() || is_over {
+            return;
+        }
+    }
+}
+
+impl Way<'_> {
+    fn count(&mut self, answer: Answer) -> Result<(), String> {
+        let (taken, refused) = answer.map(|(taken, refused)| (u64::from(taken), u64::from(refused)))?;
+        let count = self.open.front().copied().ok_or("an answer to nothing")?;
+        if taken + refused != u64::from(count) {
+            return Err(format!("the node took {taken} and refused {refused} of {count}"));
+        }
+        self.open.pop_front();
+        self.counts.taken += taken;
+        self.counts.refused += refused;
+        Ok(())
+    }
+
+    fn wait(&mut self) -> Result<(), String> {
+        let answer = self.answers.recv().map_err(|_| "the node doesn't answer".to_string())?;
+        self.count(answer)
+    }
+
+    fn give(&mut self, frame: &Frame, backlog: u64) -> Result<(), String> {
+        let count = u64::from(frame.count);
+        if count > backlog {
+            return Err(format!("a frame of {count} transactions is more than the backlog"));
+        }
+        while self.counts.open() + count > backlog {
+            self.wait()?;
+        }
+        // If this fails, the node doesn't have the whole frame, and so can't take anything of it.
+        let mut socket = self.socket;
+        socket.write_all(&frame.bytes).map_err(|error| format!("the node doesn't read: {error}"))?;
+        self.open.push_back(frame.count);
+        self.counts.sent += count;
+        Ok(())
+    }
+}
+
+/// Sends one frame of each file in turn, until all are through. The counts are right even if it ends with an error. It never connects again: nobody
+/// knows what the node took of the frames without an answer, and they could be sent twice.
+pub fn send<R: Read>(socket: &TcpStream, files: &mut [Frames<R>], backlog: u64) -> (Counts, Result<(), String>) {
+    std::thread::scope(|scope| {
+        let (to, answers) = channel();
+        scope.spawn(move || listen(socket, to));
+        let mut way = Way { socket, answers, open: VecDeque::new(), counts: Counts::default() };
+        let mut end = all(&mut way, files, backlog);
+        let _ = socket.shutdown(Shutdown::Write);
+        // Also after an error, what the node still says counts.
+        while !way.open.is_empty() {
+            if let Err(problem) = way.wait() {
+                end = end.and(Err(problem));
+                break;
+            }
+        }
+        // This ends the other thread too.
+        let _ = socket.shutdown(Shutdown::Both);
+        (way.counts, end)
+    })
+}
+
+fn all<R: Read>(way: &mut Way<'_>, files: &mut [Frames<R>], backlog: u64) -> Result<(), String> {
+    way.socket.set_nodelay(true).map_err(|error| error.to_string())?;
+    loop {
+        let mut is_done = true;
+        for file in files.iter_mut() {
+            if let Some(frame) = file.next()? {
+                way.give(&frame, backlog)?;
+                is_done = false;
+            }
+        }
+        if is_done {
+            return Ok(());
+        }
+    }
+}
