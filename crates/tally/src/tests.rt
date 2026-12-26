@@ -1,0 +1,158 @@
+use execute::transaction::Transaction;
+use profile::number::U256;
+use profile::Address;
+use std::collections::BTreeSet;
+use store::disk::Folder;
+use store::log::Log;
+use verify::chain::Chain;
+use verify::read::Recorded;
+
+use crate::history::{Entry, History};
+use crate::replay::{check, Range};
+
+type Record = (u64, u32, Vec<Entry>);
+
+fn start() -> Chain {
+    Chain::new(&std::fs::read_to_string("testdata/recorded/contracts-genesis.json").unwrap()).unwrap()
+}
+
+fn blocks() -> Vec<Recorded> {
+    let mut all = verify::read::blocks(&std::fs::read_to_string("testdata/recorded/contracts.txt").unwrap()).unwrap();
+    all.truncate(12);
+    all
+}
+
+/// A right index of all senders and receivers, with at most three entries in a record.
+fn records(blocks: &[Recorded]) -> Vec<Record> {
+    let mut chain = start();
+    let settings = chain.checks().genesis.settings.chain;
+    let mut all: BTreeSet<Address> = BTreeSet::new();
+    for bytes in blocks.iter().flat_map(|block| &block.transactions) {
+        let one = Transaction::read(bytes, settings).unwrap();
+        all.insert(one.sender);
+        all.extend(one.to);
+    }
+    let mut records = Vec::new();
+    for block in blocks {
+        let mut state = |chain: &mut Chain| -> Vec<Entry> {
+            all.iter().map(|who| (*who, chain.world().account(who).nonce, chain.world().account(who).balance)).collect()
+        };
+        let before = state(&mut chain);
+        chain.add(block).map_err(|problem| problem.what).unwrap();
+        let after = state(&mut chain);
+        let changed: Vec<Entry> = before.into_iter().zip(after).filter(|(before, after)| before != after).map(|(before, _)| before).collect();
+        let count = changed.len().div_ceil(3).max(1);
+        for at in 0..count {
+            let entries = changed.iter().skip(at * 3).take(3).cloned().collect();
+            records.push((block.header.number, (count - 1 - at) as u32, entries));
+        }
+    }
+    records
+}
+
+/// What the tool says of the blocks of the range with this index.
+fn ask(name: &str, blocks: &[Recorded], records: &[Record], first: u64, last: u64) -> Result<String, String> {
+    let path = format!("/tmp/n42-tally-{name}-{}", std::process::id());
+    let _ = std::fs::remove_dir_all(&path);
+    Folder::create(&path).unwrap();
+    let (mut log, _) = Log::open(Folder::open(&path).unwrap(), 4096).unwrap();
+    for (number, later, entries) in records {
+        let mut bytes = [&number.to_le_bytes()[..], &later.to_le_bytes()].concat();
+        for (who, nonce, balance) in entries {
+            bytes.extend([&who[..], &nonce.to_le_bytes(), &balance.to_bytes()].concat());
+        }
+        log.append(&bytes).unwrap();
+    }
+    log.commit().unwrap();
+    let block = |number: u64| blocks.get(number as usize - 1).map(verify::body::write);
+    let said = History::new(log).and_then(|history| check(start(), &block, &history, &Range { first, last }, 300));
+    std::fs::remove_dir_all(&path).unwrap();
+    said
+}
+
+#[test]
+fn a_right_index_passes_with_the_figures_of_the_range() {
+    let blocks = blocks();
+    let last = blocks.len() as u64;
+    let records = records(&blocks);
+    assert!(records.iter().any(|record| record.1 > 0), "no block has several records");
+    let said = ask("right", &blocks, &records, 1, last).unwrap();
+    let transactions: usize = blocks.iter().map(|block| block.transactions.len()).sum();
+    let changed: usize = records.iter().map(|record| record.2.len()).sum();
+    let seconds = blocks[blocks.len() - 1].header.time - blocks[0].header.time;
+    assert!(said.contains(&format!(": {transactions} transactions, {seconds} s from the first to the last, {changed} changed accounts")), "{said}");
+    assert!(said.contains(" answers about ") && said.ends_with(&format!("finished to block {last}")), "{said}");
+    assert!(said.contains(&format!("compared {last} blocks, {transactions} transactions and {changed} entries")), "{said}");
+
+    // A part of the range has its own figures, and the blocks after it count for the answers alone.
+    let part = &blocks[1..blocks.len() - 1];
+    let transactions: usize = part.iter().map(|block| block.transactions.len()).sum();
+    let said = ask("part", &blocks, &records, 2, last - 1).unwrap();
+    assert!(said.starts_with(&format!("blocks 2 to {}: {transactions} transactions, ", last - 1)), "{said}");
+}
+
+#[test]
+fn a_wrong_answer_is_noticed() {
+    let blocks = blocks();
+    let last = blocks.len() as u64;
+    let right = records(&blocks);
+    let who = Transaction::read(&blocks[last as usize - 1].transactions[0], start().checks().genesis.settings.chain).unwrap().sender;
+    let at = right.iter().rposition(|record| record.0 == last && record.2.iter().any(|entry| entry.0 == who)).unwrap();
+    let own = right[at].2.iter().position(|entry| entry.0 == who).unwrap();
+    for part in 0..3 {
+        let mut wrong = right.clone();
+        match part {
+            0 => wrong[at].2[own].1 += 1,
+            1 => wrong[at].2[own].2 = U256::from_u64(5),
+            // Only a question notices this one.
+            _ => drop(wrong[at].2.remove(own)),
+        }
+        let said = ask(&format!("wrong{part}"), &blocks, &wrong, 1, last).unwrap_err();
+        assert!(said.contains("the index says"), "{said}");
+    }
+}
+
+#[test]
+fn a_wrong_bit_in_a_state_root_is_noticed() {
+    let blocks = blocks();
+    let last = blocks.len() as u64;
+    let records = records(&blocks);
+    for at in [0, 6, blocks.len() - 1] {
+        let mut wrong = blocks.clone();
+        wrong[at].header.state_root[31] ^= 1;
+        let said = ask(&format!("root{at}"), &wrong, &records, 1, last).unwrap_err();
+        assert!(said.contains(&format!("block {}", at + 1)), "{said}");
+    }
+}
+
+#[test]
+fn an_index_with_a_gap_or_an_early_end_is_noticed() {
+    let blocks = blocks();
+    let last = blocks.len() as u64;
+    let right = records(&blocks);
+    let ends = |number: u64| right.iter().position(|record| record.0 > number).unwrap_or(right.len());
+
+    let said = ask("early", &blocks, &right[..ends(last - 1)], 1, last).unwrap_err();
+    assert_eq!(said, format!("the index has only blocks 1 to {}: incomplete", last - 1));
+    assert!(ask("short", &blocks[..blocks.len() - 1], &right, 1, last).unwrap_err().ends_with(&format!("block {last} isn't final in the archive: incomplete")));
+    assert!(ask("until", &blocks, &right[..ends(last - 1)], 1, last - 1).is_ok());
+    assert!(ask("late", &blocks, &right[ends(1)..], 1, last).unwrap_err().contains("only blocks 2 to"));
+    assert!(ask("from", &blocks, &right[ends(1)..], 2, last).is_ok());
+    assert!(ask("gap", &blocks, &[&right[..ends(1)], &right[ends(2)..]].concat(), 1, last).unwrap_err().contains("a gap before block 3"));
+    assert!(ask("empty", &blocks, &[], 1, last).is_err());
+
+    // The last block misses its last record.
+    let half = [&right[..ends(last - 1)], &[(last, 1, Vec::new())]].concat();
+    assert!(ask("half", &blocks, &half, 1, last).is_err());
+    assert!(ask("halfok", &blocks, &half, 1, last - 1).unwrap().ends_with("and has a part of the next"));
+
+    // A crash left only the first record of a block, and then all of them came again.
+    let split = right.iter().position(|record| record.1 > 0).unwrap();
+    let again = [&right[..=split], &right[split..]].concat();
+    assert_eq!(ask("again", &blocks, &again, 1, last), ask("once", &blocks, &right, 1, last));
+
+    let mut turned = right.clone();
+    let several = turned.iter().position(|record| record.2.len() > 1).unwrap();
+    turned[several].2.reverse();
+    assert!(ask("turned", &blocks, &turned, 1, last).unwrap_err().contains("wrong order"));
+}

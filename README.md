@@ -88,6 +88,7 @@ move, if `n42_disk_free_bytes` is under 10 GiB (the node ends at 5), or if `n42_
 | `eth_el` | An execution client for test chains with all of Ethereum's rules, around `eth_block`: the Engine API and a part of `eth_*`, all in memory. With a port for it, it exchanges blocks with other clients by `eth_wire` |
 | `stranger` | A program without a member's key that attacks a test chain, for `flood.sh` |
 | `trial`, `storm`, `bench` | The simulator of the engine, the crash test of the store, and the check of the optimized cryptography |
+| `tally` | Counts what a member did in a range of blocks, and compares its history index with a replay |
 
 ## How it is checked
 

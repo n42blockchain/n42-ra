@@ -1,0 +1,168 @@
+//! Runs all blocks again from genesis on, and compares what the accounts were with what the index says.
+
+use execute::transaction::Transaction;
+use profile::number::U256;
+use profile::Address;
+use std::collections::{BTreeMap, BTreeSet};
+use store::disk::Disk;
+use verify::body;
+use verify::chain::Chain;
+use verify::read::{text, Recorded};
+
+use crate::history::History;
+
+/// Both blocks are part of it.
+pub struct Range {
+    pub first: u64,
+    pub last: u64,
+}
+
+/// What was an account before a block?
+struct Question {
+    block: u64,
+    who: Address,
+}
+
+/// Always the same numbers, so that a run can be repeated.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, end: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % end
+    }
+}
+
+type Blocks<'a> = &'a dyn Fn(u64) -> Option<Vec<u8>>;
+
+fn read(chain: &Chain, blocks: Blocks<'_>, number: u64) -> Result<Recorded, String> {
+    let bytes = blocks(number).ok_or(format!("block {number} isn't final in the archive: incomplete"))?;
+    let read = body::header(&bytes).and_then(|header| chain.checks().read(&bytes, header));
+    read.map_err(|error| format!("block {number}: {error}"))
+}
+
+/// Half of them ask for the sender or the receiver of a transaction right before its block, and half before any block of the range. They come from the blocks,
+/// so an account that the index leaves out is noticed too.
+fn questions(chain: &Chain, blocks: Blocks<'_>, range: &Range, count: usize) -> Result<Vec<Question>, String> {
+    let mut random = Random(0x9e37_79b9_7f4a_7c15);
+    let length = range.last - range.first + 1;
+    // One block is read only once for all of its questions.
+    let mut picks: Vec<u64> = (0..count).map(|_| range.first + random.below(length)).collect();
+    picks.sort();
+    let mut all = Vec::new();
+    let mut block: Option<Recorded> = None;
+    for number in picks {
+        if block.as_ref().is_none_or(|block| block.header.number != number) {
+            block = Some(read(chain, blocks, number)?);
+        }
+        let transactions = &block.as_ref().unwrap().transactions;
+        if transactions.is_empty() {
+            continue;
+        }
+        let bytes = &transactions[random.below(transactions.len() as u64) as usize];
+        let one = Transaction::read(bytes, chain.checks().genesis.settings.chain).map_err(|error| format!("block {number}: {error:?}"))?;
+        let who = if random.below(2) == 0 { one.to.unwrap_or(one.sender) } else { one.sender };
+        let block = if random.below(2) == 0 { number } else { range.first + random.below(length) };
+        all.push(Question { block, who });
+    }
+    if all.is_empty() { Err("the range has no transactions to ask about".to_string()) } else { Ok(all) }
+}
+
+/// The nonce and the balance after the last block that ran.
+fn now(chain: &mut Chain, who: &Address) -> (u64, U256) {
+    let account = chain.world().account(who);
+    (account.nonce, account.balance)
+}
+
+fn compare(who: &Address, block: u64, index: (u64, U256), replay: (u64, U256)) -> Result<(), String> {
+    if index == replay {
+        return Ok(());
+    }
+    let show = |(nonce, balance): (u64, U256)| format!("nonce {nonce} balance 0x{}", text(&balance.to_bytes()));
+    Err(format!("account {} before block {block}: the index says {}, the replay {}", text(who), show(index), show(replay)))
+}
+
+/// The figures, or what is wrong. It compares every entry of the index with the replay, and the answers to questions about accounts of the blocks.
+pub fn check<D: Disk>(mut chain: Chain, blocks: Blocks<'_>, history: &History<D>, range: &Range, count: usize) -> Result<String, String> {
+    if range.first == 0 || range.first >= range.last {
+        return Err("the range needs two blocks after genesis".to_string());
+    }
+    if history.first > range.first || history.finished < range.last {
+        return Err(format!("the index has only blocks {} to {}: incomplete", history.first, history.finished));
+    }
+    let questions = questions(&chain, blocks, range, count)?;
+    let mut open: BTreeMap<Address, Vec<usize>> = BTreeMap::new();
+    for (at, question) in questions.iter().enumerate() {
+        open.entry(question.who).or_default().push(at);
+    }
+    let mut order: Vec<usize> = (0..questions.len()).collect();
+    order.sort_by_key(|at| questions[*at].block);
+    let mut right = vec![(0, U256::from_u64(0)); questions.len()];
+    let mut asked = 0;
+    let (mut changed, mut transactions, mut times) = (0u64, 0u64, Vec::new());
+    // Of all blocks from genesis on.
+    let (mut entries_in_all, mut transactions_in_all) = (0, 0);
+    // Runs the blocks before this one, and looks up what the questions ask on the way.
+    let mut run_to = |chain: &mut Chain, end: u64| -> Result<(), String> {
+        while chain.head().number + 1 < end {
+            let number = chain.head().number + 1;
+            while let Some(at) = order.get(asked).filter(|at| questions[**at].block == number) {
+                right[*at] = now(chain, &questions[*at].who);
+                asked += 1;
+            }
+            let block = read(chain, blocks, number)?;
+            chain.add(&block).map_err(|problem| format!("block {number}: {}", problem.what))?;
+            transactions_in_all += block.transactions.len();
+            if (range.first..=range.last).contains(&number) {
+                transactions += block.transactions.len() as u64;
+                times.push(block.header.time);
+            }
+        }
+        Ok(())
+    };
+    let mut answers: Vec<Option<(u64, U256)>> = vec![None; questions.len()];
+    history.read(|number, entries| {
+        run_to(&mut chain, number)?;
+        entries_in_all += entries.len();
+        if (range.first..=range.last).contains(&number) {
+            changed += entries.len() as u64;
+        }
+        for (who, nonce, balance) in entries {
+            compare(who, number, (*nonce, *balance), now(&mut chain, who))?;
+            for at in open.get(who).into_iter().flatten() {
+                if questions[*at].block <= number && answers[*at].is_none() {
+                    answers[*at] = Some((*nonce, *balance));
+                }
+            }
+        }
+        Ok(())
+    })?;
+    run_to(&mut chain, history.finished + 1)?;
+
+    let mut unchanged = 0;
+    for (at, question) in questions.iter().enumerate() {
+        // Nothing changed it from that block on, so it is what it was at the end.
+        let answer = answers[at].unwrap_or_else(|| {
+            unchanged += 1;
+            now(&mut chain, &question.who)
+        });
+        compare(&question.who, question.block, answer, right[at])?;
+    }
+    let seconds = times[times.len() - 1] - times[0];
+    let accounts: BTreeSet<&Address> = questions.iter().map(|question| &question.who).collect();
+    Ok(format!(
+        "blocks {} to {}: {transactions} transactions, {seconds} s from the first to the last, {changed} changed accounts ({:.3} per transaction, with those that get rewards); \
+         {} answers about {} accounts are right, {unchanged} of them from the state at the end; \
+         compared {} blocks, {transactions_in_all} transactions and {entries_in_all} entries of the index, which is finished to block {}{}",
+        range.first,
+        range.last,
+        changed as f64 / transactions as f64,
+        questions.len(),
+        accounts.len(),
+        history.finished,
+        history.finished,
+        if history.has_unfinished() { ", and has a part of the next" } else { "" },
+    ))
+}
