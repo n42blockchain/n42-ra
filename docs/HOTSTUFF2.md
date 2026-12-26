@@ -8,11 +8,11 @@ it in places. `table.sh` checks that each function below is at the line given, a
 | Paper | Code |
 |---|---|
 | (1) Enter a view, once that is on the disk | member/member.rt:951 `enter`, member/member.rt:988 `begin_view` |
-| (2) Propose on the highest certified block, with the certificate of the last commit | member/member.rt:2185 `build`, member/member.rt:2201 `built` |
+| (2) Propose on the highest certified block, with the certificate of the last commit | member/member.rt:2185 `build`, member/member.rt:2206 `built` |
 | (3) Take the valid proposal of the leader | member/member.rt:1683 `take_proposal` |
 | (3) Vote if its certificate ranks no lower than the lock, or its block extends the lock's | member/member.rt:2110 `may_vote_for`, member/member.rt:2145 `vote_first` |
 | (3) Raise the lock to the proposal's certificate | member/member.rt:1314 `adopt`, member/member.rt:1171 `raise` |
-| (3) Commit the block with a certificate of the second round, and its ancestors | member/member.rt:2228 `settle`, member/member.rt:2272 `finalize` |
+| (3) Commit the block with a certificate of the second round, and its ancestors | member/member.rt:2233 `settle`, member/member.rt:2277 `finalize` |
 | (4) Form `C_v(B_k)` from 2t+1 votes and send it to all | member/member.rt:1778 `count_vote` |
 | (5) Raise the lock to `C_v(B_k)`, then send the second vote | member/member.rt:2167 `vote_second`, member/member.rt:870 `release`, member/member.rt:935 `send_vote` |
 

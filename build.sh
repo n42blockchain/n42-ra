@@ -40,6 +40,9 @@ done
 if grep -rnE 'dialect\((Rattle|[^R])' crates --include='*.rt'; then die "a module leaves the Rust dialect"; fi
 # A chain without real checks of signatures is for tests alone.
 if grep -rn 'with_checks_for_tests' crates --include='*.rt' | grep -v '/tests\(/[a-z]*\)\?\.rt:\|/verify/src/chain\.rt:'; then die "a check is left out"; fi
+# Only a program for speed may have a node that takes another one's word, and nothing else depends on such a program.
+if grep -rnE 'Form::(Leads|Follows)' crates --include='*.rt' | grep -v '^crates/speed_\|/tests\(/[a-z]*\)\?\.rt:\|/verify/src/checks\.rt:\|/host/src/worker\.rt:'; then die "a node may take another's word"; fi
+if grep -E '^[^#]* (lib|bin).* speed_' crates.list; then die "a crate depends on one for speed"; fi
 
 out=build/$mode; lib=build/library-with-bodies-$(sha256sum "$RATTLE" | cut -c1-16)
 mkdir -p "$out"
