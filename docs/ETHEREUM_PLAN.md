@@ -1,0 +1,85 @@
+# 三条路线：自研链、极限性能、以太坊 EL 和 CL（计划，2026-12-26）
+
+用户 2026-12-26 的要求：推进极限性能；为以太坊的执行层（EL）和共识层（CL）做计划；以太坊部分与自研链隔离好，同时充分共用。
+本文只定结构、次序和验收。以太坊部分目前一行节点代码都没有。
+
+## 1. 三条路线
+
+| 路线 | 程序 | 共识 | 状态树 | 代码在哪里 |
+|---|---|---|---|---|
+| 自研链 | `n42` | HotStuff-2 | QMDB 二叉树 | `main` |
+| 极限性能 | `n42`，规则和格式不变 | 同上 | 同上 | `perf/*`，量出收益、单独批准后才进 `main` |
+| 以太坊 | `eth-el`，以后 `eth-cl` | 以太坊的，由 CL 决定 | Merkle Patricia 树 | `eth/*`，单独批准后才进 `main` |
+
+次序：自研链的稳定在最前，然后是极限性能，然后 EL，最后 CL。前面的有事，后面的让路。
+
+## 2. 已核实的事实
+
+- 以太坊下一次升级是 Glamsterdam（EL 叫 Amsterdam，CL 叫 Gloas）。共识规范的主网配置写着 epoch 505600，即 2027-01-26 14:40:23 UTC；
+  Sepolia 和 Hoodi 已经激活。EIP-7773 里主网那一行还空着，状态是 Last Call，截止 2026-12-31。
+- `evm` 只有 Amsterdam 一套规则，这正是主网将要用的。`execute` 每次 CI 都跑以太坊的 Amsterdam 状态测试（blob 交易除外）。
+- EIP-7773 排定的 EL 部分里，gas、日志、操作码和代码长度那些已经有了。还缺：区块访问列表（7928）、建造者请求（8282）、
+  blob 交易和它的费用、存款请求、提款；预置工厂合约（7997）待核对。
+- 新的 Engine API：`engine_newPayloadV5`、`engine_forkchoiceUpdatedV4`、`engine_getPayloadV6`。payload 多了 `blockAccessList` 和 `slotNumber`。
+- Gloas 把区块和 payload 分开（ePBS，EIP-7732），CL 的状态、区块和分叉选择都有大改。
+
+## 3. 只支持 Amsterdam 及以后
+
+不写旧分叉的规则，也不从创世块重放历史。节点从升级后的一个状态开始，往后跟。这省掉最多的代码；代价是不能提供更早的历史。
+再下一次升级来时，按区块时间选规则，那时才加，不预先留开关。
+
+## 4. 共用什么，隔离什么
+
+| 部分 | 共用 | 以太坊自己的 |
+|---|---|---|
+| 密码学 | `crypto`、`secp`、`bls`、`bn254` | AES、HMAC（RLPx 和 JWT 用），一个新 crate |
+| EVM | `evm` 全部 | 无 |
+| 执行 | `execute`：交易、并行试跑、系统调用、收据。提款和我们的奖励是同一种形式，信标根和我们的证据根在同一个位置 | blob 交易、存款和建造者请求、访问列表 |
+| 状态 | `World` 的缓存、回退、批次 | Merkle Patricia 树，代替 `profile::twigs` |
+| 头和创世 | RLP、列表根、U256、EIP-1559 的费用 | 自己的头。自研链的头有 24 个字段，且固定了几个值，不去放宽它 |
+| 交易池、JSON-RPC | `pool`，`rpc` 的 `eth_*` | Engine API |
+| 落盘 | `store` 的只追加日志 | 树节点怎样存，见 E2 |
+| 网络 | CL：`stream`、`wire`、`gossip`（libp2p 的 noise、yamux、GossipSub） | EL：RLPx、`eth`、`snap`。CL：discv5、它的主题和请求 |
+| 共识 | 只有 `bls` 和 SHA-256 | `member`、`ask`、`keep`、`host` 都不用。CL 另写 |
+
+隔离的规则：
+1. 新 crate 的名字以 `eth-` 开头。依赖只有一个方向：以太坊的可以依赖共用的，共用的和 `n42` 绝不依赖 `eth-*`。`build.sh` 按 `crates.list` 检查这一点。
+2. 两边是不同的程序，不是一个程序的两种模式。`n42` 里没有以太坊的选项，`eth-el` 里没有成员的密钥。
+3. 共用代码里的差别作为数据或类型参数传进去，不在里面问“这是哪条链”。类型参数在编译时展开，自研链不为此付时间。
+4. 改了共用 crate 的提交，两边的测试都要过：自研链的向量和重放逐字节相同，以太坊的测试不少一个。
+5. 只为以太坊、又会让自研链变慢或变大的改动，不进共用部分。
+6. 数据目录、端口、密钥文件各自独立；一方的目录另一方拒绝打开。
+
+## 5. EL 的步骤
+
+| 步 | 做什么 | 验收 |
+|---|---|---|
+| E0 | 在内存里检查整块：头、Merkle Patricia 状态根、提款、请求、blob、访问列表。程序只读测试文件 | `ethereum/execution-specs` 的 `tests@v21.0.3` 里 Amsterdam 的区块测试全过，跳过的逐项列出；自研链的结果不变 |
+| E1 | Engine API 和 JWT，配一个现成的 CL，在自己的一次性测试网上出块 | 同一发布里的 Engine 测试；连续出块一天，与另一个 EL 逐块同根 |
+| E2 | 状态落盘、重组、断电恢复；从别的节点取状态，再往后跟 | 在 Hoodi 上跟住链头一周，随时强杀都能接上 |
+| E3 | 主网，只跟随 | 与另一个 EL 对照一个月；内存、磁盘、每块用时写明 |
+
+E0 是最值得先做的一步：它不碰网络和磁盘，一半以上靠现有代码，还能顺带用以太坊的测试检验自研链的执行。
+E2 的树怎样存是最大的未知：先量，再定格式。
+
+## 6. CL 的步骤
+
+| 步 | 做什么 | 验收 |
+|---|---|---|
+| C0 | SSZ、Gloas 的状态转换和分叉选择，只在内存里 | `ethereum/consensus-specs` 的 Gloas 测试向量全过 |
+| C1 | 从检查点开始跟随：请求、GossipSub、discv5、数据列。不签名 | 在 Hoodi 上带着自己的 EL 跟一周，头和最终确认与另一个 CL 相同 |
+| C2 | 验证者职责 | 另行决定。涉及密钥和罚没，不在本计划内 |
+
+CL 在 E1 之后才开始：E1 用现成的 CL 就能验收，那时 EL 已经有用。CL 比 EL 大得多，C0 之后再看值不值得继续。
+
+## 7. 不做的
+- 出块竞价、验证者密钥、归档节点、旧分叉。
+- 把自研链改成“EL 加 CL”的样子：它的块由成员自己执行后才投票，中间多一层接口只会变慢。
+- 为以太坊给自研链的格式留余地。
+
+## 8. 来源
+[EIP-7773](https://eips.ethereum.org/EIPS/eip-7773)、
+[共识规范的主网配置](https://github.com/ethereum/consensus-specs/blob/master/configs/mainnet.yaml)、
+[Engine API 的 Amsterdam 部分](https://github.com/ethereum/execution-apis/blob/main/src/engine/amsterdam.md)、
+[Gloas 的信标链](https://github.com/ethereum/consensus-specs/blob/master/specs/gloas/beacon-chain.md)、
+[执行规范的测试发布](https://github.com/ethereum/execution-specs/releases)。查于 2026-12-26。`eth` 和 `snap` 协议在 Amsterdam 要求的版本还没有查到原文，E2 之前要查清。
