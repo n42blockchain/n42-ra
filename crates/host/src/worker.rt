@@ -5,6 +5,7 @@
 //! any more, and `problem` says why. The program has to end then.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crypto::keccak256;
 use execute::block::{read_all, Read, Refusal};
@@ -69,7 +70,7 @@ pub struct Worker<D> {
     /// Final blocks that the archive and the history lack, only with a line.
     late: Option<Late>,
     log: Blocks<D>,
-    archive: Archive<D>,
+    pub(crate) archive: Archive<D>,
     /// Only for programs that ask by RPC.
     receipts: Option<Receipts<D>>,
     /// Only for a program that asks for it.
@@ -90,7 +91,7 @@ struct Late {
     blocks: Vec<Hash>,
     before: Vec<(u64, Vec<Before>)>,
     proof: Certificate,
-    fresh: Fresh,
+    fresh: Arc<Fresh>,
 }
 
 impl Late {
@@ -101,8 +102,10 @@ impl Late {
             }
             history.commit()?;
         }
-        let blocks: Vec<&Recorded> = self.blocks.iter().filter_map(|hash| here.get(hash)).collect();
-        archive.commit_with(&blocks, &self.proof, &self.fresh, &mut || Err("a snapshot is due too early".to_string()))
+        let blocks = self.blocks.iter().map(|hash| here.get(hash).ok_or("a final block is missing")).collect::<Result<Vec<&Recorded>, &str>>()?;
+        archive.commit_with(&blocks, &self.proof, &self.fresh, &mut || Err("a snapshot is due too early".to_string()))?;
+        archive.hold(Fresh::default());
+        Ok(())
     }
 }
 
@@ -341,7 +344,8 @@ impl<D: Disk> Worker<D> {
 
     /// The block of the archive with this number. Nothing if there is none, or if the disk doesn't give it.
     pub fn final_bytes(&self, number: u64) -> Option<Vec<u8>> {
-        self.archive.block(number)
+        let late = self.late.iter().flat_map(|late| &late.blocks).filter_map(|hash| self.here.get(hash)).find(|block| block.header.number == number);
+        late.map(body::write).or_else(|| self.archive.block(number))
     }
 
     /// Takes a block that somebody sent, if its header is right by itself and its parts belong to it. It is in memory only
@@ -590,7 +594,7 @@ impl<D: Disk> Worker<D> {
         }
         let new: Vec<&Recorded> = blocks.iter().filter_map(|hash| self.here.get(hash)).collect();
         let mut late = (self.line.is_some() && !self.archive.may_be_due(&new))
-            .then(|| Late { blocks: blocks.to_vec(), before: Vec::new(), proof: proof.clone(), fresh: Fresh::default() });
+            .then(|| Late { blocks: blocks.to_vec(), before: Vec::new(), proof: proof.clone(), fresh: Arc::default() });
         if let (Some(late), true) = (&mut late, self.history.is_some()) {
             for (hash, block) in blocks.iter().zip(&new) {
                 late.before.push((block.header.number, self.branches.before(hash).ok_or("a final block ran without its history")?.clone()));
@@ -635,7 +639,7 @@ impl<D: Disk> Worker<D> {
         };
         let first = self.archive.first();
         if let Some(late) = &mut late {
-            late.fresh = fresh;
+            late.fresh = self.archive.hold(fresh);
         } else {
             self.archive.commit_with(&moved, proof, &fresh, &mut state)?;
         }
@@ -718,6 +722,9 @@ impl<D: Disk> Worker<D> {
 
     fn try_forget(&mut self, blocks: &[Hash]) -> Result<(), String> {
         for hash in blocks {
+            if self.late.as_ref().is_some_and(|late| late.blocks.contains(hash)) {
+                continue;
+            }
             // Those after it go too, and would have to run again.
             match self.branches.forget(hash) {
                 Ok(gone) => gone.iter().for_each(|hash| drop(self.tips.remove(hash))),
