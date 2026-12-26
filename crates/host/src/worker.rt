@@ -15,6 +15,7 @@ use execute::world::{Then, World};
 use keep::blocks::{Blocks, Found, Origin};
 use member::member::{Link, Time, Verdict};
 use member::record::Record;
+use crate::line::Line;
 use pool::{Limits, Pool, PoolError, State};
 use profile::certificate::{Certificate, Void};
 use profile::header::{Header, SEAL_BYTES};
@@ -61,8 +62,8 @@ pub struct Worker<D> {
     /// Those of them that passed the check before a vote.
     may_get_vote: BTreeSet<Hash>,
     pool: Pool,
-    /// How many transactions a block of its own has at most, and how many bytes of them.
-    most: (usize, usize),
+    /// Only in a program for speed.
+    line: Option<Line>,
     log: Blocks<D>,
     archive: Archive<D>,
     /// Only for programs that ask by RPC.
@@ -104,7 +105,7 @@ impl<D: Disk> Worker<D> {
             here: BTreeMap::new(),
             may_get_vote: BTreeSet::new(),
             pool,
-            most: (usize::MAX, MOST_BYTES),
+            line: None,
             log,
             archive,
             receipts: None,
@@ -568,6 +569,9 @@ impl<D: Disk> Worker<D> {
         }
         let last = *last;
         self.settle_pool(&last)?;
+        if let Some(line) = &mut self.line {
+            line.leave(blocks.iter().filter_map(|hash| self.here.get(hash)).map(|block| block.transactions.len()).sum());
+        }
         self.tips.retain(|hash, _| *hash == last || !self.known.contains_key(hash));
         for hash in blocks {
             self.drop_block(hash)?;
@@ -602,21 +606,13 @@ impl<D: Disk> Worker<D> {
         self.pool.add(bytes, world, base_fee)
     }
 
-    /// Other limits for its own blocks, as transactions and bytes, and for what waits. Nothing may wait yet.
-    pub fn limit(&mut self, most: (usize, usize), limits: Limits) {
-        (self.most, self.pool) = (most, Pool::new(self.checks.genesis.settings.chain, limits));
+    /// Takes what goes into its own blocks from such a line from now on, and not from the pool.
+    pub fn wait_in(&mut self, line: Line) {
+        self.line = Some(line);
     }
 
-    /// Takes many that were read already, each with its bytes, and tells which were taken. Nothing, and all come back, if there is no room for them.
-    pub fn add_many(&mut self, all: Vec<(Vec<u8>, Read)>) -> Result<Vec<bool>, Vec<(Vec<u8>, Read)>> {
-        if self.pool.room() < all.len() {
-            return Err(all);
-        }
-        let newest = self.tips.iter().max_by_key(|(hash, tip)| (tip.head.number, **hash)).map(|(hash, tip)| (*hash, tip.head.next_base_fee()));
-        let Some((newest, Some(base_fee))) = newest else { return Err(all) };
-        let Ok(world) = self.branches.world(&newest) else { return Err(all) };
-        let pool = &mut self.pool;
-        Ok(all.into_iter().map(|(bytes, read)| read.is_ok_and(|transaction| pool.add_read(transaction, bytes, world, base_fee).is_ok())).collect())
+    pub fn line(&mut self) -> Option<&mut Line> {
+        self.line.as_mut()
     }
 
     /// The transactions that wait.
@@ -665,7 +661,7 @@ impl<D: Disk> Worker<D> {
             if transactions.is_empty() {
                 break;
             }
-            let hashes: Vec<Hash> = transactions.iter().map(|bytes| keccak256(bytes)).collect();
+            let hashes: Vec<Hash> = if self.line.is_some() { Vec::new() } else { transactions.iter().map(|bytes| keccak256(bytes)).collect() };
             let link = self.build_with(transactions, view, parent, proof, now, seal)?;
             // The pool follows the rules of a block, so but for a deposit in a bad form this only fails if there is a fault. A
             // view without a block would be worse.
@@ -673,6 +669,9 @@ impl<D: Disk> Worker<D> {
                 return Ok(link);
             }
             self.here.remove(&link.hash);
+            if self.line.is_some() {
+                self.problem.get_or_insert_with(|| format!("the line has what a block can't have: {:?}", self.refusals));
+            }
             if let Some(problem) = &self.problem {
                 return Err(problem.clone());
             }
@@ -686,6 +685,14 @@ impl<D: Disk> Worker<D> {
     }
 
     fn choose(&mut self, parent: &Hash) -> Result<(Vec<Vec<u8>>, Vec<Read>), String> {
+        if let Some(line) = &self.line {
+            // All blocks here that aren't final are its own.
+            let (mut after, mut at) = (0, parent);
+            while let Some(block) = self.here.get(at) {
+                (after, at) = (after + block.transactions.len(), &block.header.parent);
+            }
+            return Ok(line.choose(after, self.checks.genesis.settings.gas_limit));
+        }
         if self.pool.len() == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -700,9 +707,9 @@ impl<D: Disk> Worker<D> {
                 return Err(what);
             }
         };
-        let mut pick = self.pool.pick(world, number, base_fee, self.checks.genesis.settings.gas_limit, self.most.1);
+        let mut pick = self.pool.pick(world, number, base_fee, self.checks.genesis.settings.gas_limit, MOST_BYTES);
         let (mut transactions, mut reads) = (Vec::new(), Vec::new());
-        while let Some(waiting) = if transactions.len() < self.most.0 { pick.next() } else { None } {
+        while let Some(waiting) = pick.next() {
             transactions.push(waiting.bytes.clone());
             reads.push(Ok(waiting.transaction.clone()));
         }
