@@ -47,7 +47,7 @@
   removed but by `--keep`. The places of the last 262,144 transactions are in memory, those of older ones in files, and a start reads all receipts and makes these files again. On disk they take about 160 bytes a transaction, by 3232 small ones
   in 237 blocks. A fault of their disk stops the member, as any other does.
   Questions run on the thread that runs the blocks: one of them can hold it for a call of a block's gas, and all together for a
-  fifth of the time. Under a flood of such calls an answer took up to 15 s, and the member still led in time. There are at most 32 callers, and others are refused, 1 MiB in a question, 100,000 blocks, 10,000 logs and about 16 MiB in an answer.
+  fifth of the time. Under a flood of such calls an answer took up to 15 s, and the member still led in time. There are at most 32 callers, and others are refused, 1 MiB in a question, which may come as gzip and counts unpacked, 100,000 blocks, 10,000 logs and about 16 MiB in an answer.
   Pages in a browser get none. `pending` is the same as `latest`, except for a nonce, which counts the pool.
   `eth_syncing` relies on the heights that peers tell, which may be old. `n42_getProof` gives the proofs of the state's binary tree, as n42-rs does, not of a
   key that isn't there, and not after the latest final block, as no final header has that root yet. The hashes that it needs are kept only while `--http` is on, 64 KiB for
