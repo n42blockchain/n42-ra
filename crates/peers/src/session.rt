@@ -17,7 +17,7 @@ use wire::gossip::Topic;
 use crate::hub::Hub;
 use crate::Event;
 use crate::line::{Command, Line};
-use crate::request::{Answer, Part, Request, BLOCK, BUSY, CERTIFICATE, MESSAGE, PUSH, RANGE, REPORT, STATUS};
+use crate::request::{Answer, Part, Request, BLOCK, BUSY, CERTIFICATE, MESSAGE, PUSH, RANGE, REPORT, STATE, STATUS};
 use crate::wake::{READABLE, WRITABLE};
 
 pub const PING: &str = "/ipfs/ping/1.0.0";
@@ -55,6 +55,11 @@ const MOST_OLD_GOSSIP: usize = 8;
 /// How much of an answer to pings may wait.
 const MOST_PONGS: usize = 1024;
 
+/// A peer gets as much of the state at once as fits in this time (N42-SYNC-SPEC, 6.3).
+const STATE_AHEAD: Duration = Duration::from_secs(4);
+/// What a question for the state counts before its answer is there, and in any case if nobody waits for it any more.
+const STATE_ANSWER: usize = 1 << 20;
+
 /// The ticket of the requests that this module makes itself.
 const OWN: u64 = 0;
 /// A peer gets no report sooner after the last one, and no certificate. A little less than the second of the standard, as the times at which
@@ -78,7 +83,7 @@ struct Asked {
 
 enum Served {
     Reading { protocol: &'static str, bytes: Vec<u8>, until: Instant },
-    Waiting { ticket: u64 },
+    Waiting { ticket: u64, is_state: bool },
     /// The other side has to take it at the least speed too.
     Answering { bytes: Vec<u8>, sent: usize, until: Instant },
 }
@@ -134,6 +139,8 @@ pub struct Session {
     reported: Option<Instant>,
     /// The same for a certificate.
     certified: Option<Instant>,
+    /// When it may have had all of the state that it has, at the speed for that.
+    state_due: Instant,
 }
 
 /// Connects, and then does the same as `serve`.
@@ -201,6 +208,7 @@ fn serve(
         next_status: now,
         reported: None,
         certified: None,
+        state_due: now,
     };
     let why = match session.run(now) {
         Ok(()) => String::new(),
@@ -289,8 +297,11 @@ impl Session {
             }
             Command::Answer { ticket, bytes } => {
                 for served in self.served.values_mut() {
-                    let Served::Waiting { ticket: other } = served else { continue };
+                    let Served::Waiting { ticket: other, is_state } = served else { continue };
                     if *other == ticket {
+                        if *is_state {
+                            self.state_due = self.state_due + self.hub.state_time(bytes.len()) - self.hub.state_time(STATE_ANSWER);
+                        }
                         *served = Served::Answering { bytes, sent: 0, until: now + ANSWER_TIME };
                         return;
                     }
@@ -385,6 +396,12 @@ impl Session {
                     self.ready.insert(stream);
                 } else if self.answered.remove(&stream).is_some() {
                     // Both halves are at their end.
+                } else if self.push.as_ref().is_some_and(|(pushed, _, _)| *pushed == stream) {
+                    self.read_push(stream, now);
+                    // The rest of a block never comes now, so another one may.
+                    if self.push.take().is_some() {
+                        self.connection.reset(stream);
+                    }
                 } else {
                     // Of its gossip streams, only those that it has ended itself are closed.
                     let is_gossip = self.old_gossip.remove(&stream) || self.gossip_in == Some(stream);
@@ -435,7 +452,7 @@ impl Session {
             self.push = Some((stream, Answer::new(&Request::Block([0; 32]), self.hub.genesis), now + ANSWER_TIME));
             return Ok(());
         }
-        let protocol = [STATUS, BLOCK, RANGE, REPORT, CERTIFICATE, MESSAGE].into_iter().find(|known| *known == protocol);
+        let protocol = [STATUS, BLOCK, RANGE, REPORT, CERTIFICATE, MESSAGE].into_iter().chain(STATE).find(|known| *known == protocol);
         match protocol {
             Some(protocol) if self.served.len() < MOST_SERVED => {
                 let until = now + ANSWER_TIME;
@@ -617,10 +634,16 @@ impl Session {
                 _ => Part::Refused { code: crate::request::UNAVAILABLE, reason: "too busy".to_string() },
             };
             Served::Answering { bytes: refusal.encode(&self.hub.genesis), sent: 0, until: now + ANSWER_TIME }
+        } else if let (Request::State { .. }, Some(wait)) = (&request, self.state_due.checked_duration_since(now + STATE_AHEAD)) {
+            let refusal = Part::Refused { code: crate::request::TOO_OFTEN, reason: (wait.as_millis() + 1).to_string() };
+            Served::Answering { bytes: refusal.encode(&self.hub.genesis), sent: 0, until: now + ANSWER_TIME }
         } else {
-            let ticket = self.hub.ticket();
+            let (ticket, is_state) = (self.hub.ticket(), matches!(request, Request::State { .. }));
+            if is_state {
+                self.state_due = self.state_due.max(now) + self.hub.state_time(STATE_ANSWER);
+            }
             self.hub.inbox.push(Event::Asked { ticket, peer: self.peer, request });
-            Served::Waiting { ticket }
+            Served::Waiting { ticket, is_state }
         };
         self.served.insert(stream, next);
     }

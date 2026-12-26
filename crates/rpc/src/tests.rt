@@ -7,9 +7,12 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
+use host::transfer::Account;
 use member::member::Verdict;
 use profile::certificate::{Certificate, Committee};
 use profile::header::Header;
+use profile::json::parse;
+use secp::SecretKey;
 use store::faulty::FaultyDisk;
 use verify::archive::Sizes;
 use verify::chain::Chain;
@@ -50,13 +53,8 @@ fn worker() -> (Worker<FaultyDisk>, Vec<Recorded>) {
 }
 
 fn worker_with(sizes: Sizes) -> (Worker<FaultyDisk>, Vec<Recorded>) {
-    let genesis = read_to_string("testdata/recorded/contracts-genesis.json").unwrap();
     let blocks = blocks(&read_to_string("testdata/recorded/contracts.txt").unwrap()).unwrap();
-    // Other tests check signatures and evidence.
-    let signatures = |header: &Header, _: &Committee| Ok(Certificate::decode(header.extra()?.certificate).ok());
-    let chain = Chain::new(&genesis).unwrap().with_checks_for_tests(signatures, |_, _, root| Some(*root));
-    let mut worker = Worker::open(FaultyDisk::new(1), FaultyDisk::new(5), FaultyDisk::new(2), chain, sizes).unwrap().worker;
-    worker.keep_receipts(FaultyDisk::new(3)).unwrap();
+    let mut worker = at_genesis(&read_to_string("testdata/recorded/contracts-genesis.json").unwrap(), sizes);
     for block in &blocks[..FINAL] {
         worker.arrived(&body::write(block)).unwrap();
         assert_eq!(worker.run(&block.hash), Verdict::Good);
@@ -74,6 +72,32 @@ fn worker_with(sizes: Sizes) -> (Worker<FaultyDisk>, Vec<Recorded>) {
     }
     assert_eq!(done, FINAL);
     (worker, blocks)
+}
+
+/// Makes the next blocks final, up to the one that it gives.
+fn go_on(worker: &mut Worker<FaultyDisk>, blocks: &[Recorded]) -> usize {
+    let proof = |hash: Hash| blocks.iter().find_map(|block| {
+        let certificate = Certificate::decode(block.header.extra().unwrap().certificate).ok()?;
+        matches!(certificate, Certificate::Of { block, .. } if block == hash).then_some(certificate)
+    });
+    let from = worker.last_final().number as usize;
+    let last = (from..blocks.len()).find(|at| proof(blocks[*at].hash).is_some()).unwrap();
+    for block in &blocks[from..=last] {
+        worker.arrived(&body::write(block)).unwrap();
+        assert_eq!(worker.run(&block.hash), Verdict::Good);
+    }
+    let hashes: Vec<Hash> = blocks[from..=last].iter().map(|block| block.hash).collect();
+    worker.commit(&hashes, &proof(blocks[last].hash).unwrap()).unwrap();
+    last
+}
+
+fn at_genesis(genesis: &str, sizes: Sizes) -> Worker<FaultyDisk> {
+    // Other tests check signatures and evidence.
+    let signatures = |header: &Header, _: &Committee| Ok(Certificate::decode(header.extra()?.certificate).ok());
+    let chain = Chain::new(genesis).unwrap().with_checks_for_tests(signatures, |_, _, root| Some(*root));
+    let mut worker = Worker::open(FaultyDisk::new(1), FaultyDisk::new(5), FaultyDisk::new(2), chain, sizes).unwrap().worker;
+    worker.keep_receipts(FaultyDisk::new(3)).unwrap();
+    worker
 }
 
 fn ask(worker: &RefCell<Worker<FaultyDisk>>, outside: &Nobody, text: &str) -> String {
@@ -106,6 +130,7 @@ fn blocks_and_their_transactions_are_found() {
     assert_eq!(transactions.len(), block.transactions.len());
     for (at, bytes) in block.transactions.iter().enumerate() {
         assert_eq!(member(&transactions[at], "hash"), Some(&Json::Text(format!("0x{}", verify::read::text(&keccak256(bytes))))));
+        assert_eq!(member(&transactions[at], "blockTimestamp"), member(&answer, "timestamp"));
         let place = format!("[\"0x{:x}\",\"0x{at:x}\"]", block.header.number);
         assert_eq!(result(&worker, "eth_getRawTransactionByBlockNumberAndIndex", &place), data(bytes));
         assert_eq!(parse(&result(&worker, "eth_getTransactionByBlockNumberAndIndex", &place)).as_ref(), Ok(&transactions[at]));
@@ -141,6 +166,7 @@ fn blocks_and_their_transactions_are_found() {
     }
     let hash = format!("[{}]", data(&keccak256(&block.transactions[0])));
     assert_eq!(result(&worker, "debug_getRawTransaction", &hash), data(&block.transactions[0]));
+    assert_eq!(result(&worker, "debug_getRawTransactions", &format!("[{}]", data(&block.hash))), list(block.transactions.iter().map(|bytes| data(bytes))));
     // One that isn't final here isn't there, and neither is a place after the last one.
     assert_eq!(result(&worker, "eth_getBlockByHash", &format!("[{},false]", data(&blocks[FINAL].hash))), "null");
     assert_eq!(result(&worker, "eth_getBlockByNumber", "[\"0xffffffffffffffff\",false]"), "null");
@@ -158,9 +184,60 @@ fn blocks_that_were_removed_have_an_error_of_their_own() {
     assert!(first > 1 && first as usize <= FINAL - 2, "{first}");
     let worker = RefCell::new(worker);
     for number in 1..=FINAL as u64 {
+        assert!(result(&worker, "eth_feeHistory", "[\"0x64\",\"latest\",[]]").starts_with(&format!("{{\"oldestBlock\":{}", small(first))));
         for (method, more) in [("eth_getBlockByNumber", ",false"), ("eth_getBlockReceipts", "")] {
             assert_eq!(result(&worker, method, &format!("[{}{more}]", small(number))) == "4444", number < first, "{method} {number}");
         }
+        assert_eq!(result(&worker, "eth_feeHistory", &format!("[1,{},[]]", small(number))) == "4444", number < first, "{number}");
+    }
+}
+
+/// Its form is that of `get-capabilities` in Ethereum's execution-apis.
+#[test]
+fn a_node_says_what_it_has() {
+    let window = |keep: u64| format!(",\"deleteStrategy\":{{\"type\":\"window\",\"retentionBlocks\":\"0x{keep:x}\"}}");
+    let expected = |worker: &RefCell<Worker<FaultyDisk>>, receipts: u64, blocks: u64, keep: &str| {
+        let has = |name: &str, oldest: u64, keep: &str| format!("\"{name}\":{{\"disabled\":false,\"oldestBlock\":\"0x{oldest:x}\"{keep}}}");
+        let head = format!("{{\"head\":{{\"number\":\"0xc\",\"hash\":{}}}", data(&worker.borrow().last_final().hash));
+        let all = ["tx", "logs", "receipts"].map(|name| has(name, receipts, keep)).join(",");
+        format!("{head},{},{all},{},\"stateproofs\":{{\"disabled\":true}}}}", has("state", 0, &window(256)), has("blocks", blocks, keep))
+    };
+    let all = RefCell::new(worker().0);
+    assert_eq!(result(&all, "eth_capabilities", "[]"), expected(&all, 0, 0, ""));
+    // Nobody kept any before.
+    all.borrow_mut().keep_receipts(FaultyDisk::new(4)).unwrap();
+    assert_eq!(result(&all, "eth_capabilities", "[]"), expected(&all, FINAL as u64 + 1, 0, ""));
+    let few = RefCell::new(worker_with(Sizes { piece: 300, blocks: 1, bytes: u64::MAX, segment: 2000, keep: 3 }).0);
+    let first = few.borrow().first_block();
+    let receipts = few.borrow().receipts().unwrap().unbroken().unwrap().0;
+    // They are of no use without their blocks.
+    assert!(receipts < first, "{receipts} {first}");
+    assert_eq!(result(&few, "eth_capabilities", "[]"), expected(&few, first, first, &window(3)));
+    assert_eq!(result(&few, "eth_getBlockReceipts", &format!("[{}]", small(first - 1))), "4444");
+    for number in 1..=FINAL as u64 {
+        let is_here = few.borrow().receipts().unwrap().of(number).is_some();
+        assert_eq!(is_here, number >= receipts, "{number}");
+    }
+}
+
+/// The names and places are those of `get-config` in Ethereum's execution-apis, for what this chain has.
+#[test]
+fn a_node_says_which_rules_it_has() {
+    // The usual check of this sum, and the fork hash of Ethereum's own genesis in EIP-2124.
+    assert_eq!(node::crc32(b"123456789"), 0xcbf4_3926);
+    assert_eq!(node::crc32(&hex("d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3").unwrap()), 0xfc64_ec04);
+    let worker = RefCell::new(worker().0);
+    let genesis = worker.borrow().checks().genesis.header.hash();
+    let config = result(&worker, "eth_config", "[]");
+    let start = format!("{{\"current\":{{\"activationTime\":0,\"blobSchedule\":{{\"baseFeeUpdateFraction\":5007716,\"max\":9,\"target\":6}},\"chainId\":\"0x478\",\"forkId\":\"0x{:08x}\",\"precompiles\":{{\"ECREC\":", node::crc32(&genesis));
+    assert!(config.starts_with(&start) && config.ends_with("\"0x00000961ef480eb55e80d19ad83579a64c007002\"}},\"next\":null,\"last\":null}"), "{config}");
+    for (name, place) in [
+        ("ECREC", "0x0000000000000000000000000000000000000001"), ("KZG_POINT_EVALUATION", "0x000000000000000000000000000000000000000a"), ("BLS12_G1MSM", "0x000000000000000000000000000000000000000c"),
+        ("BLS12_MAP_FP2_TO_G2", "0x0000000000000000000000000000000000000011"), ("BLS12_PAIRING_CHECK", "0x000000000000000000000000000000000000000f"), ("P256VERIFY", "0x0000000000000000000000000000000000000100"),
+        ("BEACON_ROOTS_ADDRESS", "0x000f3df6d732807ef1319fb7b8bb8522d0beac02"), ("CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS", "0x0000bbddc7ce488642fb579f8b00f3a590007251"),
+        ("HISTORY_STORAGE_ADDRESS", "0x0000f90827f1c53a10cb7a02335b175320002935"),
+    ] {
+        assert!(config.contains(&format!("\"{name}\":\"{place}\"")), "{name} {config}");
     }
 }
 
@@ -185,9 +262,14 @@ fn accounts_are_those_after_the_block_that_was_asked_for() {
     for slot in ["0x", "0x05", &format!("0x{}", "0".repeat(64))] {
         assert_eq!(result(&worker, "eth_getStorageAt", &format!("[{},\"{slot}\"]", data(&sender))), data(&[0; 32]), "{slot}");
     }
-    // There is none after a block that isn't here.
-    assert_eq!(result(&worker, "eth_getBalance", &of("\"0xd\"")), "4444");
-    // Nor after a start for what was final before, and the answer says what there is.
+    let info = format!("{{\"balance\":{},\"nonce\":{},\"code\":\"0x\"}}", number(account.balance), small(account.nonce));
+    assert_eq!(result(&worker, "eth_getAccountInfo", &of("\"latest\"")), info);
+    // EIP-2935's contract, and a code that nobody has.
+    let code = result(&worker, "eth_getCode", "[\"0x0000f90827f1c53a10cb7a02335b175320002935\"]");
+    let hash = keccak256(&hex(code.trim_matches('"').strip_prefix("0x").unwrap()).unwrap());
+    assert_eq!(result(&worker, "debug_codeByHash", &format!("[{}]", data(&hash))), code);
+    assert_eq!(result(&worker, "debug_codeByHash", &format!("[{}]", data(&[7; 32]))), "null");
+    // Not after a start for what was final before, and the answer says what there is.
     let last = worker.borrow().last_final().number;
     assert_eq!(worker.borrow().oldest(), 0);
     let refusal = then(&mut worker.borrow_mut(), last + 1).err().unwrap();
@@ -245,6 +327,124 @@ fn a_transaction_goes_to_the_pool_and_to_the_others() {
     assert_eq!(outside.0.borrow().len(), 1);
 }
 
+/// The words are geth's, by which libraries know what to do.
+#[test]
+fn the_pool_refuses_in_geths_words() {
+    let account = || Account::new(SecretKey::from_bytes(&[7; 32]).unwrap()).unwrap();
+    let send = |worker: &RefCell<Worker<FaultyDisk>>, bytes: &[u8]| {
+        ask(worker, &Nobody(RefCell::new(Vec::new()), crate::MOST_GAS), &format!("{{\"id\":1,\"method\":\"eth_sendRawTransaction\",\"params\":[{}]}}", data(bytes)))
+    };
+    let refused = |answer: String, why: &str| assert!(answer.contains(&format!("{{\"code\":-32000,\"message\":\"{why}\"}}")), "{answer}");
+    let (worker, blocks) = worker();
+    let (chain, worker) = (worker.checks().genesis.settings.chain, RefCell::new(worker));
+    refused(send(&worker, blocks[..FINAL].iter().find_map(|block| block.transactions.first()).unwrap()), "nonce too low");
+    refused(send(&worker, &account().transfer(chain, &[1; 20]).unwrap()), "insufficient funds for gas * price + value");
+    // Here the account has the ether of the only one that has any.
+    let genesis = read_to_string("testdata/recorded/contracts-genesis.json").unwrap();
+    let genesis = genesis.replace("\"0x42e9819036f61bF665D5f727E8C03121f12f586e\": {", &format!("{}: {{", data(&account().address)));
+    let worker = RefCell::new(at_genesis(&genesis, Sizes::USUAL));
+    assert!(send(&worker, &account().transfer(chain, &[1; 20]).unwrap()).contains("\"result\""));
+    refused(send(&worker, &account().transfer(chain, &[2; 20]).unwrap()), "replacement transaction underpriced");
+    // It offers 100 gwei, and the base fee is 1000.
+    let dear = genesis.replace("\"baseFeePerGas\": \"0x3b9aca00\"", "\"baseFeePerGas\": \"0xe8d4a51000\"");
+    refused(send(&RefCell::new(at_genesis(&dear, Sizes::USUAL)), &account().transfer(chain, &[1; 20]).unwrap()), "transaction underpriced");
+}
+
+#[test]
+fn a_sender_can_wait_for_the_receipt() {
+    let (worker, blocks) = worker();
+    let next = blocks[FINAL..].iter().find_map(|block| block.transactions.first()).unwrap();
+    let worker = RefCell::new(worker);
+    let nobody = Nobody(RefCell::new(Vec::new()), crate::MOST_GAS);
+    let one = |wait: &str| format!("{{\"id\":1,\"method\":\"eth_sendRawTransactionSync\",\"params\":[{}{wait}]}}", data(next));
+    assert!(ask(&worker, &nobody, &format!("[{},{}]", one(""), one(""))).contains("-32600"));
+    let late = ask(&worker, &nobody, &one(",1"));
+    assert!(late.contains("{\"code\":4,") && late.ends_with(&format!(",\"data\":{}}}}}", data(&keccak256(next)))) && parse(&late).is_ok(), "{late}");
+    assert!(ask(&worker, &nobody, &one("")).contains("already known"));
+    // The blocks come after the third errand, which finds none yet.
+    let (worker, blocks) = super::tests::worker();
+    let (worker, count) = (RefCell::new(worker), RefCell::new(0));
+    let send = |errand: Errand<FaultyDisk>| {
+        errand(&mut *worker.borrow_mut());
+        *count.borrow_mut() += 1;
+        if *count.borrow() == 3 {
+            go_on(&mut worker.borrow_mut(), &blocks);
+        }
+    };
+    let receipt = answer(&one(""), &Hands { send: &send, outside: &nobody, filters: &Filters::default(), turn: &Mutex::new(None) }, None);
+    assert_eq!(receipt, format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}}", result(&worker, "eth_getTransactionReceipt", &format!("[{}]", data(&keccak256(next))))));
+    assert!(receipt.contains("\"status\":\"0x"), "{receipt}");
+}
+
+#[test]
+fn a_transaction_is_filled_in_for_its_signer() {
+    let mut account = Account::new(SecretKey::from_bytes(&[7; 32]).unwrap()).unwrap();
+    let (mut worker, blocks) = worker();
+    let chain = worker.checks().genesis.settings.chain;
+    let next = blocks[FINAL..].iter().find_map(|block| block.transactions.first()).unwrap();
+    worker.add_transaction(next).unwrap();
+    let (sender, worker) = (Transaction::read(next, chain).unwrap(), RefCell::new(worker));
+    let fill = |fields: &str| result(&worker, "eth_fillTransaction", &format!("[{{{fields}}}]"));
+    let raw = |filled: &str| hex(filled.strip_prefix("{\"raw\":\"0x").unwrap().split_once('"').unwrap().0).unwrap();
+    // The signature covers the same fields, but for the three zeros in its place.
+    let to = data(&[1; 20]);
+    let bytes = raw(&fill(&format!("\"from\":{},\"to\":{to},\"value\":\"0x1\",\"gas\":\"0xc350\",\"maxFeePerGas\":\"0x174876e800\"", data(&account.address))));
+    let signed = account.transfer(chain, &[1; 20]).unwrap();
+    assert!(bytes[0] == 2 && bytes.ends_with(&[0x80; 3]) && signed.windows(bytes.len() - 5).any(|part| *part == bytes[2..bytes.len() - 3]));
+    // The example of EIP-155, which has the chain 1 in the first of these places.
+    let old = fill("\"nonce\":\"0x9\",\"gasPrice\":\"0x4a817c800\",\"gas\":\"0x5208\",\"to\":\"0x3535353535353535353535353535353535353535\",\"value\":\"0xde0b6b3a7640000\"");
+    assert!(old.starts_with("{\"raw\":\"0xec098504a817c800825208943535353535353535353535353535353535353535880de0b6b3a764000080808080\",\"tx\":{") && old.contains("\"type\":\"0x0\""), "{old}");
+    // The nonce counts the pool, and the price is geth's: twice the base fee, and the tip.
+    let call = format!("\"from\":{},\"to\":{to}", data(&sender.sender));
+    let Ok(filled) = parse(&fill(&call)) else { panic!() };
+    let tx = member(&filled, "tx").unwrap();
+    let has = |name: &str, value: String| assert_eq!(member(tx, name), Some(&Json::Text(value.trim_matches('"').to_string())), "{name}");
+    has("nonce", small(sender.nonce + 1));
+    has("maxPriorityFeePerGas", small(1_000_000_000));
+    has("maxFeePerGas", number(blocks[FINAL - 1].header.base_fee.multiply(2).unwrap().add(U256::from_u64(1_000_000_000)).unwrap()));
+    has("gas", result(&worker, "eth_estimateGas", &format!("[{{{call}}}]")));
+    has("chainId", small(chain));
+    for wrong in ["\"chainId\":\"0x1\"", "\"type\":\"0x1\"", "\"maxFeePerGas\":\"0x1\""] {
+        assert_eq!(fill(&format!("{call},{wrong}")), "-32602", "{wrong}");
+    }
+}
+
+/// The cases of `eth_getStorageValues` in Ethereum's execution-apis.
+#[test]
+fn many_slots_can_be_read_at_once() {
+    let (worker, blocks) = worker();
+    let worker = RefCell::new(worker);
+    // Slot 0 has the hash of genesis (EIP-2935).
+    let (history, nobody) = ("0x0000f90827f1c53a10cb7a02335b175320002935", "0xc1cadaffffffffffffffffffffffffffffffffff");
+    let ask = |wanted: &str| result(&worker, "eth_getStorageValues", &format!("[{wanted}]"));
+    let (genesis, zero) = (data(&blocks[0].header.parent), data(&[0; 32]));
+    assert_eq!(ask(&format!("{{\"{nobody}\":[{genesis}],\"{history}\":[\"0x0\",\"0x1fff\"]}},\"latest\"")), format!("{{\"{nobody}\":[{zero}],\"{history}\":[{genesis},{zero}]}}"));
+    assert_eq!(ask(&format!("{{\"{history}\":[\"0x0\"],\"{nobody}\":[]}}")), format!("{{\"{history}\":[{genesis}],\"{nobody}\":[]}}"));
+    for bad in ["{}".to_string(), format!("{{\"{history}\":[]}}"), format!("{{\"{history}\":[{}\"0x0\"]}}", "\"0x0\",".repeat(1024))] {
+        assert_eq!(ask(&bad), "-32602");
+    }
+}
+
+/// As in Ethereum's execution-apis: `null` where the result may be that, and else an error, which isn't the one for what was removed.
+#[test]
+fn a_block_that_never_was_isnt_a_removed_one() {
+    let worker = RefCell::new(worker().0);
+    for (method, params, expected) in [
+        ("eth_getBlockByNumber", "[\"0xd\",false]", "null"),
+        ("eth_getBlockReceipts", "[\"0xd\"]", "null"),
+        ("eth_getHeaderByNumber", "[\"pending\"]", "null"),
+        ("eth_getBalance", "[\"0x0000f90827f1c53a10cb7a02335b175320002935\",\"0xd\"]", "-32000"),
+        ("eth_call", "[{},\"0xd\"]", "-32000"),
+        ("eth_feeHistory", "[1,\"0xd\",[]]", "-32000"),
+        ("debug_traceBlockByNumber", "[\"0xd\",{\"tracer\":\"callTracer\"}]", "-32000"),
+        ("debug_getRawHeader", "[\"0xd\"]", "-32000"),
+        ("debug_getRawBlock", "[\"0xd\"]", "-32000"),
+        ("debug_getRawReceipts", "[\"0xd\"]", "-32000"),
+    ] {
+        assert_eq!(result(&worker, method, params), expected, "{method}");
+    }
+}
+
 #[test]
 fn wrong_questions_get_the_number_of_their_error() {
     let worker = RefCell::new(worker().0);
@@ -276,6 +476,7 @@ struct Echo;
 
 impl http::Service for Echo {
     fn answer(&self, text: &str, _: Option<&mut Subscriptions>) -> String {
+        std::thread::sleep(Duration::from_millis(if text == "slow" { 1500 } else { 0 }));
         format!("<{text}>")
     }
 
@@ -353,9 +554,13 @@ fn receipts_and_logs_are_those_that_the_chain_agreed_on() {
     assert_eq!(count(",\"address\":\"0x0000000000000000000000000000000000000001\""), 0);
     assert_eq!(count(",\"topics\":[null,null,null,null]"), 0);
     assert_eq!(result(&worker, "eth_getTransactionReceipt", &format!("[{}]", data(&[7; 32]))), "null");
+    // `filter-error-*` of Ethereum's execution-apis: a range that goes beyond the last block, or backwards.
+    for range in ["\"fromBlock\":\"0xd\",\"toBlock\":\"0xe\"", "\"fromBlock\":\"0x1\",\"toBlock\":\"0xd\"", "\"fromBlock\":\"0xd\"", "\"fromBlock\":\"0x2\",\"toBlock\":\"0x1\""] {
+        assert_eq!(result(&worker, "eth_getLogs", &format!("[{{{range}}}]")), "-32602", "{range}");
+    }
     // Nobody may take missing ones for none.
     worker.borrow_mut().keep_receipts(FaultyDisk::new(4)).unwrap();
-    assert_eq!(result(&worker, "eth_getLogs", "[{\"fromBlock\":\"earliest\"}]"), "-32000");
+    assert_eq!(result(&worker, "eth_getLogs", "[{\"fromBlock\":\"earliest\"}]"), "4444");
     // A filter may stay for long, so nobody can make a large one.
     let many = format!("{}{}", format!("{},", data(&[1; 20])).repeat(1000), data(&[1; 20]));
     for large in [format!("\"address\":[{many}]"), "\"topics\":[null,null,null,null,null]".to_string(), format!("\"toBlock\":\"0x{}\"", "0".repeat(70))] {
@@ -389,16 +594,207 @@ fn a_call_can_have_another_state() {
     assert!(result(&worker, "eth_estimateGas", &send(&format!(",{funds}"))).starts_with("\"0x"));
     let traced = result(&worker, "debug_traceCall", &send(&format!(",{{\"tracer\":\"callTracer\",\"stateOverrides\":{funds}}}")));
     assert!(parse(&traced).is_ok_and(|call| member(&call, "error").is_none() && member(&call, "value").is_some()), "{traced}");
-    assert_eq!(result(&worker, "debug_traceCall", &send(",{\"tracer\":\"callTracer\",\"blockOverrides\":{}}")), "-32602");
+    // `trace-call-block-override-withdrawals-32602` of Ethereum's execution-apis.
+    assert_eq!(result(&worker, "debug_traceCall", &send(",{\"tracer\":\"callTracer\",\"blockOverrides\":{\"withdrawals\":[]}}")), "-32602");
+    // NUMBER, TIMESTAMP, GASLIMIT, COINBASE, PREVRANDAO and BASEFEE, one word each.
+    let fields = "{\"number\":\"0x99\",\"time\":\"0x98\",\"gasLimit\":\"0x989680\",\"feeRecipient\":\"0x0000000000000000000000000000000000000096\",\"prevRandao\":\"0x95\",\"baseFeePerGas\":\"0x94\"}";
+    let words: String = ["99", "98", "989680", "96", "95", "94"].iter().map(|word| format!("{word:0>64}")).collect();
+    let code = "\"code\":\"0x435f524260205245604052416060524460805248 60a05260c05ff3\"".replace(' ', "");
+    assert_eq!(ask("eth_call", &code, &format!(",{fields}")), format!("\"0x{words}\""));
+    // SLOTNUM is the number.
+    assert_eq!(ask("eth_call", "\"code\":\"0x4b5f5260205ff3\"", ",{\"number\":\"0x99\"}"), format!("\"0x{:064x}\"", 0x99));
+    // BLOCKHASH of so many blocks before that number. Nobody knows those after the latest.
+    let latest = u64::from_str_radix(result(&worker, "eth_blockNumber", "[]").trim_matches('"').trim_start_matches("0x"), 16).unwrap();
+    let before = |back: u64, ahead: u64| ask("eth_call", &format!("\"code\":\"0x61{back:04x}4303405f5260205ff3\""), &format!(",{{\"number\":\"{:#x}\"}}", latest + ahead));
+    let head = parse(&result(&worker, "eth_getBlockByNumber", "[\"latest\",false]")).unwrap();
+    let (Some(Json::Text(hash)), Some(Json::Text(parent))) = (member(&head, "hash"), member(&head, "parentHash")) else { panic!() };
+    for (back, ahead, expected) in [(1, 0, parent), (11, 10, parent), (1, 1, hash), (10, 10, hash)] {
+        assert_eq!(before(back, ahead), format!("\"{expected}\""), "{back} {ahead}");
+    }
+    for (back, ahead) in [(1, 10), (256, 300)] {
+        assert_eq!(before(back, ahead), "-32000", "{back} {ahead}");
+    }
+    assert_eq!((before(257, 300), before(0, 10), before(0, 0)), (number(0), number(0), number(0)));
     // What isn't known, or contradicts itself, is refused.
     for fields in ["\"movePrecompileToAddress\":\"0x1\"", "\"state\":{},\"stateDiff\":{}", "\"nonce\":7", "\"balance\":\"ether\""] {
         assert_eq!(ask("eth_call", fields, ""), "-32602", "{fields}");
     }
-    assert_eq!(ask("eth_call", slot, ",{\"number\":\"0x1\"}"), "-32602");
+    assert_eq!(ask("eth_call", slot, ",{\"blobBaseFee\":\"0x1\"}"), "-32602");
+    // A changed block gives no more gas than a real one: GAS alone.
+    let gas = "\"code\":\"0x5a5f5260205ff3\"";
+    assert_eq!(ask("eth_call", gas, ",{\"gasLimit\":\"0xffffffff\"}"), ask("eth_call", gas, ""));
+    // One with less gas gives less, also to those that try more than once.
+    for method in ["eth_estimateGas", "eth_createAccessList"] {
+        for limit in ["0x989680", "0xffffffff"] {
+            let text = result(&worker, method, &format!("[{{\"data\":\"0x5a5000\"}},\"latest\",null,{{\"gasLimit\":\"{limit}\"}}]"));
+            assert_eq!(text, result(&worker, method, "[{\"data\":\"0x5a5000\"}]"), "{method} {limit}");
+            assert!(text.contains("0x"), "{text}");
+        }
+    }
     let identity = format!("0x{}4", "0".repeat(39));
     assert_eq!(result(&worker, "eth_call", &format!("[{{\"to\":\"{identity}\"}},\"latest\",{{\"{identity}\":{{{slot}}}}}]")), "-32602");
     // Nothing of it stays.
     assert_ne!(result(&worker, "eth_getCode", &format!("[\"{history}\",\"latest\"]")), "\"0x5f545f5260205ff3\"");
+}
+
+/// The headers after them say what the other clients found, so all that a block did has to be the same but for its evidence and its rewards.
+#[test]
+fn simulated_blocks_do_what_real_ones_did() {
+    let (worker, blocks) = worker();
+    let (chain, worker) = (worker.checks().genesis.settings.chain, RefCell::new(worker));
+    let mut count = 0;
+    for (at, block) in blocks[..FINAL].iter().enumerate() {
+        let calls = block.transactions.iter().enumerate().map(|(place, bytes)| {
+            let text = shape::transaction(block, place, chain).unwrap();
+            // A transaction shows both kinds of price, and a call may have only one.
+            if [2, 4].contains(&bytes[0]) { text.replace("\"gasPrice\"", "\"paid\"") } else { text }
+        });
+        let head = &block.header;
+        let changes = format!("{{\"time\":{},\"feeRecipient\":{},\"baseFeePerGas\":{}}}", small(head.time), data(&head.maker), number(head.base_fee));
+        let question = format!("[{{\"validation\":true,\"returnFullTransactions\":true,\"blockStateCalls\":[{{\"blockOverrides\":{changes},\"calls\":{}}},{{}}]}},{}]", list(calls), small(at as u64));
+        let text = result(&worker, "eth_simulateV1", &question);
+        let Ok(Json::List(all)) = parse(&text) else { panic!("{at} {text}") };
+        let field = |json: &Json, name: &str| member(json, name).cloned().unwrap_or_else(|| panic!("{name} {text}"));
+        let real = |number: usize| parse(&result(&worker, "eth_getBlockByNumber", &format!("[{},true]", small(number as u64)))).unwrap();
+        let own = real(at + 1);
+        for name in ["number", "parentHash", "timestamp", "miner", "gasLimit", "baseFeePerGas", "stateRoot", "receiptsRoot", "gasUsed", "logsBloom", "requestsHash", "mobileRegistryRoot"] {
+            assert_eq!(field(&all[0], name), field(&own, name), "{at} {name}");
+        }
+        if at + 1 < FINAL {
+            let next = real(at + 2);
+            for name in ["number", "receiptsRoot", "gasUsed", "logsBloom", "requestsHash", "baseFeePerGas"] {
+                assert_eq!(field(&all[1], name), field(&next, name), "{at} {name}");
+            }
+        }
+        assert_eq!(field(&all[1], "parentHash"), field(&all[0], "hash"));
+        assert_eq!(field(&all[1], "stateRoot"), Json::Text(format!("0x{}", "0".repeat(64))));
+        let (Json::List(calls), Json::List(transactions)) = (field(&all[0], "calls"), field(&all[0], "transactions")) else { panic!("{text}") };
+        let Ok(Json::List(receipts)) = parse(&result(&worker, "eth_getBlockReceipts", &format!("[{}]", small(at as u64 + 1)))) else { panic!() };
+        assert_eq!((calls.len(), transactions.len()), (receipts.len(), receipts.len()));
+        for ((call, transaction), receipt) in calls.iter().zip(&transactions).zip(&receipts) {
+            for name in ["gasUsed", "status"] {
+                assert_eq!(field(call, name), field(receipt, name), "{at} {name}");
+            }
+            assert_eq!(field(transaction, "gasPrice"), field(receipt, "effectiveGasPrice"));
+            let logs = |json: &Json| {
+                let Json::List(logs) = field(json, "logs") else { panic!() };
+                logs.iter().map(|log| ["address", "topics", "data", "logIndex", "transactionIndex", "blockNumber"].map(|name| field(log, name))).collect::<Vec<_>>()
+            };
+            assert_eq!(logs(call), logs(receipt), "{at}");
+            count += 1;
+        }
+    }
+    assert!(count > 10, "{count}");
+}
+
+/// The questions, the numbers of the errors and the gas are those of `eth_simulateV1` in Ethereum's execution-apis.
+#[test]
+fn simulated_blocks_are_as_in_the_standard() {
+    let worker = RefCell::new(worker().0);
+    let ask = |blocks: &str, more: &str| result(&worker, "eth_simulateV1", &format!("[{{\"blockStateCalls\":[{blocks}]{more}}},\"latest\"]"));
+    let (one, two, three) = (data(&[0xc0; 20]), data(&[0xc1; 20]), data(&[0xc2; 20]));
+    let rich = |balance: &str| format!("\"stateOverrides\":{{{one}:{{\"balance\":\"{balance}\"}}}}");
+    let send = |from: &str, to: &str, more: &str| format!("{{\"from\":{from},\"to\":{to}{more}}}");
+    let strict = ",\"validation\":true";
+    let nonce = format!("\"stateOverrides\":{{{one}:{{\"nonce\":\"0xa\"}}}}");
+    for (blocks, more, code) in [
+        // `basefee-too-low-with-validation-38012`, `gas-fees-and-value-error-38014`, `instrict-gas-38013`
+        (format!("{{\"blockOverrides\":{{\"baseFeePerGas\":\"0xa\"}},{},\"calls\":[{}]}}", rich("0x7d0"), send(&one, &two, ",\"maxFeePerGas\":\"0x0\"")), strict, "-38012"),
+        (format!("{{\"calls\":[{}]}}", send(&one, &two, ",\"value\":\"0x3e8\"")), "", "-38014"),
+        (format!("{{\"calls\":[{}]}}", send(&two, &two, ",\"gas\":\"0x0\"")), "", "-38013"),
+        // `block-num-order-38020`, `block-timestamp-order-38021`, `block-timestamp-non-increment`
+        ("{\"blockOverrides\":{\"number\":\"0xa0\"}},{\"blockOverrides\":{\"number\":\"0x96\"}}".to_string(), "", "-38020"),
+        ("{\"blockOverrides\":{\"time\":\"0xffffffff\"}},{\"blockOverrides\":{\"time\":\"0xfffffffe\"}}".to_string(), "", "-38021"),
+        ("{\"blockOverrides\":{\"time\":\"0xffffffff\"}},{\"blockOverrides\":{\"time\":\"0xffffffff\"}}".to_string(), "", "-38021"),
+        // `transaction-too-low-nonce-38010` with validation, and the other way
+        (format!("{{{nonce},\"calls\":[{}]}}", send(&one, &two, ",\"nonce\":\"0x9\"")), strict, "-38010"),
+        (format!("{{{nonce},\"calls\":[{}]}}", send(&one, &two, ",\"nonce\":\"0xb\"")), strict, "-38011"),
+        // `overflow-nonce`, `run-out-of-gas-in-block-38015`, `invalid-empty-block-state-calls-32602`, `unknown-block-override-key-32602`
+        (format!("{{{},\"calls\":[{}]}}", nonce.replace("0xa", "0xffffffffffffffff"), send(&one, &two, "")), "", "-32603"),
+        (format!("{{\"blockOverrides\":{{\"gasLimit\":\"0x16e360\"}},\"calls\":[{}]}}", send(&one, &two, ",\"gas\":\"0x16e361\"")), "", "-38015"),
+        (String::new(), "", "-32602"),
+        ("{\"blockOverrides\":{\"blobBaseFee\":\"0x1\"}}".to_string(), "", "-32602"),
+        // The limits of this node: 256 blocks, no other code for what each block calls, and none that is longer than a contract's.
+        (format!("{{\"blockOverrides\":{{\"number\":\"0x{:x}\"}}}}", FINAL + 257), "", "-38026"),
+        ("{\"stateOverrides\":{\"0x0000f90827f1c53a10cb7a02335b175320002935\":{\"code\":\"0x5b5f56\"}}}".to_string(), "", "-32602"),
+        (format!("{{\"stateOverrides\":{{{one}:{{\"code\":\"0x{}\"}}}}}}", "5b".repeat(65537)), "", "-38026"),
+    ] {
+        assert_eq!(ask(&blocks, more), code, "{blocks}");
+    }
+    assert_eq!(ask(&format!("{{\"blockOverrides\":{{\"number\":\"0x{:x}\"}}}}", FINAL + 256), "").matches("\"calls\":[]").count(), 256);
+
+    // The parser takes no number below zero.
+    let blocks_of = |text: &str| match parse(&text.replace("-32015", "32015")) { Ok(Json::List(all)) => all, _ => panic!("{text}") };
+    let calls_in = |block: &Json| match member(block, "calls") { Some(Json::List(calls)) => calls.clone(), other => panic!("{other:?}") };
+    let is = |json: &Json, name: &str, value: &str| assert_eq!(member(json, name), Some(&Json::Text(value.trim_matches('"').to_string())), "{name}");
+    // `transaction-too-low-nonce-38010` and `basefee-too-low-without-validation-38012`: nobody looks at the nonce or at the price.
+    let text = ask(&format!("{{\"blockOverrides\":{{\"baseFeePerGas\":\"0xa\"}},\"calls\":[{},{}]}}", send(&two, &two, ",\"nonce\":\"0x64\""), send(&two, &one, "")), "");
+    let all = blocks_of(&text);
+    is(&all[0], "baseFeePerGas", "0xa");
+    assert_eq!(calls_in(&all[0]).iter().map(|call| member(call, "gasUsed").cloned()).collect::<Vec<_>>(), ["0x2ee0", "0x3a98"].map(|gas| Some(Json::Text(gas.to_string()))));
+    assert!(text.contains("\"returnData\":\"0x\",\"logs\":[],\"gasUsed\":\"0x2ee0\",\"status\":\"0x1\"}"), "{text}");
+    // `check-that-balance-is-there-after-new-block`, over a gap: the ether of the first block is there in the third.
+    let blocks = format!("{{{},\"calls\":[{}]}},{{\"blockOverrides\":{{\"number\":\"0xf\"}},\"calls\":[{},{}]}}", rich("0x7d0"), send(&one, &two, ",\"value\":\"0x7d0\""), send(&two, &three, ",\"value\":\"0x7cf\""), send(&two, &three, ",\"value\":\"0x1\""));
+    let text = ask(&blocks, "");
+    let all = blocks_of(&text);
+    assert_eq!(all.len(), 3);
+    let start = worker.borrow().last_final().time;
+    for (at, block) in all.iter().enumerate() {
+        is(block, "number", &small((FINAL + 1 + at) as u64));
+        // The interval of this chain is 8 seconds.
+        is(block, "timestamp", &small(start + 8 * (at as u64 + 1)));
+        is(block, "baseFeePerGas", "0x0");
+        if at > 0 {
+            assert_eq!(member(block, "parentHash"), member(&all[at - 1], "hash"));
+        }
+    }
+    // EIP-7708: each of them has a log, and the logs of a block are counted together.
+    let logs: Vec<Json> = calls_in(&all[2]).iter().map(|call| if let Some(Json::List(logs)) = member(call, "logs") { logs[0].clone() } else { panic!("{text}") }).collect();
+    is(&logs[1], "address", "0xfffffffffffffffffffffffffffffffffffffffe");
+    is(&logs[1], "logIndex", "0x1");
+    assert_eq!((logs.len(), member(&logs[1], "blockHash")), (2, member(&all[2], "hash")));
+    // `blockhash-simple` and `override-state-clears-existing-storage`: BLOCKHASH of the block before, and what is in slot 1 after `state` had only slot 0.
+    let code = "\"code\":\"0x600143034060005260015460205260406000f3\"";
+    let blocks = format!("{{\"stateOverrides\":{{{two}:{{{code},\"stateDiff\":{{\"0x1\":\"0x2a\"}}}}}},\"calls\":[{call}]}},{{\"stateOverrides\":{{{two}:{{\"state\":{{\"0x0\":\"0x1\"}}}}}},\"calls\":[{call}]}}", call = send(&one, &two, ""));
+    let all = blocks_of(&ask(&blocks, ""));
+    for (block, slot) in all.iter().zip(["2a", "00"]) {
+        let Some(Json::Text(parent)) = member(block, "parentHash") else { panic!() };
+        is(&calls_in(block)[0], "returnData", &format!("{parent}{}{slot}", "0".repeat(62)));
+    }
+    // A revert, a halt, and a contract that is there for the next call.
+    let made = data(&shape::made(&Transaction { kind: 2, hash: [0; 32], sender: [0xc0; 20], nonce: 2, tip: U256::ZERO, fee: U256::ZERO, gas: 0, to: None, value: U256::ZERO, data: Vec::new(), access: Vec::new(), authorizations: Vec::new(), names_chain: true }));
+    let create = |code: &str| format!("{{\"from\":{one},\"input\":\"0x{code}\",\"gas\":\"0xfffff\"}}");
+    let text = ask(&format!("{{\"calls\":[{},{},{},{}]}}", create("5f5ffd"), create("fe"), create("67602a5f5260205ff35f5260086018f3"), send(&one, &made, "")), "");
+    let calls = calls_in(&blocks_of(&text)[0]);
+    assert!(text.contains("\"returnData\":\"0x\",\"logs\":[],\"gasUsed\":") && text.contains("\"status\":\"0x0\",\"error\":{\"code\":3,\"message\":\"execution reverted\",\"data\":\"0x\"}}"), "{text}");
+    assert!(text.contains("\"status\":\"0x0\",\"error\":{\"code\":-32015,\"message\":\"invalid opcode\"}}"), "{text}");
+    is(&calls[2], "returnData", "0x602a5f5260205ff3");
+    is(&calls[3], "returnData", &format!("0x{:064x}", 42));
+}
+
+#[test]
+fn simulated_blocks_take_no_more_than_one_call() {
+    let worker = RefCell::new(worker().0);
+    let to = data(&[0xc1; 20]);
+    let ask = |blocks: &str| result(&worker, "eth_simulateV1", &format!("[{{\"blockStateCalls\":[{blocks}]}}]"));
+    let block = |code: &str, calls: &str| format!("{{\"stateOverrides\":{{{to}:{{\"code\":\"0x{code}\"}}}},\"calls\":[{calls}]}}");
+    let (free, half) = (format!("{{\"to\":{to}}}"), format!("{{\"to\":{to},\"gas\":\"0x800000\"}}"));
+    // It never ends. Two halves fit, in two blocks, and nothing after them.
+    assert!(ask(&block("5b5f56", &free)).contains("\"message\":\"out of gas\""));
+    assert_eq!(ask(&format!("{},{{\"calls\":[{half}]}}", block("5b5f56", &half))).matches("\"message\":\"out of gas\"").count(), 2);
+    for more in [&half, &free] {
+        assert_eq!(ask(&format!("{},{{\"calls\":[{half},{more}]}}", block("5b5f56", &half))), "-38026");
+    }
+    // One that says how much it needs gets that or an error, even if it would do with less. Others have what is left.
+    let other = |gas: &str| ask(&format!("{},{{\"calls\":[{{\"to\":{}{gas}}}]}}", block("5b5f56", &half), data(&[0xc2; 20])));
+    assert_eq!(other(",\"gas\":\"0x800001\""), "-38026");
+    for gas in ["", ",\"gas\":\"0x800000\""] {
+        assert!(other(gas).contains("\"status\":\"0x1\""), "{gas}");
+    }
+    // 1 MiB of zeros nine times is more than an answer may have.
+    let much = |count: usize| block("621000005ff3", &vec![free.as_str(); count].join(","));
+    assert!(ask(&much(4)).len() > 8 << 20);
+    assert_eq!(ask(&much(9)), "-38026");
 }
 
 #[test]
@@ -422,12 +818,22 @@ fn calls_run_on_the_latest_state_and_change_nothing() {
     // PUSH0 PUSH0 REVERT, and an invalid opcode.
     assert_eq!(result(&worker, "eth_call", "[{\"data\":\"0x5f5ffd\"},\"latest\"]"), "3");
     assert_eq!(result(&worker, "eth_call", "[{\"data\":\"0xfe\"},\"latest\"]"), "-32000");
-    // Not an answer that leaves the change out.
-    assert_eq!(result(&worker, "eth_call", &format!("[{{{good}}},\"latest\",{{}},{{}}]")), "-32602");
     let rich = data(&rich);
     // EIP-2780: to oneself it costs no more than this.
     assert_eq!(result(&worker, "eth_estimateGas", &format!("[{{\"from\":{rich},\"to\":{rich},\"value\":\"0x1\"}}]")), small(execute::gas::TRANSACTION));
     assert_eq!(result(&worker, "eth_estimateGas", &format!("[{{\"to\":{rich},\"value\":\"0x1\"}}]")), "-32000");
+    // `estimate-with-eip7702` of Ethereum's execution-apis: an authorization costs gas, and more where it is for this chain and makes an account.
+    // Its r is the generator's, as not every number has a key.
+    let estimate = |fields: &str| {
+        let text = result(&worker, "eth_estimateGas", &format!("[{{\"to\":{rich}{fields}}}]"));
+        u64::from_str_radix(text.trim_matches('"').strip_prefix("0x").unwrap(), 16).unwrap()
+    };
+    let allowed = |chain: &str| format!(
+        ",\"authorizationList\":[{{\"address\":\"0x{}\",\"chainId\":\"{chain}\",\"nonce\":\"0x0\",\"r\":\"0x{}\",\"s\":\"0x{}\",\"yParity\":\"0x0\"}}]", "aa".repeat(20), "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798", "22".repeat(32)
+    );
+    let (none, other, own) = (estimate(""), estimate(&allowed("0x1")), estimate(&allowed("0x0")));
+    assert!(none < other && other + execute::gas::NEW_ACCOUNT < own, "{none} {other} {own}");
+    assert_eq!(result(&worker, "eth_call", &format!("[{{\"to\":{rich},\"authorizationList\":[]}}]")), "-32000");
     // What it says is enough, and much less isn't.
     let enough = result(&worker, "eth_estimateGas", &format!("[{{{good}}}]"));
     assert_eq!(result(&worker, "eth_call", &format!("[{{{good},\"gas\":{enough}}}]")), data(&word));
@@ -440,30 +846,49 @@ fn calls_run_on_the_latest_state_and_change_nothing() {
     word[31] = 5;
     let keys = Json::List(vec![Json::Text(format!("0x{}", verify::read::text(&word)))]);
     assert_eq!((all.len(), member(&all[0], "storageKeys")), (1, Some(&keys)));
+    // BALANCE of 0x12, which is no precompile, and of 1, which is one. The new contract isn't in the list, nor is the sender.
+    let list = result(&worker, "eth_createAccessList", "[{\"data\":\"0x6012316001315050\"}]");
+    assert!(list.starts_with(&format!("{{\"accessList\":[{{\"address\":\"0x{}12\",\"storageKeys\":[]}}],\"gasUsed\"", "0".repeat(38))), "{list}");
+    // `call-blob-fee-without-hashes` and `call-empty-blob-hashes` of Ethereum's execution-apis.
+    for field in ["\"maxFeePerBlobGas\":\"0x1\"", "\"blobVersionedHashes\":[]"] {
+        assert_eq!(result(&worker, "eth_call", &format!("[{{{field}}}]")), "-32000");
+    }
     assert!(state(&worker) == before);
 }
 
 #[test]
 fn fees_of_the_past_are_those_in_the_headers() {
     let (worker, blocks) = worker();
+    let chain = worker.checks().genesis.settings.chain;
     let worker = RefCell::new(worker);
-    // The parser takes no fractions, which come last.
     let text = result(&worker, "eth_feeHistory", "[\"0x4\",\"latest\"]");
-    let (start, shares) = text.split_once(",\"gasUsedRatio\":[").unwrap();
-    assert_eq!(shares.split(',').count(), 4);
+    let Ok(answer) = parse_question(&text) else { panic!("{text}") };
     let head = &blocks[FINAL - 1].header;
-    assert_eq!(shares.trim_end_matches("]}").split(',').last().unwrap().parse::<f64>().unwrap(), head.gas_used as f64 / head.gas_limit as f64);
+    let Some(Json::List(used)) = member(&answer, "gasUsedRatio") else { panic!("{text}") };
+    assert_eq!((used.len(), &used[3]), (4, &Json::Fraction(format!("{:?}", head.gas_used as f64 / head.gas_limit as f64))));
+    // The last one is that of `eth_blobBaseFee`.
+    assert_eq!(member(&answer, "baseFeePerBlobGas"), Some(&Json::List(vec![Json::Text("0x1".to_string()); 5])));
+    assert_eq!(member(&answer, "blobGasUsedRatio"), Some(&Json::List(vec![Json::Number(0); 4])));
+    assert_eq!(result(&worker, "eth_baseFee", "[]"), number(blocks[FINAL].header.base_fee));
     let block = result(&worker, "eth_getBlockByNumber", "[\"latest\",false]");
     assert!(block.contains(&format!("\"slotNumber\":\"0x{FINAL:x}\"")), "{block}");
     assert!(block.contains(&format!("\"sha3Uncles\":\"0x{}\"", "0".repeat(64))), "{block}");
-    let Ok(answer) = parse(&format!("{start}}}")) else { panic!("{text}") };
     assert_eq!(member(&answer, "oldestBlock"), Some(&Json::Text(format!("0x{:x}", FINAL - 3))));
     let price = |block: &Recorded| Json::Text(number(block.header.base_fee).trim_matches('"').to_string());
     // The last one is that of the block that comes next.
     let prices: Vec<Json> = blocks[FINAL - 4..=FINAL].iter().map(price).collect();
     assert_eq!(member(&answer, "baseFeePerGas"), Some(&Json::List(prices)));
-    let tips = result(&worker, "eth_feeHistory", "[12,\"latest\",[0,50,100]]");
-    assert!(tips.contains("\"reward\":[["), "{tips}");
+    // The least tip and the largest one, or zeros for an empty block.
+    let text = result(&worker, "eth_feeHistory", "[12,\"latest\",[0.5,1e2]]");
+    let Ok(answer) = parse_question(&text) else { panic!("{text}") };
+    let rewards = blocks[..FINAL].iter().map(|block| {
+        let mut tips: Vec<[u8; 32]> = block.transactions.iter().map(|bytes| Transaction::read(bytes, chain).unwrap().price(block.header.base_fee).unwrap().1.to_bytes()).collect();
+        tips.sort();
+        let ends = [tips.first(), tips.last()].map(|tip| U256::from_bytes(tip.unwrap_or(&[0; 32])).unwrap());
+        Json::List(ends.iter().map(|tip| Json::Text(number(*tip).trim_matches('"').to_string())).collect())
+    });
+    assert_eq!(member(&answer, "reward"), Some(&Json::List(rewards.collect())));
+    assert_eq!(result(&worker, "eth_feeHistory", "[4,\"latest\",[100.1]]"), "-32602");
     assert_eq!(result(&worker, "eth_feeHistory", "[4,\"latest\",[50,10]]"), "-32602");
     assert_eq!(result(&worker, "eth_feeHistory", &format!("[4,\"latest\",[{}1]]", "1,".repeat(100))), "-32602");
     assert_eq!(result(&worker, "eth_feeHistory", "[\"0x+4\",\"latest\"]"), "-32602");
@@ -549,6 +974,18 @@ fn callers_speak_websocket() {
     assert!(String::from_utf8_lossy(&all[..at]).contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));
     assert_eq!(&all[at..], b"\x8a\x01p\x81\x07<hello>\x88\x00");
     assert!(talk(format!("{start}Origin: http://a.example\r\n\r\n").as_bytes()).starts_with(b"HTTP/1.1 403"));
+    // Three questions at once whose answers take longer than a caller may be silent.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let other = listener.accept().unwrap().0;
+    let slow = masked(0x81, "slow").repeat(3);
+    let thread = std::thread::spawn(move || http::talk(other, slow, &Echo, Duration::from_secs(2)));
+    std::thread::sleep(Duration::from_millis(5000));
+    socket.write_all(&masked(0x88, "")).unwrap();
+    assert!(thread.join().unwrap().is_ok());
+    let mut all = Vec::new();
+    socket.read_to_end(&mut all).unwrap();
+    assert_eq!(all.windows(6).filter(|six| six == b"<slow>").count(), 3);
     // Without a mask, or too long, the connection ends.
     for bad in [&[0x81u8, 0x01, 0x61][..], &[0x81, 0xff, 0, 0, 0, 1, 0, 0, 0, 0, 1, 2, 3, 4]] {
         assert!(talk(&[format!("{start}\r\n").as_bytes(), bad].concat()).ends_with(b"\r\n\r\n"));
@@ -562,32 +999,93 @@ fn subscriptions_bring_each_new_block() {
     let send = |errand: Errand<FaultyDisk>| errand(&mut *worker.borrow_mut());
     let hands = Hands { send: &send, outside: &nobody, filters: &filters, turn: &Mutex::new(None) };
     let mut own = Subscriptions::default();
-    for what in ["\"newHeads\"", "\"logs\",{}", "\"newPendingTransactions\""] {
+    let last_one = data(&keccak256(blocks[FINAL..].iter().find(|block| block.transactions.len() > 1).unwrap().transactions.last().unwrap()));
+    let of_one = format!("\"transactionReceipts\",{{\"transactionHashes\":[{last_one}]}}");
+    for what in ["\"newHeads\"", "\"logs\",{}", "\"newPendingTransactions\"", "\"transactionReceipts\"", &of_one] {
         assert!(answer(&format!("{{\"id\":1,\"method\":\"eth_subscribe\",\"params\":[{what}]}}"), &hands, Some(&mut own)).contains("\"result\":\"0x"));
     }
     // One that can't hear them can't have any.
     assert!(answer("{\"id\":1,\"method\":\"eth_subscribe\",\"params\":[\"newHeads\"]}", &hands, None).contains("-32601"));
     assert_eq!(own.news(&hands), Vec::<String>::new());
-    let proof = |hash: Hash| blocks.iter().find_map(|block| {
-        let certificate = Certificate::decode(block.header.extra().unwrap().certificate).ok()?;
-        matches!(certificate, Certificate::Of { block, .. } if block == hash).then_some(certificate)
-    });
-    let last = (FINAL..blocks.len()).find(|at| proof(blocks[*at].hash).is_some()).unwrap();
-    for block in &blocks[FINAL..=last] {
-        worker.borrow_mut().arrived(&body::write(block)).unwrap();
-        assert_eq!(worker.borrow_mut().run(&block.hash), Verdict::Good);
-    }
-    let hashes: Vec<Hash> = blocks[FINAL..=last].iter().map(|block| block.hash).collect();
-    worker.borrow_mut().commit(&hashes, &proof(blocks[last].hash).unwrap()).unwrap();
+    let last = go_on(&mut worker.borrow_mut(), &blocks);
     // One block at a time, and its logs in the same turn.
+    let mut told = 0;
     for block in &blocks[FINAL..=last] {
-        let news = own.news(&hands);
+        let mut news = own.news(&hands);
+        // The last one wants one transaction alone, though its block has others.
+        if block.transactions.iter().any(|bytes| data(&keccak256(bytes)) == last_one) {
+            let receipt = result(&worker, "eth_getTransactionReceipt", &format!("[{last_one}]"));
+            assert!(news.pop().unwrap().contains(&format!("\"subscription\":\"0x5\",\"result\":[{receipt}]}}")));
+            told += 1;
+        }
         let logs: usize = worker.borrow().receipts().unwrap().of(block.header.number).unwrap().iter().map(|receipt| receipt.logs.len()).sum();
-        assert_eq!(news.len(), 1 + logs);
+        let has_receipts = !block.transactions.is_empty();
+        assert_eq!(news.len(), 1 + logs + has_receipts as usize);
+        if has_receipts {
+            let receipts = result(&worker, "eth_getBlockReceipts", &format!("[{}]", small(block.header.number)));
+            assert!(news[1 + logs].contains(&format!("\"subscription\":\"0x4\",\"result\":{receipts}}}")));
+        }
         assert!(news[0].contains(&format!("\"subscription\":\"0x1\",\"result\":{{\"number\":{},\"hash\":{}", small(block.header.number), data(&block.hash))));
     }
+    assert_eq!(told, 1);
     assert_eq!(own.news(&hands), Vec::<String>::new());
     assert!(answer("{\"id\":1,\"method\":\"eth_unsubscribe\",\"params\":[\"0x1\"]}", &hands, Some(&mut own)).contains("true"));
+}
+
+/// Such as those of a block with more than 8 MiB of them.
+#[test]
+fn blocks_without_receipts_are_left_out() {
+    let (worker, blocks) = worker();
+    let (worker, nobody, filters) = (RefCell::new(worker), Nobody(RefCell::new(Vec::new()), crate::MOST_GAS), Filters::default());
+    let send = |errand: Errand<FaultyDisk>| errand(&mut *worker.borrow_mut());
+    let hands = Hands { send: &send, outside: &nobody, filters: &filters, turn: &Mutex::new(None) };
+    let mut own = Subscriptions::default();
+    for what in ["\"logs\",{}", "\"transactionReceipts\""] {
+        assert!(answer(&format!("{{\"id\":1,\"method\":\"eth_subscribe\",\"params\":[{what}]}}"), &hands, Some(&mut own)).contains("\"result\":\"0x"));
+    }
+    assert!(answer("{\"id\":1,\"method\":\"eth_newFilter\",\"params\":[{}]}", &hands, None).contains("\"result\":\"0x1\""));
+    // Those of the first blocks go, and those of the next ones are here.
+    let mut last = go_on(&mut worker.borrow_mut(), &blocks);
+    while blocks[FINAL..=last].iter().all(|block| block.transactions.is_empty()) {
+        last = go_on(&mut worker.borrow_mut(), &blocks);
+    }
+    worker.borrow_mut().keep_receipts(FaultyDisk::new(4)).unwrap();
+    let from = last + 1;
+    let logs = |last: usize| (from..=last).map(|at| worker.borrow().receipts().unwrap().of(at as u64 + 1).unwrap().iter().map(|receipt| receipt.logs.len()).sum::<usize>()).sum::<usize>();
+    while logs(last) == 0 {
+        last = go_on(&mut worker.borrow_mut(), &blocks);
+    }
+    let full = blocks[from..=last].iter().filter(|block| !block.transactions.is_empty()).count();
+    let (mut news, mut changes) = (Vec::new(), String::new());
+    for _ in FINAL..=last {
+        news.extend(own.news(&hands));
+        changes += &answer("{\"id\":1,\"method\":\"eth_getFilterChanges\",\"params\":[\"0x1\"]}", &hands, None);
+    }
+    assert_eq!(news.len(), logs(last) + full);
+    assert_eq!(changes.matches("\"logIndex\"").count(), logs(last), "{changes}");
+    assert!(!changes.contains("error"), "{changes}");
+}
+
+#[test]
+fn subscriptions_tell_of_catching_up_and_of_what_waits() {
+    let (worker, blocks) = worker();
+    // The peers are 9 blocks ahead.
+    let (worker, nobody, filters) = (RefCell::new(worker), Nobody(RefCell::new(Vec::new()), crate::MOST_GAS), Filters::default());
+    let send = |errand: Errand<FaultyDisk>| errand(&mut *worker.borrow_mut());
+    let hands = Hands { send: &send, outside: &nobody, filters: &filters, turn: &Mutex::new(None) };
+    let mut own = Subscriptions::default();
+    let next = blocks[FINAL..].iter().find_map(|block| block.transactions.first()).unwrap();
+    let hash = data(&keccak256(next));
+    for what in ["\"syncing\"".to_string(), "\"newPendingTransactions\",true".to_string(), format!("\"transactionReceipts\",{{\"transactionHashes\":[{}]}}", data(&[7; 32]))] {
+        assert!(answer(&format!("{{\"id\":1,\"method\":\"eth_subscribe\",\"params\":[{what}]}}"), &hands, Some(&mut own)).contains("\"result\":\"0x"));
+    }
+    worker.borrow_mut().add_transaction(next).unwrap();
+    let news = own.news(&hands);
+    let status = "{\"syncing\":true,\"status\":{\"startingBlock\":\"0x0\",\"currentBlock\":\"0xc\",\"highestBlock\":\"0x15\"}}";
+    assert!(news.len() == 2 && news[0].contains(&format!("\"result\":{status}}}")), "{news:?}");
+    let whole = result(&worker, "eth_getTransactionByHash", &format!("[{hash}]"));
+    assert!(news[1].contains(&format!("\"result\":{whole}}}")) && whole.contains("\"blockHash\":null"), "{news:?}");
+    assert_eq!(own.news(&hands), Vec::<String>::new());
 }
 
 #[test]
@@ -627,6 +1125,8 @@ fn proofs_lead_to_the_root_in_the_next_header() {
         let root = data(&blocks[number].header.state_root);
         assert!(ask("", &small(number as u64)).contains(&format!("\"stateRoot\":{root},\"anchorNumber\":{}", small(number as u64 + 1))), "{number}");
     }
+    let window = format!("{{\"history\":true,\"mode\":\"256\",\"earliest\":\"0x0\",\"latest\":{},\"broken\":null}}", small(FINAL as u64 - 1));
+    assert_eq!(result(&worker, "n42_proofWindow", "[]"), window);
     // Neither what no header shows yet nor a long list.
     assert_eq!(ask("", &small(FINAL as u64)), "-32001");
     assert_eq!(ask(&vec!["\"0x0\""; 101].join(","), "null"), "-32602");
@@ -663,7 +1163,7 @@ fn a_trace_of_a_block_pays_what_the_receipts_say() {
         let Ok(Json::List(all)) = parse(&text) else { panic!("{text}") };
         let Ok(Json::List(receipts)) = parse(&of("eth_getBlockReceipts")) else { panic!() };
         assert_eq!((all.len(), receipts.len()), (block.transactions.len(), block.transactions.len()));
-        let mut flats = Vec::new();
+        let (mut flats, mut replays) = (Vec::new(), Vec::new());
         for (one, receipt) in all.iter().zip(&receipts) {
             let calls = member(one, "result").unwrap();
             assert_eq!(member(calls, "gasUsed"), member(receipt, "gasUsed"));
@@ -687,14 +1187,33 @@ fn a_trace_of_a_block_pays_what_the_receipts_say() {
             let flat = result(&worker, "trace_transaction", &format!("[\"{hash}\"]"));
             let end = format!(",\"transactionHash\":\"{hash}\",\"transactionPosition\":{}}}]", member(receipt, "transactionIndex").map(small_index).unwrap());
             assert!(flat.starts_with("[{\"type\":\"c") && flat.ends_with(&end), "{flat}");
+            // Each alone is the same, and so are they without the place in the chain.
+            let (Ok(Json::List(mut calls)), Ok(replayed)) = (parse(&flat), parse(&result(&worker, "trace_replayTransaction", &format!("[\"{hash}\",[\"trace\"]]")))) else { panic!() };
+            for call in &mut calls {
+                let Some(Json::List(place)) = member(call, "traceAddress") else { panic!("{flat}") };
+                let place: Vec<String> = place.iter().map(|part| if let Json::Number(part) = part { small(*part) } else { panic!("{flat}") }).collect();
+                assert_eq!(parse(&result(&worker, "trace_get", &format!("[\"{hash}\",[{}]]", place.join(",")))).as_ref(), Ok(&*call));
+                if let Json::Object(fields) = call {
+                    fields.retain(|(name, _)| !name.starts_with("block") && !name.starts_with("transaction"));
+                }
+            }
+            assert_eq!(result(&worker, "trace_get", &format!("[\"{hash}\",[\"0x99\"]]")), "null");
+            assert_eq!((member(&replayed, "trace"), member(&replayed, "transactionHash")), (Some(&Json::List(calls)), member(one, "txHash")));
+            replays.push(replayed);
             flats.push(flat.trim_matches(&['[', ']'][..]).to_string());
             count += 1;
         }
         let whole = result(&worker, "trace_block", &format!("[{}]", small(number as u64 + 1)));
         assert_eq!(whole.trim_matches(&['[', ']'][..]), flats.join(","));
+        assert_eq!(parse(&result(&worker, "trace_replayBlockTransactions", &format!("[{},[\"trace\"]]", small(number as u64 + 1)))), Ok(Json::List(replays)));
     }
     assert!(count > 10 && log_count > 10, "{count} {log_count}");
     assert_eq!(result(&worker, "trace_transaction", &format!("[{}]", data(&[7; 32]))), "null");
+    // The contract returns 42 as its code.
+    let called = result(&worker, "trace_call", "[{\"data\":\"0x602a60005260206000f3\"},[\"trace\"],\"latest\"]");
+    let output = format!("0x{}2a", "0".repeat(62));
+    assert!(called.starts_with(&format!("{{\"output\":\"{output}\",\"stateDiff\":null,\"trace\":[{{\"type\":\"create\"")) && called.ends_with(",\"subtraces\":0,\"traceAddress\":[]}],\"vmTrace\":null}"), "{called}");
+    assert_eq!(result(&worker, "trace_call", "[{\"data\":\"0x\"},[\"trace\",\"stateDiff\"]]"), "-32602");
     let hash = data(&keccak256(blocks[..FINAL].iter().flat_map(|block| &block.transactions).next().unwrap()));
     for options in ["", ",{}", ",{\"tracer\":\"prestateTracer\"}"] {
         assert_eq!(result(&worker, "debug_traceTransaction", &format!("[{hash}{options}]")), "-32602");
@@ -754,12 +1273,62 @@ fn a_trace_shows_each_kind_of_call() {
     let logs: Vec<[Option<Json>; 5]> = logs.iter().map(|log| ["address", "topics", "data", "index", "position"].map(|name| member(log, name).cloned())).collect();
     assert_eq!(logs, [log(Vec::new(), "0x00", "0x0"), log(vec![Json::Text(format!("0x{}7", "0".repeat(63)))], "0x5f", "0x1")]);
     assert!(calls.len() == 3 && calls[1..].iter().all(|(_, call)| member(call, "logs").is_none()), "{text}");
-    // Nobody can pay what this one sends along, so it never begins. It is shown all the same, as in the other clients.
-    let calls = calls_of(&ask("600060006001f05000", ""));
-    assert_eq!((calls.len(), member(&calls[1].1, "type")), (2, Some(&Json::Text("CREATE".to_string()))));
-    assert_eq!((member(&calls[1].1, "gasUsed"), member(&calls[1].1, "error").is_some()), (Some(&Json::Text("0x0".to_string())), true));
+    // Nobody can pay what these send along, so they never begin. By EIP-8037 a creation isn't shown then, and a call without gas used.
+    assert_eq!(calls_of(&ask("600060006001f05000", "")).len(), 1);
+    let calls = calls_of(&ask("5f5f5f5f600161ffff61fffff15000", ""));
+    let text = |text: &str| Some(Json::Text(text.to_string()));
+    assert_eq!(["gasUsed", "error"].map(|name| member(&calls[1].1, name).cloned()), [text("0x0"), text("insufficient balance for transfer")]);
     // It gives all its memory of 1 MiB to 20 calls: too much to show, but no fault.
     assert_eq!(ask(&["60006000621000006000600461fffffa50"; 20].concat(), ""), "-32000");
+}
+
+/// The outputs and the text are those of `call-revert-abi-error` and `call-revert-abi-panic` in Ethereum's execution-apis.
+#[test]
+fn a_revert_says_why() {
+    let worker = RefCell::new(worker().0);
+    let word = |last: u8| format!("{}{last:02x}", "0".repeat(62));
+    let error = |length: u8, text: &str| format!("08c379a0{}{}{text}", word(32), word(length));
+    // CODECOPY of all after 11 bytes, and REVERT with it.
+    let ask = |method: &str, output: &str, more: &str| {
+        let question = format!("{{\"id\":1,\"method\":\"{method}\",\"params\":[{{\"data\":\"0x600b380380600b5f395ffd{output}\"}},\"latest\"{more}]}}");
+        super::tests::ask(&worker, &Nobody(RefCell::new(Vec::new()), crate::MOST_GAS), &question)
+    };
+    for (output, why) in [(error(10, "75736572206572726f72"), "user error"), (format!("4e487b71{}", word(1)), "panic 0x1"), (error(3, "61220a"), "a\\u0022\\u000a")] {
+        let answer = ask("eth_call", &output, "");
+        assert!(answer.contains(&format!("{{\"code\":3,\"message\":\"execution reverted: {why}\",\"data\":\"0x{output}\"}}")), "{answer}");
+        let traced = ask("debug_traceCall", &output, ",{\"tracer\":\"callTracer\"}");
+        assert!(traced.contains(&format!("\"error\":\"execution reverted\",\"revertReason\":\"{why}\"")), "{traced}");
+    }
+    assert!(!ask("debug_traceCall", &error(0, ""), ",{\"tracer\":\"callTracer\"}").contains("revertReason"));
+}
+
+/// The classes are those of geth's answers in Ethereum's execution-apis (`trace-call-halt-*` and `calltracer-fork-*`).
+#[test]
+fn a_call_that_halts_says_why() {
+    let worker = RefCell::new(worker().0);
+    for (code, why) in [
+        ("fe", "invalid opcode"), ("0c", "invalid opcode"), ("01", "stack underflow"), ("600056", "invalid jump destination"), ("6001600157", "invalid jump destination"),
+        ("6001600060003e", "return data out of bounds"), ("5b5f56", "out of gas"), ("63ffffffff51", "out of gas"),
+        ("60ef5f5360015ff3", "invalid code: must not begin with 0xef"), ("630fffffff5f5ff0", "max initcode size exceeded"),
+        ("5b5f5f56", "stack limit reached"),
+        ("6150005ff3", "contract creation code storage out of gas"),
+    ] {
+        let call = format!("[{{\"data\":\"0x{code}\",\"gas\":\"0xfffff\"}},\"latest\"");
+        let traced = result(&worker, "debug_traceCall", &format!("{call},{{\"tracer\":\"callTracer\"}}]"));
+        assert!(traced.contains(&format!("\"error\":\"{why}\"")), "{code} {traced}");
+        let nobody = Nobody(RefCell::new(Vec::new()), crate::MOST_GAS);
+        let answer = ask(&worker, &nobody, &format!("{{\"id\":1,\"method\":\"eth_call\",\"params\":{call}]}}"));
+        assert!(answer.contains(&format!("{{\"code\":-32000,\"message\":\"{why}\"}}")), "{answer}");
+    }
+    // The second is asked with STATICCALL, and writes. Parity's form has geth's words where geth has no others.
+    let (to, other) = (format!("0x{:040x}", 0xbbbb), format!("0x{:040x}", 0xaaaa));
+    let call = format!("{{\"to\":\"{to}\"}}");
+    let changed = format!("{{\"{to}\":{{\"code\":\"0x5f5f5f5f61aaaa5afa00\"}},\"{other}\":{{\"code\":\"0x5f5f55\"}}}}");
+    let traced = result(&worker, "debug_traceCall", &format!("[{call},\"latest\",{{\"tracer\":\"callTracer\",\"stateOverrides\":{changed}}}]"));
+    let parity = result(&worker, "trace_call", &format!("[{call},[\"trace\"],\"latest\",{changed}]"));
+    assert!(traced.contains("\"error\":\"write protection\"") && parity.contains("\"error\":\"write protection\""), "{traced} {parity}");
+    let list = result(&worker, "eth_createAccessList", "[{\"data\":\"0x5f5ffd\"}]");
+    assert!(list.contains("\"error\":\"execution reverted\""), "{list}");
 }
 
 #[test]

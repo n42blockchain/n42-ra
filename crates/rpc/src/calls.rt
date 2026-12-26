@@ -5,25 +5,65 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crypto::keccak256;
-use evm::{Done, End, Source, Trace, Word};
+use evm::{Changes, Done, End, Source, Trace, Word};
 use execute::block::{call, head_of, Invalid, Refusal};
-use execute::transaction::{Transaction, TransactionError};
+use execute::transaction::{Authorization, Transaction, TransactionError};
 use execute::world::Then;
 use profile::json::Json;
 use profile::number::U256;
 use profile::{Address, Hash};
 use store::disk::Disk;
 
-use crate::shape::{data, list, made, object, small};
-use crate::{address, block_at, bytes, failed, input, member, number_of, small_number, then, word, Hands, Wrong, REVERTED};
+use crate::shape::{data, list, made, object, small, waiting};
+use crate::trace::reason;
+use crate::{address, block_at, bytes, failed, input, here, member, small_number, then, word, Hands, Wrong, REVERTED, TIP};
 
 type Access = Vec<(Address, Vec<Hash>)>;
 
-/// What a caller wants to be otherwise for one call.
+/// What a caller wants to be otherwise for one call, or what simulated blocks changed.
 #[derive(Default)]
-struct Changed {
+pub struct Changed {
     accounts: BTreeMap<Address, Other>,
     codes: BTreeMap<Hash, Vec<u8>>,
+    /// Of the block after which this runs, and of simulated ones.
+    pub hashes: BTreeMap<u64, Hash>,
+}
+
+impl Changed {
+    pub fn longest_code(&self) -> usize {
+        self.codes.values().map(|code| code.len()).max().unwrap_or(0)
+    }
+
+    pub fn has_code(&self, address: &Address) -> bool {
+        self.accounts.get(address).is_some_and(|other| other.code_hash.is_some())
+    }
+
+    /// What a caller wants to be otherwise later.
+    pub fn add(&mut self, later: Changed) {
+        self.codes.extend(later.codes);
+        for (address, other) in later.accounts {
+            let own = self.accounts.entry(address).or_default();
+            own.nonce = other.nonce.or(own.nonce);
+            own.balance = other.balance.or(own.balance);
+            own.code_hash = other.code_hash.or(own.code_hash);
+            if other.is_all == Some(true) {
+                (own.is_all, own.slots) = (other.is_all, BTreeMap::new());
+            }
+            own.slots.extend(other.slots);
+        }
+    }
+
+    /// What a transaction did.
+    pub fn apply(&mut self, changes: Changes) {
+        self.codes.extend(changes.codes);
+        for (address, account) in changes.accounts {
+            let own = self.accounts.entry(address).or_default();
+            (own.nonce, own.balance, own.code_hash) = (Some(account.nonce), Some(account.balance), Some(account.code_hash));
+        }
+        for (address, slot, value) in changes.slots {
+            self.accounts.entry(address).or_default().slots.insert(slot, value);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -37,7 +77,7 @@ struct Other {
 }
 
 /// As geth's `StateOverride` has it. What isn't known here is refused, as the answer would be to another question.
-fn changed(all: Option<&Json>) -> Result<Changed, Wrong> {
+pub fn changed(all: Option<&Json>) -> Result<Changed, Wrong> {
     let mut changed = Changed::default();
     let accounts = match all {
         None | Some(Json::Null) => return Ok(changed),
@@ -79,10 +119,16 @@ fn changed(all: Option<&Json>) -> Result<Changed, Wrong> {
 }
 
 /// The state with those changes, and what was read of it.
-struct Watched<'a> {
+pub struct Watched<'a> {
     world: Then<'a>,
-    changed: Changed,
+    pub changed: Changed,
     read: RefCell<BTreeMap<Address, BTreeSet<Hash>>>,
+}
+
+impl<'a> Watched<'a> {
+    pub fn new(world: Then<'a>, changed: Changed) -> Watched<'a> {
+        Watched { world, changed, read: RefCell::new(BTreeMap::new()) }
+    }
 }
 
 impl Source for Watched<'_> {
@@ -110,17 +156,17 @@ impl Source for Watched<'_> {
     }
 
     fn block_hash(&self, number: u64) -> Option<Hash> {
-        self.world.block_hash(number)
+        self.changed.hashes.get(&number).copied().or_else(|| self.world.block_hash(number))
     }
 }
 
 /// What the first parameter says. Without a word on the gas it has all that a block has.
-fn read(call: &Json, gas_limit: u64) -> Result<Transaction, Wrong> {
+pub fn read(call: &Json, gas_limit: u64) -> Result<Transaction, Wrong> {
     if !matches!(call, Json::Object(_)) {
         return Err(input("no call"));
     }
-    if member(call, "authorizationList").is_some() || member(call, "blobVersionedHashes").is_some() {
-        return Err(input("calls with authorizations or blobs aren't supported"));
+    if ["blobVersionedHashes", "maxFeePerBlobGas"].iter().any(|name| member(call, name).is_some()) {
+        return Err(failed("this chain has no blobs"));
     }
     let field = |name: &str| member(call, name).filter(|value| **value != Json::Null).map(|value| [value.clone()]);
     let value = |name: &str| field(name).map_or(Ok(U256::from_u64(0)), |value| word(&value, 0).map(|word| U256::from_bytes(&word).unwrap_or(U256::from_u64(0))));
@@ -138,9 +184,32 @@ fn read(call: &Json, gas_limit: u64) -> Result<Transaction, Wrong> {
             access.push((address, (0..keys.len()).map(|at| word(keys, at)).collect::<Result<_, _>>()?));
         }
     }
+    let mut authorizations = Vec::new();
+    let allowed = field("authorizationList");
+    if let Some([all]) = &allowed {
+        let Json::List(all) = all else { return Err(input("authorizations that are no list")) };
+        for one in all {
+            let field = |name: &str| [member(one, name).cloned().unwrap_or(Json::Null)];
+            let number = |name: &str| word(&field(name), 0).map(|word| U256::from_bytes(&word).unwrap_or(U256::from_u64(0)));
+            authorizations.push(Authorization {
+                chain: number("chainId")?,
+                address: address(&field("address"), 0)?,
+                nonce: small_number(&field("nonce")[0])?,
+                parity: small_number(&field("yParity")[0])?.try_into().map_err(|_| input("a parity is 0 or 1"))?,
+                r: number("r")?,
+                s: number("s")?,
+            });
+        }
+    }
     let data = field("input").or(field("data"));
+    let kind = match (allowed, field("gasPrice"), field("accessList")) {
+        (Some(_), ..) => 4,
+        (None, Some(_), None) => 0,
+        (None, Some(_), Some(_)) => 1,
+        _ => 2,
+    };
     Ok(Transaction {
-        kind: 2,
+        kind,
         hash: [0; 32],
         sender: who("from")?.unwrap_or([0; 20]),
         // The state says it.
@@ -152,12 +221,51 @@ fn read(call: &Json, gas_limit: u64) -> Result<Transaction, Wrong> {
         value: value("value")?,
         data: data.map_or(Ok(Vec::new()), |data| bytes(&data, 0))?,
         access,
-        authorizations: Vec::new(),
-        names_chain: true,
+        authorizations,
+        // Without a signature nothing of type 0 does.
+        names_chain: kind != 0,
     })
 }
 
-/// Runs the call of the first parameter after the block of the second, with the changes of the third, perhaps with other gas or another access list, and gives what it read too. If there is a trace, its calls are in that.
+/// Puts a call into another block, as geth's `BlockOverrides` has it.
+pub fn moved(head: &mut evm::Block, changes: Option<&Json>) -> Result<(), Wrong> {
+    let fields = match changes {
+        None | Some(Json::Null) => return Ok(()),
+        Some(Json::Object(fields)) => fields,
+        Some(_) => return Err(input("the changes of the block are no object")),
+    };
+    for (name, value) in fields.iter().filter(|(_, value)| *value != Json::Null) {
+        let one = std::slice::from_ref(value);
+        match name.as_str() {
+            "number" => {
+                head.number = small_number(value)?;
+                head.slot = head.number;
+            }
+            "time" => head.time = small_number(value)?,
+            "gasLimit" => head.gas_limit = small_number(value)?,
+            "feeRecipient" => head.maker = address(one, 0)?,
+            "prevRandao" => head.random = word(one, 0)?,
+            "baseFeePerGas" => head.base_fee = Word::from_bytes(&word(one, 0)?),
+            _ => return Err(input("only number, time, gasLimit, feeRecipient, prevRandao and baseFeePerGas of the block can be changed")),
+        }
+    }
+    Ok(())
+}
+
+/// After which block a call runs, in which one, and how much gas it may have.
+fn place<D: Disk>(worker: &mut crate::Worker<D>, block: Option<&Json>, changes: Option<&Json>) -> Result<(u64, evm::Block, u64), Wrong> {
+    let number = here(worker, block)?;
+    then(worker, number)?;
+    let ran = block_at(worker, number)?;
+    let mut head = head_of(&worker.checks().to_run(&ran));
+    let most = head.gas_limit;
+    moved(&mut head, changes)?;
+    // No change lets a call take more than a block of this chain.
+    let most = most.min(head.gas_limit);
+    Ok((number, head, most))
+}
+
+/// Runs the call of the first parameter after the block of the second, with the changes of the third, in the block of the fourth, perhaps with other gas or another access list, and gives what it read too. If there is a trace, its calls are in that.
 pub fn run<D: Disk + 'static>(
     hands: &Hands<'_, D>,
     params: &[Json],
@@ -165,64 +273,77 @@ pub fn run<D: Disk + 'static>(
     trace: Option<Trace>,
 ) -> Result<(Done, Access), Wrong> {
     let (wanted, block) = (params.first().cloned().ok_or(input("no call"))?, params.get(1).cloned());
-    let changed = changed(params.get(2))?;
-    if params.get(3).is_some_and(|more| *more != Json::Null) {
-        return Err(input("a call in a changed block isn't supported"));
-    }
+    let (mut changed, other_block) = (changed(params.get(2))?, params.get(3).cloned());
     hands.on(move |worker| {
-        let number = number_of(worker, block.as_ref())?.ok_or(failed("this block isn't here"))?;
-        then(worker, number)?;
-        let ran = block_at(worker, number)?;
-        let head = head_of(&worker.checks().to_run(&ran));
-        let mut transaction = read(&wanted, head.gas_limit)?;
+        let (number, head, most) = place(worker, block.as_ref(), other_block.as_ref())?;
+        let mut transaction = read(&wanted, most)?;
         if let Some((gas, access)) = other {
             (transaction.gas, transaction.access) = (gas, access);
         }
-        let world = then(worker, number)?;
-        let watched = Watched { world, changed, read: RefCell::new(BTreeMap::new()) };
+        // The state has only those before it, and the call may be in a later block.
+        changed.hashes.insert(number, block_at(worker, number)?.hash);
+        let watched = Watched::new(then(worker, number)?, changed);
         transaction.nonce = watched.account(&transaction.sender).nonce;
         let (maker, sender) = (head.maker, transaction.sender);
-        let new = transaction.to.is_none().then(|| made(&transaction));
-        let mut done = call(&watched, &head, transaction, trace).map_err(|refusal| match refusal {
-            Refusal::Transaction(_, Invalid::Balance) => failed("insufficient funds for gas * price + value"),
-            Refusal::Transaction(_, Invalid::Alone(TransactionError::TooLittleGas)) => failed("intrinsic gas too low"),
-            Refusal::Transaction(_, Invalid::Alone(TransactionError::Fee)) => failed("max fee per gas less than block base fee"),
-            other => failed(&format!("it can't run: {other:?}")),
-        })?;
-        // Of a creation the answer is the code that it leaves.
-        if let Some((_, account)) = done.changes.accounts.iter().find(|(address, _)| done.end == End::Good && Some(*address) == new) {
-            done.output = done.changes.codes.iter().find(|(hash, _)| *hash == account.code_hash).map_or(Vec::new(), |(_, code)| code.clone());
-        }
+        let target = transaction.to.unwrap_or_else(|| made(&transaction));
+        let new = transaction.to.is_none().then_some(target);
+        let done = with_code(call(&watched, &head, transaction, trace).map_err(|refusal| failed(&refused(refusal).1))?, new);
         let mut read = watched.read.into_inner();
         // These cost nothing more without slots.
-        let is_known = |address: &Address| *address == maker || *address == sender || address[..18] == [0; 18];
+        let is_known = |address: &Address| [maker, sender, target].contains(address) || evm::precompile(address).is_some();
         read.retain(|address, slots| !slots.is_empty() || !is_known(address));
         Ok((done, read.into_iter().map(|(address, slots)| (address, slots.into_iter().collect())).collect()))
     })
 }
 
+const TOO_LITTLE: &str = "intrinsic gas too low";
+
+/// Why a call can't run, with the number that `eth_simulateV1` has for it.
+pub fn refused(refusal: Refusal) -> Wrong {
+    let (code, what) = match refusal {
+        Refusal::Transaction(_, Invalid::Balance) => (-38014, "insufficient funds for gas * price + value"),
+        Refusal::Transaction(_, Invalid::Alone(TransactionError::TooLittleGas)) => (-38013, TOO_LITTLE),
+        Refusal::Transaction(_, Invalid::Alone(TransactionError::Fee)) => (-38012, "max fee per gas less than block base fee"),
+        Refusal::Transaction(_, Invalid::Alone(TransactionError::CodeTooLong)) => (-38025, "max initcode size exceeded"),
+        Refusal::Transaction(_, Invalid::Alone(TransactionError::Nonce)) => (-32603, "nonce has max value"),
+        other => return failed(&format!("it can't run: {other:?}")),
+    };
+    Wrong(code, what.to_string())
+}
+
+/// If it created `new`, its output is the code that this has now.
+pub fn with_code(mut done: Done, new: Option<Address>) -> Done {
+    if let Some((_, account)) = done.changes.accounts.iter().find(|(address, _)| done.end == End::Good && Some(*address) == new) {
+        done.output = done.changes.codes.iter().find(|(hash, _)| *hash == account.code_hash).map_or(Vec::new(), |(_, code)| code.clone());
+    }
+    done
+}
+
 pub fn output(done: &Done) -> Result<String, Wrong> {
     match done.end {
         End::Good => Ok(data(&done.output)),
-        End::Revert => Err(Wrong(REVERTED, data(&done.output))),
-        End::Halt => Err(failed("the call used up its gas, or did what isn't allowed")),
+        End::Revert => {
+            let why = reason(&done.output).map_or(String::new(), |why| format!(": {why}"));
+            Err(Wrong(REVERTED, format!("{why}\",\"data\":{}", data(&done.output))))
+        }
+        End::Halt(why) | End::Refused(why) => Err(failed(why)),
     }
 }
 
 /// The least gas with which it succeeds, or a little more than that.
-pub fn least_gas<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<String, Wrong> {
+pub fn least_gas<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<u64, Wrong> {
     let (done, _) = run(hands, params, None, None)?;
     output(&done)?;
     let wanted = wanted(hands, params)?;
     let is_enough = |gas: u64| match run(hands, params, Some((gas, wanted.access.clone())), None) {
         Ok((done, _)) => Ok(done.end == End::Good),
         // Only the gas is another one than before.
-        Err(Wrong(-32000, what)) if what == "intrinsic gas too low" => Ok(false),
+        Err(Wrong(-32000, what)) if what == TOO_LITTLE => Ok(false),
         Err(wrong) => Err(wrong),
     };
     // Many need just what they pay. Others need more for a while, or get some back.
     if is_enough(done.paid)? {
-        return Ok(small(done.paid));
+        return Ok(done.paid);
     }
     let (mut few, mut enough) = (done.paid, wanted.gas);
     while enough - few > enough / 64 {
@@ -233,11 +354,52 @@ pub fn least_gas<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Re
             few = middle;
         }
     }
-    Ok(small(enough))
+    Ok(enough)
+}
+
+/// The call as a transaction, with what it leaves out as geth fills it in, for whoever signs it elsewhere.
+pub fn filled<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<String, Wrong> {
+    let call = params.first().ok_or(input("no call"))?;
+    let given = |name: &str| member(call, name).filter(|value| **value != Json::Null);
+    let mut transaction = read(call, u64::MAX)?;
+    let sender = transaction.sender;
+    let (chain, nonce, base_fee) = hands.on(move |worker| {
+        let last = worker.last_final().number;
+        let nonce = then(worker, last)?.account(&sender).nonce.max(worker.pool().next_nonce(&sender).unwrap_or(0));
+        Ok((worker.checks().genesis.settings.chain, nonce, block_at(worker, last)?.header.base_fee))
+    })?;
+    for (name, own) in [("chainId", chain), ("type", transaction.kind as u64)] {
+        if given(name).map_or(Ok(own), small_number)? != own {
+            return Err(input(&format!("{name} has to be {own} here")));
+        }
+    }
+    transaction.nonce = given("nonce").map_or(Ok(nonce), small_number)?;
+    if given("gas").is_none() {
+        // With a price the sender would have to pay for the gas of a whole block.
+        let mut free = call.clone();
+        if let Json::Object(fields) = &mut free {
+            fields.retain(|(name, _)| !name.contains("Price") && !name.contains("Fee"));
+        }
+        transaction.gas = least_gas(hands, &[free])?;
+    }
+    if given("gasPrice").is_none() && given("maxPriorityFeePerGas").is_none() {
+        transaction.tip = U256::from_u64(TIP);
+    }
+    if given("gasPrice").is_none() && given("maxFeePerGas").is_none() {
+        transaction.fee = base_fee.multiply(2).and_then(|fee| fee.add(transaction.tip)).ok_or(failed("the price is too high"))?;
+    }
+    if transaction.fee.subtract(transaction.tip).is_none() {
+        return Err(input("maxFeePerGas is less than maxPriorityFeePerGas"));
+    }
+    let bytes = transaction.unsigned(chain);
+    transaction.hash = keccak256(&bytes);
+    let shown = waiting(&bytes, &transaction, transaction.fee, None).ok_or(failed("it can't be shown"))?;
+    Ok(object(&[("raw", data(&bytes)), ("tx", shown)]))
 }
 
 fn wanted<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<Transaction, Wrong> {
-    let limit = hands.on(|worker| Ok(block_at(worker, worker.last_final().number)?.header.gas_limit))?;
+    let (block, changes) = (params.get(1).cloned(), params.get(3).cloned());
+    let limit = hands.on(move |worker| Ok(place(worker, block.as_ref(), changes.as_ref())?.2))?;
     read(params.first().ok_or(input("no call"))?, limit)
 }
 
@@ -248,17 +410,13 @@ pub fn access_list<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> 
     let wanted = wanted(hands, params)?;
     let mut access = wanted.access;
     for _ in 0..MOST_TURNS {
-        let (done, mut read) = run(hands, params, Some((wanted.gas, access.clone())), None)?;
-        // The one that is called is warm anyway.
-        read.retain(|(address, slots)| !slots.is_empty() || Some(*address) != wanted.to);
+        let (done, read) = run(hands, params, Some((wanted.gas, access.clone())), None)?;
         if read == access {
             let list = list(access.iter().map(|(address, slots)| {
                 object(&[("address", data(address)), ("storageKeys", list(slots.iter().map(|slot| data(slot))))])
             }));
             let mut fields = vec![("accessList", list), ("gasUsed", small(done.paid))];
-            if done.end != End::Good {
-                fields.push(("error", "\"execution failed\"".to_string()));
-            }
+            fields.extend(done.end.error().map(|why| ("error", format!("\"{why}\""))));
             return Ok(object(&fields));
         }
         access = read;

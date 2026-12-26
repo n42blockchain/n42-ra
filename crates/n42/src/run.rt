@@ -18,9 +18,11 @@ use host::core::{work, Core, Done, Job, Order};
 use host::equivocations::{self, Equivocations};
 use host::fetch::{Fetcher, Want};
 use host::passed::Passed;
+use host::give::give_in_turn;
 use host::import::import;
 use host::queue::{Queue, MOST_OF_ONE};
 use host::start::{start, Disks, Ready};
+use host::take::take_from;
 use host::worker::Worker;
 use keep::record::{put, Owner, RecordFile};
 use member::keys::{Bls, Keys};
@@ -64,6 +66,9 @@ const VOID_VIEWS: [&str; 2] = ["void-views", "setting"];
 const REPORT: Duration = Duration::from_secs(10);
 /// How often it looks how much room its disk has.
 const LOOK: Duration = Duration::from_secs(3);
+
+/// Before it asks its peers for a state, and before it asks all of them again.
+const TAKE_PAUSE: Duration = Duration::from_secs(5);
 
 /// How much false a peer may bring in a minute. Whoever passes messages on has to check them first.
 const MOST_FORGED: u64 = 16;
@@ -120,6 +125,13 @@ fn room(folder: &str) -> Option<u64> {
 fn no_room(folder: &str, least: u64) -> Option<String> {
     let free = room(folder).filter(|free| *free < least)?;
     Some(format!("STOPPED: disk space: {folder} has {} MiB free, limit {} MiB; make room and start again, nothing else", free >> 20, least >> 20))
+}
+
+/// Leaves in the folder why the program ends, for people only. No start reads it.
+pub fn stopped(folder: &str, what: String) -> String {
+    let path = format!("{folder}/stop_reason.txt");
+    let written = std::fs::write(&path, &what).and_then(|_| std::fs::File::open(&path)?.sync_all());
+    written.err().map_or(what.clone(), |error| format!("{what} ({path}: {error})"))
 }
 
 fn now() -> Time {
@@ -235,6 +247,9 @@ pub fn run(mut settings: Settings) -> Result<(), String> {
     let disks = Disks { record, blocks: open("blocks")?, archive: open("archive")?, state: open("state")?, receipts: settings.http.map(|_| open("receipts")).transpose()? };
     let equivocations = Arc::new(Mutex::new(Equivocations::open(open(".")?).map_err(|error| format!("the file of equivocations: {error:?}"))?));
     let sizes = Sizes { keep: settings.keep, ..Sizes::USUAL };
+    let mut net = peers::Settings::new(settings.network, genesis);
+    net.is_closed = !settings.is_open;
+    net.targets = settings.peers.iter().map(|(address, id)| Target { address: *address, id: *id }).collect();
     let keep_void = || match void.filter(|void| !void.is_kept) {
         Some(void) => put(&mut open(VOID_VIEWS[0])?, VOID_VIEWS[1], &[(0, void.to_string().as_bytes())]).map_err(|error| format!("the setting of void views: {error:?}")),
         None => Ok(()),
@@ -246,6 +261,11 @@ pub fn run(mut settings: Settings) -> Result<(), String> {
         make(&format!("{}/imported", settings.folder))?;
         return Ok(());
     }
+    if settings.takes_state {
+        take_from(net, disks, chain, sizes, TAKE_PAUSE, &|| no_room(&settings.folder, settings.room).map(|what| stopped(&settings.folder, what))).map_err(|error| format!("--take-state: {error}"))?;
+        println!("has the whole state, and ends. Start it again without --take-state, with all its other words");
+        return Ok(());
+    }
     let (owner, floor) = (Owner { genesis, key: key.unwrap_or([0; 48]) }, if settings.is_new { Some(0) } else { settings.floor });
     let first_head = settings.first_head.as_deref().filter(|_| !settings.is_new);
     let is_first = exists("imported") && !exists("started");
@@ -255,7 +275,7 @@ pub fn run(mut settings: Settings) -> Result<(), String> {
     if is_first {
         make(&format!("{}/started", settings.folder))?;
     }
-    let Ready { core, worker, file, first, lost, is_repaired, moved } = ready;
+    let Ready { core, mut worker, file, first, lost, is_repaired, moved } = ready;
     match lost {
         Some(_) if me.is_none() => {}
         Some(_) if settings.is_new => println!("this member is new on this chain"),
@@ -283,14 +303,25 @@ pub fn run(mut settings: Settings) -> Result<(), String> {
     let who = me.map_or("a node that is no member".to_string(), |me| format!("member {me}"));
     println!("{who} starts after block {}, and {moved} blocks went into the archive now", worker.last_final().number);
 
-    let mut net = peers::Settings::new(settings.network, genesis);
-    net.is_closed = !settings.is_open;
-    net.targets = settings.peers.iter().map(|(address, id)| Target { address: *address, id: *id }).collect();
     net.topics = vec![Topic::Block, Topic::Consensus, Topic::Decisions, Topic::Transactions];
     net.listen = Some(settings.listen);
-    const SERVED: &[&str] = &[request::BLOCK, request::PUSH, request::RANGE, request::CERTIFICATE, request::MESSAGE, request::REPORT];
+    const SERVED: &[&str] = &[
+        request::STATE_BLOCKS,
+        request::STATE_PAGE,
+        request::STATE_TWIGS,
+        request::STATE_CODES,
+        request::BLOCK,
+        request::PUSH,
+        request::RANGE,
+        request::CERTIFICATE,
+        request::MESSAGE,
+        request::REPORT,
+    ];
     // A report is signed, so only a member can give one.
-    net.serves = if me.is_some() { SERVED } else { &SERVED[..SERVED.len() - 1] };
+    net.serves = &SERVED[if settings.gives_state { 0 } else { request::STATE.len() }..SERVED.len() - me.is_none() as usize];
+    if settings.gives_state {
+        worker.keep_past();
+    }
     let node = Arc::new(Node::start(net).unwrap_or_else(|error| again(&format!("the network: {error}"))));
     node.set_height(worker.last_final().number);
     println!("listens on {}, as {}", settings.listen, node.id().to_text());
@@ -323,6 +354,7 @@ pub fn run(mut settings: Settings) -> Result<(), String> {
             }
             // A quiet minute isn't the end.
             let Some(event) = its_node.next(Instant::now() + Duration::from_secs(60)) else { continue };
+            let Some(event) = pass_block(event, &its_tasks, |id, peer| its_node.leave_out(id, peer)) else { continue };
             // Each of these may cost the engine several signatures. The others cost little, and each peer has only a few open.
             let peer = match &event {
                 peers::Event::Check { peer, .. } | peers::Event::Asked { peer, request: Request::Message(_), .. } => *peer,
@@ -357,7 +389,7 @@ pub fn run(mut settings: Settings) -> Result<(), String> {
                     continue;
                 }
             };
-            if let Err(message) = line_up(&its_engine, peer, event) {
+            if let Err(message) = its_engine.message(peer, Input::Network(event)) {
                 pass_by(&its_node, message);
                 if named.contains(&peer) {
                     left_out += 1;
@@ -462,10 +494,13 @@ fn is_whole(topic: Topic, data: &[u8], message: &Message, committee: &Committee)
     topic.unpack(data).is_ok_and(|bytes| bytes == if topic == Topic::Consensus { message.encode() } else { message.seal_for(committee) })
 }
 
-/// A block costs the engine nothing but to pass it on, and its vote waits for it. So it goes before what costs signatures.
-fn line_up(engine: &Queue<Input>, peer: Peer, event: peers::Event) -> Result<(), Input> {
-    let is_block = matches!(event, peers::Event::Check { topic: Topic::Block, .. });
-    if is_block { engine.urgent(peer, Input::Network(event)) } else { engine.message(peer, Input::Network(event)) }
+/// A block goes to the worker at once, and not through the engine's queue, as votes there cost signatures. Gives all else back.
+fn pass_block(event: peers::Event, tasks: &Queue<Task>, leave_out: impl Fn(&Id, Peer)) -> Option<peers::Event> {
+    let peers::Event::Check { topic: Topic::Block, id, data, peer } = event else { return Some(event) };
+    if tasks.urgent(peer, Task::Block { peer, id, data }).is_err() {
+        leave_out(&id, peer);
+    }
+    None
 }
 
 /// Nobody will look at this message of a peer. It counts again if somebody else brings it.
@@ -495,7 +530,7 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
 /// for is one block of a peer, one message with transactions, or one answer of up to `RANGE_BYTES` from the disk. Then come
 /// blocks that peers send, and then transactions. Each peer gets its share of the time that is left.
 fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine: &Queue<Input>, key: Option<&bls::SecretKey>, view: &AtomicU64) {
-    let mut passed = Passed::new();
+    let (mut passed, mut free) = (Passed::new(), Instant::now());
     loop {
         let Some((peer, task)) = tasks.next(Duration::from_secs(3600), true) else { continue };
         let began = Instant::now();
@@ -519,7 +554,10 @@ fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine:
                 (Job::Arrived { block: expand(&data, worker.longest_block()).unwrap_or_default() }, 0)
             }
             Task::Serve { peer, ticket, request } => {
-                node.answer(peer, ticket, &serve(&worker, request));
+                match request {
+                    Request::State { protocol, body } => give_in_turn(&mut worker, &mut free, protocol, &body, |parts| node.answer(peer, ticket, parts)),
+                    _ => node.answer(peer, ticket, &serve(&worker, request)),
+                }
                 continue;
             }
             Task::Errand(errand) => {
@@ -650,7 +688,7 @@ fn serve(worker: &Worker<Folder>, request: Request) -> Vec<Part> {
                 parts.push(Part::Block(block));
             }
         }
-        Request::Status(_) | Request::Report(_) | Request::Certificate(_) | Request::Message(_) => {}
+        Request::State { .. } | Request::Status(_) | Request::Report(_) | Request::Certificate(_) | Request::Message(_) => {}
     }
     if parts.is_empty() {
         parts.push(Part::Refused { code: UNAVAILABLE, reason: String::new() });
@@ -839,10 +877,7 @@ impl Engine {
                 // While there is room, all that it wrote is whole. The record itself needs no more room than it has.
                 if let Some(what) = no_room(&self.folder, self.least) {
                     println!("{what}");
-                    // For people only. No start reads it.
-                    let path = format!("{}/stop_reason.txt", self.folder);
-                    let written = std::fs::write(&path, &what).and_then(|_| std::fs::File::open(&path)?.sync_all());
-                    return Err(written.map_or_else(|error| format!("{what} ({path}: {error})"), |_| what.clone()));
+                    return Err(stopped(&self.folder, what));
                 }
             }
             if let ((count, Some((peer, view))), Some(void), true) = (self.void, &self.committee.void, self.void_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(60))) {
@@ -1145,7 +1180,7 @@ impl Engine {
         if let Some(event) = self.ways.take(steady, &event, |view| member.way_out(view), read, &*self.node) {
             self.step(event)?;
         }
-        if let Some(heard) = self.deliveries.take(steady, &event, &self.committee, &*self.node) {
+        if let Some(heard) = self.deliveries.take(steady, self.core.member().view(), &event, &self.committee, &*self.node) {
             if let (Event::Received { message }, peers::Event::Asked { peer, .. }) = (&heard, &event) {
                 if self.passes(*peer, None, message).is_none() {
                     return Ok(());
@@ -1169,11 +1204,6 @@ impl Engine {
                 }
             }
             peers::Event::Height { peer, height } => self.fetcher.height(peer, height),
-            peers::Event::Check { topic: Topic::Block, id, data, peer } => {
-                if self.to_worker.urgent(peer, Task::Block { peer, id, data }).is_err() {
-                    self.node.leave_out(&id, peer);
-                }
-            }
             peers::Event::Check { topic: Topic::Transactions, id, data, peer } => match Topic::Transactions.unpack(&data) {
                 Ok(message) if message.len() > LONGEST_MESSAGE => self.judge(&id, Verdict::Reject),
                 Ok(message) => {
@@ -1233,21 +1263,18 @@ mod tests {
     use member::member::{Link, Member};
     use profile::genesis::Genesis;
 
-    /// Its leader may have cost the engine the most lately, and all others have votes that wait.
     #[test]
-    fn a_block_goes_before_messages_that_cost_signatures() {
-        let engine = Queue::new(8);
-        let check = |topic, peer| peers::Event::Check { topic, id: [0; 20], data: Arc::new(Vec::new()), peer };
-        let next = || engine.next(Duration::ZERO, true);
-        assert!(line_up(&engine, 1, check(Topic::Consensus, 1)).is_ok());
-        assert!(next().is_some());
-        engine.took(1, Duration::from_millis(9));
-        for (topic, peer) in [(Topic::Consensus, 1), (Topic::Block, 1), (Topic::Consensus, 2)] {
-            assert!(line_up(&engine, peer, check(topic, peer)).is_ok());
-        }
-        for (topic, peer) in [(Topic::Block, 1), (Topic::Consensus, 2), (Topic::Consensus, 1)] {
-            assert!(matches!(next(), Some((Some(from), Input::Network(peers::Event::Check { topic: of, .. }))) if (of, from) == (topic, peer)));
-        }
+    fn a_block_goes_to_the_worker_and_all_else_to_the_engine() {
+        let (tasks, left_out) = (Queue::new(1), std::cell::RefCell::new(Vec::new()));
+        let pass = |topic, number| {
+            let event = peers::Event::Check { topic, id: [number; 20], data: Arc::new(Vec::new()), peer: 7 };
+            pass_block(event, &tasks, |id, peer| left_out.borrow_mut().push((id[0], peer)))
+        };
+        assert!(matches!(pass(Topic::Consensus, 1), Some(peers::Event::Check { topic: Topic::Consensus, .. })));
+        // Only one has room.
+        assert!(pass(Topic::Block, 2).is_none() && pass(Topic::Block, 3).is_none());
+        assert!(*left_out.borrow() == [(3, 7)]);
+        assert!(matches!(tasks.next(Duration::ZERO, true), Some((Some(7), Task::Block { peer: 7, id, .. })) if id[0] == 2));
     }
 
     /// Those that carry one are taken out before anything else sees them, and nobody is at fault.

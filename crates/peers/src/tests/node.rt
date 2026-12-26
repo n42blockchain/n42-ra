@@ -16,7 +16,7 @@ use stream::yamux::Limits;
 use wire::gossip::Topic;
 
 use super::Random;
-use crate::request::{Answer, Part, Request, Status, BLOCK, CERTIFICATE, MESSAGE, PUSH, RANGE, REPORT, STATUS, UNAVAILABLE};
+use crate::request::{Answer, Part, Request, Status, BLOCK, CERTIFICATE, MESSAGE, PUSH, RANGE, REPORT, STATE_CODES, STATUS, TOO_OFTEN, UNAVAILABLE};
 use crate::session::PING;
 use crate::{Event, Node, PeerInfo, Settings, Target};
 
@@ -252,6 +252,57 @@ fn a_peer_gets_one_report_and_one_certificate_in_a_second() {
         std::thread::sleep(Duration::from_millis(1000));
     }
     assert!(node.peers().len() == 1 && member.peers().len() == 1);
+}
+
+#[test]
+fn a_peer_waits_after_much_of_the_state() {
+    let mut giver = Settings::new(key(93), GENESIS);
+    giver.listen = Some(at(0));
+    giver.serves = &[STATE_CODES];
+    giver.state_speed = 1 << 20;
+    let giver = Node::start(giver).unwrap();
+    let mut link = stranger(136, giver.address().unwrap().port());
+    came(&giver);
+    let request = Request::State { protocol: STATE_CODES, body: vec![7; 34] };
+    let part = Part::State { code: 0, body: Random(3).bytes(1 << 20) };
+    // 1 MiB take a second, and 4 s may be ahead.
+    for count in [1, 1, 8] {
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let Event::Asked { ticket, peer, .. } = next(&giver) else { panic!() };
+                giver.answer(peer, ticket, &vec![part.clone(); count]);
+            });
+            assert_eq!(ask(&mut link, STATE_CODES, &request.encode(), 1)[0], 0);
+        });
+    }
+    // The program doesn't hear of this one.
+    let answer = ask(&mut link, STATE_CODES, &request.encode(), usize::MAX);
+    let mut parts = Vec::new();
+    Answer::new(&Request::Block([0; 32]), GENESIS).read(&answer, &mut parts).unwrap();
+    let [Part::Refused { code: TOO_OFTEN, reason }] = &parts[..] else { panic!("{parts:?}") };
+    assert!((1..=6100).contains(&reason.parse::<u64>().unwrap()), "{reason}");
+}
+
+/// The work for an answer is done, whoever waits for it.
+#[test]
+fn a_question_for_the_state_counts_even_if_it_is_given_up() {
+    let mut giver = Settings::new(key(94), GENESIS);
+    (giver.listen, giver.serves, giver.state_speed) = (Some(at(0)), &[STATE_CODES], 1 << 20);
+    let giver = Node::start(giver).unwrap();
+    let mut link = stranger(137, giver.address().unwrap().port());
+    came(&giver);
+    let request = Request::State { protocol: STATE_CODES, body: vec![7; 34] }.encode();
+    let since = Instant::now();
+    let asked = (0..20).take_while(|_| {
+        let stream = link.open(&[STATE_CODES]).unwrap();
+        while !matches!(link.next(soon()).unwrap().unwrap(), Happened::Opened { stream: other, .. } if other == stream) {}
+        link.write_all(stream, &request, soon()).unwrap();
+        let is_heard = matches!(giver.next(Instant::now() + Duration::from_millis(500)), Some(Event::Asked { .. }));
+        link.reset(stream);
+        is_heard
+    }).count();
+    // Each counts for a second, and 4 s may be ahead.
+    assert!((4..=5 + since.elapsed().as_secs() as usize).contains(&asked), "{asked}");
 }
 
 #[test]
@@ -754,6 +805,13 @@ fn a_named_peer_may_push_its_block() {
     for wrong in [&foreign[..], &too_long, &[&[3], &good[1..]].concat()] {
         assert!(!push(&mut leader, wrong, true));
     }
+    // Half a block that has ended leaves the room to the next one at once.
+    let (next, its_block) = chunk(800);
+    let began = Instant::now();
+    assert!(!push(&mut leader, &good[..300], true));
+    assert!(began.elapsed() < Duration::from_secs(5));
+    assert!(push(&mut leader, &next, true));
+    assert!(message(&node) == its_block);
     // While half a block waits for the rest, there is no room for another.
     assert!(push(&mut leader, &good[..300], false));
     assert!(!push(&mut leader, &good, true));

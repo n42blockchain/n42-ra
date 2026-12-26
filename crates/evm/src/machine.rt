@@ -16,6 +16,10 @@ use crate::{Address, Hash, Log, NotSupported};
 const DEEPEST: usize = 1024;
 const HIGHEST_STACK: usize = 1024;
 
+const INVALID: Stop = Stop::Halt("invalid opcode");
+const UNDERFLOW: Stop = Stop::Halt("stack underflow");
+const POOR: End = End::Refused("insufficient balance for transfer");
+
 /// The bytes that a call came with: those of the transaction, or a part of the shared memory. That part belongs to the
 /// caller, who can't change it while the call lasts. So it isn't copied, for which nobody would have paid.
 #[derive(Clone, Copy)]
@@ -93,8 +97,8 @@ struct Frame {
 
 /// Why a frame doesn't go on.
 enum Stop {
-    /// It is used up, or did something that isn't allowed.
-    Halt,
+    /// It is used up, or did something that isn't allowed, which this names.
+    Halt(&'static str),
     /// It gives these bytes back.
     End(End, Vec<u8>),
     Call(Call),
@@ -104,7 +108,7 @@ enum Stop {
 
 impl From<Exhausted> for Stop {
     fn from(_: Exhausted) -> Stop {
-        Stop::Halt
+        Stop::Halt(gas::OUT_OF_GAS)
     }
 }
 
@@ -152,7 +156,7 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
             let stop = self.steps(&mut frame);
             let ended = match stop {
                 Stop::NotSupported(what) => return Err(what),
-                Stop::Halt => Some(self.end(frame, End::Halt, Vec::new())),
+                Stop::Halt(why) => Some(self.end(frame, End::Halt(why), Vec::new())),
                 Stop::End(end, output) => Some(self.end(frame, end, output)),
                 Stop::Call(call) => {
                     self.frames.push(frame);
@@ -187,7 +191,7 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
     /// `None` if a new frame has to run first.
     fn begin_call(&mut self, call: Call) -> Result<Option<Ended>, NotSupported> {
         let mut ended = Ended {
-            end: End::Revert,
+            end: End::Refused("max call depth exceeded"),
             gas: call.gas,
             output: Vec::new(),
             is_account_paid: call.is_account_paid,
@@ -205,6 +209,7 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
         let mark = self.state.mark();
         if let Some(value) = call.moved {
             if !self.state.transfer(&call.caller, &call.account, value) {
+                ended.end = POOR;
                 return Ok(Some(ended));
             }
         }
@@ -218,7 +223,7 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
                 }
                 None => {
                     self.state.undo(mark);
-                    End::Halt
+                    End::Halt("precompile failed")
                 }
             };
             return Ok(Some(ended));
@@ -250,7 +255,7 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
     fn begin_creation(&mut self, creation: Creation) -> Option<Ended> {
         let kind = Kind::Creation(creation.account);
         let mut ended = Ended {
-            end: End::Halt,
+            end: End::Halt("contract address collision"),
             gas: creation.gas,
             output: Vec::new(),
             is_account_paid: creation.is_account_paid,
@@ -268,7 +273,7 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
         }
         if !self.state.transfer(&creation.caller, &creation.account, creation.value) {
             self.state.undo(mark);
-            ended.end = End::Revert;
+            ended.end = POOR;
             return Some(ended);
         }
         self.frames.push(Frame {
@@ -294,11 +299,10 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
         self.memory.truncate(frame.base);
         let mut output = output;
         if let (Kind::Creation(address), End::Good) = (frame.kind, end) {
-            if pay_for_code(&mut frame.gas, &output).is_ok() {
-                self.state.set_code(&address, std::mem::take(&mut output));
-            } else {
-                end = End::Halt;
-                output = Vec::new();
+            let output = std::mem::take(&mut output);
+            match pay_for_code(&mut frame.gas, &output) {
+                Ok(()) => self.state.set_code(&address, output),
+                Err(why) => end = End::Halt(why),
             }
         }
         if end != End::Good {
@@ -317,7 +321,7 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
         match ended.kind {
             Kind::Call(to, length) => {
                 frame.stack.push(Word::from_bool(ended.end == End::Good));
-                if ended.end != End::Halt {
+                if !matches!(ended.end, End::Halt(_)) {
                     let length = length.min(ended.output.len());
                     // The call has made room for this.
                     self.memory[frame.base + to..frame.base + to + length].copy_from_slice(&ended.output[..length]);
@@ -440,7 +444,7 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
                 let (to, from, length) = (frame.pop()?, frame.pop()?, frame.pop()?);
                 let (start, size) = (size(from)?, size(length)?);
                 if start + size > frame.returned.len() {
-                    return Err(Stop::Halt);
+                    return Err(Stop::Halt("return data out of bounds"));
                 }
                 frame.gas.pay(3 * words(size as u64))?;
                 let (to, size) = self.room(frame, to, length)?;
@@ -565,7 +569,7 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
             0xe6 | 0xe7 => {
                 let byte = frame.byte();
                 if (91..128).contains(&byte) {
-                    return Err(Stop::Halt);
+                    return Err(INVALID);
                 }
                 let depth = (byte as usize + 145) % 256;
                 if opcode == 0xe6 { frame.duplicate(depth)? } else { frame.exchange(0, depth)? }
@@ -573,7 +577,7 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
             0xe8 => {
                 let byte = frame.byte();
                 if (82..128).contains(&byte) {
-                    return Err(Stop::Halt);
+                    return Err(INVALID);
                 }
                 let (high, low) = ((byte ^ 143) as usize / 16, (byte ^ 143) as usize % 16);
                 if high < low { frame.exchange(high + 1, low + 1)? } else { frame.exchange(low + 1, 29 - high)? }
@@ -605,7 +609,7 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
                 return Err(Stop::End(End::Good, Vec::new()));
             }
             // Also 0xfe, which is meant to be none.
-            _ => return Err(Stop::Halt),
+            _ => return Err(INVALID),
         }
         Ok(())
     }
@@ -657,7 +661,7 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
         frame.must_not_be_static()?;
         let (key, new) = (frame.pop()?.to_bytes(), frame.pop()?);
         if frame.gas.left <= gas::STIPEND {
-            return Err(Stop::Halt);
+            return Err(Exhausted.into());
         }
         let stored = self.state.store(&frame.account, &key, new);
         let (first, old) = (stored.first, stored.old);
@@ -745,7 +749,7 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
         let salt = if has_salt { Some(frame.pop()?.to_bytes()) } else { None };
         let bytes = size(length)?;
         if bytes > gas::LONGEST_INITIAL_CODE {
-            return Err(Stop::Halt);
+            return Err(Stop::Halt("max initcode size exceeded"));
         }
         let hashing = if has_salt { 6 } else { 0 };
         frame.gas.pay(gas::CREATION + (2 + hashing) * words(bytes as u64))?;
@@ -755,13 +759,8 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
         let caller = self.state.account(&frame.account);
         // This frame isn't among the others while it runs.
         let is_too_deep = self.frames.len() + 1 > DEEPEST;
-        let opcode = if has_salt { 0xf5 } else { 0xf0 };
+        // By EIP-8037 the opcode checks this itself, so no trace shows a call for it.
         if is_too_deep || caller.nonce == u64::MAX || caller.balance.is_below(value) {
-            if let Some(trace) = &mut self.trace {
-                let gas = Gas::new(frame.gas.left - frame.gas.left / 64, 0);
-                trace.begin(self.state.logs.len(), opcode, frame.account, [0; 20], value, gas.left, &self.memory[from..from + length]);
-                trace.end(self.state.logs.len(), End::Revert, &gas, &[]);
-            }
             frame.push(Word::ZERO)?;
             return Ok(());
         }
@@ -777,7 +776,7 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
         let given = frame.gas.left - frame.gas.left / 64;
         frame.gas.pay(given)?;
         let gas = Gas::new(given, frame.gas.reservoir);
-        Err(Stop::Creation(Creation { opcode, caller: frame.account, account, code, value, gas, is_account_paid }))
+        Err(Stop::Creation(Creation { opcode: if has_salt { 0xf5 } else { 0xf0 }, caller: frame.account, account, code, value, gas, is_account_paid }))
     }
 }
 
@@ -791,12 +790,12 @@ fn given<'m>(input: Input, context: &'m Context<'_>, memory: &'m [u8]) -> &'m [u
 
 impl Frame {
     fn pop(&mut self) -> Result<Word, Stop> {
-        self.stack.pop().ok_or(Stop::Halt)
+        self.stack.pop().ok_or(UNDERFLOW)
     }
 
     fn push(&mut self, word: Word) -> Result<(), Stop> {
         if self.stack.len() >= HIGHEST_STACK {
-            return Err(Stop::Halt);
+            return Err(Stop::Halt("stack limit reached"));
         }
         self.stack.push(word);
         Ok(())
@@ -814,7 +813,7 @@ impl Frame {
 
     /// The place of a word in the stack, counted from the top on.
     fn place(&self, depth: usize) -> Result<usize, Stop> {
-        self.stack.len().checked_sub(depth + 1).ok_or(Stop::Halt)
+        self.stack.len().checked_sub(depth + 1).ok_or(UNDERFLOW)
     }
 
     fn duplicate(&mut self, depth: usize) -> Result<(), Stop> {
@@ -834,7 +833,7 @@ impl Frame {
                 self.at = to as usize;
                 Ok(())
             }
-            _ => Err(Stop::Halt),
+            _ => Err(Stop::Halt("invalid jump destination")),
         }
     }
 
@@ -846,7 +845,7 @@ impl Frame {
     }
 
     fn must_not_be_static(&self) -> Result<(), Stop> {
-        if self.is_static { Err(Stop::Halt) } else { Ok(()) }
+        if self.is_static { Err(Stop::Halt("write protection")) } else { Ok(()) }
     }
 }
 
@@ -854,7 +853,7 @@ impl Frame {
 fn size(word: Word) -> Result<usize, Stop> {
     match word.to_u64() {
         Some(size) if size <= u32::MAX as u64 => Ok(size as usize),
-        _ => Err(Stop::Halt),
+        _ => Err(Exhausted.into()),
     }
 }
 
@@ -866,13 +865,16 @@ fn copy_padded(bytes: &[u8], from: Word, to: &mut [u8]) {
     to[length..].fill(0);
 }
 
-fn pay_for_code(gas: &mut Gas, code: &[u8]) -> Result<(), Exhausted> {
-    // EIP-3541: codes that begin with 0xef mean something else.
-    if code.len() > gas::LONGEST_CODE || code.first() == Some(&0xef) {
-        return Err(Exhausted);
+fn pay_for_code(gas: &mut Gas, code: &[u8]) -> Result<(), &'static str> {
+    if code.len() > gas::LONGEST_CODE {
+        return Err("max code size exceeded");
     }
-    gas.pay(6 * words(code.len() as u64))?;
-    gas.pay_state(gas::CODE_BYTE * code.len() as u64)
+    // EIP-3541: codes that begin with 0xef mean something else.
+    if code.first() == Some(&0xef) {
+        return Err("invalid code: must not begin with 0xef");
+    }
+    let paid = gas.pay(6 * words(code.len() as u64)).and_then(|_| gas.pay_state(gas::CODE_BYTE * code.len() as u64));
+    paid.map_err(|_| "contract creation code storage out of gas")
 }
 
 /// The address of what an account creates: the hash of the RLP of itself and its nonce.
