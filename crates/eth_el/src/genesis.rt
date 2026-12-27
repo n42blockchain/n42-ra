@@ -1,0 +1,106 @@
+//! The first block and state from a file as geth takes it.
+
+use std::collections::BTreeMap;
+
+use crypto::keccak256;
+use eth_block::engine::{array, bytes, field};
+use eth_block::header::{Blobs, Header, Rules};
+use eth_block::state::{root, State};
+use execute::receipt::requests_hash;
+use execute::world::no_account;
+use profile::account::Account;
+use profile::json::{parse_escaped, Json};
+use profile::number::U256;
+use profile::trie::list_root;
+
+pub fn read(text: &str) -> Result<(Rules, Header, State), String> {
+    let json = parse_escaped(text)?;
+    let config = field(&json, "config")?;
+    let time = small(&json, "timestamp", 0)?;
+    // Real networks had other rules before, so this keeps them out too.
+    if small(config, "amsterdamTime", u64::MAX)? > time {
+        return Err("the chain doesn't have Amsterdam from its first block".to_string());
+    }
+    let mut blobs = Vec::new();
+    if let Ok(Json::Object(all)) = field(config, "blobSchedule") {
+        for (name, one) in all {
+            let since = small(config, &format!("{name}Time"), u64::MAX)?;
+            if since < u64::MAX {
+                blobs.push(Blobs { since, target: small(one, "target", 0)?, most: small(one, "max", 0)?, fraction: small(one, "baseFeeUpdateFraction", 0)? });
+            }
+        }
+    }
+    // Of those with the same time the last one counts.
+    blobs.sort_by_key(|one| one.since);
+    if blobs.first().is_none_or(|first| first.since > time) || blobs.iter().any(|one| one.most == 0 || one.target > one.most || one.fraction == 0) {
+        return Err("blobSchedule has nothing for the first block, or numbers that can't be".to_string());
+    }
+
+    let (mut accounts, mut codes) = (BTreeMap::new(), Vec::new());
+    let Json::Object(all) = field(&json, "alloc")? else { return Err("alloc is no object".to_string()) };
+    for (address, account) in all {
+        let address = array(&Json::Text(format!("0x{}", address.strip_prefix("0x").unwrap_or(address))))?;
+        let mut slots = BTreeMap::new();
+        if let Ok(Json::Object(all)) = field(account, "storage") {
+            for (slot, value) in all {
+                let (slot, value) = (loose(&Json::Text(slot.clone()))?, loose(value)?);
+                if !value.is_zero() {
+                    slots.insert(slot.to_bytes(), value);
+                }
+            }
+        }
+        let code = field(account, "code").map_or(Ok(Vec::new()), bytes)?;
+        let balance = field(account, "balance").map_or(Ok(U256::ZERO), loose)?;
+        accounts.insert(address, (Account { nonce: small(account, "nonce", 0)?, balance, code_hash: keccak256(&code), ..no_account() }, slots));
+        codes.push((keccak256(&code), code));
+    }
+    let nothing = list_root(&[]);
+    let header = Header {
+        parent: [0; 32],
+        ommers: keccak256(&[0xc0]),
+        maker: field(&json, "coinbase").map_or(Ok([0; 20]), array)?,
+        state_root: root(&accounts),
+        transactions_root: nothing,
+        receipts_root: nothing,
+        bloom: [0; 256],
+        difficulty: U256::from_u64(small(&json, "difficulty", 0)?),
+        number: 0,
+        gas_limit: small(&json, "gasLimit", 0)?,
+        gas_used: 0,
+        time,
+        extra: field(&json, "extraData").map_or(Ok(Vec::new()), bytes)?,
+        random: field(&json, "mixHash").map_or(Ok([0; 32]), array)?,
+        nonce: small(&json, "nonce", 0)?.to_be_bytes(),
+        base_fee: field(&json, "baseFeePerGas").map_or(Ok(U256::from_u64(1_000_000_000)), loose)?,
+        withdrawals_root: nothing,
+        blob_gas_used: small(&json, "blobGasUsed", 0)?,
+        excess_blob_gas: small(&json, "excessBlobGas", 0)?,
+        beacon_root: [0; 32],
+        requests_hash: requests_hash(&[]),
+        access_list_hash: keccak256(&[0xc0]),
+        slot: small(&json, "slotNumber", 0)?,
+    };
+    let rules = Rules { chain: small(config, "chainId", 0)?, blobs };
+    Ok((rules, header, State::new(accounts, codes)))
+}
+
+/// A number in any of the ways in which these files have them.
+fn loose(value: &Json) -> Result<U256, String> {
+    let number = match value {
+        Json::Number(number) => Some(U256::from_u64(*number)),
+        Json::Text(text) => match text.strip_prefix("0x") {
+            Some(digits) => {
+                let digits = digits.trim_start_matches('0');
+                U256::from_hex(&format!("0x{}", if digits.is_empty() { "0" } else { digits }))
+            }
+            None => U256::from_decimal(text),
+        },
+        _ => None,
+    };
+    number.ok_or(format!("{value:?} is no number"))
+}
+
+/// The number with this name, or the other one if there is none.
+fn small(object: &Json, name: &str, other: u64) -> Result<u64, String> {
+    field(object, name).map_or(Ok(U256::from_u64(other)), loose)?.to_u64().ok_or(format!("{name} is too large"))
+}
