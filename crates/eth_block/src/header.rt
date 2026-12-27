@@ -7,11 +7,59 @@ use profile::rlp::{Reader, RlpError, Writer};
 use profile::{Address, Hash};
 
 pub const BLOB_GAS: u64 = 1 << 17;
-const TARGET_BLOBS: u64 = 14;
-pub const MOST_BLOBS: u64 = 21;
-const BLOB_FEE_FRACTION: u64 = 11_684_671;
 /// EIP-7918: how much of the base fee a blob costs at least.
 const BLOB_BASE_COST: u64 = 1 << 13;
+
+/// What differs between chains with Ethereum's rules.
+#[derive(Clone, Debug)]
+pub struct Rules {
+    pub chain: u64,
+    /// In the order of their times. The first ones are there from the start.
+    pub blobs: Vec<Blobs>,
+}
+
+/// How many blobs a block may have since some time (EIP-7892).
+#[derive(Clone, Copy, Debug)]
+pub struct Blobs {
+    pub since: u64,
+    pub target: u64,
+    pub most: u64,
+    /// The larger it is, the slower the price changes.
+    pub fraction: u64,
+}
+
+impl Rules {
+    pub fn blobs_at(&self, time: u64) -> &Blobs {
+        self.blobs.iter().rev().find(|blobs| blobs.since <= time).unwrap_or(&self.blobs[0])
+    }
+}
+
+impl Blobs {
+    /// The price of one unit of blob gas in a block with this excess: e to the power of excess / fraction, by the sum that EIP-4844 gives.
+    pub fn price(&self, excess: u64) -> Option<U256> {
+        let (mut sum, mut term, mut at) = (U256::ZERO, U256::from_u64(self.fraction), 1);
+        while !term.is_zero() {
+            sum = sum.add(term)?;
+            term = term.multiply(excess)?.divide(self.fraction.checked_mul(at)?)?.0;
+            at += 1;
+        }
+        Some(sum.divide(self.fraction)?.0)
+    }
+
+    /// EIP-4844 and EIP-7918: the excess in the block after this one, if these are the numbers for that.
+    pub(crate) fn excess_after(&self, parent: &Header) -> Option<u64> {
+        let all = parent.excess_blob_gas.checked_add(parent.blob_gas_used)?;
+        let Some(over) = all.checked_sub(self.target * BLOB_GAS) else { return Some(0) };
+        let least = parent.base_fee.multiply(BLOB_BASE_COST)?;
+        // A price that is too large to be worked out is above it.
+        match self.price(parent.excess_blob_gas).and_then(|price| price.multiply(BLOB_GAS)) {
+            Some(price) if price.subtract(least).is_none() => {
+                parent.excess_blob_gas.checked_add(parent.blob_gas_used.checked_mul(self.most - self.target)? / self.most)
+            }
+            _ => Some(over),
+        }
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Header {
@@ -111,7 +159,8 @@ impl Header {
     }
 
     /// Checks all that the header before it decides. What the block's transactions do isn't known here.
-    pub fn check_after(&self, parent: &Header) -> Result<(), &'static str> {
+    pub fn check_after(&self, parent: &Header, rules: &Rules) -> Result<(), &'static str> {
+        let blobs = rules.blobs_at(self.time);
         let change = self.gas_limit.max(parent.gas_limit) - self.gas_limit.min(parent.gas_limit);
         let rules = [
             (self.parent == parent.hash(), "parent"),
@@ -120,36 +169,11 @@ impl Header {
             (change < parent.gas_limit / 1024 && self.gas_limit >= 5000, "gas limit"),
             (self.gas_used <= self.gas_limit, "gas used"),
             (base_fee_after(parent.base_fee, parent.gas_limit, parent.gas_used) == Some(self.base_fee), "base fee"),
-            (self.blob_gas_used <= MOST_BLOBS * BLOB_GAS, "blob gas used"),
-            (parent.next_excess_blob_gas() == Some(self.excess_blob_gas), "excess blob gas"),
+            (self.blob_gas_used <= blobs.most * BLOB_GAS, "blob gas used"),
+            (blobs.excess_after(parent) == Some(self.excess_blob_gas), "excess blob gas"),
             (self.extra.len() <= 32, "extra"),
             (self.difficulty.is_zero() && self.nonce == [0; 8] && self.ommers == keccak256(&[0xc0]), "fields of proof of work"),
         ];
         rules.iter().find(|(holds, _)| !holds).map_or(Ok(()), |(_, rule)| Err(*rule))
     }
-
-    /// EIP-4844 and EIP-7918.
-    pub fn next_excess_blob_gas(&self) -> Option<u64> {
-        let all = self.excess_blob_gas.checked_add(self.blob_gas_used)?;
-        let Some(over) = all.checked_sub(TARGET_BLOBS * BLOB_GAS) else { return Some(0) };
-        let least = self.base_fee.multiply(BLOB_BASE_COST)?;
-        // A price that is too large to be worked out is above it.
-        match blob_price(self.excess_blob_gas).and_then(|price| price.multiply(BLOB_GAS)) {
-            Some(price) if price.subtract(least).is_none() => {
-                self.excess_blob_gas.checked_add(self.blob_gas_used.checked_mul(MOST_BLOBS - TARGET_BLOBS)? / MOST_BLOBS)
-            }
-            _ => Some(over),
-        }
-    }
-}
-
-/// The price of one unit of blob gas in a block with this excess: e to the power of excess / fraction, by the sum that EIP-4844 gives.
-pub fn blob_price(excess: u64) -> Option<U256> {
-    let (mut sum, mut term, mut at) = (U256::ZERO, U256::from_u64(BLOB_FEE_FRACTION), 1);
-    while !term.is_zero() {
-        sum = sum.add(term)?;
-        term = term.multiply(excess)?.divide(BLOB_FEE_FRACTION * at)?.0;
-        at += 1;
-    }
-    Some(sum.divide(BLOB_FEE_FRACTION)?.0)
 }

@@ -59,7 +59,7 @@ check_guards() {
   return $bad
 }
 
-[ -d "${ETHEREUM_TESTS:-}" ] && [ -d "${ETHEREUM_BLOCKS:-}" ] || fail "ETHEREUM_TESTS and ETHEREUM_BLOCKS have to name what tools/make-ethereum-*.sh wrote"
+[ -d "${ETHEREUM_TESTS:-}" ] && [ -d "${ETHEREUM_BLOCKS:-}" ] && [ -d "${ETHEREUM_ENGINE:-}" ] || fail "ETHEREUM_TESTS, ETHEREUM_BLOCKS and ETHEREUM_ENGINE have to name what tools/make-ethereum-*.sh wrote"
 ./table.sh
 ./trial-mutants.sh lines || fail "a mutant has nothing to change"
 ./build.sh build
