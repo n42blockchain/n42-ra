@@ -1,6 +1,7 @@
-//! Runs a block and compares all that its header says of it, but for the hash of its access list.
+//! Runs a block and compares all that its header says of it.
 
-use execute::block::{begin, collect, deposits, head_of, transact, BlockGas, Refusal, CONSOLIDATIONS, WITHDRAWALS};
+use crypto::keccak256;
+use execute::block::{begin, collect, deposits, head_of, transact, BlockGas, Places, Refusal, CONSOLIDATIONS, WITHDRAWALS};
 use execute::receipt::{bloom, requests_hash};
 use execute::transaction::Transaction;
 use execute::world::{to_word, World};
@@ -9,6 +10,7 @@ use profile::rlp::{Reader, RlpError};
 use profile::trie::list_root;
 use profile::Address;
 
+use crate::access::AccessList;
 use crate::body::Block;
 use crate::header::{BLOB_GAS, MOST_BLOBS};
 use crate::state::State;
@@ -63,7 +65,9 @@ fn run_it(world: &mut World, block: &Block, chain: u64) -> Result<(), Wrong> {
     };
     let blob_price = header.blob_price().ok_or(Wrong::Header("excess blob gas"))?;
     let head = evm::Block { slot: header.slot, blob_price: to_word(blob_price), ..head_of(&known) };
-    begin(world, &known, &head)?;
+    let (mut list, mut read) = (AccessList::default(), Places::new());
+    begin(world, &known, &head, &mut read)?;
+    list.end(0, read, world);
 
     let (mut receipts, mut gas, mut blobs) = (Vec::new(), BlockGas::default(), 0);
     for (at, transaction) in Transaction::read_with_blobs(&block.transactions, chain).into_iter().enumerate() {
@@ -74,16 +78,22 @@ fn run_it(world: &mut World, block: &Block, chain: u64) -> Result<(), Wrong> {
                 return Err(Wrong::Blobs(at));
             }
         }
-        receipts.push(transact(world, &known, &head, &mut gas, at, transaction)?);
+        // The maker is reached for its fee, even if that is zero.
+        let mut read = Places::from([(header.maker, None)]);
+        receipts.push(transact(world, &known, &head, &mut gas, at, transaction, &mut read)?);
+        list.end(at as u64 + 1, read, world);
     }
+    let mut read = Places::new();
     for withdrawal in &block.withdrawals {
         let (address, amount) = read_withdrawal(withdrawal).map_err(|_| Wrong::Withdrawal)?;
         let mut account = world.account(&address);
         account.balance = amount.multiply(1_000_000_000).and_then(|amount| account.balance.add(amount)).ok_or(Wrong::Withdrawal)?;
         world.set_account(address, account);
+        read.insert((address, None));
     }
     let mut requests = deposits(&receipts)?;
-    requests.extend(collect(world, &head, &[(1, WITHDRAWALS), (2, CONSOLIDATIONS), (3, BUILDER_DEPOSITS), (4, BUILDER_EXITS)])?);
+    requests.extend(collect(world, &head, &[(1, WITHDRAWALS), (2, CONSOLIDATIONS), (3, BUILDER_DEPOSITS), (4, BUILDER_EXITS)], &mut read)?);
+    list.end(block.transactions.len() as u64 + 1, read, world);
 
     let encoded: Vec<Vec<u8>> = receipts.iter().zip(&block.transactions).map(|(receipt, bytes)| receipt.typed(bytes[0])).collect();
     let rules = [
@@ -92,6 +102,8 @@ fn run_it(world: &mut World, block: &Block, chain: u64) -> Result<(), Wrong> {
         (list_root(&encoded) == header.receipts_root, "receipts root"),
         (bloom(&receipts) == header.bloom, "bloom"),
         (requests_hash(&requests) == header.requests_hash, "requests hash"),
+        (list.fits(header.gas_limit), "size of the access list"),
+        (keccak256(&list.encode(world)) == header.access_list_hash, "access list hash"),
     ];
     rules.iter().find(|(holds, _)| !holds).map_or(Ok(()), |(_, what)| Err(Wrong::Header(what)))
 }
