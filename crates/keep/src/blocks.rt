@@ -18,6 +18,9 @@ use store::disk::{Disk, DiskError};
 const TEMPORARY: &str = "block.tmp";
 const PREFIX: &str = "block-";
 const MAGIC: [u8; 8] = *b"n42bloc1";
+/// Of a file that began as a draft. How many bytes changed after that stands before its checksum, which is another one. A start writes it anew as
+/// any other.
+const DRAFTED: [u8; 8] = *b"n42bloc2";
 /// Magic and length.
 const HEAD_BYTES: usize = 16;
 /// Far above what any rule of the chain allows.
@@ -64,6 +67,8 @@ pub struct Blocks<D> {
     held: BTreeMap<Hash, Held>,
     /// What was removed, while a power loss could still bring it back.
     removed: Vec<Hash>,
+    /// The length of the last draft, how many of its first bytes may change, and the hash of the others.
+    draft: (usize, usize, Hash),
     stopped: bool,
 }
 
@@ -106,6 +111,18 @@ fn checksum(hash: &Hash, view: u64, bytes: &[u8]) -> Hash {
     sha256(&out.finish())
 }
 
+/// That of a draft, for which the long part is hashed before the first bytes are known.
+fn checksum_of_draft(hash: &Hash, view: u64, first: &[u8], rest: &Hash) -> Hash {
+    let mut out = Writer::new();
+    out.fixed(&DRAFTED);
+    out.fixed(hash);
+    out.u64(view);
+    out.u64(first.len() as u64);
+    out.fixed(&sha256(first));
+    out.fixed(rest);
+    sha256(&out.finish())
+}
+
 fn read<D: Disk>(disk: &D, name: &str, hash: &Hash, view: u64) -> Result<Option<Vec<u8>>, DiskError> {
     let length = disk.length(name)?;
     if length < (HEAD_BYTES + 32) as u64 || length > MOST_BYTES + 48 {
@@ -119,20 +136,34 @@ fn read<D: Disk>(disk: &D, name: &str, hash: &Hash, view: u64) -> Result<Option<
     };
     let mut input = Reader::new(&all);
     let (magic, count) = (input.array::<8>().ok(), input.u64().ok());
-    if magic != Some(MAGIC) || count != Some(length - 48) {
+    let is_drafted = magic == Some(DRAFTED);
+    let tail = if is_drafted { 40 } else { 32 };
+    if !is_drafted && magic != Some(MAGIC) || count.is_none() || count != length.checked_sub((HEAD_BYTES + tail) as u64) {
         return Ok(None);
     }
-    let bytes = &all[HEAD_BYTES..all.len() - 32];
-    let is_right = checksum(hash, view, bytes)[..] == all[all.len() - 32..];
-    Ok(is_right.then(|| bytes.to_vec()))
+    let (bytes, end) = all[HEAD_BYTES..].split_at(all.len() - HEAD_BYTES - tail);
+    let expected = if is_drafted {
+        let first = Reader::new(end).u64().map_or(usize::MAX, |first| first as usize);
+        if first > bytes.len() {
+            return Ok(None);
+        }
+        checksum_of_draft(hash, view, &bytes[..first], &sha256(&bytes[first..]))
+    } else {
+        checksum(hash, view, bytes)
+    };
+    Ok((expected[..] == end[tail - 32..]).then(|| bytes.to_vec()))
 }
 
 fn write<D: Disk>(disk: &mut D, name: &str, hash: &Hash, view: u64, bytes: &[u8]) -> Result<(), DiskError> {
+    write_as(disk, name, MAGIC, bytes, &checksum(hash, view, bytes))
+}
+
+fn write_as<D: Disk>(disk: &mut D, name: &str, magic: [u8; 8], bytes: &[u8], end: &[u8]) -> Result<(), DiskError> {
     let mut out = Writer::new();
-    out.fixed(&MAGIC);
+    out.fixed(&magic);
     out.u64(bytes.len() as u64);
     out.fixed(bytes);
-    out.fixed(&checksum(hash, view, bytes));
+    out.fixed(end);
     disk.create(name)?;
     disk.write_at(name, 0, &out.finish())?;
     disk.sync(name)?;
@@ -170,7 +201,7 @@ impl<D: Disk> Blocks<D> {
                 return Err(BlocksError::Stranger(name_of(&block.hash, block.view, block.origin)));
             }
         }
-        Ok((Blocks { disk, held, removed: Vec::new(), stopped: false }, found))
+        Ok((Blocks { disk, held, removed: Vec::new(), draft: (0, 0, [0; 32]), stopped: false }, found))
     }
 
     /// Makes a block durable that the engine has asked for and that was found good. If the disk fails, this process may
@@ -213,8 +244,8 @@ impl<D: Disk> Blocks<D> {
     }
 
     /// Makes the bytes of a block durable that this member still makes. Until `name_draft` nobody takes them for a block: a start removes them, and
-    /// the next draft takes their place.
-    pub fn draft(&mut self, bytes: &[u8]) -> Result<(), BlocksError> {
+    /// the next draft takes their place. The first `changes` bytes may still be others then.
+    pub fn draft(&mut self, bytes: &[u8], changes: usize) -> Result<(), BlocksError> {
         if self.stopped {
             return Err(BlocksError::Stopped);
         }
@@ -225,20 +256,25 @@ impl<D: Disk> Blocks<D> {
         if self.disk.list().map_err(BlocksError::Disk)?.contains(&TEMPORARY.to_string()) {
             self.disk.remove(TEMPORARY).map_err(BlocksError::Disk)?;
         }
-        write(&mut self.disk, TEMPORARY, &[0; 32], 0, bytes).map_err(BlocksError::Disk)?;
+        write_as(&mut self.disk, TEMPORARY, DRAFTED, bytes, &[0; 40]).map_err(BlocksError::Disk)?;
+        self.draft = (bytes.len(), changes, sha256(&bytes[changes..]));
         self.stopped = false;
         Ok(())
     }
 
-    /// The last draft is this new block now, for which this member may vote. Only its first `changed` bytes are others than in the draft.
-    pub fn name_draft(&mut self, hash: Hash, view: u64, bytes: &[u8], changed: usize) -> Result<(), BlocksError> {
+    /// The last draft is this new block now, for which this member may vote. `first` are the bytes that could change, as many as `draft` was told.
+    pub fn name_draft(&mut self, hash: Hash, view: u64, first: &[u8]) -> Result<(), BlocksError> {
         if self.stopped {
             return Err(BlocksError::Stopped);
         }
         self.stopped = true;
-        let disk = &mut self.disk;
-        disk.write_at(TEMPORARY, HEAD_BYTES as u64, &bytes[..changed])
-            .and_then(|_| disk.write_at(TEMPORARY, (HEAD_BYTES + bytes.len()) as u64, &checksum(&hash, view, bytes)))
+        let (disk, (length, changes, rest)) = (&mut self.disk, &self.draft);
+        if first.len() != *changes {
+            return Err(BlocksError::Disk(DiskError::Failed("another part of the draft changed".to_string())));
+        }
+        let end = [&(first.len() as u64).to_le_bytes()[..], &checksum_of_draft(&hash, view, first, rest)].concat();
+        disk.write_at(TEMPORARY, HEAD_BYTES as u64, first)
+            .and_then(|_| disk.write_at(TEMPORARY, (HEAD_BYTES + length) as u64, &end))
             .and_then(|_| disk.sync(TEMPORARY))
             .and_then(|_| disk.rename(TEMPORARY, &name_of(&hash, view, Origin::Check)))
             .and_then(|_| disk.sync_names())
