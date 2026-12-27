@@ -65,8 +65,6 @@ pub struct Worker<D> {
     pool: Pool,
     /// Only in a program for speed.
     line: Option<Line>,
-    /// The transactions of its newest block from the line, with their senders. The block's hash stands for each of them.
-    own_reads: Option<(Hash, Vec<Read>)>,
     /// Final blocks that the archive and the history lack, only with a line.
     late: Option<Late>,
     log: Blocks<D>,
@@ -151,7 +149,6 @@ impl<D: Disk> Worker<D> {
             may_get_vote: BTreeSet::new(),
             pool,
             line: None,
-            own_reads: None,
             late: None,
             log,
             archive,
@@ -451,13 +448,9 @@ impl<D: Disk> Worker<D> {
                 Ok(world) => world,
                 Err(error) => return self.failed(error),
             };
-            reads = match self.own_reads.take() {
-                Some((of, reads)) if of == *hash => reads,
-                _ => read_all(&block.transactions, self.checks.genesis.settings.chain),
-            };
-            if let Err(include::Problem { rule, at }) = include::check(world, &reads, block.header.base_fee, block.header.gas_limit) {
-                let at = at.map_or(String::new(), |at| format!(" of transaction {at}"));
-                return self.refuse(hash, &format!("no vote by the rule {rule}{at}"));
+            reads = read_all(&block.transactions, self.checks.genesis.settings.chain);
+            if let Err(problem) = include::check(world, &reads, block.header.base_fee, block.header.gas_limit) {
+                return self.refuse(hash, &no_vote(&problem));
             }
         }
         let verdict = self.import(hash, Origin::Check, &reads);
@@ -754,39 +747,31 @@ impl<D: Disk> Worker<D> {
     /// lead the view. It is on the disk only if it came from a line.
     /// `proof` is the certificate of the newest commit that the leader knows. The time is the start of the slot at `now`.
     pub fn build(&mut self, view: u64, parent: &Hash, proof: &Certificate, now: Time, seal: &Seal<'_>) -> Result<Link, String> {
+        if self.line.is_some() {
+            let (transactions, reads) = self.choose(parent)?;
+            let block = self.unsealed(transactions, view, parent, proof, now)?;
+            let tip = self.tips.get(parent).ok_or("the parent hasn't run")?;
+            self.checks.check_unsealed(tip, &block.header).map_err(|problem| problem.what)?;
+            let made = self.build_beside(block, reads, seal);
+            // Nothing else could be in this block.
+            if let Err(what) = &made {
+                self.problem.get_or_insert(what.clone());
+            }
+            return made;
+        }
         for _ in 0..TRIES {
             let (transactions, reads) = self.choose(parent)?;
             if transactions.is_empty() {
                 break;
             }
-            let hashes: Vec<Hash> = if self.line.is_some() { Vec::new() } else { transactions.iter().map(|bytes| keccak256(bytes)).collect() };
-            let (link, draft) = match self.build_with(transactions, view, parent, proof, now, seal, &reads) {
-                // With a line, nothing else could be in this block, and it isn't sealed.
-                Err(what) if self.line.is_some() => {
-                    self.problem.get_or_insert(what.clone());
-                    return Err(what);
-                }
-                made => made?,
-            };
-            let (ran, bytes) = draft.map_or((None, None), |(ran, bytes)| (Some(ran), Some(bytes)));
+            let hashes: Vec<Hash> = transactions.iter().map(|bytes| keccak256(bytes)).collect();
+            let link = self.build_with(transactions, view, parent, proof, now, seal)?;
             // The pool follows the rules of a block, so but for a deposit in a bad form this only fails if there is a fault. A
             // view without a block would be worse.
-            if self.execute(&link.hash, true, &reads, ran) == Verdict::Good {
-                if let (Some(mut bytes), Some(block)) = (bytes, self.here.get(&link.hash)) {
-                    let changed = body::put_header(&mut bytes, &block.header);
-                    if let Err(error) = self.log.name_draft(link.hash, view, &bytes, changed) {
-                        let what = format!("the log of blocks: {error:?}");
-                        self.problem = Some(what.clone());
-                        return Err(what);
-                    }
-                }
-                self.own_reads = self.line.is_some().then_some((link.hash, reads));
+            if self.execute(&link.hash, true, &reads, None) == Verdict::Good {
                 return Ok(link);
             }
             self.here.remove(&link.hash);
-            if self.line.is_some() {
-                self.problem.get_or_insert_with(|| format!("the line has what a block can't have: {:?}", self.refusals));
-            }
             if let Some(problem) = &self.problem {
                 return Err(problem.clone());
             }
@@ -796,7 +781,7 @@ impl<D: Disk> Worker<D> {
                 break;
             }
         }
-        Ok(self.build_with(Vec::new(), view, parent, proof, now, seal, &[])?.0)
+        self.build_with(Vec::new(), view, parent, proof, now, seal)
     }
 
     fn choose(&mut self, parent: &Hash) -> Result<(Vec<Vec<u8>>, Vec<Read>), String> {
@@ -839,8 +824,16 @@ impl<D: Disk> Worker<D> {
         proof: &Certificate,
         now: Time,
         seal: &Seal<'_>,
-        reads: &[Read],
-    ) -> Result<(Link, Option<Draft>), String> {
+    ) -> Result<Link, String> {
+        let mut block = self.unsealed(transactions, view, parent, proof, now)?;
+        block.header.transactions_root = list_root(&block.transactions);
+        put_seal(&mut block, seal)?;
+        // The same check as for any other's block, before this one gets out.
+        self.arrived(&body::write(&block))
+    }
+
+    /// A block with neither its root of the transactions nor a seal.
+    fn unsealed(&self, transactions: Vec<Vec<u8>>, view: u64, parent: &Hash, proof: &Certificate, now: Time) -> Result<Recorded, String> {
         let tip = self.tips.get(parent).ok_or("the parent hasn't run")?;
         let settings = &self.checks.genesis.settings;
         let start = self.checks.genesis.header.time.saturating_mul(1000);
@@ -858,7 +851,7 @@ impl<D: Disk> Worker<D> {
         extra.extend_from_slice(&[0; SEAL_BYTES]);
         let head = &tip.head;
         let evidence = self.checks.evidence_after(head).ok_or("the committee has no evidence")?;
-        let mut header = Header {
+        let header = Header {
             parent: *parent,
             maker,
             state_root: tip.results.state_root,
@@ -875,28 +868,27 @@ impl<D: Disk> Worker<D> {
             evidence_root: evidence,
             ..head.clone()
         };
-        let mut block = Recorded { hash: [0; 32], header, transactions, rewards };
-        let draft = if self.line.is_some() && !block.transactions.is_empty() {
-            Some(self.make(&mut block, reads)?)
-        } else {
-            block.header.transactions_root = list_root(&block.transactions);
-            None
-        };
-        let header = &mut block.header;
-        let seal = seal(&header.seal_hash().ok_or("the header has no place for a seal")?);
-        let length = header.extra.len();
-        header.extra[length - SEAL_BYTES..].copy_from_slice(&seal);
-        block.hash = header.hash();
-        if self.line.is_some() {
-            // Its lists are those that the roots in the header were made of. What gets out is written from this too, header and all.
-            let link = link(&block.hash, &block.header);
-            self.check_beside(&block.header, &block.hash)?;
-            self.checks.check_header(&block.header)?;
-            self.here.insert(block.hash, block);
-            return Ok((link, draft));
+        Ok(Recorded { hash: [0; 32], header, transactions, rewards })
+    }
+
+    /// Seals a block when it ran and its draft is durable, and gives the draft its name before the block leaves. The rules for a vote come
+    /// before the run, as they need the state after the parent, and to go back to it later takes long.
+    fn build_beside(&mut self, mut block: Recorded, reads: Vec<Read>, seal: &Seal<'_>) -> Result<Link, String> {
+        let world = self.branches.world(&block.header.parent).map_err(|error| format!("the state after the parent: {error:?}"))?;
+        include::check(world, &reads, block.header.base_fee, block.header.gas_limit).map_err(|problem| format!("the line has what a block can't have: {}", no_vote(&problem)))?;
+        let (ran, mut bytes) = self.make(&mut block, &reads)?;
+        put_seal(&mut block, seal)?;
+        // Its lists are those that the roots in the header were made of. What gets out is written from this too, header and all.
+        let (link, changed) = (link(&block.hash, &block.header), body::put_header(&mut bytes, &block.header));
+        self.check_beside(&block.header, &block.hash)?;
+        self.checks.check_header(&block.header)?;
+        self.here.insert(block.hash, block);
+        if self.execute(&link.hash, true, &reads, Some(ran)) != Verdict::Good {
+            return Err(format!("a block of its own is wrong: {:?}", self.refusals));
         }
-        // The same check as for any other's block, before this one gets out.
-        Ok((self.arrived(&body::write(&block))?, None))
+        self.log.name_draft(link.hash, link.view, &bytes, changed).map_err(|error| format!("the log of blocks: {error:?}"))?;
+        self.may_get_vote.insert(link.hash);
+        Ok(link)
     }
 
     /// Runs a block that has neither its root of the transactions nor a seal, and makes that root and a draft of its file meanwhile. No header says
@@ -914,14 +906,28 @@ impl<D: Disk> Worker<D> {
                 (ran, drafting.join().unwrap_or(Err("the thread that writes a block failed".to_string())))
             })
         });
+        // If the disk failed, this says how, and the next step wouldn't.
+        let (root, bytes) = drafted?;
         for hash in &written? {
             self.drop_block(hash)?;
         }
         let ran = ran.map_err(|error| format!("the line has what a block can't have: {error:?}"))?;
-        let (root, bytes) = drafted?;
         block.header.transactions_root = root;
         Ok((ran, bytes))
     }
+}
+
+fn no_vote(problem: &include::Problem) -> String {
+    let at = problem.at.map_or(String::new(), |at| format!(" of transaction {at}"));
+    format!("no vote by the rule {}{at}", problem.rule)
+}
+
+fn put_seal(block: &mut Recorded, seal: &Seal<'_>) -> Result<(), String> {
+    let seal = seal(&block.header.seal_hash().ok_or("the header has no place for a seal")?);
+    let length = block.header.extra.len();
+    block.header.extra[length - SEAL_BYTES..].copy_from_slice(&seal);
+    block.hash = block.header.hash();
+    Ok(())
 }
 
 fn link(hash: &Hash, header: &Header) -> Link {
