@@ -92,10 +92,13 @@ struct Late {
     before: Vec<(u64, Vec<Before>)>,
     proof: Certificate,
     fresh: Arc<Fresh>,
+    /// What came of blocks before the last final one. Nobody needs it, but to give back so much memory takes time.
+    old: Vec<Tip>,
 }
 
 impl Late {
-    fn write<D: Disk>(&self, archive: &mut Archive<D>, history: &mut Option<History<D>>, here: &BTreeMap<Hash, Recorded>) -> Result<(), String> {
+    /// All that this has goes with it, in the thread that writes.
+    fn write<D: Disk>(self, archive: &mut Archive<D>, history: &mut Option<History<D>>, here: &BTreeMap<Hash, Recorded>) -> Result<(), String> {
         if let Some(history) = history {
             for (number, before) in &self.before {
                 history.add(*number, before)?;
@@ -503,8 +506,10 @@ impl<D: Disk> Worker<D> {
                 Err(problem) => return self.refuse(hash, &format!("{}\n{}", problem.what, problem.details)),
             };
             let late = self.late.take();
+            let written_blocks = late.as_ref().map_or(Vec::new(), |late| late.blocks.clone());
+            let (archive, history, here) = (&mut self.archive, &mut self.history, &self.here);
             let (ran, written) = std::thread::scope(|scope| {
-                let writing = late.as_ref().map(|late| scope.spawn(|| late.write(&mut self.archive, &mut self.history, &self.here)));
+                let writing = late.map(|late| scope.spawn(move || late.write(archive, history, here)));
                 let ran = self.branches.run(&self.checks.to_run(block), reads);
                 (ran, writing.map_or(Ok(()), |writing| writing.join().unwrap_or(Err("the thread that writes failed".to_string()))))
             });
@@ -534,7 +539,7 @@ impl<D: Disk> Worker<D> {
                 return Verdict::NotYet;
             }
             self.tips.insert(*hash, tip);
-            for hash in late.iter().flat_map(|late| &late.blocks) {
+            for hash in &written_blocks {
                 if let Err(what) = self.drop_block(hash) {
                     self.problem = Some(what);
                     return Verdict::NotYet;
@@ -587,14 +592,15 @@ impl<D: Disk> Worker<D> {
         let Some(last) = blocks.last() else { return Ok(()) };
         // One at most waits.
         if let Some(late) = self.late.take() {
+            let blocks = late.blocks.clone();
             late.write(&mut self.archive, &mut self.history, &self.here)?;
-            for hash in &late.blocks {
+            for hash in &blocks {
                 self.drop_block(hash)?;
             }
         }
         let new: Vec<&Recorded> = blocks.iter().filter_map(|hash| self.here.get(hash)).collect();
         let mut late = (self.line.is_some() && !self.archive.may_be_due(&new))
-            .then(|| Late { blocks: blocks.to_vec(), before: Vec::new(), proof: proof.clone(), fresh: Arc::default() });
+            .then(|| Late { blocks: blocks.to_vec(), before: Vec::new(), proof: proof.clone(), fresh: Arc::default(), old: Vec::new() });
         if let (Some(late), true) = (&mut late, self.history.is_some()) {
             for (hash, block) in blocks.iter().zip(&new) {
                 late.before.push((block.header.number, self.branches.before(hash).ok_or("a final block ran without its history")?.clone()));
@@ -655,9 +661,10 @@ impl<D: Disk> Worker<D> {
         if let Some(line) = &mut self.line {
             line.leave(blocks.iter().filter_map(|hash| self.here.get(hash)).map(|block| block.transactions.len()).sum());
         }
-        self.tips.retain(|hash, _| *hash == last || !self.known.contains_key(hash));
-        if late.is_some() {
-            self.late = late;
+        let old: Vec<Hash> = self.tips.keys().filter(|hash| **hash != last && self.known.contains_key(*hash)).copied().collect();
+        let old = old.iter().filter_map(|hash| self.tips.remove(hash)).collect();
+        if let Some(late) = late {
+            self.late = Some(Late { old, ..late });
             return Ok(());
         }
         for hash in blocks {
