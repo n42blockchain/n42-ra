@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crypto::keccak256;
-use execute::block::{read_all, Read, Refusal};
+use execute::block::{read_all, Outcome, Read, Refusal};
 use execute::branches::{BranchError, Branches};
 use execute::include;
 use execute::receipt::rewards_root;
@@ -94,6 +94,20 @@ struct Late {
     fresh: Arc<Fresh>,
     /// What came of blocks before the last final one. Nobody needs it, but to give back so much memory takes time.
     old: Vec<Tip>,
+}
+
+/// What `Worker::make` has of a block that ran before it was sealed: what came of it, and its bytes but for the header.
+type Draft = (Outcome, Vec<u8>);
+
+/// Does the work, and writes meanwhile what is late. Gives the blocks that are in the archive now.
+fn beside_late<D: Disk, T>(late: Option<Late>, archive: &mut Archive<D>, history: &mut Option<History<D>>, here: &BTreeMap<Hash, Recorded>, work: impl FnOnce() -> T) -> (T, Result<Vec<Hash>, String>) {
+    std::thread::scope(|scope| {
+        let blocks = late.as_ref().map_or(Vec::new(), |late| late.blocks.clone());
+        let writing = late.map(|late| scope.spawn(move || late.write(archive, history, here)));
+        let done = work();
+        let written = writing.map_or(Ok(()), |writing| writing.join().unwrap_or(Err("the thread that writes failed".to_string())));
+        (done, written.map(|_| blocks))
+    })
 }
 
 impl Late {
@@ -441,24 +455,9 @@ impl<D: Disk> Worker<D> {
                 Some((of, reads)) if of == *hash => reads,
                 _ => read_all(&block.transactions, self.checks.genesis.settings.chain),
             };
-            // One that ran already goes to the disk beside this, in a program for speed. The vote waits for both.
-            let is_beside = self.line.is_some() && self.tips.contains_key(hash) && self.problem.is_none();
-            let (rules, stored) = std::thread::scope(|scope| {
-                let storing = is_beside.then(|| scope.spawn(|| self.log.put(*hash, view_of(&block.header), Origin::Check, &body::write(block)).map_err(|error| format!("the log of blocks: {error:?}"))));
-                let rules = include::check(world, &reads, block.header.base_fee, block.header.gas_limit);
-                (rules, storing.map_or(Ok(()), |storing| storing.join().unwrap_or(Err("the thread that writes a block failed".to_string()))))
-            });
-            if let Err(what) = stored {
-                self.problem = Some(what);
-                return Verdict::NotYet;
-            }
-            if let Err(include::Problem { rule, at }) = rules {
+            if let Err(include::Problem { rule, at }) = include::check(world, &reads, block.header.base_fee, block.header.gas_limit) {
                 let at = at.map_or(String::new(), |at| format!(" of transaction {at}"));
                 return self.refuse(hash, &format!("no vote by the rule {rule}{at}"));
-            }
-            if is_beside {
-                self.may_get_vote.insert(*hash);
-                return Verdict::Good;
             }
         }
         let verdict = self.import(hash, Origin::Check, &reads);
@@ -477,13 +476,15 @@ impl<D: Disk> Worker<D> {
         if self.problem.is_some() {
             return Verdict::NotYet;
         }
-        let verdict = self.execute(hash, false, reads);
+        let verdict = self.execute(hash, false, reads, None);
         if verdict != Verdict::Good {
             return verdict;
         }
         let Some(block) = self.here.get(hash) else { return Verdict::NotYet };
         let view = view_of(&block.header);
-        if let Err(error) = self.log.put(*hash, view, origin, &body::write(block)) {
+        // One that is there already keeps its bytes.
+        let bytes = if self.log.has(hash) { Vec::new() } else { body::write(block) };
+        if let Err(error) = self.log.put(*hash, view, origin, &bytes) {
             self.problem = Some(format!("the log of blocks: {error:?}"));
             return Verdict::NotYet;
         }
@@ -491,8 +492,9 @@ impl<D: Disk> Worker<D> {
     }
 
     /// Runs a block if it hasn't run, and keeps nothing of it on the disk. One that this member is making can still be
-    /// given up if it needs what this program can't do. `reads` is as `Branches::run` has it.
-    fn execute(&mut self, hash: &Hash, is_draft: bool, reads: &[Read]) -> Verdict {
+    /// given up if it needs what this program can't do. `reads` is as `Branches::run` has it. `ran` is what
+    /// came of it if `Branches` ran it last.
+    fn execute(&mut self, hash: &Hash, is_draft: bool, reads: &[Read], ran: Option<Outcome>) -> Verdict {
         let Some(block) = self.here.get(hash) else { return Verdict::NotYet };
         if !self.tips.contains_key(hash) {
             let Some(parent) = self.tips.get(&block.header.parent) else { return Verdict::NotYet };
@@ -505,18 +507,17 @@ impl<D: Disk> Worker<D> {
                 Ok(shown) => shown,
                 Err(problem) => return self.refuse(hash, &format!("{}\n{}", problem.what, problem.details)),
             };
-            let late = self.late.take();
-            let written_blocks = late.as_ref().map_or(Vec::new(), |late| late.blocks.clone());
-            let (archive, history, here) = (&mut self.archive, &mut self.history, &self.here);
-            let (ran, written) = std::thread::scope(|scope| {
-                let writing = late.map(|late| scope.spawn(move || late.write(archive, history, here)));
-                let ran = self.branches.run(&self.checks.to_run(block), reads);
-                (ran, writing.map_or(Ok(()), |writing| writing.join().unwrap_or(Err("the thread that writes failed".to_string()))))
-            });
-            if let Err(what) = written {
-                self.problem = Some(what);
-                return Verdict::NotYet;
-            }
+            let (ran, written) = match ran {
+                Some(outcome) => (Ok(outcome), Ok(Vec::new())),
+                None => beside_late(self.late.take(), &mut self.archive, &mut self.history, &self.here, || self.branches.run(&self.checks.to_run(block), reads)),
+            };
+            let written = match written {
+                Ok(written) => written,
+                Err(what) => {
+                    self.problem = Some(what);
+                    return Verdict::NotYet;
+                }
+            };
             let outcome = match ran {
                 Ok(outcome) => outcome,
                 // Nobody knows here what comes of it, so nothing that comes after it can be judged either.
@@ -539,7 +540,7 @@ impl<D: Disk> Worker<D> {
                 return Verdict::NotYet;
             }
             self.tips.insert(*hash, tip);
-            for hash in &written_blocks {
+            for hash in &written {
                 if let Err(what) = self.drop_block(hash) {
                     self.problem = Some(what);
                     return Verdict::NotYet;
@@ -750,7 +751,7 @@ impl<D: Disk> Worker<D> {
     }
 
     /// A block with the best of the transactions that wait, on one that has run here, sealed by this member, which has to
-    /// lead the view. It isn't on the disk yet.
+    /// lead the view. It is on the disk only if it came from a line.
     /// `proof` is the certificate of the newest commit that the leader knows. The time is the start of the slot at `now`.
     pub fn build(&mut self, view: u64, parent: &Hash, proof: &Certificate, now: Time, seal: &Seal<'_>) -> Result<Link, String> {
         for _ in 0..TRIES {
@@ -759,10 +760,26 @@ impl<D: Disk> Worker<D> {
                 break;
             }
             let hashes: Vec<Hash> = if self.line.is_some() { Vec::new() } else { transactions.iter().map(|bytes| keccak256(bytes)).collect() };
-            let link = self.build_with(transactions, view, parent, proof, now, seal)?;
+            let (link, draft) = match self.build_with(transactions, view, parent, proof, now, seal, &reads) {
+                // With a line, nothing else could be in this block, and it isn't sealed.
+                Err(what) if self.line.is_some() => {
+                    self.problem.get_or_insert(what.clone());
+                    return Err(what);
+                }
+                made => made?,
+            };
+            let (ran, bytes) = draft.map_or((None, None), |(ran, bytes)| (Some(ran), Some(bytes)));
             // The pool follows the rules of a block, so but for a deposit in a bad form this only fails if there is a fault. A
             // view without a block would be worse.
-            if self.execute(&link.hash, true, &reads) == Verdict::Good {
+            if self.execute(&link.hash, true, &reads, ran) == Verdict::Good {
+                if let (Some(mut bytes), Some(block)) = (bytes, self.here.get(&link.hash)) {
+                    let changed = body::put_header(&mut bytes, &block.header);
+                    if let Err(error) = self.log.name_draft(link.hash, view, &bytes, changed) {
+                        let what = format!("the log of blocks: {error:?}");
+                        self.problem = Some(what.clone());
+                        return Err(what);
+                    }
+                }
                 self.own_reads = self.line.is_some().then_some((link.hash, reads));
                 return Ok(link);
             }
@@ -779,7 +796,7 @@ impl<D: Disk> Worker<D> {
                 break;
             }
         }
-        self.build_with(Vec::new(), view, parent, proof, now, seal)
+        Ok(self.build_with(Vec::new(), view, parent, proof, now, seal, &[])?.0)
     }
 
     fn choose(&mut self, parent: &Hash) -> Result<(Vec<Vec<u8>>, Vec<Read>), String> {
@@ -822,7 +839,8 @@ impl<D: Disk> Worker<D> {
         proof: &Certificate,
         now: Time,
         seal: &Seal<'_>,
-    ) -> Result<Link, String> {
+        reads: &[Read],
+    ) -> Result<(Link, Option<Draft>), String> {
         let tip = self.tips.get(parent).ok_or("the parent hasn't run")?;
         let settings = &self.checks.genesis.settings;
         let start = self.checks.genesis.header.time.saturating_mul(1000);
@@ -844,7 +862,7 @@ impl<D: Disk> Worker<D> {
             parent: *parent,
             maker,
             state_root: tip.results.state_root,
-            transactions_root: list_root(&transactions),
+            transactions_root: [0; 32],
             receipts_root: tip.results.receipts_root,
             bloom: tip.results.bloom,
             number: head.number.checked_add(1).ok_or("there is no next number")?,
@@ -857,20 +875,52 @@ impl<D: Disk> Worker<D> {
             evidence_root: evidence,
             ..head.clone()
         };
+        let mut block = Recorded { hash: [0; 32], header, transactions, rewards };
+        let draft = if self.line.is_some() && !block.transactions.is_empty() {
+            Some(self.make(&mut block, reads)?)
+        } else {
+            block.header.transactions_root = list_root(&block.transactions);
+            None
+        };
+        let header = &mut block.header;
         let seal = seal(&header.seal_hash().ok_or("the header has no place for a seal")?);
         let length = header.extra.len();
         header.extra[length - SEAL_BYTES..].copy_from_slice(&seal);
-        let block = Recorded { hash: header.hash(), header, transactions, rewards };
+        block.hash = header.hash();
         if self.line.is_some() {
             // Its lists are those that the roots in the header were made of. What gets out is written from this too, header and all.
             let link = link(&block.hash, &block.header);
             self.check_beside(&block.header, &block.hash)?;
             self.checks.check_header(&block.header)?;
             self.here.insert(block.hash, block);
-            return Ok(link);
+            return Ok((link, draft));
         }
         // The same check as for any other's block, before this one gets out.
-        self.arrived(&body::write(&block))
+        Ok((self.arrived(&body::write(&block))?, None))
+    }
+
+    /// Runs a block that has neither its root of the transactions nor a seal, and makes that root and a draft of its file meanwhile. No header says
+    /// what comes of its own block, so nothing here waits for another. It may be sealed after this, when it is known to be good.
+    fn make(&mut self, block: &mut Recorded, reads: &[Read]) -> Result<Draft, String> {
+        let (log, branches, to_run) = (&mut self.log, &mut self.branches, self.checks.to_run(block));
+        let ((ran, drafted), written) = beside_late(self.late.take(), &mut self.archive, &mut self.history, &self.here, || {
+            std::thread::scope(|scope| {
+                let drafting = scope.spawn(|| {
+                    let bytes = body::write(block);
+                    log.draft(&bytes).map_err(|error| format!("the log of blocks: {error:?}"))?;
+                    Ok((list_root(&block.transactions), bytes))
+                });
+                let ran = branches.run(&to_run, reads);
+                (ran, drafting.join().unwrap_or(Err("the thread that writes a block failed".to_string())))
+            })
+        });
+        for hash in &written? {
+            self.drop_block(hash)?;
+        }
+        let ran = ran.map_err(|error| format!("the line has what a block can't have: {error:?}"))?;
+        let (root, bytes) = drafted?;
+        block.header.transactions_root = root;
+        Ok((ran, bytes))
     }
 }
 
