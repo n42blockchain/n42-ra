@@ -1,7 +1,7 @@
 #!/bin/bash
-# make-ethereum-tests.sh FIXTURES OUT: flattens Ethereum's state tests for Amsterdam into 48 files, OUT/0.txt to 47.txt.
+# make-ethereum-tests.sh FIXTURES OUT: flattens Ethereum's state tests for Amsterdam into 48 files, OUT/0.txt to 47.txt, and those of transactions without a state into OUT/alone.txt.
 # FIXTURES is the unpacked fixtures.tar.gz of a release of github.com/ethereum/execution-specs, such as tests@v21.0.3.
-# They are too long for this repository. `ETHEREUM_TESTS=OUT ./build.sh test execute` runs them.
+# They are too long for this repository. `ETHEREUM_TESTS=OUT ./build.sh test eth_block` runs them.
 #
 # All values are in hexadecimal, and "-" is an empty one. For each test: test NAME, block CHAIN NUMBER TIME MAKER
 # GAS_LIMIT BASE_FEE RANDOM SLOT EXCESS_BLOB_GAS, before ADDRESS NONCE BALANCE CODE [SLOT=VALUE ...] for each account, tx RAW, then
@@ -22,6 +22,10 @@ to_entries[] | .key as $name | .value as $test | $test.post.Amsterdam // [] | to
      (.logs[] | "log \(.address | hex) \([.topics[] | hex] | join(",") | if . == "" then "-" else . end) \(.data | hex)")) end),
   ($post.state | accounts("after"))
 JQ
+# Those of a transaction by itself go into alone.txt: test NAME, then alone RAW REASON, or alone RAW - HASH SENDER GAS.
+find "$fixtures/transaction_tests/for_amsterdam" -name '*.json' -print0 | LC_ALL=C sort -z | xargs -0 jq -r 'def hex: ltrimstr("0x") | if . == "" then "-" else . end;
+  to_entries[] | "test \(.key | sub("^tests/"; "") | gsub(" "; "_"))", (.value | .txbytes as $raw | .result.Amsterdam |
+  "alone \($raw | hex) \(.exception // "- \(.hash | hex) \(.sender | hex) \(.intrinsicGas | hex)")")' > "$out/alone.txt"
 flatten() { find "$fixtures/state_tests/for_amsterdam" -name '*.json' | LC_ALL=C sort | awk -v n="$1" 'NR % 16 == n' | tr '\n' '\0' |
   xargs -0 jq -r -f "$out/flatten.jq" > "$out/$1.part"; }
 for part in {0..15}; do flatten "$part" & done

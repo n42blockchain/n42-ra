@@ -6,7 +6,8 @@ use std::fs::read_to_string;
 
 use crypto::keccak256;
 use evm::Log;
-use execute::block::{head_of, BlockGas, Places, Refusal};
+use execute::block::{head_of, BlockGas, Places, Refusal, CONSOLIDATIONS, WITHDRAWALS};
+use execute::gas::due_at_start;
 use execute::transaction::Transaction;
 use execute::world::to_word;
 use profile::account::{Account, NO_CODE};
@@ -16,9 +17,9 @@ use profile::rlp::{Reader, Writer};
 use profile::{Address, Hash};
 
 use crate::body::Block;
-use crate::engine::{Engine, Status};
+use crate::engine::{array, bytes, field, list, number as json_number, read as read_payload, Engine, Good, Status};
 use crate::header::{Blobs, Header, Rules};
-use crate::run::{run as run_block, run_one, Wrong};
+use crate::run::{run as run_block, run_one, Wrong, BUILDER_DEPOSITS, BUILDER_EXITS};
 use crate::state::{root, State, Whole};
 
 /// Numbers come with an odd number of digits too.
@@ -54,6 +55,10 @@ fn rules(words: &[&str]) -> Rules {
     let numbers: Vec<u64> = words.iter().map(|word| number(word).to_u64().unwrap()).collect();
     let blobs = numbers.chunks(4).map(|of| Blobs { since: of[0], target: of[1], most: of[2], fraction: of[3] }).collect();
     Rules { chain: 1, blobs }
+}
+
+fn count(tally: &mut BTreeMap<String, u64>, step: &str, answer: &str) {
+    *tally.entry(format!("{step} | {answer}")).or_default() += 1;
 }
 
 /// Notes that a block or transaction is refused as it should be, without the place in the block that the error names.
@@ -142,22 +147,28 @@ fn check_engine(lines: &[Vec<&str>], tally: &mut BTreeMap<String, u64>) -> Resul
                 }
                 engine = Some(Engine::new(limits.clone(), header, State::new(before.clone(), codes.clone())));
             }
+            "steps" => {
+                let Json::Object(blocks) = parse(words[1])? else { return Err("no blocks".to_string()) };
+                let first = Json::List(vec![parse(&format!(r#"{{"blockHash":"0x{}"}}"#, show(&head)))?]);
+                let blocks = blocks.into_iter().chain([("genesis".to_string(), first)]).collect();
+                return Steps { engine: engine.ok_or("no first block")?, blocks, id: Json::Null, beacon_root: Json::Null }.take(&parse(words[2])?, tally);
+            }
             "payload" => {
                 let engine = engine.as_mut().ok_or("no first block")?;
-                let Json::List(parameters) = parse(words[4])? else { return Err("no list".to_string()) };
+                let parameters = parse(words[4])?;
+                let parameters = list(&parameters)?;
                 let hash: Hash = hex(words[2]).try_into().unwrap();
-                let status = engine.new_payload(&parameters);
+                let status = engine.new_payload(parameters);
                 match (&status, words[1]) {
                     (Ok(Status::Valid(valid)), "-") if *valid == hash => {
-                        let all: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+                        let all = show(&hash);
                         let zero = "0".repeat(64);
                         let choice = parse(&format!(r#"[{{"headBlockHash":"0x{all}","safeBlockHash":"0x{zero}","finalizedBlockHash":"0x{zero}"}},null]"#))?;
-                        let Json::List(choice) = choice else { return Err("no list".to_string()) };
-                        if engine.update_forkchoice(&choice) != Ok(Status::Valid(hash)) || engine.head != hash {
+                        if engine.update_forkchoice(list(&choice)?) != Ok(Status::Valid(hash)) || engine.head != hash {
                             return Err("it doesn't become the head".to_string());
                         }
                         // The same again changes nothing.
-                        if engine.new_payload(&parameters) != status {
+                        if engine.new_payload(parameters) != status {
                             return Err("another answer to the same block".to_string());
                         }
                         (head, root_now) = (hash, hex(words[3]).try_into().unwrap());
@@ -173,6 +184,180 @@ fn check_engine(lines: &[Vec<&str>], tally: &mut BTreeMap<String, u64>) -> Resul
     }
     if engine.map(|engine| engine.head) != Some(head) || root_now != root(&after) {
         return Err("another end".to_string());
+    }
+    Ok(())
+}
+
+fn show(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A test that goes on by the answer of the client, as there may be more than one that is right.
+struct Steps {
+    engine: Engine,
+    /// The parameters of `engine_newPayloadV5` by the names in the test.
+    blocks: BTreeMap<String, Json>,
+    /// Of the block that was asked for last.
+    id: Json,
+    beacon_root: Json,
+}
+
+impl Steps {
+    fn take(&mut self, steps: &Json, tally: &mut BTreeMap<String, u64>) -> Result<(), String> {
+        for step in list(steps)? {
+            let kind = text(step, "type")?;
+            let result = match kind {
+                "newPayload" => self.ask("engine_newPayloadV5", list(self.block(text(step, "block")?)?)?.to_vec(), step, tally),
+                "forkchoiceUpdated" => {
+                    let hash = |name: &str| Ok::<String, String>(show(&self.hash(text(step, name)?)?));
+                    let (head, safe, finalized) = (hash("head")?, hash("safe")?, hash("finalized")?);
+                    let state = parse(&format!(r#"{{"headBlockHash":"0x{head}","safeBlockHash":"0x{safe}","finalizedBlockHash":"0x{finalized}"}}"#))?;
+                    let attributes = field(step, "payloadAttributes").cloned().unwrap_or(Json::Null);
+                    self.ask(&format!("engine_forkchoiceUpdatedV{}", text(step, "version")?), vec![state, attributes], step, tally)
+                }
+                _ => self.check(kind, step).map(|_| count(tally, kind, "holds")),
+            };
+            result.map_err(|what| format!("{what} at {}", format!("{step:?}").chars().take(300).collect::<String>()))?;
+        }
+        Ok(())
+    }
+
+    fn block(&self, name: &str) -> Result<&Json, String> {
+        self.blocks.get(name).ok_or(format!("no block {name}"))
+    }
+
+    fn hash(&self, name: &str) -> Result<Hash, String> {
+        if name == "zero" { Ok([0; 32]) } else { array(field(&list(self.block(name)?)?[0], "blockHash")?) }
+    }
+
+    fn transaction(&self, of: &Json) -> Result<Vec<u8>, String> {
+        let all = list(field(&list(self.block(text(of, "block")?)?)?[0], "transactions")?)?;
+        bytes(&all[text(of, "index")?.parse::<usize>().unwrap()])
+    }
+
+    /// Finds the answer among those that are right, and takes the steps after that one.
+    fn ask(&mut self, method: &str, parameters: Vec<Json>, step: &Json, tally: &mut BTreeMap<String, u64>) -> Result<(), String> {
+        let answer = self.engine.call(method, &parameters);
+        let read = answer.as_ref().map(|answer| parse(answer).unwrap());
+        for one in list(field(step, "expect")?)? {
+            let is_it = match (&read, text(one, "errorCode")) {
+                (Err((code, _)), Ok(right)) => right == code.to_string(),
+                (Ok(answer), Err(_)) => {
+                    let status = field(answer, "payloadStatus").unwrap_or(answer);
+                    let last = match text(one, "latestValidHash") {
+                        Ok("null") => *field(status, "latestValidHash")? == Json::Null,
+                        Ok(name) => text(status, "latestValidHash") == Ok(&format!("0x{}", show(&self.hash(name)?))),
+                        Err(_) => true,
+                    };
+                    let id = text(one, "payloadId").is_err() || (text(one, "payloadId") == Ok("null")) == (*field(answer, "payloadId")? == Json::Null);
+                    let is_told = text(one, "validationError").is_err() || text(status, "validationError").is_ok();
+                    text(status, "status") == text(one, "status") && last && id && is_told
+                }
+                _ => false,
+            };
+            if is_it {
+                if let (Some(attributes), Ok(answer)) = (parameters.get(1).filter(|_| method.contains("forkchoice")), &read) {
+                    self.id = field(answer, "payloadId")?.clone();
+                    self.beacon_root = field(attributes, "parentBeaconBlockRoot").cloned().unwrap_or(Json::Null);
+                }
+                count(tally, text(step, "type")?, text(one, "errorCode").or(text(one, "status"))?);
+                return match field(field(step, "branches")?, text(one, "id")?) {
+                    Ok(steps) => self.take(steps, tally),
+                    Err(_) => Ok(()),
+                };
+            }
+        }
+        Err(format!("{answer:?}"))
+    }
+
+    fn check(&mut self, kind: &str, step: &Json) -> Result<(), String> {
+        let holds = match kind {
+            "assertHead" => [("latest", self.engine.head), ("safe", self.engine.safe), ("finalized", self.engine.finalized)]
+                .iter()
+                .all(|(name, is)| text(step, name).is_err() || self.hash(text(step, name).unwrap()) == Ok(*is)),
+            "assertCanonical" => {
+                let Json::Object(all) = field(step, "blocks")? else { return Err("no object".to_string()) };
+                all.iter().all(|(at, name)| {
+                    let found = self.engine.chain(self.engine.head).find(|(_, good)| format!("{:#x}", good.block.header.number) == *at);
+                    match name {
+                        Json::Text(name) => self.hash(name).ok() == found.map(|(hash, _)| hash),
+                        _ => found.is_none(),
+                    }
+                })
+            }
+            "assertState" => {
+                let last = if text(step, "at")? == "latest" { self.engine.head } else { self.hash(text(step, "at")?)? };
+                let world = &self.engine.chain(last).next().ok_or("no state")?.1.state.world;
+                let Json::Object(accounts) = field(step, "accounts")? else { return Err("no object".to_string()) };
+                accounts.iter().all(|(address, wanted)| {
+                    let address: Address = hex(&address[2..]).try_into().unwrap();
+                    let account = world.account(&address);
+                    let slots = match field(wanted, "storage") {
+                        Ok(Json::Object(slots)) => slots.clone(),
+                        _ => Vec::new(),
+                    };
+                    json_number(wanted, "balance").is_ok_and(|balance| balance == account.balance) != field(wanted, "balance").is_err()
+                        && json_number(wanted, "nonce").is_ok_and(|nonce| nonce == U256::from_u64(account.nonce)) != field(wanted, "nonce").is_err()
+                        && field(wanted, "code").is_ok_and(|code| keccak256(&bytes(code).unwrap()) == account.code_hash) != field(wanted, "code").is_err()
+                        && slots.iter().all(|(slot, value)| {
+                            world.slot(&address, &hex(&slot[2..]).try_into().unwrap()).to_bytes() == array::<32>(value).unwrap()
+                        })
+                })
+            }
+            "assertLogs" => {
+                let address: Address = array(field(step, "address")?)?;
+                let has = |good: &Good| good.ran.receipts.iter().any(|receipt| receipt.logs.iter().any(|log| log.address == address));
+                let mut found: Vec<Hash> = self.engine.chain(self.engine.head).filter(|(_, good)| has(good)).map(|(hash, _)| hash).collect();
+                found.reverse();
+                let wanted = list(field(step, "blocks")?)?.iter().map(|name| if let Json::Text(name) = name { self.hash(name) } else { Err("no name".to_string()) });
+                found == wanted.collect::<Result<Vec<Hash>, String>>()?
+            }
+            "assertReceipt" | "assertTxStatus" => {
+                let transaction = self.transaction(field(step, "tx")?)?;
+                let found = self.engine.chain(self.engine.head).find(|(_, good)| good.block.transactions.contains(&transaction)).map(|(hash, _)| hash);
+                let status = match (found.is_some(), self.engine.pool.contains(&transaction)) {
+                    (true, _) => "included",
+                    (_, true) => "pending",
+                    _ => "dropped",
+                };
+                let is_allowed = field(step, "expect").is_err() || list(field(step, "expect")?)?.contains(&Json::Text(status.to_string()));
+                let name = text(step, "block").or(text(step, "includedIn"));
+                is_allowed && found == name.ok().map(|name| self.hash(name)).transpose()?
+            }
+            "sendRawTransaction" => {
+                let transaction = format!("0x{}", show(&self.transaction(field(step, "tx")?)?));
+                *field(step, "expect")? == Json::List(vec![Json::Text("accepted".to_string())]) && self.engine.call("eth_sendRawTransaction", &[Json::Text(transaction)]).is_ok()
+            }
+            "getPayload" => {
+                let built = parse(&self.engine.call("engine_getPayloadV6", &[self.id.clone()]).map_err(|failure| format!("{failure:?}"))?)?;
+                let payload = field(&built, "executionPayload")?;
+                let has = |of: &Json| Ok::<bool, String>(list(field(payload, "transactions")?)?.contains(&Json::Text(format!("0x{}", show(&self.transaction(of)?)))));
+                let is_there = |name: &str| list(field(step, name)?)?.iter().map(has).collect::<Result<Vec<bool>, String>>();
+                let is_right = is_there("transactionsInclude")?.iter().all(|has| *has)
+                    && !is_there("transactionsExclude")?.contains(&true)
+                    && array(field(payload, "parentHash")?)? == self.hash(text(step, "parent")?)?;
+                let parameters = vec![payload.clone(), Json::List(Vec::new()), self.beacon_root.clone(), field(&built, "executionRequests")?.clone()];
+                self.blocks.insert(text(step, "bind")?.to_string(), Json::List(parameters));
+                is_right
+            }
+            _ => return Err("an unknown step".to_string()),
+        };
+        if holds { Ok(()) } else { Err("it doesn't hold".to_string()) }
+    }
+}
+
+fn text<'a>(object: &'a Json, name: &str) -> Result<&'a str, String> {
+    if let Json::Text(text) = field(object, name)? { Ok(text) } else { Err(format!("{name} is no text")) }
+}
+
+/// The same for a transaction by itself, without a state.
+fn check_alone(lines: &[Vec<&str>], tally: &mut BTreeMap<String, u64>) -> Result<(), String> {
+    let words = &lines[0];
+    let read = Transaction::read_with_blobs(&[hex(words[1])], 1).pop().unwrap();
+    match (read.and_then(|transaction| transaction.check(U256::ZERO, u64::MAX).map(|_| transaction)), words[2]) {
+        (Err(error), reason) if reason != "-" => note(tally, reason, &format!("{error:?}")),
+        (Ok(transaction), "-") if [show(&transaction.hash), show(&transaction.sender), format!("{:x}", due_at_start(&transaction))] == words[3..6] => *tally.entry("good".to_string()).or_default() += 1,
+        (read, reason) => return Err(format!("{read:?}, not {reason}")),
     }
     Ok(())
 }
@@ -349,6 +534,71 @@ fn a_header_needs_all_fields() {
         Header::read(&mut Reader::new(&whole.finish())).is_ok()
     };
     assert_eq!([21, 22, 23, 24].map(fields), [false, false, true, false]);
+}
+
+/// A transaction that can't run doesn't keep others out, and what follows a block that was refused is refused too.
+#[test]
+fn makes_a_block_and_remembers_a_bad_one() {
+    let mut accounts = BTreeMap::new();
+    add(&mut accounts, &["f6c3a9edc1afa0ad5b720e4d42e1437c43d3b3ff", "0", "de0b6b3a7640000", "-"]);
+    add(&mut accounts, &["c0f6dc9e5836f54caadbf59cc69346c508e1992b", "0", "1", "-"]);
+    for address in [WITHDRAWALS, CONSOLIDATIONS, BUILDER_DEPOSITS, BUILDER_EXITS] {
+        add(&mut accounts, &[&show(&address), "1", "0", "00"]);
+    }
+    let first = Header {
+        parent: [0; 32], ommers: [0; 32], maker: [0; 20], state_root: root(&accounts), transactions_root: [0; 32], receipts_root: [0; 32], bloom: [0; 256],
+        difficulty: U256::ZERO, number: 0, gas_limit: 120_000_000, gas_used: 0, time: 0, extra: Vec::new(), random: [0; 32], nonce: [0; 8],
+        base_fee: U256::from_u64(7), withdrawals_root: [0; 32], blob_gas_used: 0, excess_blob_gas: 0, beacon_root: [0; 32], requests_hash: [0; 32],
+        access_list_hash: [0; 32], slot: 0,
+    };
+    let start = first.hash();
+    let mut engine = Engine::new(Rules { chain: 1, blobs: vec![BLOBS] }, first, State::new(accounts, vec![(keccak256(&[0]), vec![0])]));
+    // Its nonce is 2, and that of the one after it is 0. Both are from the fixtures.
+    let late = "f861020a8407270e0094000000000000000000000000000000000000c0de018025a076b3ce30e6f31fc62a4752bb7c5c9349972007ea9a0ca32b29c120ae833d9285a0733fb1b07b70072a2a2a327f5caab83b7820a5ac6d54476d1ade27d9482f9367";
+    let good = "f85f800a82753094c0f6dc9e5836f54caadbf59cc69346c508e1992b018026a05620163c1c60b8e79c827610d50d89a9dbff17febe1e604c539f902de467f68da010bb198840c4c29c297d4b36b0c6d057cfa5df4d5b01ef8ab4e3ae12c1ccde59";
+    for one in [late, good] {
+        engine.call("eth_sendRawTransaction", &[Json::Text(format!("0x{one}"))]).unwrap();
+    }
+    let (zero, twenty) = (show(&[0; 32]), show(&[1; 20]));
+    let choice = format!(r#"[{{"headBlockHash":"0x{}","safeBlockHash":"0x{zero}","finalizedBlockHash":"0x{zero}"}},{{"timestamp":"0xc","prevRandao":"0x{zero}","suggestedFeeRecipient":"0x{twenty}","withdrawals":[],"parentBeaconBlockRoot":"0x{zero}","slotNumber":"0x1","targetGasLimit":"0x7270e00"}}]"#, show(&start));
+    let mut call = |method: &str, parameters: &str| parse(&engine.call(method, list(&parse(parameters).unwrap()).unwrap()).unwrap()).unwrap();
+    let id = text(&call("engine_forkchoiceUpdatedV4", &choice), "payloadId").unwrap().to_string();
+    let built = call("engine_getPayloadV6", &format!(r#"["{id}"]"#));
+    let payload = field(&built, "executionPayload").unwrap();
+    assert_eq!(field(payload, "transactions"), Ok(&Json::List(vec![Json::Text(format!("0x{good}"))])));
+    // It pays 10 for each of 21,000 units of gas, and 7 of them are burnt.
+    assert_eq!(text(&built, "blockValue"), Ok("0xf618"));
+
+    // The payload with other fields, and the hash that belongs to them.
+    let with = |changes: &[(&str, String)]| {
+        let mut payload = payload.clone();
+        let mut set = |name: &str, value: String| {
+            let Json::Object(fields) = &mut payload else { panic!() };
+            fields.iter_mut().find(|(key, _)| key == name).unwrap().1 = Json::Text(value);
+            Json::List(vec![payload.clone(), Json::List(Vec::new()), Json::Text(format!("0x{zero}")), Json::List(Vec::new())])
+        };
+        for (name, value) in changes {
+            set(name, value.clone());
+        }
+        let parameters = set("blockHash", format!("0x{zero}"));
+        let hash = read_payload(list(&parameters).unwrap()).unwrap().0.header.hash();
+        (hash, set("blockHash", format!("0x{}", show(&hash))))
+    };
+    let (bad, bad_block) = with(&[("stateRoot", format!("0x{zero}"))]);
+    let (_, child) = with(&[("parentHash", format!("0x{}", show(&bad))), ("blockNumber", "0x2".to_string()), ("timestamp", "0x18".to_string())]);
+    let mut status = |block: &Json| engine.new_payload(list(block).unwrap()).unwrap();
+    assert_eq!(status(&child), Status::Syncing);
+    assert_eq!(status(&bad_block), Status::Invalid(Some(start), r#"Header("state root")"#.to_string()));
+    assert_eq!(status(&child), Status::Invalid(Some(start), "a bad block before it".to_string()));
+    let (hash, block) = with(&[]);
+    assert_eq!(status(&block), Status::Valid(hash));
+}
+
+/// The tests that change between chains.
+#[test]
+fn engine_reorgs() {
+    let Ok(folder) = std::env::var("ETHEREUM_ENGINE") else { return };
+    run_file(&format!("{folder}/reorgs.txt"), "reorg", check_engine);
 }
 
 #[test]
@@ -589,6 +839,12 @@ fn engine_46() {
 #[test]
 fn engine_47() {
     run_engine(47);
+}
+
+#[test]
+fn transactions_alone() {
+    let Ok(folder) = std::env::var("ETHEREUM_TESTS") else { return };
+    run_file(&format!("{folder}/alone.txt"), "alone", check_alone);
 }
 
 #[test]

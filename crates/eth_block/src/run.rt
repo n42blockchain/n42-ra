@@ -12,14 +12,14 @@ use profile::Address;
 
 use crate::access::AccessList;
 use crate::body::Block;
-use crate::header::{Blobs, Rules, BLOB_GAS};
+use crate::header::{Blobs, Header, Rules, BLOB_GAS};
 use crate::state::State;
 
 /// EIP-7594.
 const MOST_BLOBS_OF_ONE: usize = 6;
 /// EIP-8282.
-const BUILDER_DEPOSITS: Address = execute::block::address(0x0000bff4, 0x6984e3725691fa540a8c7589300d8282);
-const BUILDER_EXITS: Address = execute::block::address(0x000064d6, 0x78505ad48f8ccb093bc65613800e8282);
+pub(crate) const BUILDER_DEPOSITS: Address = execute::block::address(0x0000bff4, 0x6984e3725691fa540a8c7589300d8282);
+pub(crate) const BUILDER_EXITS: Address = execute::block::address(0x000064d6, 0x78505ad48f8ccb093bc65613800e8282);
 
 /// Why a block isn't good. `Refused(NotSupported)` is no verdict.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -37,17 +37,54 @@ impl From<Refusal> for Wrong {
     }
 }
 
+/// What a run gives besides the state, and the header has only the hashes of.
+#[derive(Clone, Debug)]
+pub struct Ran {
+    pub receipts: Vec<Receipt>,
+    pub requests: Vec<Vec<u8>>,
+    pub access_list: Vec<u8>,
+}
+
 /// Runs a block whose header was checked on the one before it. If it isn't good, the state is as before.
-pub fn run(state: &mut State, block: &Block, rules: &Rules) -> Result<(), Wrong> {
-    let result = run_it(&mut state.world, block, rules);
+pub fn run(state: &mut State, block: &Block, rules: &Rules) -> Result<Ran, Wrong> {
+    let header = &block.header;
+    let result = run_it(&mut state.world, block, rules).and_then(|(found, ran)| {
+        let rules = [
+            (found.gas_used == header.gas_used, "gas used"),
+            (found.blob_gas_used == header.blob_gas_used, "blob gas used"),
+            (found.receipts_root == header.receipts_root, "receipts root"),
+            (found.bloom == header.bloom, "bloom"),
+            (found.requests_hash == header.requests_hash, "requests hash"),
+            (found.access_list_hash == header.access_list_hash, "access list hash"),
+        ];
+        rules.iter().find(|(holds, _)| !holds).map_or(Ok(ran), |(_, what)| Err(Wrong::Header(what)))
+    });
     if result.is_err() {
         state.world.undo();
         return result;
     }
-    if state.finish() == block.header.state_root { Ok(()) } else { Err(Wrong::Header("state root")) }
+    if state.finish() == header.state_root { result } else { Err(Wrong::Header("state root")) }
 }
 
-fn run_it(world: &mut World, block: &Block, rules: &Rules) -> Result<(), Wrong> {
+/// Leaves out the transactions that can't run, and puts into the header what the run of the others gives. It starts again for each one left out.
+pub fn make(state: &mut State, mut block: Block, rules: &Rules) -> Result<(Block, Ran), Wrong> {
+    loop {
+        match run_it(&mut state.world, &block, rules) {
+            Ok((found, ran)) => {
+                block.header = Header { state_root: state.finish(), transactions_root: list_root(&block.transactions), ..found };
+                return Ok((block, ran));
+            }
+            Err(wrong) => {
+                state.world.undo();
+                let (Wrong::Refused(Refusal::Transaction(at, _)) | Wrong::Blobs(at)) = wrong else { return Err(wrong) };
+                block.transactions.remove(at);
+            }
+        }
+    }
+}
+
+/// Gives the header too, with what the run gives in place of what it says, but for the root of the state.
+fn run_it(world: &mut World, block: &Block, rules: &Rules) -> Result<(Header, Ran), Wrong> {
     let (header, limits) = (&block.header, rules.blobs_at(block.header.time));
     world.follow(header.number - 1, header.parent);
     let known = execute::block::Block {
@@ -78,9 +115,9 @@ fn run_it(world: &mut World, block: &Block, rules: &Rules) -> Result<(), Wrong> 
     }
     let mut read = Places::new();
     for withdrawal in &block.withdrawals {
-        let (address, amount) = read_withdrawal(withdrawal).map_err(|_| Wrong::Withdrawal)?;
+        let (_, _, address, amount) = read_withdrawal(withdrawal).map_err(|_| Wrong::Withdrawal)?;
         let mut account = world.account(&address);
-        account.balance = amount.multiply(1_000_000_000).and_then(|amount| account.balance.add(amount)).ok_or(Wrong::Withdrawal)?;
+        account.balance = U256::from_u64(amount).multiply(1_000_000_000).and_then(|amount| account.balance.add(amount)).ok_or(Wrong::Withdrawal)?;
         world.set_account(address, account);
         read.insert((address, None));
     }
@@ -89,16 +126,20 @@ fn run_it(world: &mut World, block: &Block, rules: &Rules) -> Result<(), Wrong> 
     list.end(block.transactions.len() as u64 + 1, read, world);
 
     let encoded: Vec<Vec<u8>> = receipts.iter().zip(&block.transactions).map(|(receipt, bytes)| receipt.typed(bytes[0])).collect();
-    let rules = [
-        (gas.regular.max(gas.state) == header.gas_used, "gas used"),
-        (blobs * BLOB_GAS == header.blob_gas_used, "blob gas used"),
-        (list_root(&encoded) == header.receipts_root, "receipts root"),
-        (bloom(&receipts) == header.bloom, "bloom"),
-        (requests_hash(&requests) == header.requests_hash, "requests hash"),
-        (list.fits(header.gas_limit), "size of the access list"),
-        (keccak256(&list.encode(world)) == header.access_list_hash, "access list hash"),
-    ];
-    rules.iter().find(|(holds, _)| !holds).map_or(Ok(()), |(_, what)| Err(Wrong::Header(what)))
+    if !list.fits(header.gas_limit) {
+        return Err(Wrong::Header("size of the access list"));
+    }
+    let access_list = list.encode(world);
+    let found = Header {
+        gas_used: gas.regular.max(gas.state),
+        blob_gas_used: blobs * BLOB_GAS,
+        receipts_root: list_root(&encoded),
+        bloom: bloom(&receipts),
+        requests_hash: requests_hash(&requests),
+        access_list_hash: keccak256(&access_list),
+        ..header.clone()
+    };
+    Ok((found, Ran { receipts, requests, access_list }))
 }
 
 /// Runs the transaction at `at`, and counts its blobs.
@@ -124,10 +165,10 @@ pub(crate) fn run_one(
     Ok(transact(world, block, head, gas, at, transaction, read)?)
 }
 
-fn read_withdrawal(bytes: &[u8]) -> Result<(Address, U256), RlpError> {
+/// Its index, the validator, the address, and the amount in gwei.
+pub(crate) fn read_withdrawal(bytes: &[u8]) -> Result<(u64, u64, Address, u64), RlpError> {
     let mut fields = Reader::new(bytes).list()?;
-    let (_, _) = (fields.u64()?, fields.u64()?);
-    let withdrawal = (fields.array()?, U256::from_u64(fields.u64()?));
+    let withdrawal = (fields.u64()?, fields.u64()?, fields.array()?, fields.u64()?);
     fields.finish()?;
     Ok(withdrawal)
 }
