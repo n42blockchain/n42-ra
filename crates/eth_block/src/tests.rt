@@ -14,6 +14,7 @@ use profile::account::{Account, NO_CODE};
 use profile::json::{parse, Json};
 use profile::number::{hex_digit, U256};
 use profile::rlp::{Reader, Writer};
+use profile::trie::list_root;
 use profile::{Address, Hash};
 
 use crate::body::Block;
@@ -536,12 +537,12 @@ fn a_header_needs_all_fields() {
     assert_eq!([21, 22, 23, 24].map(fields), [false, false, true, false]);
 }
 
-/// A transaction that can't run doesn't keep others out, and what follows a block that was refused is refused too.
-#[test]
-fn makes_a_block_and_remembers_a_bad_one() {
+/// An engine whose first state has the sender of `GOOD`, what it pays, which has a code, and another code where deposits are logged. Also the first hash.
+fn engine_on(code: &str, deposits: &str) -> (Engine, Hash) {
     let mut accounts = BTreeMap::new();
     add(&mut accounts, &["f6c3a9edc1afa0ad5b720e4d42e1437c43d3b3ff", "0", "de0b6b3a7640000", "-"]);
-    add(&mut accounts, &["c0f6dc9e5836f54caadbf59cc69346c508e1992b", "0", "1", "-"]);
+    add(&mut accounts, &["c0f6dc9e5836f54caadbf59cc69346c508e1992b", "0", "1", code]);
+    add(&mut accounts, &["00000000219ab540356cbb839cbe05303d7705fa", "0", "1", deposits]);
     for address in [WITHDRAWALS, CONSOLIDATIONS, BUILDER_DEPOSITS, BUILDER_EXITS] {
         add(&mut accounts, &[&show(&address), "1", "0", "00"]);
     }
@@ -552,15 +553,68 @@ fn makes_a_block_and_remembers_a_bad_one() {
         access_list_hash: [0; 32], slot: 0,
     };
     let start = first.hash();
-    let mut engine = Engine::new(Rules { chain: 1, blobs: vec![BLOBS] }, first, State::new(accounts, vec![(keccak256(&[0]), vec![0])]));
-    // Its nonce is 2, and that of the one after it is 0. Both are from the fixtures.
+    let codes = [vec![0], hex(code), hex(deposits)].into_iter().map(|code| (keccak256(&code), code)).collect();
+    let engine = Engine::new(Rules { chain: 1, blobs: vec![BLOBS] }, first, State::new(accounts, codes));
+    (engine, start)
+}
+
+/// From the fixtures. Its nonce is 0.
+const GOOD: &str = "f85f800a82753094c0f6dc9e5836f54caadbf59cc69346c508e1992b018026a05620163c1c60b8e79c827610d50d89a9dbff17febe1e604c539f902de467f68da010bb198840c4c29c297d4b36b0c6d057cfa5df4d5b01ef8ab4e3ae12c1ccde59";
+
+/// The parameters of `engine_forkchoiceUpdatedV4` that ask for a block on this one.
+fn choice(head: &Hash) -> String {
+    let (zero, twenty) = (show(&[0; 32]), show(&[1; 20]));
+    format!(r#"[{{"headBlockHash":"0x{}","safeBlockHash":"0x{zero}","finalizedBlockHash":"0x{zero}"}},{{"timestamp":"0xc","prevRandao":"0x{zero}","suggestedFeeRecipient":"0x{twenty}","withdrawals":[],"parentBeaconBlockRoot":"0x{zero}","slotNumber":"0x1","targetGasLimit":"0x7270e00"}}]"#, show(head))
+}
+
+/// Whoever writes a list as a string, or no transaction at all, gets the same roots, but not the same bytes.
+#[test]
+fn a_block_has_one_encoding() {
+    let (mut engine, start) = engine_on("-", "-");
+    let Some((_, first)) = engine.chain(start).next() else { panic!() };
+    let header = |transactions: &[Vec<u8>]| {
+        let next = first.block.header.next(&engine.rules, 12, 120_000_000).unwrap();
+        Header { transactions_root: list_root(transactions), withdrawals_root: list_root(&[]), ..next }
+    };
+    let good = Block { header: header(&[hex(GOOD)]), transactions: vec![hex(GOOD)], withdrawals: Vec::new() };
+    assert!(Block::read(&good.encode()).is_ok());
+    let (mut block, mut transactions, mut whole) = (Writer::new(), Writer::new(), Writer::new());
+    transactions.string(&hex(GOOD));
+    block.encoded(&good.header.encode());
+    block.list(transactions);
+    block.list(Writer::new());
+    block.list(Writer::new());
+    whole.list(block);
+    assert_eq!(Block::read(&whole.finish()).err(), Some("block encoding"));
+    let empty = Block { header: header(&[Vec::new()]), transactions: vec![Vec::new()], withdrawals: Vec::new() };
+    let read = Block::read(&empty.encode()).unwrap();
+    assert!(matches!(engine.take(read), Ok(Status::Invalid(Some(last), _)) if last == start));
+}
+
+/// A transaction whose log looks like a deposit, but isn't one, stays out of the block.
+#[test]
+fn a_bad_deposit_stays_out() {
+    // The one calls the other, which logs the event without any data.
+    let event = show(&keccak256(b"DepositEvent(bytes,bytes,bytes,bytes,bytes)"));
+    let (mut engine, start) = engine_on("5f5f5f5f5f7300000000219ab540356cbb839cbe05303d7705fa5af1", &format!("7f{event}5f5fa1"));
+    engine.call("eth_sendRawTransaction", &[Json::Text(format!("0x{GOOD}"))]).unwrap();
+    let answer = parse(&engine.call("engine_forkchoiceUpdatedV4", list(&parse(&choice(&start)).unwrap()).unwrap()).unwrap()).unwrap();
+    let built = parse(&engine.call("engine_getPayloadV6", &[Json::Text(text(&answer, "payloadId").unwrap().to_string())]).unwrap()).unwrap();
+    assert_eq!(field(field(&built, "executionPayload").unwrap(), "transactions"), Ok(&Json::List(Vec::new())));
+}
+
+/// A transaction that can't run doesn't keep others out, and what follows a block that was refused is refused too.
+#[test]
+fn makes_a_block_and_remembers_a_bad_one() {
+    let (mut engine, start) = engine_on("-", "-");
+    // Its nonce is 2. It is from the fixtures too.
     let late = "f861020a8407270e0094000000000000000000000000000000000000c0de018025a076b3ce30e6f31fc62a4752bb7c5c9349972007ea9a0ca32b29c120ae833d9285a0733fb1b07b70072a2a2a327f5caab83b7820a5ac6d54476d1ade27d9482f9367";
-    let good = "f85f800a82753094c0f6dc9e5836f54caadbf59cc69346c508e1992b018026a05620163c1c60b8e79c827610d50d89a9dbff17febe1e604c539f902de467f68da010bb198840c4c29c297d4b36b0c6d057cfa5df4d5b01ef8ab4e3ae12c1ccde59";
+    let good = GOOD;
     for one in [late, good] {
         engine.call("eth_sendRawTransaction", &[Json::Text(format!("0x{one}"))]).unwrap();
     }
-    let (zero, twenty) = (show(&[0; 32]), show(&[1; 20]));
-    let choice = format!(r#"[{{"headBlockHash":"0x{}","safeBlockHash":"0x{zero}","finalizedBlockHash":"0x{zero}"}},{{"timestamp":"0xc","prevRandao":"0x{zero}","suggestedFeeRecipient":"0x{twenty}","withdrawals":[],"parentBeaconBlockRoot":"0x{zero}","slotNumber":"0x1","targetGasLimit":"0x7270e00"}}]"#, show(&start));
+    let zero = show(&[0; 32]);
+    let choice = choice(&start);
     let mut call = |method: &str, parameters: &str| parse(&engine.call(method, list(&parse(parameters).unwrap()).unwrap()).unwrap()).unwrap();
     let id = text(&call("engine_forkchoiceUpdatedV4", &choice), "payloadId").unwrap().to_string();
     let built = call("engine_getPayloadV6", &format!(r#"["{id}"]"#));
