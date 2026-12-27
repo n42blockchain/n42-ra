@@ -1,0 +1,396 @@
+//! What a consensus client asks of this one, by Ethereum's Engine API since Amsterdam: whether blocks are good, and which one is the head.
+//! All blocks and the state after each stay in memory, and so does each transaction that was sent, so this is for tests and not for a node yet.
+
+use std::collections::BTreeMap;
+
+use crypto::keccak256;
+use execute::block::Refusal;
+use execute::receipt::requests_hash;
+use execute::transaction::Transaction;
+use profile::json::Json;
+use profile::number::{hex_digit, U256};
+use profile::rlp::Writer;
+use profile::trie::list_root;
+use profile::Hash;
+
+use crate::body::Block;
+use crate::header::{Header, Rules};
+use crate::run::{make, read_withdrawal, run, Ran, Wrong};
+use crate::state::State;
+
+/// The code of an error, and what it says.
+pub type Failure = (i64, String);
+
+const UNKNOWN_PAYLOAD: i64 = -38001;
+const BAD_FORKCHOICE: i64 = -38002;
+const BAD_ATTRIBUTES: i64 = -38003;
+const UNSUPPORTED_FORK: i64 = -38005;
+const UNKNOWN_METHOD: i64 = -32601;
+const REFUSED: i64 = -32000;
+const BAD_PARAMETERS: i64 = -32602;
+const INTERNAL: i64 = -32603;
+
+/// `PayloadStatusV1`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Status {
+    Valid(Hash),
+    /// With the last good block before it, if that is known, and what is wrong.
+    Invalid(Option<Hash>, String),
+    Syncing,
+}
+
+/// A block that ran, and the state after it.
+pub struct Good {
+    pub block: Block,
+    pub ran: Ran,
+    pub state: State,
+}
+
+enum Known {
+    Good(Good),
+    /// The last good block before it, and what is wrong.
+    Bad(Hash, String),
+}
+
+pub struct Engine {
+    pub rules: Rules,
+    blocks: BTreeMap<Hash, Known>,
+    pub head: Hash,
+    pub safe: Hash,
+    pub finalized: Hash,
+    /// The answers of `engine_getPayloadV6`.
+    made: BTreeMap<String, String>,
+    /// In the order in which they came.
+    pub pool: Vec<Vec<u8>>,
+}
+
+impl Engine {
+    /// `state` is the one after the first block.
+    pub fn new(rules: Rules, first: Header, state: State) -> Engine {
+        let head = first.hash();
+        let block = Block { header: first, transactions: Vec::new(), withdrawals: Vec::new() };
+        let ran = Ran { receipts: Vec::new(), requests: Vec::new(), access_list: Vec::new() };
+        let blocks = BTreeMap::from([(head, Known::Good(Good { block, ran, state }))]);
+        Engine { rules, blocks, head, safe: [0; 32], finalized: [0; 32], made: BTreeMap::new(), pool: Vec::new() }
+    }
+
+    /// The result of a method, as JSON.
+    pub fn call(&mut self, method: &str, parameters: &[Json]) -> Result<String, Failure> {
+        match method {
+            "engine_newPayloadV5" => Ok(self.new_payload(parameters)?.show()),
+            "engine_forkchoiceUpdatedV3" | "engine_forkchoiceUpdatedV4" => {
+                let status = self.update_forkchoice(parameters)?;
+                let attributes = parameters.get(1).filter(|attributes| **attributes != Json::Null);
+                let id = match (attributes, &status) {
+                    // It isn't the head if it is before the finalized one.
+                    (Some(attributes), Status::Valid(head)) if *head == self.head => {
+                        if method.ends_with('3') {
+                            return Err((UNSUPPORTED_FORK, "Unsupported fork".to_string()));
+                        }
+                        format!("\"{}\"", self.make(attributes)?)
+                    }
+                    _ => "null".to_string(),
+                };
+                Ok(format!(r#"{{"payloadStatus":{},"payloadId":{id}}}"#, status.show()))
+            }
+            "engine_getPayloadV6" => match parameters {
+                [Json::Text(id)] => self.made.get(id).cloned().ok_or((UNKNOWN_PAYLOAD, "Unknown payload".to_string())),
+                _ => Err((BAD_PARAMETERS, "not one id".to_string())),
+            },
+            "eth_sendRawTransaction" => {
+                let transaction = parameters.first().ok_or("no transaction".to_string()).and_then(bytes).map_err(|what| (BAD_PARAMETERS, what))?;
+                let read = Transaction::read(&transaction, self.rules.chain).map_err(|error| (REFUSED, format!("{error:?}")))?;
+                if !self.pool.contains(&transaction) {
+                    self.pool.push(transaction);
+                }
+                Ok(format!("\"{}\"", show(&read.hash)))
+            }
+            _ => Err((UNKNOWN_METHOD, format!("the method {method} does not exist"))),
+        }
+    }
+
+    /// Makes a block on the head, and gives its id.
+    fn make(&mut self, attributes: &Json) -> Result<String, Failure> {
+        let bad = |what: String| (BAD_ATTRIBUTES, format!("Invalid payload attributes: {what}"));
+        let Some(Known::Good(parent)) = self.blocks.get(&self.head) else { return Err((INTERNAL, "no head".to_string())) };
+        let start = || -> Result<Block, String> {
+            let time = small(attributes, "timestamp")?;
+            let withdrawals = list(field(attributes, "withdrawals")?)?.iter().map(withdrawal).collect::<Result<Vec<Vec<u8>>, String>>()?;
+            let next = parent.block.header.next(&self.rules, time, small(attributes, "targetGasLimit")?).ok_or("numbers")?;
+            let header = Header {
+                maker: fixed(attributes, "suggestedFeeRecipient")?,
+                random: fixed(attributes, "prevRandao")?,
+                withdrawals_root: list_root(&withdrawals),
+                beacon_root: fixed(attributes, "parentBeaconBlockRoot")?,
+                slot: small(attributes, "slotNumber")?,
+                ..next
+            };
+            if time > parent.block.header.time { Ok(Block { header, transactions: self.pool.clone(), withdrawals }) } else { Err("timestamp".to_string()) }
+        };
+        let (block, ran) = make(&mut parent.state.clone(), start().map_err(bad)?, &self.rules).map_err(|wrong| (INTERNAL, format!("{wrong:?}")))?;
+        let id = show(&block.header.hash()[..8]);
+        let answer = show_payload(&block, &ran, self.rules.chain).ok_or((INTERNAL, "the value of the block".to_string()))?;
+        self.made.insert(id.clone(), answer);
+        Ok(id)
+    }
+
+    /// The good block with this hash, those before it, and their hashes.
+    pub fn chain(&self, last: Hash) -> impl Iterator<Item = (Hash, &Good)> {
+        let get = |hash: Hash| match self.blocks.get(&hash) {
+            Some(Known::Good(good)) => Some((hash, good)),
+            _ => None,
+        };
+        std::iter::successors(get(last), move |(_, good)| get(good.block.header.parent))
+    }
+
+    /// `engine_newPayloadV5`.
+    pub(crate) fn new_payload(&mut self, parameters: &[Json]) -> Result<Status, Failure> {
+        let (block, said, blobs) = read(parameters).map_err(|what| (BAD_PARAMETERS, what))?;
+        let hash = block.header.hash();
+        let bad = |what: &str| Ok(Status::Invalid(None, what.to_string()));
+        if block.transactions.iter().any(|transaction| transaction.is_empty()) {
+            return bad("an empty transaction");
+        }
+        if hash != said {
+            return bad("block hash");
+        }
+        let with_blobs: Vec<&Vec<u8>> = block.transactions.iter().filter(|transaction| transaction[0] == 3).collect();
+        let mut hashes = Vec::new();
+        for transaction in Transaction::read_with_blobs(&with_blobs, self.rules.chain) {
+            match transaction {
+                Ok(transaction) => hashes.extend(transaction.blobs.hashes),
+                Err(error) => return bad(&format!("a transaction with blobs: {error:?}")),
+            }
+        }
+        if hashes != blobs {
+            return bad("the hashes of the blobs");
+        }
+        self.take(block)
+    }
+
+    /// Runs the block if the one before it is known. It doesn't become the head by that.
+    pub fn take(&mut self, block: Block) -> Result<Status, Failure> {
+        let hash = block.header.hash();
+        let parent = block.header.parent;
+        let result = match (self.blocks.get(&hash), self.blocks.get(&parent)) {
+            (Some(Known::Good(..)), _) => return Ok(Status::Valid(hash)),
+            (Some(Known::Bad(last, what)), _) => return Ok(Status::Invalid(Some(*last), what.clone())),
+            (None, None) => return Ok(Status::Syncing),
+            (None, Some(Known::Bad(last, _))) => Err((*last, "a bad block before it".to_string())),
+            (None, Some(Known::Good(before))) => {
+                let mut state = before.state.clone();
+                // The whole block has a largest size, so it is read as it would be sent.
+                let checked = Block::read(&block.encode()).and_then(|_| block.header.check_after(&before.block.header, &self.rules)).map_err(str::to_string);
+                let ran = checked.and_then(|_| match run(&mut state, &block, &self.rules) {
+                    // This is a fault here, and says nothing of the block.
+                    Err(Wrong::Refused(Refusal::NotSupported(what))) => Ok(Err((INTERNAL, what.to_string()))),
+                    ran => ran.map(Ok).map_err(|wrong| format!("{wrong:?}")),
+                });
+                match ran {
+                    Ok(Err(failure)) => return Err(failure),
+                    Ok(Ok(ran)) => Ok(Good { block, ran, state }),
+                    Err(what) => Err((parent, what)),
+                }
+            }
+        };
+        Ok(match result {
+            Ok(good) => {
+                self.blocks.insert(hash, Known::Good(good));
+                Status::Valid(hash)
+            }
+            Err((last, what)) => {
+                self.blocks.insert(hash, Known::Bad(last, what.clone()));
+                Status::Invalid(Some(last), what)
+            }
+        })
+    }
+
+    /// The first part of `engine_forkchoiceUpdatedV4`, without the making of a block.
+    pub(crate) fn update_forkchoice(&mut self, parameters: &[Json]) -> Result<Status, Failure> {
+        let choice = || -> Result<[Hash; 3], String> {
+            let state = parameters.first().ok_or("no forkchoice state")?;
+            Ok([fixed(state, "headBlockHash")?, fixed(state, "safeBlockHash")?, fixed(state, "finalizedBlockHash")?])
+        };
+        let [head, safe, finalized] = choice().map_err(|what| (BAD_PARAMETERS, what))?;
+        match self.blocks.get(&head) {
+            None => return Ok(Status::Syncing),
+            Some(Known::Bad(last, what)) => return Ok(Status::Invalid(Some(*last), what.clone())),
+            Some(Known::Good(..)) => {}
+        }
+        if head != self.finalized && self.is_before(&head, &self.finalized) {
+            return Ok(Status::Valid(head));
+        }
+        // Zero says that there is none yet.
+        if [safe, finalized].iter().any(|one| *one != [0; 32] && !self.is_before(one, &head)) {
+            return Err((BAD_FORKCHOICE, "Invalid forkchoice state".to_string()));
+        }
+        (self.head, self.safe, self.finalized) = (head, safe, finalized);
+        Ok(Status::Valid(head))
+    }
+
+    /// Whether the first block is the second one, or one of those before it.
+    fn is_before(&self, first: &Hash, second: &Hash) -> bool {
+        self.chain(*second).any(|(hash, _)| hash == *first)
+    }
+}
+
+impl Status {
+    fn show(&self) -> String {
+        let (status, last, what) = match self {
+            Status::Valid(hash) => ("VALID", Some(hash), None),
+            Status::Invalid(last, what) => ("INVALID", last.as_ref(), Some(what)),
+            Status::Syncing => ("SYNCING", None, None),
+        };
+        let quoted = |text: Option<String>| text.map_or("null".to_string(), |text| format!("\"{text}\""));
+        let (last, what) = (quoted(last.map(|hash| show(hash))), quoted(what.map(|what| what.replace('"', "'"))));
+        format!(r#"{{"status":"{status}","latestValidHash":{last},"validationError":{what}}}"#)
+    }
+}
+
+/// The answer of `engine_getPayloadV6`, unless the value is too large.
+fn show_payload(block: &Block, ran: &Ran, chain: u64) -> Option<String> {
+    let (header, mut value, mut before) = (&block.header, U256::ZERO, 0);
+    for (transaction, receipt) in Transaction::read_with_blobs(&block.transactions, chain).iter().zip(&ran.receipts) {
+        let (_, tip) = transaction.as_ref().ok()?.price(header.base_fee)?;
+        value = value.add(tip.multiply(receipt.gas_used - before)?)?;
+        before = receipt.gas_used;
+    }
+    let mut fields = Vec::new();
+    for (name, bytes) in [
+        ("parentHash", &header.parent[..]),
+        ("feeRecipient", &header.maker),
+        ("stateRoot", &header.state_root),
+        ("receiptsRoot", &header.receipts_root),
+        ("logsBloom", &header.bloom),
+        ("prevRandao", &header.random),
+        ("extraData", &header.extra),
+        ("blockHash", &header.hash()),
+        ("blockAccessList", &ran.access_list),
+    ] {
+        fields.push(format!(r#""{name}":"{}""#, show(bytes)));
+    }
+    for (name, number) in [
+        ("blockNumber", header.number),
+        ("gasLimit", header.gas_limit),
+        ("gasUsed", header.gas_used),
+        ("timestamp", header.time),
+        ("blobGasUsed", header.blob_gas_used),
+        ("excessBlobGas", header.excess_blob_gas),
+        ("slotNumber", header.slot),
+    ] {
+        fields.push(format!(r#""{name}":"{number:#x}""#));
+    }
+    let list = |all: &[Vec<u8>]| all.iter().map(|one| format!("\"{}\"", show(one))).collect::<Vec<String>>().join(",");
+    let mut withdrawals = Vec::new();
+    for withdrawal in &block.withdrawals {
+        let (index, validator, address, amount) = read_withdrawal(withdrawal).ok()?;
+        withdrawals.push(format!(r#"{{"index":"{index:#x}","validatorIndex":"{validator:#x}","address":"{}","amount":"{amount:#x}"}}"#, show(&address)));
+    }
+    Some(format!(
+        r#"{{"executionPayload":{{{},"baseFeePerGas":"{}","transactions":[{}],"withdrawals":[{}]}},"blockValue":"{}","blobsBundle":{{"commitments":[],"proofs":[],"blobs":[]}},"shouldOverrideBuilder":false,"executionRequests":[{}]}}"#,
+        fields.join(","),
+        show_number(header.base_fee),
+        list(&block.transactions),
+        withdrawals.join(","),
+        show_number(value),
+        list(&ran.requests)
+    ))
+}
+
+fn show(bytes: &[u8]) -> String {
+    let digits: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("0x{digits}")
+}
+
+fn show_number(number: U256) -> String {
+    let digits = show(&number.to_bytes());
+    let short = digits[2..].trim_start_matches('0');
+    format!("0x{}", if short.is_empty() { "0" } else { short })
+}
+
+/// The block of `engine_newPayloadV5`, the hash that it is said to have, and those that its blobs are said to have.
+pub(crate) fn read(parameters: &[Json]) -> Result<(Block, Hash, Vec<Hash>), String> {
+    let [payload, blobs, beacon_root, requests] = parameters else { return Err("not four parameters".to_string()) };
+    let requests = list(requests)?.iter().map(bytes).collect::<Result<Vec<Vec<u8>>, String>>()?;
+    if requests.iter().any(|request| request.len() < 2) || requests.windows(2).any(|pair| pair[0][0] >= pair[1][0]) {
+        return Err("executionRequests".to_string());
+    }
+    let transactions = list(field(payload, "transactions")?)?.iter().map(bytes).collect::<Result<Vec<Vec<u8>>, String>>()?;
+    let withdrawals = list(field(payload, "withdrawals")?)?.iter().map(withdrawal).collect::<Result<Vec<Vec<u8>>, String>>()?;
+    let header = Header {
+        parent: fixed(payload, "parentHash")?,
+        ommers: keccak256(&[0xc0]),
+        maker: fixed(payload, "feeRecipient")?,
+        state_root: fixed(payload, "stateRoot")?,
+        transactions_root: list_root(&transactions),
+        receipts_root: fixed(payload, "receiptsRoot")?,
+        bloom: fixed(payload, "logsBloom")?,
+        difficulty: U256::ZERO,
+        number: small(payload, "blockNumber")?,
+        gas_limit: small(payload, "gasLimit")?,
+        gas_used: small(payload, "gasUsed")?,
+        time: small(payload, "timestamp")?,
+        extra: bytes(field(payload, "extraData")?)?,
+        random: fixed(payload, "prevRandao")?,
+        nonce: [0; 8],
+        base_fee: number(payload, "baseFeePerGas")?,
+        withdrawals_root: list_root(&withdrawals),
+        blob_gas_used: small(payload, "blobGasUsed")?,
+        excess_blob_gas: small(payload, "excessBlobGas")?,
+        beacon_root: array(beacon_root)?,
+        requests_hash: requests_hash(&requests),
+        access_list_hash: keccak256(&bytes(field(payload, "blockAccessList")?)?),
+        slot: small(payload, "slotNumber")?,
+    };
+    let blobs = list(blobs)?.iter().map(array).collect::<Result<Vec<Hash>, String>>()?;
+    Ok((Block { header, transactions, withdrawals }, fixed(payload, "blockHash")?, blobs))
+}
+
+fn withdrawal(json: &Json) -> Result<Vec<u8>, String> {
+    let mut fields = Writer::new();
+    fields.u64(small(json, "index")?);
+    fields.u64(small(json, "validatorIndex")?);
+    fields.string(&fixed::<20>(json, "address")?);
+    fields.u64(small(json, "amount")?);
+    let mut whole = Writer::new();
+    whole.list(fields);
+    Ok(whole.finish())
+}
+
+pub fn field<'a>(object: &'a Json, name: &str) -> Result<&'a Json, String> {
+    let Json::Object(members) = object else { return Err(format!("no object with {name}")) };
+    members.iter().find(|(key, _)| key == name).map(|(_, value)| value).ok_or(format!("no {name}"))
+}
+
+pub fn list(value: &Json) -> Result<&[Json], String> {
+    if let Json::List(items) = value { Ok(items) } else { Err("not a list".to_string()) }
+}
+
+pub fn bytes(value: &Json) -> Result<Vec<u8>, String> {
+    let digits = match value {
+        Json::Text(text) => text.strip_prefix("0x").map(str::as_bytes),
+        _ => None,
+    };
+    let pair = |pair: &[u8]| Some(hex_digit(pair[0])? << 4 | hex_digit(*pair.get(1)?)?);
+    digits.and_then(|digits| digits.chunks(2).map(pair).collect()).ok_or("not bytes".to_string())
+}
+
+pub fn array<const N: usize>(value: &Json) -> Result<[u8; N], String> {
+    bytes(value)?.try_into().map_err(|_| format!("not {N} bytes"))
+}
+
+fn fixed<const N: usize>(object: &Json, name: &str) -> Result<[u8; N], String> {
+    array(field(object, name)?).map_err(|what| format!("{name}: {what}"))
+}
+
+pub fn number(object: &Json, name: &str) -> Result<U256, String> {
+    let value = match field(object, name)? {
+        Json::Text(text) => U256::from_hex(text),
+        _ => None,
+    };
+    value.ok_or(format!("{name}: not a number"))
+}
+
+fn small(object: &Json, name: &str) -> Result<u64, String> {
+    number(object, name)?.to_u64().ok_or(format!("{name}: too large"))
+}
