@@ -4,7 +4,7 @@
 # They are too long for this repository. `ETHEREUM_TESTS=OUT ./build.sh test execute` runs them.
 #
 # All values are in hexadecimal, and "-" is an empty one. For each test: test NAME, block CHAIN NUMBER TIME MAKER
-# GAS_LIMIT BASE_FEE RANDOM SLOT, before ADDRESS NONCE BALANCE CODE [SLOT=VALUE ...] for each account, tx RAW, then
+# GAS_LIMIT BASE_FEE RANDOM SLOT EXCESS_BLOB_GAS, before ADDRESS NONCE BALANCE CODE [SLOT=VALUE ...] for each account, tx RAW, then
 # refused REASON, or result STATUS GAS with log ADDRESS TOPIC,..|- DATA for each log, and after ... for all accounts.
 set -euo pipefail
 fixtures=$(realpath "$1"); mkdir -p "$2"; out=$(realpath "$2")
@@ -14,7 +14,7 @@ def accounts($word): to_entries[] | "\($word) \(.key | hex) \(.value.nonce | hex
   + ([.value.storage | to_entries[] | " \(.key | hex)=\(.value | hex)"] | join(""));
 to_entries[] | .key as $name | .value as $test | $test.post.Amsterdam // [] | to_entries[] | .key as $at | .value as $post |
   "test \($name | sub("^tests/"; "") | gsub(" "; "_"))/\($at)",
-  ($test.env | "block \($test.config.chainid | hex) \(.currentNumber | hex) \(.currentTimestamp | hex) \(.currentCoinbase | hex) \(.currentGasLimit | hex) \(.currentBaseFee | hex) \(.currentRandom | hex) \(.slotNumber // "0" | hex)"),
+  ($test.env | "block \($test.config.chainid | hex) \(.currentNumber | hex) \(.currentTimestamp | hex) \(.currentCoinbase | hex) \(.currentGasLimit | hex) \(.currentBaseFee | hex) \(.currentRandom | hex) \(.slotNumber // "0" | hex) \(.currentExcessBlobGas // "0" | hex)"),
   ($test.pre | accounts("before")),
   "tx \($post.txbytes | hex)",
   (if $post.expectException then "refused \($post.expectException | gsub("TransactionException."; ""))"

@@ -1,17 +1,21 @@
-//! Ethereum's own block tests. They run only if `ETHEREUM_BLOCKS` names what `tools/make-ethereum-blocks.sh` wrote.
-//! One takes up to 20 s by itself, so many at once need a larger `TEST_SECONDS`.
+//! Ethereum's own tests. Those of blocks run only if `ETHEREUM_BLOCKS` names what `tools/make-ethereum-blocks.sh` wrote, and those of
+//! single transactions if `ETHEREUM_TESTS` names what `tools/make-ethereum-tests.sh` did. One of blocks takes up to 20 s by itself, so many at once need a larger `TEST_SECONDS`.
 
 use std::collections::BTreeMap;
 use std::fs::read_to_string;
 
 use crypto::keccak256;
+use evm::Log;
+use execute::block::{head_of, BlockGas, Places, Refusal};
+use execute::transaction::Transaction;
+use execute::world::to_word;
 use profile::account::{Account, NO_CODE};
 use profile::number::{hex_digit, U256};
 use profile::Address;
 
 use crate::body::Block;
-use crate::header::Header;
-use crate::run::run as run_block;
+use crate::header::{blob_price, Header};
+use crate::run::{run as run_block, run_one, Wrong};
 use crate::state::{root, State, Whole};
 
 /// Numbers come with an odd number of digits too.
@@ -102,9 +106,75 @@ fn check(lines: &[Vec<&str>], wrong: &mut BTreeMap<String, u64>) -> Result<(), S
     Ok(())
 }
 
+/// The same for a test with one transaction, whose state has a root afterwards even if it is refused.
+fn check_one(lines: &[Vec<&str>], tally: &mut BTreeMap<String, u64>) -> Result<(), String> {
+    let of = |word: &str| lines.iter().filter(|words| words[0] == word).map(|words| words[1..].to_vec()).collect::<Vec<Vec<&str>>>();
+    let small = |text: &str| number(text).to_u64().unwrap();
+    let (mut before, mut after, mut codes) = (BTreeMap::new(), BTreeMap::new(), Vec::new());
+    for words in of("before") {
+        add(&mut before, &words);
+        codes.push((keccak256(&hex(words[3])), hex(words[3])));
+    }
+    of("after").iter().for_each(|words| add(&mut after, words));
+    let (head, bytes) = (&of("block")[0], hex(of("tx")[0][0]));
+    let known = execute::block::Block {
+        chain: small(head[0]),
+        parent: [0; 32],
+        number: small(head[1]),
+        time: small(head[2]),
+        maker: hex(head[3]).try_into().unwrap(),
+        gas_limit: small(head[4]),
+        base_fee: number(head[5]),
+        evidence_root: [0; 32],
+        random: number(head[6]).to_bytes(),
+        transactions: &[],
+        rewards: &[],
+    };
+    let price = to_word(blob_price(small(head[8])).unwrap());
+    let inner = evm::Block { slot: small(head[7]), blob_price: price, ..head_of(&known) };
+    let mut state = State::new(before, codes);
+    let transaction = Transaction::read_with_blobs(&[&bytes], known.chain).pop().unwrap();
+    let ran = run_one(&mut state.world, &known, &inner, &mut BlockGas::default(), &mut 0, 0, transaction, &mut Places::new());
+    let what = match (&ran, of("refused").first()) {
+        (Err(wrong), Some(reason)) if !matches!(wrong, Wrong::Refused(Refusal::NotSupported(_))) => format!("{} | {wrong:?}", reason[0]),
+        (Ok(receipt), None) => {
+            let result = &of("result")[0];
+            let logs: Vec<Log> = of("log")
+                .iter()
+                .map(|words| Log {
+                    address: hex(words[0]).try_into().unwrap(),
+                    topics: words[1].split(',').filter(|topic| *topic != "-").map(|topic| number(topic).to_bytes()).collect(),
+                    data: hex(words[2]),
+                })
+                .collect();
+            if (receipt.is_good, receipt.gas_used) != (result[0] == "1", small(result[1])) || receipt.logs != logs {
+                return Err(format!("another receipt: {}, gas {}", receipt.is_good, receipt.gas_used));
+            }
+            "ok".to_string()
+        }
+        (ran, reason) => return Err(format!("{:?}, not {reason:?}", ran.as_ref().err())),
+    };
+    if state.finish() != root(&after) {
+        return Err("another root after".to_string());
+    }
+    *tally.entry(what).or_default() += 1;
+    Ok(())
+}
+
+fn run_ones(part: usize) {
+    let Ok(folder) = std::env::var("ETHEREUM_TESTS") else { return };
+    for file in 0..6 {
+        run_file(&format!("{folder}/{}.txt", 6 * part + file), check_one);
+    }
+}
+
 fn run(part: usize) {
     let Ok(folder) = std::env::var("ETHEREUM_BLOCKS") else { return };
-    let text = read_to_string(&format!("{folder}/{part}.txt")).unwrap();
+    run_file(&format!("{folder}/{part}.txt"), check);
+}
+
+fn run_file(path: &str, check: fn(&[Vec<&str>], &mut BTreeMap<String, u64>) -> Result<(), String>) {
+    let text = read_to_string(path).unwrap();
     let (mut good, mut bad, mut wrong) = (0u64, 0u64, BTreeMap::new());
     let mut name = "";
     let mut test: Vec<Vec<&str>> = Vec::new();
@@ -165,7 +235,7 @@ fn a_header_follows_its_parent() {
     let good = Header { parent: parent.hash(), number: 7, time: 101, excess_blob_gas: 7 << 17, ..parent.clone() };
     assert_eq!(good.check_after(&parent), Ok(()));
     let low = Header { base_fee: U256::from_u64(16), ..parent.clone() };
-    assert_eq!((low.next_excess_blob_gas(), low.blob_price()), (Some(7 << 17), Some(U256::from_u64(1))));
+    assert_eq!((low.next_excess_blob_gas(), blob_price(low.excess_blob_gas)), (Some(7 << 17), Some(U256::from_u64(1))));
     let fewer = Header { blob_gas_used: 18 << 17, ..low };
     assert_eq!(fewer.next_excess_blob_gas(), Some(4 << 17));
     let bad: [(&str, fn(&mut Header)); 13] = [
@@ -188,6 +258,46 @@ fn a_header_follows_its_parent() {
         change(&mut header);
         assert_eq!(header.check_after(&parent), Err(rule));
     }
+}
+
+#[test]
+fn transactions_0() {
+    run_ones(0);
+}
+
+#[test]
+fn transactions_1() {
+    run_ones(1);
+}
+
+#[test]
+fn transactions_2() {
+    run_ones(2);
+}
+
+#[test]
+fn transactions_3() {
+    run_ones(3);
+}
+
+#[test]
+fn transactions_4() {
+    run_ones(4);
+}
+
+#[test]
+fn transactions_5() {
+    run_ones(5);
+}
+
+#[test]
+fn transactions_6() {
+    run_ones(6);
+}
+
+#[test]
+fn transactions_7() {
+    run_ones(7);
 }
 
 #[test]
