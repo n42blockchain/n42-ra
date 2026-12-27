@@ -4,7 +4,7 @@
 //! there.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crypto::keccak256;
@@ -185,10 +185,17 @@ pub(crate) fn run(world: &mut World, block: &Block<'_>, known: &[Read]) -> Resul
     for (number, batch) in block.transactions.chunks(BATCH).enumerate() {
         let new = if is_known { Vec::new() } else { read_all(batch, block.chain) };
         let reads = if is_known { &known[number * BATCH..][..batch.len()] } else { &new[..] };
-        world.begin_batch();
-        for (transaction, tried) in reads.iter().zip(try_all(world, block, &head, reads, &mut to_try)) {
+        // One that runs again gets another mark, so nothing counts that was built on what it did before its turn.
+        let first = world.new_marks(2 * batch.len());
+        for (at, (transaction, tried)) in reads.iter().zip(try_all(world, block, &head, reads, &mut to_try)).enumerate() {
+            let is_same = |((address, slot), by): &(Place, Option<usize>)| {
+                let mark = world.mark_of(address, slot);
+                by.map_or(mark < first, |by| mark == first + by as u64)
+            };
+            let counts = tried.as_ref().is_some_and(|tried| has_room(block, &gas, tried.gas) && tried.read.iter().all(is_same));
+            world.set_mark(first + (if counts { at } else { batch.len() + at }) as u64);
             let done = match tried {
-                Some(tried) if has_room(block, &gas, tried.gas) && !tried.read.iter().any(|(address, slot)| world.is_new(address, slot)) => {
+                Some(tried) if counts => {
                     ahead += 1;
                     tried.done
                 }
@@ -263,16 +270,20 @@ pub fn read_all(transactions: &[Vec<u8>], chain: u64) -> Vec<Read> {
 /// An account, or one of its slots.
 type Place = (Address, Option<Hash>);
 
-/// The state, and what a transaction has read of it.
+/// The state after some transactions of one sender, and what the next one has read of it: from the state before the batch, or what the
+/// transaction with this place in the batch wrote.
 struct Watched<'a> {
     world: &'a World,
-    read: RefCell<BTreeSet<Place>>,
+    accounts: BTreeMap<Address, (usize, evm::Account)>,
+    slots: BTreeMap<(Address, Hash), (usize, Word)>,
+    read: RefCell<BTreeSet<(Place, Option<usize>)>>,
 }
 
 impl Source for Watched<'_> {
     fn account(&self, address: &Address) -> evm::Account {
-        self.read.borrow_mut().insert((*address, None));
-        Source::account(self.world, address)
+        let own = self.accounts.get(address);
+        self.read.borrow_mut().insert(((*address, None), own.map(|(by, _)| *by)));
+        own.map_or_else(|| Source::account(self.world, address), |(_, account)| account.clone())
     }
 
     fn code(&self, hash: &Hash) -> Arc<evm::Code> {
@@ -280,8 +291,9 @@ impl Source for Watched<'_> {
     }
 
     fn slot(&self, address: &Address, slot: &Hash) -> Word {
-        self.read.borrow_mut().insert((*address, Some(*slot)));
-        Source::slot(self.world, address, slot)
+        let own = self.slots.get(&(*address, *slot));
+        self.read.borrow_mut().insert(((*address, Some(*slot)), own.map(|(by, _)| *by)));
+        own.map_or_else(|| Source::slot(self.world, address, slot), |(_, value)| *value)
     }
 
     /// It is the same in every block, so nobody waits for it.
@@ -294,14 +306,15 @@ impl Source for Watched<'_> {
     }
 }
 
-/// What a transaction does on the state before its batch. It does the same in its turn if nothing that it read has been written until then.
+/// What a transaction does on the state before its batch, and after those of the same sender before it. It does the same in its turn if all that it
+/// read was written last by whom it says, who did the same too, or not in this batch.
 pub(crate) struct Tried {
     done: evm::Done,
     gas: u64,
-    read: BTreeSet<Place>,
+    read: BTreeSet<(Place, Option<usize>)>,
 }
 
-/// Runs the transactions of a batch side by side, and changes nothing. `None` says that one has to run in its turn, whatever the reason.
+/// Runs the transactions of a batch side by side, but those of one sender one after the other, and changes nothing. `None` says that one has to run in its turn, whatever the reason.
 /// `left` is the gas for this of the whole block. A block that members vote for declares no more, and a bad one could take much longer without it.
 pub(crate) fn try_all(world: &World, block: &Block<'_>, head: &evm::Block, reads: &[Read], left: &mut u64) -> Vec<Option<Tried>> {
     if reads.len() <= FEW {
@@ -313,18 +326,36 @@ pub(crate) fn try_all(world: &World, block: &Block<'_>, head: &evm::Block, reads
         *left = rest.unwrap_or(*left);
         rest.is_some()
     };
-    let reads: Vec<(&Read, bool)> = reads.iter().map(|read| (read, fits(read))).collect();
-    in_parts(&reads, FEW, |(read, fits)| {
-        if !fits {
-            return None;
+    let mut senders: BTreeMap<Address, Vec<(usize, &Transaction)>> = BTreeMap::new();
+    for (at, read) in reads.iter().enumerate().filter(|(_, read)| fits(read)) {
+        read.iter().for_each(|transaction| senders.entry(transaction.sender).or_default().push((at, transaction)));
+    }
+    let senders: Vec<Vec<(usize, &Transaction)>> = senders.into_values().collect();
+    let done = in_parts(&senders, FEW, |transactions| {
+        let mut watched = Watched { world, accounts: BTreeMap::new(), slots: BTreeMap::new(), read: RefCell::default() };
+        let mut all = Vec::new();
+        for (at, transaction) in transactions {
+            let Ok(ready) = check(world, &watched, block, &BlockGas::default(), Ok(Transaction::clone(transaction))) else { break };
+            let Ok(mut done) = evm::run(&watched, head, &ready, None) else { break };
+            // Nobody asks for it, and a batch of them can be long.
+            done.output = Vec::new();
+            let changes = &done.changes;
+            // The maker gets its tips only in their turn, so nobody can know its balance here.
+            let accounts = changes.accounts.iter().filter(|(address, _)| *address != block.maker);
+            watched.accounts.extend(accounts.map(|(address, account)| (*address, (*at, account.clone()))));
+            watched.slots.extend(changes.slots.iter().map(|(address, slot, value)| ((*address, *slot), (*at, *value))));
+            // A new code isn't in the state yet, so the next one can't run on it.
+            let is_last = !changes.codes.is_empty();
+            all.push((*at, Tried { done, gas: transaction.gas, read: watched.read.take() }));
+            if is_last {
+                break;
+            }
         }
-        let transaction = check(world, block, &BlockGas::default(), Read::clone(read)).ok()?;
-        let watched = Watched { world, read: RefCell::new(BTreeSet::new()) };
-        let mut done = evm::run(&watched, head, &transaction, None).ok()?;
-        // Nobody asks for it, and a batch of them can be long.
-        done.output = Vec::new();
-        Some(Tried { done, gas: transaction.gas, read: watched.read.into_inner() })
-    })
+        all
+    });
+    let mut tried: Vec<Option<Tried>> = reads.iter().map(|_| None).collect();
+    done.into_iter().flatten().for_each(|(at, one)| tried[at] = Some(one));
+    tried
 }
 
 /// The gas of the block so far.
@@ -351,7 +382,7 @@ pub fn transact(
 }
 
 fn run_one(world: &World, block: &Block<'_>, head: &evm::Block, gas: &BlockGas, at: usize, transaction: Read) -> Result<evm::Done, Refusal> {
-    let transaction = check(world, block, gas, transaction).map_err(|reason| Refusal::Transaction(at, reason))?;
+    let transaction = check(world, world, block, gas, transaction).map_err(|reason| Refusal::Transaction(at, reason))?;
     Ok(evm::run(world, head, &transaction, None)?)
 }
 
@@ -375,21 +406,21 @@ fn has_room(block: &Block<'_>, gas: &BlockGas, wanted: u64) -> bool {
     wanted.min(gas::MOST_REGULAR) <= block.gas_limit.saturating_sub(gas.regular) && wanted <= block.gas_limit.saturating_sub(gas.state)
 }
 
-/// Checks all that must hold before it runs.
-fn check(world: &World, block: &Block<'_>, gas: &BlockGas, transaction: Read) -> Result<evm::Transaction, Invalid> {
+/// Checks all that must hold before it runs. `state` is `world`, or that after some other transactions.
+fn check(world: &World, state: &dyn Source, block: &Block<'_>, gas: &BlockGas, transaction: Read) -> Result<evm::Transaction, Invalid> {
     let transaction = transaction.map_err(Invalid::Alone)?;
     transaction.check(block.base_fee, block.gas_limit).map_err(Invalid::Alone)?;
     if !has_room(block, gas, transaction.gas) {
         return Err(Invalid::BlockGas);
     }
-    let sender = world.account(&transaction.sender);
+    let sender = state.account(&transaction.sender);
     if sender.code_hash != no_account().code_hash && !world.is_delegated(&sender.code_hash) {
         return Err(Invalid::Contract);
     }
     if sender.nonce != transaction.nonce {
         return Err(Invalid::Nonce);
     }
-    ready(transaction, sender.balance, block.base_fee)
+    ready(transaction, from_word(sender.balance), block.base_fee)
 }
 
 /// Runs a transaction of which only the sender's name is known, and changes nothing. If it offers no fee, it pays none.

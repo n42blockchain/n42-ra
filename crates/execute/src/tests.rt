@@ -1162,6 +1162,46 @@ fn declared_gas_limits_what_runs_ahead() {
     assert_eq!(ahead(&|at| if at == 0 { 1_000_001 } else { 100_000 }), (10, 0));
 }
 
+/// Runs a block of these, which has to do the same as one after the other. Gives how many ran ahead.
+fn as_one_by_one(world: &mut World, reads: &[Read]) -> usize {
+    let raw = vec![Vec::new(); reads.len()];
+    let empty = Block { gas_limit: 2_000_000_000, ..block_on(1, 1, [9; 32], &[]) };
+    let block = Block { transactions: &raw, ..empty };
+    let mut other = world.clone();
+    crate::block::run(&mut other, &empty, &[]).unwrap();
+    let mut gas = BlockGas::default();
+    let one_by_one: Vec<Receipt> =
+        reads.iter().enumerate().map(|(at, read)| transact(&mut other, &block, &head_of(&block), &mut gas, at, read.clone()).unwrap()).collect();
+    let ran = crate::block::run(world, &block, reads).unwrap();
+    assert!(ran.receipts == one_by_one, "{}", reads.len());
+    assert_eq!(world.difference(&other), None);
+    assert!(world.finish() == other.finish());
+    ran.ahead
+}
+
+/// One sender makes a contract, calls it, and then pays the maker, whose balance has the tips too.
+#[test]
+fn what_a_sender_did_before_its_turn_lacks_codes_and_tips() {
+    let (sender, maker) = ([7; 20], block_on(1, 1, [9; 32], &[]).maker);
+    let mut world = world_with_requests("00");
+    world.set_account(sender, Account { nonce: 0, balance: number(1 << 60), code_hash: crypto::NO_CODE });
+    world.finish();
+    let made: Address = crypto::keccak256(&[&[0xd6, 0x94][..], &sender, &[0x80]].concat())[12..].try_into().unwrap();
+    let reads: Vec<Read> = (0..20u64).map(|nonce| Ok(Transaction {
+        kind: 2, hash: [0; 32], sender, nonce, tip: number(1), fee: number(50), gas: 800_000,
+        to: [None, Some(made)].get(nonce as usize).copied().unwrap_or(Some(maker)), value: number(nonce / 2 * 5),
+        // Its code stores 1 in slot 0.
+        data: if nonce == 0 { hex("6460015f55005f526005601bf3") } else { Vec::new() },
+        access: Vec::new(), authorizations: Vec::new(), names_chain: true,
+    })).collect();
+    // In the first batch nobody runs after the new code.
+    assert_eq!(as_one_by_one(&mut world, &reads), 1);
+    assert_eq!(World::slot(&world, &made, &[0; 32]), number(1));
+    let later: Vec<Read> = reads[2..].iter().cloned().map(|read| read.map(|one| Transaction { nonce: one.nonce + 18, ..one })).collect();
+    // The maker is another one after each tip.
+    assert_eq!(as_one_by_one(&mut world, &later), 1);
+}
+
 /// Random transactions that often read what others in the block wrote, the maker's balance too, do the same as one after the other.
 #[test]
 fn conflicts_run_as_if_one_by_one() {
@@ -1218,20 +1258,34 @@ fn conflicts_run_as_if_one_by_one() {
             }));
             nonces[from as usize] += 1;
         }
+        let ahead = as_one_by_one(&mut world, &reads);
+        // Some have to run again.
+        assert!(ahead * 10 > count.min(160) as usize && ahead < count as usize, "{ahead} of {count} ran ahead");
+    }
+}
+
+/// Three transfers of each sender, whose receivers send too: all but the ones that meet another sender's work do what they did before their turn.
+#[test]
+fn transfers_of_one_sender_run_ahead_together() {
+    for (meets, expected) in [(false, 2100), (true, 700)] {
+        let name = |at: usize| -> Address { [&(at as u64 + 1).to_be_bytes()[..], &[7; 12]].concat().try_into().unwrap() };
+        let mut world = world_with_requests("00");
+        for at in 0..700usize {
+            world.set_account(name(at), Account { nonce: 0, balance: number(1 << 60), code_hash: crypto::NO_CODE });
+        }
+        world.finish();
+        let reads: Vec<Read> = (0..2100usize).map(|at| Ok(Transaction {
+            kind: 2, hash: [0; 32], sender: name(at % 700), nonce: at as u64 / 700, tip: number(1), fee: number(50), gas: 800_000,
+            // In the second case each one gives to the sender after it, who has read that already.
+            to: Some(name(if meets { (at + 1) % 700 } else { 1000 + at })), value: number(5),
+            data: Vec::new(), access: Vec::new(), authorizations: Vec::new(), names_chain: true,
+        })).collect();
         let raw = vec![Vec::new(); reads.len()];
-        let empty = Block { gas_limit: 2_000_000_000, ..block_on(1, 1, [9; 32], &[]) };
-        let block = Block { transactions: &raw, ..empty };
-        let mut other = world.clone();
-        crate::block::run(&mut other, &empty, &[]).unwrap();
-        let mut gas = BlockGas::default();
-        let one_by_one: Vec<Receipt> =
-            reads.iter().enumerate().map(|(at, read)| transact(&mut other, &block, &head_of(&block), &mut gas, at, read.clone()).unwrap()).collect();
+        let block = Block { gas_limit: 2_000_000_000, transactions: &raw, ..block_on(1, 1, [9; 32], &[]) };
         let ran = crate::block::run(&mut world, &block, &reads).unwrap();
-        assert!(ran.receipts == one_by_one, "{count}");
-        // Of each sender only the first one in a batch can.
-        assert!(ran.ahead * 10 > count.min(160) as usize && ran.ahead < count as usize, "{} of {count} ran ahead", ran.ahead);
-        assert_eq!(world.difference(&other), None);
-        assert!(world.finish() == other.finish());
+        assert!(if meets { ran.ahead < expected } else { ran.ahead == expected }, "{}", ran.ahead);
+        assert!(ran.receipts.iter().all(|receipt| receipt.is_good));
+        assert!((0..700).all(|at| world.account(&name(at)).nonce == 3));
     }
 }
 
