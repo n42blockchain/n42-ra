@@ -59,13 +59,15 @@ check_guards() {
   return $bad
 }
 
+[ -d "${ETHEREUM_TESTS:-}" ] && [ -d "${ETHEREUM_BLOCKS:-}" ] && [ -d "${ETHEREUM_ENGINE:-}" ] || fail "ETHEREUM_TESTS, ETHEREUM_BLOCKS and ETHEREUM_ENGINE have to name what tools/make-ethereum-*.sh wrote"
 ./table.sh
 ./trial-mutants.sh lines || fail "a mutant has nothing to change"
 ./build.sh build
 # The tests and fleets open fixed ports, which the connections of nodes that were killed hold for a minute.
 for _ in {1..90}; do [ -n "$(ss -Htan 'sport >= :27000 and sport <= :27139')" ] || break; sleep 1; done
 # Each has a folder of its own, so they don't disturb each other.
-./build.sh test > "$scratch/test" 2>&1 & testing=$!
+# A file of Ethereum's blocks takes half a minute with a core for itself.
+TEST_SECONDS=${TEST_SECONDS:-180} ./build.sh test > "$scratch/test" 2>&1 & testing=$!
 ./build.sh release > "$scratch/release" 2>&1 & releasing=$!
 check_guards > "$scratch/guards" 2>&1 & guarding=$!
 wait $releasing || { cat "$scratch/release"; fail "the release build"; }
@@ -86,6 +88,7 @@ for part in "${parts[@]}"; do
   echo "== $part"; cat "$logs/${part%% *}"
 done
 wait $testing || broken+=" test"
+./ethereum-tally.sh "$scratch/test" || broken+=" ethereum"
 wait $guarding || broken+=" guards"
 cat "$scratch/test" "$scratch/guards"
 [ -z "$broken" ] || fail "$broken"

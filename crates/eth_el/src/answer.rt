@@ -1,0 +1,288 @@
+//! What the program answers by JSON-RPC, from the engine.
+
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crypto::keccak256;
+use eth_block::engine::{array, bytes, field, list as items, number as number_of, Engine, Failure, Good};
+use eth_block::header::BLOB_GAS;
+use execute::transaction::Transaction;
+use profile::json::{parse_escaped, Json};
+use profile::number::U256;
+use profile::{Address, Hash};
+use rpc::http::Service;
+use rpc::shape::{self, data, list, number, object, small};
+use rpc::Subscriptions;
+use verify::read::Recorded;
+
+const PARSE: i64 = -32700;
+const REQUEST: i64 = -32600;
+const NO_METHOD: i64 = -32601;
+const PARAMETERS: i64 = -32602;
+const FAILED: i64 = -32000;
+/// A block of 8 MiB with its access list, in hexadecimal.
+const LONGEST_PAYLOAD: usize = 64 << 20;
+
+pub struct Answers {
+    pub engine: Arc<Mutex<Engine>>,
+    /// Without one it has nothing of the Engine API.
+    pub secret: Option<[u8; 32]>,
+}
+
+impl Service for Answers {
+    fn answer(&self, text: &str, _: Option<&mut Subscriptions>) -> String {
+        match parse_escaped(text) {
+            Err(what) => reply("null", Err((PARSE, what))),
+            Ok(Json::List(all)) if !all.is_empty() => list(all.iter().map(|one| self.answer_one(one))),
+            Ok(one) => self.answer_one(&one),
+        }
+    }
+
+    fn news(&self, _: &mut Subscriptions) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn metrics(&self) -> String {
+        String::new()
+    }
+
+    fn lets(&self, authorization: Option<&str>) -> bool {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+        self.secret.is_none_or(|secret| crate::token::is_good(&secret, authorization, now))
+    }
+
+    fn longest_body(&self) -> usize {
+        if self.secret.is_some() { LONGEST_PAYLOAD } else { 1 << 20 }
+    }
+}
+
+fn reply(id: &str, result: Result<String, Failure>) -> String {
+    match result {
+        Ok(result) => format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#),
+        Err((code, what)) => format!(r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":{code},"message":"{}"}}}}"#, what.replace('\\', "/").replace('"', "'")),
+    }
+}
+
+impl Answers {
+    fn answer_one(&self, question: &Json) -> String {
+        let id = match field(question, "id") {
+            Ok(Json::Number(id)) => id.to_string(),
+            Ok(Json::Text(id)) if !id.contains(['"', '\\']) && !id.contains(char::is_control) => format!("\"{id}\""),
+            _ => "null".to_string(),
+        };
+        let params = match field(question, "params") {
+            Ok(Json::List(params)) => &params[..],
+            _ => &[],
+        };
+        let Ok(Json::Text(method)) = field(question, "method") else { return reply(&id, Err((REQUEST, "no method".to_string()))) };
+        // Whoever ended with it left it between two questions or in the run of a block, and that has its own copy of the state.
+        let mut engine = self.engine.lock().unwrap_or_else(|gone| gone.into_inner());
+        let is_engine = method.starts_with("engine_");
+        let result = if is_engine && self.secret.is_none() {
+            Err((NO_METHOD, format!("the method {method} isn't here")))
+        } else if is_engine || method == "eth_sendRawTransaction" {
+            engine.call(method, params)
+        } else {
+            look(&engine, method, params)
+        };
+        if is_engine {
+            println!("{method} {}", result.as_ref().map_or_else(|failure| format!("{failure:?}"), |text| text.chars().take(300).collect()));
+        }
+        reply(&id, result)
+    }
+}
+
+fn look(engine: &Engine, method: &str, params: &[Json]) -> Result<String, Failure> {
+    let chain = engine.rules.chain;
+    let null = "null".to_string();
+    let bad = |what: String| (PARAMETERS, what);
+    let at = |at: usize| params.get(at).ok_or((PARAMETERS, format!("parameter {at} is missing")));
+    let state = |place: usize| {
+        let (_, good) = find(engine, params.get(place))?.ok_or((FAILED, "this block isn't here".to_string()))?;
+        Ok::<_, Failure>(&good.state.world)
+    };
+    let address = || array::<20>(at(0)?).map_err(bad);
+    // The good block with this transaction, and the place there.
+    let place = || {
+        let hash: Hash = array(at(0)?).map_err(bad)?;
+        let of = |good: &Good| good.block.transactions.iter().position(|bytes| keccak256(bytes) == hash);
+        Ok::<_, Failure>((hash, engine.chain(engine.head).find_map(|(block, good)| of(good).map(|at| (block, good, at)))))
+    };
+    let unread = || (FAILED, "a transaction can't be read".to_string());
+    Ok(match method {
+        "web3_clientVersion" => "\"n42-ra/eth_el\"".to_string(),
+        "net_version" => format!("\"{chain}\""),
+        "eth_chainId" => small(chain),
+        "eth_syncing" => "false".to_string(),
+        "eth_blockNumber" => small(engine.chain(engine.head).next().map_or(0, |(_, good)| good.block.header.number)),
+        "eth_getBlockByNumber" | "eth_getBlockByHash" => match find(engine, Some(at(0)?))? {
+            None => null,
+            Some((hash, good)) => {
+                let is_whole = params.get(1) == Some(&Json::Bool(true));
+                let own = recorded(hash, good);
+                let one = |at: usize| if is_whole { shape::transaction(&own, at, chain) } else { Some(data(&keccak256(&own.transactions[at]))) };
+                block(hash, good, (0..own.transactions.len()).map(one).collect::<Option<Vec<String>>>().ok_or_else(unread)?)?
+            }
+        },
+        "eth_getBalance" => number(state(1)?.account(&address()?).balance),
+        "eth_getTransactionCount" => small(state(1)?.account(&address()?).nonce),
+        "eth_getCode" => {
+            let hash = state(1)?.account(&address()?).code_hash;
+            if hash == keccak256(&[]) { data(&[]) } else { data(&evm::Source::code(state(1)?, &hash).bytes) }
+        }
+        "eth_getStorageAt" => {
+            let slot = match at(1)? {
+                Json::Text(text) if text.len() == 66 => array(at(1)?).map_err(bad)?,
+                _ => number_of(&Json::Object(vec![("slot".to_string(), at(1)?.clone())]), "slot").map_err(bad)?.to_bytes(),
+            };
+            data(&state(2)?.slot(&address()?, &slot).to_bytes())
+        }
+        "eth_getTransactionByHash" => match place()? {
+            (_, Some((hash, good, at))) => shape::transaction(&recorded(hash, good), at, chain).ok_or_else(unread)?,
+            (hash, None) => match engine.pool.iter().find(|bytes| keccak256(bytes) == hash) {
+                None => null,
+                Some(bytes) => {
+                    let transaction = Transaction::read(bytes, chain).map_err(|error| (FAILED, format!("{error:?}")))?;
+                    shape::waiting(bytes, &transaction, transaction.fee, None).ok_or_else(unread)?
+                }
+            },
+        },
+        "eth_getTransactionReceipt" => match place()? {
+            (_, Some((hash, good, at))) => {
+                let mut receipt = shape::receipt(&recorded(hash, good), &good.ran.receipts, at, chain).ok_or_else(unread)?;
+                let transaction = Transaction::read_with_blobs(&good.block.transactions[at..=at], chain).remove(0).map_err(|_| unread())?;
+                if transaction.kind == 3 {
+                    let price = engine.rules.blobs_at(good.block.header.time).price(good.block.header.excess_blob_gas).ok_or_else(unread)?;
+                    receipt.pop();
+                    receipt += &format!(r#","blobGasUsed":{},"blobGasPrice":{}}}"#, small(transaction.blobs.hashes.len() as u64 * BLOB_GAS), number(price));
+                }
+                receipt
+            }
+            _ => null,
+        },
+        "eth_getLogs" => logs(engine, at(0)?)?,
+        _ => return Err((NO_METHOD, format!("the method {method} isn't here"))),
+    })
+}
+
+/// The block that a caller names: by a word, a number, or a hash, or the head if by nothing.
+fn find<'a>(engine: &'a Engine, name: Option<&Json>) -> Result<Option<(Hash, &'a Good)>, Failure> {
+    let bad = |what: String| (PARAMETERS, what);
+    let head = || engine.chain(engine.head);
+    Ok(match name {
+        None | Some(Json::Null) => head().next(),
+        Some(Json::Text(word)) => match word.as_str() {
+            "latest" | "pending" => head().next(),
+            "safe" => engine.chain(engine.safe).next(),
+            "finalized" => engine.chain(engine.finalized).next(),
+            "earliest" => head().last(),
+            hash if hash.len() == 66 => engine.chain(array(&Json::Text(hash.to_string())).map_err(bad)?).next(),
+            number => {
+                let number = U256::from_hex(number).ok_or(bad("no block's number".to_string()))?;
+                head().find(|(_, good)| U256::from_u64(good.block.header.number) == number)
+            }
+        },
+        Some(object) => find(engine, Some(field(object, "blockHash").or(field(object, "blockNumber")).map_err(bad)?))?,
+    })
+}
+
+/// With the names of this chain's own blocks, as far as transactions, receipts and logs show them.
+fn recorded(hash: Hash, good: &Good) -> Recorded {
+    let from = &good.block.header;
+    let header = profile::header::Header {
+        parent: from.parent,
+        maker: from.maker,
+        state_root: from.state_root,
+        transactions_root: from.transactions_root,
+        receipts_root: from.receipts_root,
+        bloom: from.bloom,
+        number: from.number,
+        gas_limit: from.gas_limit,
+        gas_used: from.gas_used,
+        time: from.time,
+        extra: from.extra.clone(),
+        base_fee: from.base_fee,
+        rewards_root: from.withdrawals_root,
+        evidence_root: from.beacon_root,
+        requests_hash: from.requests_hash,
+        registry_root: [0; 32],
+    };
+    Recorded { hash, header, transactions: good.block.transactions.clone(), rewards: Vec::new() }
+}
+
+fn block(hash: Hash, good: &Good, transactions: Vec<String>) -> Result<String, Failure> {
+    let header = &good.block.header;
+    let withdrawals = good.block.withdrawals.iter().map(|bytes| {
+        let (index, validator, address, amount) = eth_block::run::read_withdrawal(bytes).ok()?;
+        Some(object(&[("index", small(index)), ("validatorIndex", small(validator)), ("address", data(&address)), ("amount", small(amount))]))
+    });
+    let withdrawals = withdrawals.collect::<Option<Vec<String>>>().ok_or((FAILED, "a withdrawal can't be read".to_string()))?;
+    Ok(object(&[
+        ("number", small(header.number)),
+        ("hash", data(&hash)),
+        ("parentHash", data(&header.parent)),
+        ("nonce", data(&header.nonce)),
+        ("mixHash", data(&header.random)),
+        ("sha3Uncles", data(&header.ommers)),
+        ("logsBloom", data(&header.bloom)),
+        ("transactionsRoot", data(&header.transactions_root)),
+        ("stateRoot", data(&header.state_root)),
+        ("receiptsRoot", data(&header.receipts_root)),
+        ("miner", data(&header.maker)),
+        ("difficulty", number(header.difficulty)),
+        ("extraData", data(&header.extra)),
+        ("gasLimit", small(header.gas_limit)),
+        ("gasUsed", small(header.gas_used)),
+        ("timestamp", small(header.time)),
+        ("baseFeePerGas", number(header.base_fee)),
+        ("withdrawalsRoot", data(&header.withdrawals_root)),
+        ("blobGasUsed", small(header.blob_gas_used)),
+        ("excessBlobGas", small(header.excess_blob_gas)),
+        ("parentBeaconBlockRoot", data(&header.beacon_root)),
+        ("requestsHash", data(&header.requests_hash)),
+        ("blockAccessListHash", data(&header.access_list_hash)),
+        ("slotNumber", small(header.slot)),
+        ("size", small(good.block.encode().len() as u64)),
+        ("uncles", "[]".to_string()),
+        ("transactions", list(transactions.into_iter())),
+        ("withdrawals", list(withdrawals.into_iter())),
+    ]))
+}
+
+fn logs(engine: &Engine, filter: &Json) -> Result<String, Failure> {
+    let bad = |what: String| (PARAMETERS, what);
+    let none = || (FAILED, "this block isn't here".to_string());
+    let end = |name: &str| Ok::<_, Failure>(find(engine, field(filter, "blockHash").or(field(filter, name)).ok())?.ok_or_else(none)?);
+    let ((_, first), (last, _)) = (end("fromBlock")?, end("toBlock")?);
+    let addresses: Vec<Address> = match field(filter, "address") {
+        Ok(Json::List(all)) => all.iter().map(array).collect::<Result<Vec<Address>, String>>().map_err(bad)?,
+        Ok(Json::Text(text)) => vec![array(&Json::Text(text.clone())).map_err(bad)?],
+        _ => Vec::new(),
+    };
+    // For each place the topics that may stand there. None stand for any.
+    let mut topics: Vec<Vec<Vec<u8>>> = Vec::new();
+    for place in field(filter, "topics").map_or(Ok(&[][..]), items).map_err(bad)? {
+        topics.push(match place {
+            Json::Null => Vec::new(),
+            Json::List(all) => all.iter().map(bytes).collect::<Result<Vec<Vec<u8>>, String>>().map_err(bad)?,
+            one => vec![bytes(one).map_err(bad)?],
+        });
+    }
+    let mut found = Vec::new();
+    for (hash, good) in engine.chain(last).take_while(|(_, good)| good.block.header.number >= first.block.header.number) {
+        let (own, mut place, mut here) = (recorded(hash, good), 0, Vec::new());
+        for (at, receipt) in good.ran.receipts.iter().enumerate() {
+            for log in &receipt.logs {
+                let is_wanted = (addresses.is_empty() || addresses.contains(&log.address))
+                    && topics.len() <= log.topics.len()
+                    && topics.iter().zip(&log.topics).all(|(some, topic)| some.is_empty() || some.iter().any(|one| one[..] == topic[..]));
+                if is_wanted {
+                    here.push(shape::log(&own, &keccak256(&own.transactions[at]), at, place, log));
+                }
+                place += 1;
+            }
+        }
+        found.push(here);
+    }
+    Ok(list(found.into_iter().rev().flatten()))
+}

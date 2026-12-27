@@ -1,0 +1,86 @@
+#![dialect(Rust)]
+
+//! An execution client for test chains with Ethereum's rules since Amsterdam, which a consensus client leads by the Engine API.
+
+mod answer;
+mod genesis;
+#[cfg(test)]
+mod tests;
+mod token;
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+
+use eth_block::body::Block;
+use eth_block::engine::{Engine, Status};
+use profile::rlp::Reader;
+
+const HELP: &str = "eth_el GENESIS --jwt FILE [--import FILE]... [--address IP] [--engine-port 8551] [--rpc-port 8545]
+
+For test chains only. All blocks and the state after each stay in memory and are lost at the end, and it has no peers.
+It makes no blocks with blobs. GENESIS is as geth takes it, and has to have Amsterdam from the first block.
+FILE of --jwt has the 32 bytes of the secret in hexadecimal, and one to import has blocks in RLP, one after the other.
+The Engine API asks for the secret, and the other port doesn't have it. Both listen on 127.0.0.1 without --address.";
+
+fn main() {
+    if let Err(what) = run(&std::env::args().skip(1).collect::<Vec<String>>()) {
+        eprintln!("error: {what}");
+        std::process::exit(1);
+    }
+}
+
+fn run(arguments: &[String]) -> Result<(), String> {
+    let Some((first, rest)) = arguments.split_first().filter(|(first, _)| !first.starts_with('-')) else {
+        println!("{HELP}");
+        return Ok(());
+    };
+    let (mut secret, mut files, mut address, mut engine_port, mut rpc_port) = (None, Vec::new(), "127.0.0.1", 8551u16, 8545u16);
+    for pair in rest.chunks(2) {
+        let [name, value] = pair else { return Err(format!("{} has no value", pair[0])) };
+        let port = || value.parse::<u16>().map_err(|_| format!("{name} {value}"));
+        match name.as_str() {
+            "--jwt" => secret = Some(token::secret(&file(value, |path| std::fs::read_to_string(path))?)?),
+            "--import" => files.push(value),
+            "--address" => address = value,
+            "--engine-port" => engine_port = port()?,
+            "--rpc-port" => rpc_port = port()?,
+            _ => return Err(format!("what is {name}?")),
+        }
+    }
+    let secret = secret.ok_or("--jwt is missing")?;
+    let address: IpAddr = address.parse().map_err(|_| format!("--address {address}"))?;
+    let (rules, header, state) = genesis::read(&file(first, |path| std::fs::read_to_string(path))?)?;
+    let mut engine = Engine::new(rules, header, state);
+    println!("genesis 0x{}", verify::read::text(&engine.head));
+    for path in files {
+        import(&mut engine, &file(path, |path| std::fs::read(path))?);
+    }
+    let engine = Arc::new(Mutex::new(engine));
+    for (port, secret) in [(engine_port, Some(secret)), (rpc_port, None)] {
+        let at = SocketAddr::new(address, port);
+        let at = rpc::http::listen_at(at, answer::Answers { engine: engine.clone(), secret }).map_err(|error| format!("{at}: {error}"))?;
+        println!("listens on {at}");
+    }
+    loop {
+        std::thread::park();
+    }
+}
+
+fn file<T>(path: &str, read: impl Fn(&str) -> std::io::Result<T>) -> Result<T, String> {
+    read(path).map_err(|error| format!("{path}: {error}"))
+}
+
+/// Each good block becomes the head. One that isn't good is told of and left out, as tests have such ones too.
+fn import(engine: &mut Engine, bytes: &[u8]) {
+    let mut blocks = Reader::new(bytes);
+    while !blocks.is_at_end() {
+        let Ok(one) = blocks.string_or_list() else {
+            println!("import: the rest is no RLP");
+            return;
+        };
+        match Block::read(one).map(|block| engine.take(block)) {
+            Ok(Ok(Status::Valid(hash))) => engine.head = hash,
+            other => println!("import: {other:?}"),
+        }
+    }
+}

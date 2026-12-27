@@ -79,6 +79,8 @@ move, if `n42_disk_free_bytes` is under 4 GiB, or if `n42_equivocations_total` g
 | `gossip` | GossipSub as the network of Profile 1 has it, as a state machine without input or output |
 | `peers` | A node among many peers: connections, gossip, and requests for blocks |
 | `ask` | Asks other members for reports of their views and for ways out of a view, and answers them, as state machines |
+| `eth_block` | Ethereum's blocks, the rules of its header, and running them, the beginning of another program ([docs/THREE_PARTS.md](docs/THREE_PARTS.md)); the crates of the own chain don't use it |
+| `eth_el` | An execution client for test chains with Ethereum's rules since Amsterdam, around `eth_block`: the Engine API and a part of `eth_*`, all in memory |
 | `trial`, `storm`, `bench` | The simulator of the engine, the crash test of the store, and the check of the optimized cryptography |
 
 ## How it is checked
@@ -91,6 +93,7 @@ move, if `n42_disk_free_bytes` is under 4 GiB, or if `n42_equivocations_total` g
 | `fleet.sh` | Runs 4 real members, or `MEMBERS`, and a node that is none, under load, kills them at random, and compares their blocks |
 | `flood.sh` | Runs 4 real members while strangers send false messages, and checks that blocks still come fast enough |
 | `lost.sh` | Runs 4 members of Profile 1, takes the record of one away, and checks when it signs again |
+| `ethereum-tally.sh` | Compares how many of Ethereum's tests ran, and which rule refused what, with what has to come |
 | `take.sh` | Runs 4 members, and a node without a member's key that takes their state, follows them and starts again. Then a member comes back that way |
 | `rpc-compare.sh` | Asks two nodes the same and compares each field; `rpc-compare-check.sh` shows that it notices a changed answer |
 
