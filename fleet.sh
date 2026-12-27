@@ -32,7 +32,7 @@ start() {
   "$program" "$folder/genesis.json" "$folder/member-$me" "$folder/keys-$me" "127.0.0.1:$((base + me))" --open "$@" "${others[@]}" \
     >> "$folder/log-$me" 2>&1 & members[me]=$!
 }
-last() { awk '$1 == "final" { n = $2 } END { print n + 0 }' "$folder/log-$1"; }
+last() { awk '$2 == "final" { n = $3 } END { print n + 0 }' "$folder/log-$1"; }
 
 for me in "${all[@]}"; do start $me --new; done
 start "$many"
@@ -63,7 +63,7 @@ grep -q "with $sent transactions" "$folder/log-follow" || { cat "$folder/log-loa
 for me in "${nodes[@]}"; do kill -0 "${members[me]}" 2> /dev/null || fail "member $me has ended"; done
 
 # The same number with two hashes is a fork.
-[ -z "$(awk '$1 == "final" { print $2, $3 }' "$folder"/log-* | sort -u | awk '{ print $1 }' | uniq -d)" ] || fail "FORK"
+[ -z "$(awk '$2 == "final" { print $3, $4 }' "$folder"/log-* | sort -u | awk '{ print $1 }' | uniq -d)" ] || fail "FORK"
 heights=($(for me in "${nodes[@]}"; do last "$me"; done))
 echo "final blocks: ${heights[*]}; $kills kills"
 newest=$(printf '%s\n' "${heights[@]}" | sort -n | tail -n 1)
@@ -73,6 +73,6 @@ for me in "${nodes[@]}"; do
 done
 ! grep -q "for the first time\|may sign\| [1-9][0-9]* votes sent" "$folder/log-$many" || fail "who is no member signs"
 [ "$newest" -ge $((seconds / 5)) ] || fail "the chain is slow"
-{ grep -h '^odd' "$folder"/log-* || true; } | sort | uniq -c | head -n 20
+{ grep -ho 'Z odd.*' "$folder"/log-* || true; } | sort | uniq -c | head -n 20
 cat "$folder/log-load"; grep "transactions" "$folder/log-follow" | tail -n 1
 echo "no fork"

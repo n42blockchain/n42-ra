@@ -1,4 +1,4 @@
-//! Takes the state after a recent final block from peers, for a node that has nothing yet and isn't a member (N42-SYNC-SPEC, 5.3). `verify::taken` checks
+//! Takes the state after a recent final block from peers, for a node that has nothing yet (N42-SYNC-SPEC, 5.3). `verify::taken` checks
 //! each piece before it counts, so nobody is trusted in anything. One question is open at a time.
 
 use std::collections::VecDeque;
@@ -17,13 +17,17 @@ use verify::archive::{empty, of_state, Sizes};
 use verify::body;
 use verify::chain::Chain;
 use verify::checks::Checks;
+use verify::read::Recorded;
 use verify::state::State;
 use verify::taken::{Base, Taking};
 
+use crate::import::begin;
 use crate::start::Disks;
 
 /// So many headers are asked for. 256 are needed, and the last of them may show no commit.
 const HEADERS: u64 = 300;
+/// And so many above the block after the state, if there are any.
+const ABOVE: u64 = 8;
 /// How many twigs one answer may have, how many bytes of them, and how many codes.
 const TWIGS: u64 = 256;
 const BYTES: u32 = 16 << 20;
@@ -81,7 +85,7 @@ impl<P> Giver<P> {
 pub type Ask<'a, P> = dyn FnMut(P, Request) -> Result<Vec<Part>, String> + 'a;
 
 /// `chain` is at genesis. `peers` gives those that are there, after a pause if it isn't the first time. This ends once it has a state, or if there are none.
-pub fn take<P: Copy + Eq, D: Disk>(disks: Disks<D>, mut chain: Chain, sizes: Sizes, patience: Patience, peers: &mut dyn FnMut() -> Vec<P>, ask: &mut Ask<'_, P>) -> Result<(), String> {
+pub fn take<P: Copy + Eq, D: Disk>(disks: Disks<D>, mut chain: Chain, sizes: Sizes, patience: Patience, peers: &mut dyn FnMut() -> Vec<P>, ask: &mut Ask<'_, P>) -> Result<String, String> {
     for disk in [&disks.record, &disks.blocks] {
         if !disk.list().map_err(|error| format!("{error:?}"))?.is_empty() {
             return Err("this folder has a chain already".to_string());
@@ -102,7 +106,7 @@ pub fn take<P: Copy + Eq, D: Disk>(disks: Disks<D>, mut chain: Chain, sizes: Siz
             // A twig that nobody has as a page says doesn't show who is wrong. So whoever gave the pages is the last to do that again.
             order.rotate_left(1);
             match attempt(&mut chain, &state, &order, patience, ask)? {
-                Ok(taking) => return taking.finish(chain, log),
+                Ok((taking, next)) => return begin(disks.blocks, &next, taking, chain, log),
                 Err(why) => println!("odd: it didn't get a whole state, and begins again with another peer: {why}"),
             }
         }
@@ -111,7 +115,7 @@ pub fn take<P: Copy + Eq, D: Disk>(disks: Disks<D>, mut chain: Chain, sizes: Siz
 
 /// Takes it from the peers that `net` names, and is nobody's peer after that. It never gives up, as one of them may have a state later,
 /// unless `stop` says why before a question.
-pub fn take_from<D: Disk>(net: peers::Settings, disks: Disks<D>, chain: Chain, sizes: Sizes, pause: Duration, stop: &dyn Fn() -> Option<String>) -> Result<(), String> {
+pub fn take_from<D: Disk>(net: peers::Settings, disks: Disks<D>, chain: Chain, sizes: Sizes, pause: Duration, stop: &dyn Fn() -> Option<String>) -> Result<String, String> {
     let node = Node::start(net).map_err(|error| format!("the network: {error}"))?;
     let mut here = || loop {
         // They need a moment to come, and nobody is asked all over again without a pause.
@@ -156,13 +160,19 @@ fn ask(node: &Node, id: PeerId, request: Request) -> Vec<Part> {
 }
 
 /// The last peer of `order` says after which block, and gives the headers and the pages. All of them help with the rest.
-fn attempt<P: Copy + Eq, D: Disk>(chain: &mut Chain, state: &Arc<State<D>>, order: &[P], patience: Patience, ask: &mut Ask<'_, P>) -> Result<Result<Taking<D>, &'static str>, String> {
+fn attempt<P: Copy + Eq, D: Disk>(chain: &mut Chain, state: &Arc<State<D>>, order: &[P], patience: Patience, ask: &mut Ask<'_, P>) -> Result<Result<(Taking<D>, Recorded), &'static str>, String> {
     // It is alone until its pages are here, and good answers may come so slowly that they never end.
     let until = Instant::now() + patience.alone;
     let mut first = VecDeque::from([Giver::new(order[order.len() - 1])]);
     let Some(base) = base(chain.checks(), &mut first, patience, until, ask)? else { return Ok(Err("a peer offers no state under final headers")) };
     let block = base.tip.head.hash();
     println!("takes the state after block {}", base.tip.head.number);
+    if let Some(warning) = &base.warning {
+        println!("{warning}");
+    }
+    let request = Request::Range { start: base.next.number, count: 1 };
+    let next = ask_all(&mut first, patience, ask, &request, &mut |parts| Ok(parts.iter().find_map(|part| if let Part::Block(block) = part { body::of_header(block, &base.next).ok() } else { None }).map(|next| (next, 1))))?;
+    let Some(next) = next else { return Ok(Err("the block after the state is missing")) };
     // They are short, and one peer has to stand for all of them. Nothing is written before the one that ends the state is there.
     let mut pages: Vec<Page> = Vec::new();
     let mut end = 0;
@@ -227,14 +237,14 @@ fn attempt<P: Copy + Eq, D: Disk>(chain: &mut Chain, state: &Arc<State<D>>, orde
             return Ok(Err("a code is missing"));
         }
     }
-    Ok(Ok(taking))
+    Ok(Ok((taking, next)))
 }
 
-/// The newest block whose state this peer offers and whose next header is final too.
+/// The newest block whose state this peer offers and whose next block is final too.
 fn base<P: Copy>(checks: &Checks, peer: &mut VecDeque<Giver<P>>, patience: Patience, until: Instant, ask: &mut Ask<'_, P>) -> Result<Option<Base>, String> {
     let offer = ask_all(peer, patience, ask, &question(STATE_BLOCKS, |_| {}), &mut |parts| Ok(bodies(parts).next().and_then(|offer| read_offer(&offer)).map(|offer| (offer, 1))))?;
     let Some((first_block, oldest, newest, end)) = offer else { return Ok(None) };
-    let start = end.saturating_sub(HEADERS - 1).max(first_block).max(1);
+    let start = (newest + 1).saturating_sub(HEADERS - 1).max(first_block).max(1);
     let mut headers: Vec<Header> = Vec::new();
     while Instant::now() < until {
         let next = start + headers.len() as u64;
@@ -242,24 +252,33 @@ fn base<P: Copy>(checks: &Checks, peer: &mut VecDeque<Giver<P>>, patience: Patie
             break;
         }
         let more = ask_all(peer, patience, ask, &Request::Range { start: next, count: end - next + 1 }, &mut |parts| {
+            // The peer may not have those above, and that is no fault. But one that has given enough for now is asked again.
+            let may_lack = next > newest + 1 && !parts.iter().any(|part| matches!(part, Part::Refused { code: TOO_OFTEN, .. }));
             let blocks = parts.iter().filter_map(|part| if let Part::Block(block) = part { Some(body::header(block).ok()) } else { None });
-            Ok(blocks.collect::<Option<Vec<Header>>>().filter(|more| !more.is_empty()).map(|more| (more, 1)))
+            Ok(blocks.collect::<Option<Vec<Header>>>().filter(|more| !more.is_empty() || may_lack).map(|more| (more, 1)))
         })?;
-        let Some(more) = more else { break };
+        let Some(more) = more.filter(|more| !more.is_empty()) else { break };
         headers.extend(more);
     }
-    Ok(Base::find(checks, &headers, newest).filter(|base| base.tip.head.number >= oldest))
+    // Which header came last is only the peer's word, and with it what a setting is compared with.
+    let found = Base::find(checks, &headers, newest).unwrap_or_else(|why| {
+        println!("odd: these headers are of no use here: {why}");
+        None
+    });
+    Ok(found.filter(|base| base.tip.head.number >= oldest))
 }
 
-/// The first block that it has, the first and the last after which it has the state, and the one after that. That one isn't the last number there is.
+/// The first block that it has, the first and the last after which it has the state, and the last whose header is of use. That one isn't the last number there is.
 fn read_offer(offer: &[u8]) -> Option<(u64, u64, u64, u64)> {
     let mut offer = Reader::new(offer);
     let (first_block, oldest, newest) = (offer.u64().ok()?, offer.u64().ok()?, offer.u64().ok()?);
     let (_, gives) = (offer.array::<32>().ok()?, offer.u8().ok()?);
     // Twigs and codes.
     offer.finish().ok().filter(|_| gives & 3 == 3)?;
-    newest.checked_add(2)?;
-    Some((first_block, oldest, newest, newest + 1))
+    // The commit of the block after the state shows only in a header above that, and a peer may offer a single state.
+    let end = newest.checked_add(1 + ABOVE)?;
+    end.checked_add(1)?;
+    Some((first_block, oldest, newest, end))
 }
 
 /// Asks the one that should be done first, also if it rests and a slower one doesn't, until an answer is of use or each has made its faults. `read` says how many bytes were of use.

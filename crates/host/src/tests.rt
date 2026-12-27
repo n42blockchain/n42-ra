@@ -13,7 +13,7 @@ use member::member::{Event, Verdict};
 use member::record::{Halt, Record};
 use profile::certificate::{Certificate, Committee, Joined, Phase, TimeoutCertificate};
 use execute::transaction::Transaction;
-use peers::request::{Part, END, INVALID, STATE_BLOCKS, STATE_CODES, STATE_PAGE, STATE_TWIGS, UNAVAILABLE};
+use peers::request::{Part, COMMIT, END, RANGE_2, INVALID, STATE_BLOCKS, STATE_CODES, STATE_PAGE, STATE_TWIGS, UNAVAILABLE};
 use profile::account::Account;
 use profile::genesis::{Funded, Genesis};
 use profile::header::{Header, HeaderError, SEAL_BYTES};
@@ -25,6 +25,7 @@ use profile::views::Marks;
 use profile::Hash;
 use store::disk::Disk;
 use store::faulty::FaultyDisk;
+use store::log::Log;
 use verify::archive::Sizes;
 use verify::body;
 use verify::chain::Chain;
@@ -310,6 +311,47 @@ fn transactions_get_into_blocks_and_leave_the_pool() {
     assert_eq!(open(&disks, &genesis).unwrap().worker.last_final().hash, last);
 }
 
+/// A transaction with a deposit in a bad form makes a block bad. The leader leaves it out, takes the others, and doesn't try it again.
+#[test]
+fn a_bad_deposit_stays_out_of_blocks() {
+    let mut genesis = own();
+    let mut accounts: Vec<crate::transfer::Account> = Vec::new();
+    for seed in 1u8..=3 {
+        accounts.push(crate::transfer::Account::new(secp::SecretKey::from_bytes(&[seed; 32]).unwrap()).unwrap());
+    }
+    let funded = |code: Vec<u8>| Funded {
+        account: Account { nonce: 0, balance: U256::from_u64(u64::MAX), code_hash: crypto::keccak256(&code) },
+        code,
+        storage: BTreeMap::new(),
+    };
+    for account in &accounts {
+        genesis.accounts.insert(account.address, funded(Vec::new()));
+    }
+    // It logs the event of a deposit without data.
+    let mut place = [0u8; 20];
+    place.copy_from_slice(&hex("00000000219ab540356cbb839cbe05303d7705fa").unwrap());
+    let topic = crypto::keccak256(b"DepositEvent(bytes,bytes,bytes,bytes,bytes)");
+    genesis.accounts.insert(place, funded([&[0x7f][..], &topic, &[0x5f, 0x5f, 0xa1, 0x00]].concat()));
+    let (chain, hash, start) = (genesis.settings.chain, genesis.header.hash(), genesis.header.time * 1000);
+    let opened = Worker::open(FaultyDisk::new(1), FaultyDisk::new(3), FaultyDisk::new(2), Chain::start(genesis).unwrap(), SIZES);
+    let mut worker = opened.unwrap().worker;
+    let mut send = |at: usize, to: &[u8; 20]| accounts[at].transfer(chain, to).unwrap();
+    // The last one can't come without the bad one before it.
+    let (good, bad) = ([send(0, &[9; 20]), send(0, &[9; 20])], [send(1, &place), send(2, &place)]);
+    let behind = send(1, &[9; 20]);
+    for bytes in good.iter().chain(&bad).chain([&behind]) {
+        worker.add_transaction(bytes).unwrap();
+    }
+    let link = worker.build(1, &hash, &Certificate::Start, start + 8000, &sealer(1)).unwrap();
+    let bytes = worker.bytes(&link.hash).unwrap();
+    assert_eq!(worker.checks().read(&bytes, body::header(&bytes).unwrap()).unwrap().transactions, good);
+    assert_eq!(worker.check(&link.hash, start + 8000), Verdict::Good, "{:?}", worker.refusals);
+    assert_eq!((worker.waiting(), worker.refusals.len(), worker.problem()), (3, 1, None));
+    for bytes in &bad {
+        assert_eq!(worker.add_transaction(bytes), Err(pool::PoolError::Failed));
+    }
+}
+
 /// With the real seals and the real committee: a leader that seals another root of the evidence gets no vote, and nobody
 /// imports its block.
 #[test]
@@ -477,6 +519,43 @@ fn a_true_seal_brings_no_wrong_block_in() {
     assert_eq!(other.arrived(&whole), Ok(link));
 }
 
+/// A header doesn't make up for transactions that aren't its own, whether the block is sent or asked for, comes in a range or from a file,
+/// or was on the disk. None of them is looked at again before it runs.
+#[test]
+fn wrong_transactions_come_in_on_no_way() {
+    let (mut worker, _, genesis, start) = fresh(17);
+    let now = start + own().settings.interval_ms;
+    let link = worker.build(4, &genesis, &Certificate::Start, now, &sealer(4)).unwrap();
+    let whole = worker.bytes(&link.hash).unwrap();
+    let block = worker.checks().read(&whole, body::header(&whole).unwrap()).unwrap();
+    let wrong = Recorded { transactions: vec![vec![2; 9]], ..block };
+    let bytes = body::write(&wrong);
+    const WHY: &str = "transactions have another root";
+
+    let (mut other, ..) = fresh(18);
+    for job in [Job::Arrived { block: bytes.clone() }, Job::Range { blocks: vec![bytes.clone()] }] {
+        let done = work(&mut other, job, now, &sealer(4));
+        assert!(done.wrong.unwrap().contains(WHY) && done.arrived.is_empty());
+        assert_eq!(other.counts(), (0, 0));
+    }
+    let mut chain = Chain::start(own()).unwrap();
+    assert!(chain.add(&wrong).unwrap_err().what.contains(WHY));
+    assert_eq!(chain.head().number, 0);
+
+    let start = |archive: &FaultyDisk, blocks: &FaultyDisk| Worker::open(archive.clone(), FaultyDisk::new(99), blocks.clone(), Chain::start(own()).unwrap(), SIZES).err();
+    let disk = FaultyDisk::new(1);
+    keep::blocks::Blocks::open(disk.clone()).unwrap().0.put(link.hash, 4, Origin::Check, &bytes).unwrap();
+    assert!(start(&FaultyDisk::new(2), &disk).unwrap().contains(WHY));
+    // A whole block in one record, and the certificate of its commit.
+    let disk = FaultyDisk::new(3);
+    let (mut log, _) = Log::open(disk.clone(), SIZES.segment).unwrap();
+    log.append(&[&[3][..], &bytes].concat()).unwrap();
+    log.append(&[&[4][..], &proof(4, link.hash).encode()].concat()).unwrap();
+    log.commit().unwrap();
+    drop(log);
+    assert!(start(&disk, &FaultyDisk::new(4)).unwrap().contains(WHY));
+}
+
 /// What a crash between the archive and the log leaves, and a file whose content is another block than its name says.
 #[test]
 fn a_start_cleans_the_log() {
@@ -617,7 +696,11 @@ fn open_nearly_full(disks: &Three) -> Opened<FaultyDisk> {
 
 /// Blocks with their commits, one after the other. The first twig becomes full on the way.
 fn four() -> Vec<(Vec<u8>, Certificate)> {
-    let (mut worker, mut blocks) = (open_nearly_full(&three(0)).worker, Vec::new());
+    four_of(&mut open_nearly_full(&three(0)).worker)
+}
+
+fn four_of(worker: &mut Worker<FaultyDisk>) -> Vec<(Vec<u8>, Certificate)> {
+    let mut blocks = Vec::new();
     let (mut parent, mut shown) = (worker.last_final(), Certificate::Start);
     for view in 1..=4u64 {
         // Nobody looks at the seals, and true ones take long.
@@ -770,6 +853,56 @@ fn the_signatures_of_a_block_are_checked_once() {
     }
 }
 
+/// What other clients need beside the state: a certificate with the headers below it, and final blocks or their headers.
+#[test]
+fn a_commit_and_blocks_are_given() {
+    let mut worker = open_nearly_full(&three(0)).worker;
+    let blocks = four();
+    let refused = |code| vec![Part::Refused { code, reason: String::new() }];
+    let commit = |worker: &mut Worker<FaultyDisk>, number: u64, hash: Hash| give(worker, COMMIT, &[&number.to_le_bytes()[..], &hash].concat());
+    let none = [0; 32];
+    assert_eq!(commit(&mut worker, 0, none), refused(UNAVAILABLE));
+    end_all(&mut worker, &blocks[..3]).unwrap();
+    let header = |at: u64| body::header(&blocks[at as usize - 1].0).unwrap();
+    let answer = |proof: &Certificate, headers: &[u64]| {
+        let long = |bytes: &[u8]| [&(bytes.len() as u32).to_le_bytes()[..], bytes].concat();
+        let headers: Vec<u8> = headers.iter().flat_map(|at| long(&header(*at).encode())).collect();
+        let count = if headers.is_empty() { 0u16 } else { 1 };
+        vec![Part::State { code: 0, body: [&long(&proof.encode())[..], &count.to_le_bytes(), &headers].concat() }]
+    };
+    // The next header shows the certificate of a block. That of the last one is beside the chain.
+    for (number, hash, at) in [(1, none, 1), (2, header(2).hash(), 2), (3, none, 3), (3, header(3).hash(), 3), (0, none, 3)] {
+        assert_eq!(commit(&mut worker, number, hash), answer(&blocks[at - 1].1, &[at as u64]), "{number}");
+    }
+    for (number, hash) in [(4, none), (u64::MAX, none), (4, header(4).hash()), (2, header(3).hash()), (2, [7; 32]), (0, [7; 32])] {
+        assert_eq!(commit(&mut worker, number, hash), refused(UNAVAILABLE), "{number}");
+    }
+
+    let ask = |start: u64, count: u64, most: u64, flags: u64| [start, count, most, flags].iter().flat_map(|number| number.to_le_bytes()).collect::<Vec<u8>>();
+    let sizes: Vec<u64> = blocks.iter().map(|(bytes, _)| bytes.len() as u64).collect();
+    for (start, count, most, only_headers, given, why) in [
+        (1, 3, 0, 0, 1..4, 0),
+        (1, 3, 0, 1, 1..4, 0),
+        (2, 1024, 0, 0, 2..4, 3),
+        (2, 3, sizes[1] + 1, 0, 2..3, 1),
+        (2, 3, 1, 0, 2..3, 1),
+        (2, 3, 1, 1, 2..3, 1),
+        (1, 2, sizes[0] + sizes[1], 0, 1..3, 0),
+        (4, 1, 0, 0, 4..4, 3),
+        (u64::MAX - 1, 1, 0, 0, 0..0, 3),
+        (0, 2, 0, 0, 0..0, 4),
+    ] {
+        let bytes: Vec<Vec<u8>> = given.map(|at| if only_headers == 1 { header(at).encode() } else { blocks[at as usize - 1].0.clone() }).collect();
+        let end = [&(start + bytes.len() as u64).to_le_bytes()[..], &bytes.iter().map(|one| one.len() as u64).sum::<u64>().to_le_bytes(), &[why]].concat();
+        let parts: Vec<Part> = bytes.into_iter().map(Part::Block).chain([Part::State { code: END, body: end }]).collect();
+        assert_eq!(give(&mut worker, RANGE_2, &ask(start, count, most, only_headers)), parts, "{start} {count} {most}");
+    }
+    for wrong in [ask(1, 0, 0, 0), ask(1, 1025, 0, 0), ask(1, 1, 0, 2), ask(u64::MAX, 1, 0, 0), ask(1, 1, 0, 0)[1..].to_vec()] {
+        assert_eq!(give(&mut worker, RANGE_2, &wrong), refused(INVALID));
+    }
+    assert_eq!(give(&mut worker, COMMIT, &[0; 39]), refused(INVALID));
+}
+
 /// Contracts, writes, failures, requests and transfers side by side: the block ends as if they had run one after the other.
 #[test]
 fn a_block_that_runs_side_by_side_ends_the_same() {
@@ -820,7 +953,7 @@ fn a_block_that_runs_side_by_side_ends_the_same() {
         state.write(&world.take_fresh()).unwrap();
         let mut out = prim::Writer::new();
         world.encode(&mut out);
-        world = execute::world::World::decode(&mut prim::Reader::new(&out.finish()), &root).unwrap();
+        world = execute::world::World::decode(&mut prim::Reader::new(&out.finish()), &genesis, &root).unwrap();
         world.load(state.clone()).unwrap();
         let outcome = run(&mut world, 480_000_000);
         root = outcome.state_root;

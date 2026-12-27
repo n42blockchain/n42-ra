@@ -96,7 +96,7 @@ fn at_genesis(genesis: &str, sizes: Sizes) -> Worker<FaultyDisk> {
     let signatures = |header: &Header, _: &Committee| Ok(Certificate::decode(header.extra()?.certificate).ok());
     let chain = Chain::new(genesis).unwrap().with_checks_for_tests(signatures, |_, _, root| Some(*root));
     let mut worker = Worker::open(FaultyDisk::new(1), FaultyDisk::new(5), FaultyDisk::new(2), chain, sizes).unwrap().worker;
-    worker.keep_receipts(FaultyDisk::new(3)).unwrap();
+    worker.keep_receipts([FaultyDisk::new(3), FaultyDisk::new(98)]).unwrap();
     worker
 }
 
@@ -205,7 +205,7 @@ fn a_node_says_what_it_has() {
     let all = RefCell::new(worker().0);
     assert_eq!(result(&all, "eth_capabilities", "[]"), expected(&all, 0, 0, ""));
     // Nobody kept any before.
-    all.borrow_mut().keep_receipts(FaultyDisk::new(4)).unwrap();
+    all.borrow_mut().keep_receipts([FaultyDisk::new(4), FaultyDisk::new(98)]).unwrap();
     assert_eq!(result(&all, "eth_capabilities", "[]"), expected(&all, FINAL as u64 + 1, 0, ""));
     let few = RefCell::new(worker_with(Sizes { piece: 300, blocks: 1, bytes: u64::MAX, segment: 2000, keep: 3 }).0);
     let first = few.borrow().first_block();
@@ -523,6 +523,59 @@ fn callers_speak_http() {
     }
 }
 
+/// Made by zlib: a batch with codes of its own, a short text with the fixed ones, and one that isn't packed at all.
+const PACKED: [&str; 3] = [
+    "1f8b0800000000000203bdce4d0ac2301404e0ab94ac8b4c92266d3d86b82b459297442bf487b60b41bcbbe901cc46c8e32d6660165ff766cf6d9ed685d8b960e20456166c70b12086d1ef8ff9282c86dbddefd7d54c9ba17d98a78b273f2cfbb15fcc6ac62dce3a8617fe3cd67fcae2a78ae751710b1102b8248fd6c284b44ae451490d153c44dd12979a2b9f56c93c2ac5d1040769b5e18e0bb8b4aacaa3d2041b0855908dd0242ca5552a8faaa9e1838596c7d752dba8eabf2064bce684030000",
+    "1f8b0800000000000203cb48cdc9c957c84090008088f9e511000000",
+    "1f8b0800000000000403010500faff68656c6c6f86a6103605000000",
+];
+
+#[test]
+fn a_packed_question_is_unpacked() {
+    let hex = |text: &str| (0..text.len() / 2).map(|at| u8::from_str_radix(&text[2 * at..2 * at + 2], 16).unwrap()).collect::<Vec<u8>>();
+    let hashes = ["0", "1b02ff013ce09b0af", "3605fe0279c13615e", "5108fd03b6a1d120d", "6c0bfc04f3826c2bc", "870efb0630630736b"];
+    let one = |(id, hash): (usize, &&str)| format!("{{\"jsonrpc\": \"2.0\", \"id\": {id}, \"method\": \"eth_getTransactionReceipt\", \"params\": [\"0x{hash:0>64}\"]}}");
+    let batch = format!("[{}]", hashes.iter().enumerate().map(one).collect::<Vec<String>>().join(", "));
+    for (packed, plain) in PACKED.iter().zip([&batch, "hello hello hello", "hello"]) {
+        let packed = hex(packed);
+        assert_eq!(unpack::unpack(&packed, plain.len()).as_deref(), Some(plain.as_bytes()));
+        assert_eq!(unpack::unpack(&packed, plain.len() - 1), None);
+        assert!((0..packed.len()).all(|end| unpack::unpack(&packed[..end], 1 << 20).is_none()));
+        // The time and the system in the head don't matter, and any other bit turned around changes nothing, as it only fills a byte, or it is refused.
+        for bit in (0..32).chain(80..8 * packed.len()) {
+            let mut wrong = packed.clone();
+            wrong[bit / 8] ^= 1 << (bit % 8);
+            assert!(unpack::unpack(&wrong, 1 << 20).is_none_or(|out| out == plain.as_bytes()), "{bit}");
+        }
+        let address = http::listen(0, Echo).unwrap();
+        for (kind, body, right) in [("gzip", &packed[..], format!("<{plain}>")), ("gzip", b"hello", "400".to_string()), ("br", &packed[..], "415".to_string())] {
+            let mut socket = TcpStream::connect(address).unwrap();
+            let head = format!("POST / HTTP/1.1\r\nContent-Type: application/json\r\nContent-Encoding: {kind}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len());
+            socket.write_all(&[head.as_bytes(), body].concat()).unwrap();
+            let mut text = String::new();
+            socket.read_to_string(&mut text).unwrap();
+            assert!(text.ends_with(&right) || text.starts_with(&format!("HTTP/1.1 {right}")), "{text}");
+        }
+    }
+}
+
+#[test]
+fn no_two_rewards_have_the_same_index() {
+    let blocks = worker().1;
+    let ether = U256::from_u64(1_000_000_000_000_000_000);
+    let mut indexes = Vec::new();
+    for block in &blocks[..2] {
+        let shown = |rewards| member(&parse(&shape::block(&Recorded { rewards, ..block.clone() }, 7, false, true)).unwrap(), "withdrawals").cloned();
+        let Some(Json::List(rewards)) = shown(vec![([1; 20], ether), ([2; 20], ether)]) else { panic!() };
+        for (at, reward) in rewards.iter().enumerate() {
+            assert_eq!((member(reward, "address"), member(reward, "amount")), (Some(&Json::Text(format!("0x{}", format!("0{}", at + 1).repeat(20)))), Some(&Json::Text("0x3b9aca00".to_string()))));
+            indexes.push(member(reward, "index").cloned().unwrap());
+        }
+        assert_eq!(shown(Vec::new()), Some(Json::List(Vec::new())));
+    }
+    assert_eq!(indexes, ["0x2", "0x3", "0x4", "0x5"].map(|index| Json::Text(index.to_string())));
+}
+
 #[test]
 fn receipts_and_logs_are_those_that_the_chain_agreed_on() {
     let (worker, blocks) = worker();
@@ -559,7 +612,7 @@ fn receipts_and_logs_are_those_that_the_chain_agreed_on() {
         assert_eq!(result(&worker, "eth_getLogs", &format!("[{{{range}}}]")), "-32602", "{range}");
     }
     // Nobody may take missing ones for none.
-    worker.borrow_mut().keep_receipts(FaultyDisk::new(4)).unwrap();
+    worker.borrow_mut().keep_receipts([FaultyDisk::new(4), FaultyDisk::new(98)]).unwrap();
     assert_eq!(result(&worker, "eth_getLogs", "[{\"fromBlock\":\"earliest\"}]"), "4444");
     // A filter may stay for long, so nobody can make a large one.
     let many = format!("{}{}", format!("{},", data(&[1; 20])).repeat(1000), data(&[1; 20]));
@@ -1066,7 +1119,7 @@ fn blocks_without_receipts_are_left_out() {
     while blocks[FINAL..=last].iter().all(|block| block.transactions.is_empty()) {
         last = go_on(&mut worker.borrow_mut(), &blocks);
     }
-    worker.borrow_mut().keep_receipts(FaultyDisk::new(4)).unwrap();
+    worker.borrow_mut().keep_receipts([FaultyDisk::new(4), FaultyDisk::new(98)]).unwrap();
     let from = last + 1;
     let logs = |last: usize| (from..=last).map(|at| worker.borrow().receipts().unwrap().of(at as u64 + 1).unwrap().iter().map(|receipt| receipt.logs.len()).sum::<usize>()).sum::<usize>();
     while logs(last) == 0 {

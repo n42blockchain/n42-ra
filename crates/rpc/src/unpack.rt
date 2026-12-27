@@ -1,0 +1,151 @@
+//! Unpacks the body of a question that came as gzip (RFC 1952 and 1951). It comes from strangers, so whatever is wrong with it gives nothing, and it has a longest length.
+
+use crate::node::crc32;
+
+/// The longest code of a symbol.
+const LONGEST: usize = 15;
+/// So many blocks may be in one. Zlib begins a new one after some 16,000 symbols, and each costs time even if it's empty.
+const MOST_BLOCKS: usize = 1024;
+/// In this order come the lengths of the codes for lengths.
+const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+struct Bits<'a> {
+    bytes: &'a [u8],
+    /// The next bit.
+    at: usize,
+}
+
+impl Bits<'_> {
+    /// So many bits, the lowest first.
+    fn take(&mut self, count: usize) -> Option<usize> {
+        let mut value = 0;
+        for place in 0..count {
+            let byte = *self.bytes.get(self.at / 8)?;
+            value |= ((byte >> (self.at % 8) & 1) as usize) << place;
+            self.at += 1;
+        }
+        Some(value)
+    }
+
+    /// Whether nothing is left, and the sum and the length at the end are right.
+    fn is_done(&self, end: &[u8], out: &[u8]) -> bool {
+        self.at.div_ceil(8) == self.bytes.len() && end == [crc32(out).to_le_bytes(), (out.len() as u32).to_le_bytes()].concat()
+    }
+}
+
+/// How many codes there are of each length, and the symbols in the order of their codes.
+struct Codes {
+    counts: [usize; LONGEST + 1],
+    symbols: Vec<usize>,
+}
+
+impl Codes {
+    /// Nothing if there are more codes than their lengths leave room for. A code that is missing shows once somebody uses it.
+    fn new(lengths: &[usize]) -> Option<Codes> {
+        let mut counts = [0; LONGEST + 1];
+        lengths.iter().filter(|length| **length > 0).for_each(|length| counts[*length] += 1);
+        (1..=LONGEST).try_fold(1usize, |room, length| (2 * room).checked_sub(counts[length]))?;
+        let of = |length: usize| lengths.iter().enumerate().filter(move |(_, other)| **other == length).map(|(symbol, _)| symbol);
+        Some(Codes { counts, symbols: (1..=LONGEST).flat_map(of).collect() })
+    }
+
+    fn next(&self, bits: &mut Bits<'_>) -> Option<usize> {
+        // The code so far, the first one of its length, and where the symbols of this length begin.
+        let (mut code, mut first, mut start) = (0, 0, 0);
+        for count in &self.counts[1..] {
+            code |= bits.take(1)?;
+            if code < first + count {
+                return self.symbols.get(start + code - first).copied();
+            }
+            start += count;
+            first = (first + count) * 2;
+            code *= 2;
+        }
+        None
+    }
+}
+
+/// The codes of a block that brings its own: for bytes and lengths, and for distances.
+fn own_codes(bits: &mut Bits<'_>) -> Option<(Codes, Codes)> {
+    let (literals, distances, count) = (bits.take(5)? + 257, bits.take(5)? + 1, bits.take(4)? + 4);
+    let mut short = [0; 19];
+    for place in &ORDER[..count] {
+        short[*place] = bits.take(3)?;
+    }
+    let short = Codes::new(&short)?;
+    let mut lengths = Vec::new();
+    while lengths.len() < literals + distances {
+        let (length, times) = match short.next(bits)? {
+            16 => (*lengths.last()?, 3 + bits.take(2)?),
+            17 => (0, 3 + bits.take(3)?),
+            18 => (0, 11 + bits.take(7)?),
+            length => (length, 1),
+        };
+        lengths.resize(lengths.len() + times, length);
+    }
+    let (literals, distances) = lengths.get(..literals + distances).filter(|all| all.len() == lengths.len())?.split_at(literals);
+    Some((Codes::new(literals)?, Codes::new(distances)?))
+}
+
+/// The length for a symbol from 257 on, or the distance for a symbol, as each kind has it: `group` symbols have the same number of more bits.
+fn more(bits: &mut Bits<'_>, symbol: usize, group: usize) -> Option<usize> {
+    let count = (symbol / group).saturating_sub(1);
+    let start = if symbol < group { symbol } else { (group + symbol % group) << count };
+    Some(start + bits.take(count)?)
+}
+
+/// What was packed, if it is whole and has at most so many bytes. Names and comments in the head aren't taken.
+pub(crate) fn unpack(bytes: &[u8], most: usize) -> Option<Vec<u8>> {
+    let (body, end) = bytes.split_at_checked(bytes.len().checked_sub(8)?)?;
+    let mut bits = Bits { bytes: body.strip_prefix(&[0x1f, 0x8b, 8, 0])?.get(6..)?, at: 0 };
+    let mut out: Vec<u8> = Vec::new();
+    for _ in 0..MOST_BLOCKS {
+        let is_last = bits.take(1)? == 1;
+        let (literals, distances) = match bits.take(2)? {
+            0 => {
+                bits.at = bits.at.next_multiple_of(8);
+                let (length, inverse) = (bits.take(16)?, bits.take(16)?);
+                let start = bits.at / 8;
+                let plain = bits.bytes.get(start..start + length).filter(|_| length ^ inverse == 0xffff && out.len() + length <= most)?;
+                out.extend_from_slice(plain);
+                bits.at += 8 * length;
+                if is_last {
+                    return bits.is_done(end, &out).then_some(out);
+                }
+                continue;
+            }
+            1 => {
+                let lengths: Vec<usize> = (0..288).map(|symbol| match symbol { 0..=143 => 8, 144..=255 => 9, 256..=279 => 7, _ => 8 }).collect();
+                (Codes::new(&lengths)?, Codes::new(&[5; 30])?)
+            }
+            2 => own_codes(&mut bits)?,
+            _ => return None,
+        };
+        loop {
+            let symbol = literals.next(&mut bits)?;
+            if symbol == 256 {
+                break;
+            }
+            if symbol < 256 {
+                out.push(symbol as u8);
+            } else {
+                let length = 3 + match symbol { 285 => 255, 257..=284 => more(&mut bits, symbol - 257, 4)?, _ => return None };
+                let distance = 1 + distances.next(&mut bits).filter(|symbol| *symbol < 30).and_then(|symbol| more(&mut bits, symbol, 2))?;
+                let start = out.len().checked_sub(distance)?;
+                if out.len() + length > most {
+                    return None;
+                }
+                for at in start..start + length {
+                    out.push(out[at]);
+                }
+            }
+            if out.len() > most {
+                return None;
+            }
+        }
+        if is_last {
+            return bits.is_done(end, &out).then_some(out);
+        }
+    }
+    None
+}

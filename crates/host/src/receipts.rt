@@ -10,34 +10,55 @@ use evm::Log as Event;
 use execute::receipt::Receipt;
 use prim::{DecodeError, Reader, Writer};
 use profile::Hash;
-use store::disk::Disk;
+use store::disk::{Disk, DiskError};
 use store::log::{Log, LogError, MAX_RECORD_BYTES};
+
+/// How many transactions of `Written` share a word in memory. Each has 16 bytes on the disk: 8 of its hash, 5 of the block's number, 3 of its place there.
+const PAGE: usize = 256;
+
+/// A file with the places of transactions, sorted. It can be made again from the receipts, so each start does, and nobody syncs it.
+struct Written {
+    name: String,
+    count: usize,
+    /// The last block in it.
+    last: u64,
+    /// How the first hash of each page begins.
+    firsts: Vec<u64>,
+}
 
 pub struct Receipts<D> {
     log: Log<D>,
     /// The record of each block.
     records: BTreeMap<u64, u64>,
-    /// The block of each transaction, and its place there.
+    /// The block of each of the last transactions, and its place there.
     places: BTreeMap<Hash, (u64, u64)>,
+    /// How many are in `places` at most, but for those of one block.
+    most: usize,
+    written: Vec<Written>,
+    disk: D,
     /// From this block on there is no gap in the records.
     since: u64,
 }
 
 impl<D: Disk> Receipts<D> {
-    /// A file is full after `segment` bytes.
-    pub fn open(disk: D, segment: u64) -> Result<Receipts<D>, String> {
+    /// A file of `disk` is full after `segment` bytes. All in `other` is removed, and it gets the places that memory has no room for.
+    pub fn open(disk: D, mut other: D, segment: u64) -> Result<Receipts<D>, String> {
         let wrong = |error: LogError| format!("the receipts: {error:?}");
         let (log, _) = Log::open(disk, segment).map_err(wrong)?;
-        let mut all = Receipts { log, records: BTreeMap::new(), places: BTreeMap::new(), since: 0 };
+        for name in other.list().map_err(|error| wrong(LogError::Disk(error)))? {
+            other.remove(&name).map_err(|error| wrong(LogError::Disk(error)))?;
+        }
+        let most = segment as usize / 256;
+        let mut all = Receipts { log, records: BTreeMap::new(), places: BTreeMap::new(), most, written: Vec::new(), disk: other, since: 0 };
         for record in all.log.first()..=all.log.last() {
             let bytes = all.log.read(record).map_err(wrong)?;
             let (number, hashes, _) = decode(&bytes).map_err(|error| format!("the receipts: record {record}: {error:?}"))?;
-            all.note(record, number, &hashes);
+            all.note(record, number, &hashes).map_err(|error| wrong(LogError::Disk(error)))?;
         }
         Ok(all)
     }
 
-    fn note(&mut self, record: u64, number: u64, hashes: &[Hash]) {
+    fn note(&mut self, record: u64, number: u64, hashes: &[Hash]) -> Result<(), DiskError> {
         if self.records.last_key_value().is_none_or(|(last, _)| last + 1 != number) {
             self.since = number;
         }
@@ -45,6 +66,23 @@ impl<D: Disk> Receipts<D> {
         for (at, hash) in hashes.iter().enumerate() {
             self.places.insert(*hash, (number, at as u64));
         }
+        if self.places.len() < self.most {
+            return Ok(());
+        }
+        let (mut firsts, mut bytes) = (Vec::new(), Vec::with_capacity(16 * self.places.len()));
+        for (count, (hash, (number, at))) in std::mem::take(&mut self.places).iter().enumerate() {
+            if count % PAGE == 0 {
+                firsts.push(begin(hash));
+            }
+            bytes.extend_from_slice(&hash[..8]);
+            bytes.extend_from_slice(&(number << 24 | at).to_be_bytes());
+        }
+        let name = format!("places-{number}");
+        self.disk.create(&name)?;
+        self.disk.write_at(&name, 0, &bytes)?;
+        self.disk.close(&name);
+        self.written.push(Written { name, count: bytes.len() / 16, last: number, firsts });
+        Ok(())
     }
 
     /// Adds those of a final block, unless they are here already. They are durable after `commit`.
@@ -57,7 +95,7 @@ impl<D: Disk> Receipts<D> {
         // With 8 gas for a byte of a log, this needs a block of more than 60 million gas. Then nobody finds them.
         if bytes.len() <= MAX_RECORD_BYTES {
             let record = self.log.append(&bytes)?;
-            self.note(record, number, &hashes);
+            self.note(record, number, &hashes).map_err(LogError::Disk)?;
         }
         Ok(())
     }
@@ -74,6 +112,10 @@ impl<D: Disk> Receipts<D> {
         let left = self.log.prune(*record)?;
         self.records.retain(|_, record| *record >= left);
         self.places.retain(|_, (number, _)| self.records.contains_key(number));
+        let first = self.records.first_key_value().map_or(0, |(first, _)| *first);
+        while self.written.first().is_some_and(|file| file.last < first) {
+            self.disk.remove(&self.written.remove(0).name).map_err(LogError::Disk)?;
+        }
         self.since = self.records.range(self.since..).next().map_or(self.since, |(first, _)| *first);
         Ok(())
     }
@@ -84,7 +126,20 @@ impl<D: Disk> Receipts<D> {
     }
 
     pub fn place(&self, transaction: &Hash) -> Option<(u64, u64)> {
-        self.places.get(transaction).copied()
+        self.places.get(transaction).copied().or_else(|| self.written.iter().rev().find_map(|file| self.place_in(file, transaction)))
+    }
+
+    fn place_in(&self, file: &Written, transaction: &Hash) -> Option<(u64, u64)> {
+        // It is in this page, or at the start of the next one.
+        let from = file.firsts.partition_point(|first| *first < begin(transaction)).saturating_sub(1) * PAGE;
+        let bytes = self.disk.read_at(&file.name, 16 * from as u64, 16 * (2 * PAGE).min(file.count - from)).ok()?;
+        bytes.chunks(16).filter(|entry| entry[..8] == transaction[..8]).find_map(|entry| {
+            let place = u64::from_be_bytes(entry[8..].try_into().ok()?);
+            let (number, at) = (place >> 24, place & 0xff_ffff);
+            // Another one may begin like it.
+            let (_, hashes, _) = decode(&self.log.read(*self.records.get(&number)?).ok()?).ok()?;
+            (hashes.get(at as usize) == Some(transaction)).then_some((number, at))
+        })
     }
 
     /// Nothing if they aren't kept, or if the disk doesn't give them.
@@ -92,6 +147,10 @@ impl<D: Disk> Receipts<D> {
         let bytes = self.log.read(*self.records.get(&number)?).ok()?;
         decode(&bytes).ok().map(|(.., receipts)| receipts)
     }
+}
+
+fn begin(hash: &Hash) -> u64 {
+    u64::from_be_bytes(hash[..8].try_into().unwrap())
 }
 
 fn encode(number: u64, hashes: &[Hash], receipts: &[Receipt]) -> Vec<u8> {

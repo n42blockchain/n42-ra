@@ -138,7 +138,7 @@ gzip -k -f log
 两种情况看起来像问题,其实正常:
 
 - 追赶时取回的区块不打印 `final` 行,所以日志里会缺号。这些区块用 `eth_getBlockByNumber` 问本机节点,再比较哈希。
-- 启动或重新连上时会有几行 `odd: view ... made a block final that isn't known here`:它刚听说一个还没取回的区块。
+- 启动或重新连上时会有几行 `odd: view ... made a block final that isn't known here, so it is fetched ...`:它刚听说一个还没取回的区块。
 
 ## 第一次的结果(2026-12-24)
 

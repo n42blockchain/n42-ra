@@ -44,10 +44,10 @@
   with made-up blocks of 4,000 and of 40,000 writes, and not yet with other clients. Full blocks of 480 million
   gas with the cheapest writes leave only about 8 states. Receipts and logs are kept only while `--http` is on, and not of a block with
   more than 8 MiB of them, which needs over 60 million gas. The others are missing, and a question about them gets an error too, or `null` if it names a transaction. They are never
-  removed, all their places are in memory, and a start reads them all. On disk they take about 160 bytes a transaction, by 3232 small ones
+  removed but by `--keep`. The places of the last 262,144 transactions are in memory, those of older ones in files, and a start reads all receipts and makes these files again. On disk they take about 160 bytes a transaction, by 3232 small ones
   in 237 blocks. A fault of their disk stops the member, as any other does.
   Questions run on the thread that runs the blocks: one of them can hold it for a call of a block's gas, and all together for a
-  fifth of the time. Under a flood of such calls an answer took up to 15 s, and the member still led in time. There are at most 32 callers, and others are refused, 1 MiB in a question, 100,000 blocks, 10,000 logs and about 16 MiB in an answer.
+  fifth of the time. Under a flood of such calls an answer took up to 15 s, and the member still led in time. There are at most 32 callers, and others are refused, 1 MiB in a question, which may come as gzip, without a name in its head, and counts unpacked, 100,000 blocks, 10,000 logs and about 16 MiB in an answer.
   Pages in a browser get none. `pending` is the same as `latest`, except for a nonce, which counts the pool.
   `eth_syncing` relies on the heights that peers tell, which may be old. `n42_getProof` gives the proofs of the state's binary tree, as n42-rs does, not of a
   key that isn't there, and not after the latest final block, as no final header has that root yet. The hashes that it needs are kept only while `--http` is on, 64 KiB for
@@ -57,16 +57,17 @@
   Estimates may differ between clients: some give the least gas that suffices, some allow 1.5 % more, some give at least 21000.
   Calls with blobs, a price for them, or a moved or replaced precompile get an error. Nothing here signs, and nothing will.
 - **JSON-RPC follows Ethereum's [execution-apis](https://github.com/ethereum/execution-apis),** and geth or reth where that says nothing. It differs on purpose in this:
-  - A block shows its header's own fields, so that anybody can compute its hash: `sha3Uncles` is zero, `mobileRegistryRoot` is one more, and `withdrawals` are rewards in wei.
+  - A block shows its header's own fields, so that anybody can compute its hash: `sha3Uncles` is zero, `mobileRegistryRoot` is one more, and `withdrawals` are rewards, in gwei and with twice the block's number and the place as `index`, so that no two in the chain have the same. `withdrawalsRoot` is of the block's own bytes, which have the place alone and wei.
   - `eth_createAccessList` doesn't name the block's maker unless its slots are read, as every call reads that account to pay it.
   - `debug_trace*` without a tracer is refused. Ethereum's default there is the log of all opcodes.
   - `eth_capabilities` counts a transaction as gone if its receipt is, as nobody finds it by its hash then. The state is there for 256 blocks, or for fewer if these changed much, as `oldestBlock` shows.
-  - `eth_config` gives the genesis file's numbers for blobs, though no block may have any, and leaves out the contract for deposits, as nobody can deposit here.
+  - `eth_config` gives the genesis file's numbers for blobs, though no block may have any, and leaves out the contract for deposits, as only a genesis file could put one there.
   - `eth_sendRawTransactionSync` waits 20 s at most, and takes one of the 32 places for callers as long. A nonce with a gap before it waits too, and has no error of its own.
   - `eth_simulateV1` shows blocks as this chain has them, so `stateRoot`, `gasUsed`, `receiptsRoot`, `logsBloom` and `requestsHash` of each are those after the block before it. The state's root after a
     simulated block isn't computed, so from the second one on `stateRoot` is zero, and `hash` is that of such a header. `mixHash` stays zero, also with another `prevRandao`, `parentBeaconBlockRoot` is zero, and
     there are no rewards. All calls together may use the gas of one `eth_call`, 2^24 for their work, and get the error -38026 beyond that. So does a call that names more gas than is left, and one that names none has what is left. No more than 256 blocks, 8 MiB of outputs and logs, and 64 KiB
     in a code are allowed. `withdrawals`, `blobBaseFee`, a moved or replaced precompile, and another code for the four contracts that each block calls are refused.
+  - Whether an address has storage and nothing else, so that no contract can be created there (EIP-7610), is asked of the state alone. Overrides of an account change nothing about it.
   - `eth_simulateV1` takes no notice of `traceTransfers`, as each transfer of ether has a log here anyway (EIP-7708), and its calls have no `maxUsedGas`.
   - With another `number` for its block, `eth_call` still gets only the hashes up to the block that it names from BLOCKHASH. It fails if the contract asks for a later one of the 256 before the other `number`. All further away are zero, as always.
   - Whoever subscribes to whole pending transactions misses some if more than 16 MiB of them came since its last turn, of which there are five a second.
@@ -80,13 +81,15 @@
   After each question the thread is free of them for four times as long as it took. A trace runs a whole block again, so a member refuses one that may take more than 30 million gas. A node without a key doesn't.
 - **`peers` has one lock for its router.** RPCs are read and hashed, and long messages framed, outside of it. A vote
   still can't overtake a block that is already on its way on the same stream.
-- **`n42` gives its state to others with `--give-state`.** It offers the last 256 final blocks at most, and only those that became final since its start.
-  An answer has about 1 MiB, as it is made on the thread that checks proposals. A peer gets 32 MiB a second after the first 128 MiB, but a new connection counts anew.
-  All peers together get a fifth of that thread's time. So while somebody keeps asking, an honest node gets the state more slowly, or not at all from this giver.
-  The first question about a block costs the most: a vote may wait 0.15 s for it with 100 million slots, and about 1 s with a billion. What was found is kept for one block, in 17 MiB or 166 MiB, so whoever asks about two in turn makes each question cost that. No other client has read these pieces yet.
+- **`n42` gives its state to others with `--give-state`.** It offers the last 256 final blocks at most, and only those that became final since its start. If it began with the state of others itself, it needs 256 blocks after that first, as whoever takes a state needs so many headers.
+  An answer with the state has about 1 MiB, as it is made on the thread that checks proposals. A peer gets 32 MiB a second after the first 128 MiB, and all behind one address together get as much.
+  All peers together get a fifth of that thread's time, and a refusal says after how long to ask again.
+  With the state it also answers `commit_qc/1` and `bodies_by_range/2`, which other clients need for the headers. These have no such limit, like `bodies_by_range/1`, as other clients catch up with them; only a question for headers alone counts like one for the state. Each answer reads up to 32 MiB of blocks and one more. So while somebody keeps asking, an honest node gets the state more slowly, or not at all from this giver.
+  The first question about a block costs the most: a vote may wait 0.15 s for it with 100 million slots, and about 1 s with a billion. What was found is kept for one block, in 17 MiB or 166 MiB, so whoever asks about two in turn makes each question cost that. gov5 has taken a state from these pieces, a small one.
+  `--give-state` belongs on a node without a key: `commit_qc/1` and `bodies_by_range/2` have no limit of their own, and are answered on the thread that also votes.
 - **A node that began with `--import` relies on the committee for all before that.** It takes the state after a block from files that another client wrote, and what it can't check it names in its last line.
   It compares the root only after it wrote the state, so files with wrong contents can fill the disk before they are refused. Start with an empty folder again then.
-  The body of the block after the state has to be among them. It holds the whole state and all of `qmdb.bin` in memory while it reads: the size of that file, which grows with each write of the chain, and 1 to 2 GiB more for 7 million entries. A member needs `--floor` for its first start there. If the others run, it waits for a commit above that. If all begin anew
+  The body of the block after the state has to be among them. It holds the whole state in memory while it reads, which took 1.5 GiB for 7 million entries, however long `qmdb.bin` is. A member needs `--floor` for its first start there. If the others run, it waits for a commit above that. If all begin anew
   from the same files, or beside members that go on, under the conditions that the usage text of `n42` names, each has to say so with `--consensus.first-start-head`, or all wait for ever. The word is only taken while nothing has started in the folder. No program sees that the key started in another folder,
   or in a copy of this one, so it may be given only once for each key, and after a loss the member has to wait for the others. Nothing tells whether the other members
   really begin anew too, or hold the last commit: that is for the operators. They give up all views up to the floor first, which takes one time limit for each tenure.
@@ -94,12 +97,12 @@
   A header may show the commit of a block more than 255 blocks before the state. Then this node waits until a header here, or its record, shows the commit of the block itself.
   JSON-RPC gives the error 4444 for `latest` until the first final block after the state.
 - **A state that an earlier version kept is made again from the blocks.** So after `--keep` has removed the first ones, a folder of that version can't go on: a member needs an empty one, all blocks from a node that still has them, or an import, and a floor.
-- **A node that began with `--take-state` relies on the committee for all before that.** It checks that the state is the one under the root in a header with a commit, and never ran the blocks that led there.
+- **A node that began with `--take-state` relies on the committee for all before that.** For its start, a member's floor and `--consensus.first-start-head` the same holds as for `--import` above. Two members that take a state may get different blocks. So if all begin anew, compare the number and hash that each was told before the first start; an import from one bundle is the plainer way there. It checks that the state is the one under the root in a header with a commit, and never ran the blocks that led there.
   It has no blocks up to that one. If its state is damaged later, it has to be fetched again into a new folder. It doesn't notice a commit in conflict with its blocks if that comes late, as it may be of a block from before.
   A header may show the commit of a block more than 255 blocks before the state. Then this node waits until a header here, or its record, shows the commit of the block itself. It asks one question at a time, and all of the state has to come while the givers still offer it after the same block, which is for their next 256 blocks at most; else it begins again.
-  A giver has 15 minutes for its headers and pages together, which is enough with 400 KiB in a second. Without a peer that gives a whole state it tries for ever, and says so.
+  A giver has 15 minutes for its headers and pages together, which is enough with 400 KiB in a second. Without a peer that gives a whole state, or with a wrong `--consensus.void-views`, it tries for ever, and says so. If it is cut off it can begin again in the same folder, but not in the short moment from the block after the state to the end: then it needs an empty one. The peer chooses after which block the state is, and it may be an old one: compare the block and view that are shown with those of others before a member starts there.
   JSON-RPC gives the error 4444 for `latest` until the first final block after the state. Others can't take a state from it first until it has 256 blocks or more of its own, as they need that many headers.
-  What it has checked doesn't stay over a restart. The headers come with their whole blocks, up to 300 of them, as `commit_qc/1` isn't there yet. It was tried over TCP only with small states of ra's own.
+  What it has checked doesn't stay over a restart. The headers come with their whole blocks, up to 300 of them, as ra itself doesn't ask for `commit_qc/1`. It was tried over TCP with a small state of gov5's, and with 7.2 million slots between nodes of ra.
 - **If all blocks run again, the state takes all its room again.** That is so after an upgrade that changes the form of the snapshot. The room of dead entries had been given back, and it comes back
   only at the second snapshot after the last start, so after up to 1000 blocks. Until then it takes about 160 bytes for each write of an account or a slot so far: with 105 million of them the folder grew from 5.9 to 16.2 GB.
   So look at the length of the files in `state` with `ls -l` before an upgrade, which is what they will take, and have that much room.
@@ -130,7 +133,7 @@
 - **Strangers can still cost a member of `n42` some time.** Its answers to questions for certificates and reports cost signatures, and
   only their number is limited. How much that is hasn't been measured. Members have to be named in the command line, or false
   messages from their address, also of others there, shut them out for up to a minute.
-- **A wrong `--consensus.void-views` can't be mended in a folder.** The first start or `--import` checks it, unless the head comes only later or
+- **A wrong `--consensus.void-views` can't be mended in a folder.** The first start, `--import` or `--take-state` checks it, unless the head comes only later or
   lies below the folder's first block, and says so. All nodes have to have the same one: compare the line `void views`. `follow` doesn't know it.
 - **A record of the first form (`n42reco1`) isn't taken, and none whose lock or last commit doesn't verify, or whose lock is older than its last vote to commit.** The member doesn't start then. The version that made it can go on with
   one that is sound. There is no way yet to take it over: a throwaway chain that needs the new version begins anew. Never move a record away, and never put an older one back.

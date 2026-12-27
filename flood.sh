@@ -26,7 +26,7 @@ for me in 0 1 2 3; do
   started+=($!)
 done
 # The last final block of the member that is furthest behind.
-last() { for at in 0 1 2 3; do awk '$1 == "final" { n = $2 } END { print n + 0 }' "$folder/log-$at"; done | sort -n | head -n 1; }
+last() { for at in 0 1 2 3; do awk '$2 == "final" { n = $3 } END { print n + 0 }' "$folder/log-$at"; done | sort -n | head -n 1; }
 sleep 12
 first=$(last); sleep 20; quiet=$(($(last) - first))
 for at in 0 1 2 3; do
@@ -47,4 +47,4 @@ fi
  loud=$(($(last) - first)); sleep 1
 cat "$folder"/stranger-*
 echo "final blocks: $quiet in 20 quiet seconds, $loud in 30 s under $MODE"
-[ "$quiet" -ge 10 ] && [ $((loud * 20 * 3)) -ge $((quiet * 30 * 2)) ] || { grep -h '^odd\|^view' "$folder"/log-* | tail -n 8; echo "FAILED"; exit 1; }
+[ "$quiet" -ge 10 ] && [ $((loud * 20 * 3)) -ge $((quiet * 30 * 2)) ] || { grep -h 'Z odd\|Z view' "$folder"/log-* | tail -n 8; echo "FAILED"; exit 1; }
