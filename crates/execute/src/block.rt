@@ -173,7 +173,7 @@ pub(crate) fn run(world: &mut World, block: &Block<'_>, known: &[Read]) -> Resul
     let before = block.number.checked_sub(1).ok_or(Refusal::NotSupported("genesis"))?;
     world.follow(before, block.parent);
     let head = head_of(block);
-    begin(world, block, &head)?;
+    begin(world, block, &head, &mut Places::new())?;
 
     let (mut receipts, mut ahead) = (Vec::new(), 0);
     let (mut gas, mut to_try) = (BlockGas::default(), block.gas_limit);
@@ -189,7 +189,7 @@ pub(crate) fn run(world: &mut World, block: &Block<'_>, known: &[Read]) -> Resul
                     ahead += 1;
                     tried.done
                 }
-                _ => run_one(world, block, &head, &gas, receipts.len(), transaction.clone())?,
+                _ => run_one(world, block, &head, &gas, receipts.len(), transaction.clone(), &mut Places::new())?,
             };
             receipts.push(settle(world, block, &mut gas, done));
         }
@@ -197,7 +197,7 @@ pub(crate) fn run(world: &mut World, block: &Block<'_>, known: &[Read]) -> Resul
 
     // EIP-7002 and EIP-7251.
     let mut requests = deposits(&receipts)?;
-    requests.extend(collect(world, &head, &[(1, WITHDRAWALS), (2, CONSOLIDATIONS)])?);
+    requests.extend(collect(world, &head, &[(1, WITHDRAWALS), (2, CONSOLIDATIONS)], &mut Places::new())?);
     // No balance goes above the largest number: the rest is gone, and the block is good. The same goes for all ether that moves.
     for (address, amount) in block.rewards {
         let mut account = world.account(address);
@@ -207,23 +207,23 @@ pub(crate) fn run(world: &mut World, block: &Block<'_>, known: &[Read]) -> Resul
     Ok(Ran { receipts, requests, gas_used: gas.regular.max(gas.state), ahead })
 }
 
-/// EIP-4788 and EIP-2935. On Ethereum too, it doesn't matter whether these two succeed.
-pub fn begin(world: &mut World, block: &Block<'_>, head: &evm::Block) -> Result<(), Refusal> {
+/// EIP-4788 and EIP-2935. On Ethereum too, it doesn't matter whether these two succeed. What they read is added to `read`, also in the next two.
+pub fn begin(world: &mut World, block: &Block<'_>, head: &evm::Block, read: &mut Places) -> Result<(), Refusal> {
     for (address, value) in [(BEACON_ROOTS, block.evidence_root), (HISTORY, block.parent)] {
-        let (_, _, changes) = run_system(world, head, address, value.to_vec())?;
+        let (_, _, changes) = watch(world, read, |world| run_system(world, head, address, value.to_vec()))?;
         world.apply(changes);
     }
     Ok(())
 }
 
 /// The requests that these contracts give at the end of a block, each behind its kind.
-pub fn collect(world: &mut World, head: &evm::Block, contracts: &[(u8, Address)]) -> Result<Vec<Vec<u8>>, Refusal> {
+pub fn collect(world: &mut World, head: &evm::Block, contracts: &[(u8, Address)], read: &mut Places) -> Result<Vec<Vec<u8>>, Refusal> {
     let mut requests = Vec::new();
     for (kind, address) in contracts {
         if world.account(address).code_hash == no_account().code_hash {
             return Err(Refusal::Requests);
         }
-        let (end, output, changes) = run_system(world, head, *address, Vec::new())?;
+        let (end, output, changes) = watch(world, read, |world| run_system(world, head, *address, Vec::new()))?;
         if end != End::Good {
             return Err(Refusal::Requests);
         }
@@ -273,13 +273,21 @@ pub fn read_all(transactions: &[Vec<u8>], chain: u64) -> Vec<Read> {
     by_parts(transactions, 8, |part| Transaction::read_some(part, chain))
 }
 
-/// An account, or one of its slots.
-type Place = (Address, Option<Hash>);
+/// Accounts, and slots of them.
+pub type Places = BTreeSet<(Address, Option<Hash>)>;
 
 /// The state, and what a transaction has read of it.
 struct Watched<'a> {
     world: &'a World,
-    read: RefCell<BTreeSet<Place>>,
+    read: RefCell<Places>,
+}
+
+/// Runs something on the state, and adds what it read.
+fn watch<T>(world: &World, read: &mut Places, run: impl FnOnce(&Watched<'_>) -> T) -> T {
+    let watched = Watched { world, read: RefCell::new(std::mem::take(read)) };
+    let result = run(&watched);
+    *read = watched.read.into_inner();
+    result
 }
 
 impl Source for Watched<'_> {
@@ -311,7 +319,7 @@ impl Source for Watched<'_> {
 pub(crate) struct Tried {
     done: evm::Done,
     gas: u64,
-    read: BTreeSet<Place>,
+    read: Places,
 }
 
 /// Runs the transactions of a batch side by side, and changes nothing. `None` says that one has to run in its turn, whatever the reason.
@@ -332,11 +340,11 @@ pub(crate) fn try_all(world: &World, block: &Block<'_>, head: &evm::Block, reads
             return None;
         }
         let transaction = check(world, block, &BlockGas::default(), Read::clone(read)).ok()?;
-        let watched = Watched { world, read: RefCell::new(BTreeSet::new()) };
-        let mut done = evm::run(&watched, head, &transaction, None).ok()?;
+        let mut read = Places::new();
+        let mut done = watch(world, &mut read, |world| evm::run(world, head, &transaction, None)).ok()?;
         // Nobody asks for it, and a batch of them can be long.
         done.output = Vec::new();
-        Some(Tried { done, gas: transaction.gas, read: watched.read.into_inner() })
+        Some(Tried { done, gas: transaction.gas, read })
     })
 }
 
@@ -358,14 +366,23 @@ pub fn transact(
     gas: &mut BlockGas,
     at: usize,
     transaction: Read,
+    read: &mut Places,
 ) -> Result<Receipt, Refusal> {
-    let done = run_one(world, block, head, gas, at, transaction)?;
+    let done = run_one(world, block, head, gas, at, transaction, read)?;
     Ok(settle(world, block, gas, done))
 }
 
-fn run_one(world: &World, block: &Block<'_>, head: &evm::Block, gas: &BlockGas, at: usize, transaction: Read) -> Result<evm::Done, Refusal> {
+fn run_one(
+    world: &World,
+    block: &Block<'_>,
+    head: &evm::Block,
+    gas: &BlockGas,
+    at: usize,
+    transaction: Read,
+    read: &mut Places,
+) -> Result<evm::Done, Refusal> {
     let transaction = check(world, block, gas, transaction).map_err(|reason| Refusal::Transaction(at, reason))?;
-    Ok(evm::run(world, head, &transaction, None)?)
+    Ok(watch(world, read, |world| evm::run(world, head, &transaction, None))?)
 }
 
 /// Writes what a transaction did.
