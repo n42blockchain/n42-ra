@@ -1,5 +1,6 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,8 +11,9 @@ use eth_block::header::Header;
 use eth_block::run::{make, BUILDER_DEPOSITS, BUILDER_EXITS};
 use execute::block::{CONSOLIDATIONS, WITHDRAWALS};
 use execute::transaction::Transaction;
-use eth_wire::blocks::{HeaderQuestion, Start};
-use eth_wire::fork::ForkId;
+use eth_wire::blocks::{ask_headers, bodies, HeaderQuestion, Start, BODIES, GET_BODIES, GET_HEADERS};
+use eth_wire::eth::{ask, status, Range, STATUS};
+use eth_wire::fork::{Chain, ForkId};
 use profile::Hash;
 use profile::json::{parse, parse_escaped, Json};
 use profile::number::U256;
@@ -21,7 +23,7 @@ use rpc::http::Service;
 use rpc::shape::data;
 
 use crate::answer::Answers;
-use crate::peer::{blocks_for, chain, headers_for, node, start, unknown, MOST_BLOCKS, MOST_CALLERS};
+use crate::peer::{blocks_for, chain, headers_for, meet, node, run, start, unknown, Peer, MOST_BLOCKS, MOST_CALLERS};
 use crate::{genesis, token};
 
 #[test]
@@ -238,6 +240,87 @@ fn headers_of_a_fetch_lead_to_a_known_block() {
     let numbers = |places: &[usize]| unknown(&engine, blocks[3].header.hash(), headers(places)).map(|found| found.iter().map(|header| header.number).collect::<Vec<u64>>());
     assert_eq!((numbers(&[3, 2, 1, 0]), numbers(&[3, 2, 1]), numbers(&[3, 2]), numbers(&[])), (Ok(vec![2, 3, 4]), Ok(vec![2, 3, 4]), Ok(Vec::new()), Ok(Vec::new())));
     assert!(numbers(&[2, 1]).is_err() && numbers(&[3, 1]).is_err() && numbers(&[3, 2, 1, 1]).is_err());
+}
+
+/// A body without the one before it isn't run, and the engine still wants what it wanted.
+#[test]
+fn bodies_may_be_left_out() {
+    let blocks = grow(&mut engine_with(1), 4, 1);
+    let mut engine = engine_with(1);
+    engine.missing = Some([9; 32]);
+    [0, 3].iter().for_each(|at| assert!(run(&mut engine, blocks[*at].clone()).is_ok()));
+    assert!(engine.knows(&blocks[0].header.hash()) && !engine.knows(&blocks[3].header.hash()) && engine.wanted() == Some([9; 32]));
+}
+
+/// Nobody answers at the node, and one that calls could give the blocks.
+#[test]
+fn callers_do_not_come_before_nodes() {
+    let mut full = engine_with(1);
+    let blocks = grow(&mut full, 2, 1);
+    let engine = Arc::new(Mutex::new(engine_with(1)));
+    let gone = start(engine.clone(), anywhere(), Vec::new()).unwrap().enode.replace("127.0.0.1", "127.0.0.2");
+    let network = start(engine.clone(), anywhere(), vec![node(&gone).unwrap()]).unwrap();
+    start(Arc::new(Mutex::new(full)), anywhere(), vec![node(&network.enode).unwrap()]).unwrap();
+    assert_eq!(wait(&engine, &blocks[1], Duration::from_secs(4)), Status::Syncing);
+    assert_eq!(network.count.load(Ordering::SeqCst), 1);
+}
+
+/// What a peer does after Hello, against an engine that wants the block after those that the peer has. Says whether it was sent away within so long.
+fn is_refused(most: u64, act: impl Fn(&mut Peer<'_>, &[Block], &dyn Fn(u64) -> Vec<u8>)) -> bool {
+    let mut full = engine_with(1);
+    let blocks = grow(&mut full, 6, 30_000);
+    let engine = Arc::new(Mutex::new(engine_with(1)));
+    engine.lock().unwrap().take(blocks[0].clone()).unwrap();
+    engine.lock().unwrap().take(blocks[5].clone()).unwrap();
+    let chain = chain(&full);
+    let range = Range { earliest: 0, latest: 0, hash: chain.genesis };
+    let own = start(Arc::new(Mutex::new(full)), anywhere(), Vec::new()).unwrap();
+    let (key, at) = node(&start(engine, anywhere(), Vec::new()).unwrap().enode).unwrap();
+    let mut peer = meet(&own, TcpStream::connect(at).unwrap(), Some(key), Instant::now() + Duration::from_secs(5)).ok().unwrap();
+    act(&mut peer, &blocks, &|network| status(69, &Chain { network, genesis: chain.genesis, forks: Vec::new() }, &range, 0));
+    let until = Instant::now() + Duration::from_secs(most);
+    while peer.next(until).is_ok() {}
+    Instant::now() < until
+}
+
+#[test]
+fn a_peer_has_to_keep_the_order() {
+    assert!(!is_refused(3, |peer, _, status| peer.send_eth(STATUS, &status(7)).ok().unwrap()));
+    assert!(is_refused(3, |peer, _, status| peer.send_eth(STATUS, &status(8)).ok().unwrap()));
+    assert!(is_refused(3, |peer, _, status| (0..2).for_each(|_| peer.send_eth(STATUS, &status(7)).ok().unwrap())));
+    // Bodies where headers are asked for.
+    assert!(is_refused(3, |peer, _, status| {
+        peer.send_eth(STATUS, &status(7)).ok().unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while peer.next(until).ok().unwrap()[0] != 0x10 + GET_HEADERS {}
+        peer.send_eth(BODIES, &bodies(0, &[])).ok().unwrap();
+    }));
+}
+
+/// It asks something again and again, but doesn't answer.
+#[test]
+fn a_fetch_ends_in_time() {
+    assert!(is_refused(1, |peer, _, status| {
+        peer.send_eth(STATUS, &status(7)).ok().unwrap();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(35) && peer.send_eth(GET_HEADERS, &ask_headers(1, &HeaderQuestion { start: Start::Number(0), most: 1, skip: 0, falls: false })).is_ok() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }));
+}
+
+/// It asks for much, and takes a little of it now and then.
+#[test]
+fn an_answer_has_to_be_taken_in_time() {
+    assert!(is_refused(10, |peer, blocks, status| {
+        peer.send_eth(STATUS, &status(7)).ok().unwrap();
+        (0..20).for_each(|_| peer.send_eth(GET_BODIES, &ask(1, &[blocks[0].header.hash(); 3])).ok().unwrap());
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(14) {
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = peer.next(Instant::now());
+        }
+    }));
 }
 
 /// Those that say nothing are sent away, and until then they don't keep more than their number of places.

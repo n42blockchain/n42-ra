@@ -42,8 +42,8 @@ const TICK: Duration = Duration::from_millis(50);
 const START: Duration = Duration::from_secs(5);
 /// A peer that is silent for so long gets a Ping, and is given up after four times that.
 const QUIET: Duration = Duration::from_secs(15);
-/// For a whole fetch.
-const FETCH: Duration = Duration::from_secs(60);
+/// For a whole fetch. The next one goes on after the blocks that it has brought.
+const FETCH: Duration = Duration::from_secs(30);
 /// Between two of them from one peer, and between two attempts to reach a node.
 const REST: Duration = Duration::from_secs(1);
 
@@ -146,8 +146,32 @@ impl Network {
 }
 
 /// `to` is the key of the node if this side has called it.
-fn talk(network: &Network, mut socket: TcpStream, to: Option<PublicKey>) -> Result<(), Refused> {
+fn talk(network: &Network, socket: TcpStream, to: Option<PublicKey>) -> Result<(), Refused> {
     let until = Instant::now() + START;
+    let mut peer = meet(network, socket, to, until)?;
+    let (range, time) = {
+        let engine = network.engine();
+        let (hash, good) = engine.chain(engine.head).next().ok_or(Refused)?;
+        (Range { earliest: 0, latest: good.block.header.number, hash }, good.block.header.time)
+    };
+    peer.send_eth(STATUS, &status(VERSION, &network.chain, &range, time))?;
+    loop {
+        match read(&peer.next(until)?)? {
+            Message::Ping => peer.send(&pong())?,
+            Message::Eth(STATUS, data) => {
+                read_status(&data, VERSION, &network.chain, &range, time)?;
+                network.count.fetch_add(1, Ordering::SeqCst);
+                let end = peer.follow();
+                network.count.fetch_sub(1, Ordering::SeqCst);
+                return end;
+            }
+            _ => return Err(Refused),
+        }
+    }
+}
+
+/// All until both have said Hello.
+pub(crate) fn meet(network: &Network, mut socket: TcpStream, to: Option<PublicKey>, until: Instant) -> Result<Peer<'_>, Refused> {
     socket.set_read_timeout(Some(TICK)).map_err(|_| Refused)?;
     socket.set_write_timeout(Some(START)).map_err(|_| Refused)?;
     socket.set_nodelay(true).map_err(|_| Refused)?;
@@ -169,28 +193,10 @@ fn talk(network: &Network, mut socket: TcpStream, to: Option<PublicKey>) -> Resu
         }
     };
     let (sender, receiver) = connect(&own, &other, to.is_some(), &sent, &received, MOST);
-    let mut peer = Peer { network, socket, bytes, sender, receiver };
+    let mut peer = Peer { network, is_node: to.is_some(), socket, bytes, sender, receiver };
     peer.send(&hello(NAME, &[VERSION], &network.key.public()))?;
     let Message::Hello { eth: Some(VERSION), .. } = read_first(&peer.next(until)?, &[VERSION], &other.key)? else { return Err(Refused) };
-    let (range, time) = {
-        let engine = network.engine();
-        let (hash, good) = engine.chain(engine.head).next().ok_or(Refused)?;
-        (Range { earliest: 0, latest: good.block.header.number, hash }, good.block.header.time)
-    };
-    peer.send_eth(STATUS, &status(VERSION, &network.chain, &range, time))?;
-    loop {
-        match read(&peer.next(until)?)? {
-            Message::Ping => peer.send(&pong())?,
-            Message::Eth(STATUS, data) => {
-                read_status(&data, VERSION, &network.chain, &range, time)?;
-                network.count.fetch_add(1, Ordering::SeqCst);
-                let end = peer.follow();
-                network.count.fetch_sub(1, Ordering::SeqCst);
-                return end;
-            }
-            _ => return Err(Refused),
-        }
-    }
+    Ok(peer)
 }
 
 /// The next packet of the handshake.
@@ -221,8 +227,10 @@ fn fill(socket: &mut TcpStream, bytes: &mut Vec<u8>, until: Instant) -> Result<(
     }
 }
 
-struct Peer<'a> {
+pub(crate) struct Peer<'a> {
     network: &'a Network,
+    /// Whether this side has called it.
+    is_node: bool,
     socket: TcpStream,
     /// What has come and isn't read yet.
     bytes: Vec<u8>,
@@ -251,11 +259,19 @@ struct Fetch<'a> {
 
 impl<'a> Peer<'a> {
     fn send(&mut self, message: &[u8]) -> Result<(), Refused> {
-        let frame = self.sender.frame(message).ok_or(Refused)?;
-        self.socket.write_all(&frame).map_err(|_| Refused)
+        let (frame, until) = (self.sender.frame(message).ok_or(Refused)?, Instant::now() + START);
+        let mut rest = &frame[..];
+        while !rest.is_empty() {
+            match self.socket.write(rest) {
+                Ok(count) if count > 0 && Instant::now() < until => rest = &rest[count..],
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                _ => return Err(Refused),
+            }
+        }
+        Ok(())
     }
 
-    fn send_eth(&mut self, id: u8, data: &[u8]) -> Result<(), Refused> {
+    pub(crate) fn send_eth(&mut self, id: u8, data: &[u8]) -> Result<(), Refused> {
         self.send(&eth(id, data).ok_or(Refused)?)
     }
 
@@ -268,7 +284,7 @@ impl<'a> Peer<'a> {
         Ok(message)
     }
 
-    fn next(&mut self, until: Instant) -> Result<Vec<u8>, Refused> {
+    pub(crate) fn next(&mut self, until: Instant) -> Result<Vec<u8>, Refused> {
         loop {
             if let Some(message) = self.frame()? {
                 return Ok(message);
@@ -282,7 +298,10 @@ impl<'a> Peer<'a> {
         let (mut heard, mut is_asked) = (Instant::now(), false);
         let (mut fetch, mut rest): (Option<Fetch<'a>>, Instant) = (None, heard);
         loop {
-            while let Some(message) = self.frame()? {
+            if fetch.as_ref().is_some_and(|one| Instant::now() > one.until) {
+                return Err(Refused);
+            }
+            if let Some(message) = self.frame()? {
                 (heard, is_asked) = (Instant::now(), false);
                 match read(&message)? {
                     Message::Ping => self.send(&pong())?,
@@ -296,12 +315,10 @@ impl<'a> Peer<'a> {
                     Message::Eth(id, data) => self.answer(id, &data)?,
                     _ => return Err(Refused),
                 }
+                continue;
             }
             if fetch.is_none() && Instant::now() >= rest {
                 fetch = self.begin()?;
-            }
-            if fetch.as_ref().is_some_and(|one| Instant::now() > one.until) {
-                return Err(Refused);
             }
             if !is_asked && heard.elapsed() > QUIET {
                 self.send(&ping())?;
@@ -330,8 +347,12 @@ impl<'a> Peer<'a> {
     }
 
     /// Asks for the headers before a block that the consensus client sent, if they are missing and nobody else fetches.
+    /// Callers aren't asked if there are nodes to call, for else they could keep the turn from those.
     fn begin(&mut self) -> Result<Option<Fetch<'a>>, Refused> {
         let network = self.network;
+        if !self.is_node && !network.nodes.lock().unwrap().is_empty() {
+            return Ok(None);
+        }
         let wanted = network.engine().wanted();
         let Some(wanted) = wanted else { return Ok(None) };
         if network.is_fetching.swap(true, Ordering::SeqCst) {
@@ -372,8 +393,7 @@ impl<'a> Peer<'a> {
             (fetch.headers, fetch.is_linked) = (headers, true);
         } else {
             for block in read_bodies(data, &fetch.headers)?.1 {
-                // It remembers a bad one, and all after it. Peers may leave out bodies, and it doesn't run what comes after those.
-                self.network.engine().take(block).map_err(|_| Refused)?;
+                run(&mut self.network.engine(), block)?;
             }
             let mut engine = self.network.engine();
             engine.settle();
@@ -386,6 +406,15 @@ impl<'a> Peer<'a> {
         self.send_eth(GET_BODIES, &ask(1, &hashes))?;
         Ok(Some(fetch))
     }
+}
+
+/// The engine remembers a bad one, and all after it. Peers may leave out bodies, and what comes after those isn't given to it, as it would then
+/// want the one before that.
+pub(crate) fn run(engine: &mut Engine, block: Block) -> Result<(), Refused> {
+    if engine.knows(&block.header.parent) {
+        engine.take(block).map_err(|_| Refused)?;
+    }
+    Ok(())
 }
 
 /// Those after the last known block up to the wanted one, from headers that go back from there. None if they don't go back so far.
