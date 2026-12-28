@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::gas::{self, End, Exhausted, Gas};
 use crate::machine::{address_of, Call, Context, Creation, Input, Machine};
-use crate::rules::{Amsterdam, Fork};
+use crate::rules::{Amsterdam, Fork, Name};
 use crate::state::{delegation, Changes, Source, State};
 use crate::trace::Trace;
 use crate::word::Word;
@@ -127,7 +127,7 @@ pub fn run<S: Source, F: Fork>(
     gas.left = 0;
     gas.merge(ended.gas, ended.end);
     if ended.is_account_paid && ended.end != End::Good {
-        gas.give_back(rules.new_account);
+        gas.give_back(rules, rules.new_account);
         if matches!(ended.end, End::Halt(_)) {
             gas.left = 0;
         }
@@ -149,7 +149,7 @@ pub fn run_system<S: Source, F: Fork>(
     data: Vec<u8>,
 ) -> Result<(End, Vec<u8>, Changes), NotSupported> {
     // EIP-8037: besides that gas, it has enough for 16 new slots.
-    let state_gas = 16 * block.fork.rules().new_slot;
+    let state_gas = if block.fork.rules().name < Name::Amsterdam { 0 } else { 16 * block.fork.rules().new_slot };
     let transaction = Transaction {
         sender: SYSTEM,
         nonce: 0,
@@ -203,24 +203,24 @@ fn begin<S: Source, F: Fork>(
     let value = transaction.value;
     let Some(to) = transaction.to else {
         let account = address_of(&caller, transaction.nonce);
-        let is_account_paid = state.is_empty(&account);
+        let is_account_paid = rules.name >= Name::Amsterdam && state.is_empty(&account);
         if is_account_paid {
-            gas.pay_state(rules.new_account)?;
+            gas.pay_state(rules, rules.new_account)?;
         }
         let code = transaction.data.clone();
         let own = Gas::new(gas.left, gas.reservoir);
         return Ok(Begun::Creation(Creation { opcode: 0xf0, caller, account, code, value, gas: own, is_account_paid }));
     };
     state.warm(&to);
-    let is_account_paid = !value.is_zero() && state.is_empty(&to);
+    let is_account_paid = rules.name >= Name::Amsterdam && !value.is_zero() && state.is_empty(&to);
     if is_account_paid {
-        gas.pay_state(rules.new_account)?;
+        gas.pay_state(rules, rules.new_account)?;
     }
     let mut code = state.code_of(&to);
     if let Some(delegate) = code.delegate() {
-        gas.pay(rules.warm)?;
-        if state.warm(&delegate) {
-            gas.pay(rules.cold_account_more)?;
+        let is_cold = state.warm(&delegate);
+        if rules.name >= Name::Amsterdam {
+            gas.pay(rules.warm + if is_cold { rules.cold_account_more } else { 0 })?;
         }
         code = state.code_of(&delegate);
     }
@@ -269,8 +269,11 @@ fn authorize<S: Source, F: Fork>(
         if (has_code && code.delegate().is_none()) || state.account(&signer).nonce != authorization.nonce {
             continue;
         }
-        if state.is_empty(&signer) {
-            gas.pay_state(rules.new_account)?;
+        if rules.name < Name::Amsterdam {
+            // It has paid 25,000 for each, as if there were no such account.
+            gas.refund += if state.is_empty(&signer) { 0 } else { 12_500 };
+        } else if state.is_empty(&signer) {
+            gas.pay_state(rules, rules.new_account)?;
         }
         if written.insert(signer, ()).is_none() {
             gas.pay(rules.account_write)?;
@@ -278,7 +281,7 @@ fn authorize<S: Source, F: Fork>(
         let ends = authorization.address == [0; 20];
         let had_code = state.source.account(&signer).code_hash != crypto::NO_CODE;
         if !ends && !has_code && !had_code && paid.insert(signer, ()).is_none() {
-            gas.pay_state(rules.new_delegation)?;
+            gas.pay_state(rules, rules.new_delegation)?;
         }
         state.set_code(&signer, if ends { Vec::new() } else { delegation(&authorization.address) });
         state.raise_nonce(&signer);
@@ -286,7 +289,7 @@ fn authorize<S: Source, F: Fork>(
     Ok(())
 }
 
-fn finish<S: Source, F>(
+fn finish<S: Source, F: Fork>(
     mut state: State<'_, S>,
     block: &Block<F>,
     transaction: &Transaction,
@@ -299,11 +302,11 @@ fn finish<S: Source, F>(
     let refund = (gas.refund.max(0) as u64).min(used / 5);
     let paid = (used - refund).max(transaction.floor);
     let new_state = gas.state.max(0) as u64;
-    let regular = used.saturating_sub(new_state).max(transaction.floor);
+    let regular = if block.fork.rules().name < Name::Amsterdam { paid } else { used.saturating_sub(new_state).max(transaction.floor) };
 
     let rest = transaction.price.multiply(Word::from_u64(transaction.gas.saturating_sub(paid)));
     let balance = state.account(&transaction.sender).balance;
     state.set_balance(&transaction.sender, balance.add_or_most(rest));
-    let reward = transaction.tip.multiply(Word::from_u64(paid));
+    let reward = if state.loses(&block.maker) { Word::ZERO } else { transaction.tip.multiply(Word::from_u64(paid)) };
     Done { end, output, paid, regular, state: new_state, reward, changes: state.finish(), gas: transaction.gas, trace }
 }

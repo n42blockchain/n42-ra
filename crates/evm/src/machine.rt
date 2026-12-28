@@ -8,7 +8,7 @@ use crypto::keccak256;
 
 use crate::gas::{self, words, End, Exhausted, Gas};
 use crate::precompile;
-use crate::rules::{Fork, Rules, STIPEND};
+use crate::rules::{Fork, Name, Rules, STIPEND};
 use crate::run::{Block, Transaction};
 use crate::state::{Code, Mark, Source, State};
 use crate::trace::Trace;
@@ -131,7 +131,8 @@ pub struct Machine<'a, 's, S: Source, F: Fork> {
 }
 
 impl<'a, 's, S: Source, F: Fork> Machine<'a, 's, S, F> {
-    pub fn new(state: State<'s, S>, context: Context<'a, F>) -> Machine<'a, 's, S, F> {
+    pub fn new(mut state: State<'s, S>, context: Context<'a, F>) -> Machine<'a, 's, S, F> {
+        state.is_old = context.block.fork.rules().name < Name::Amsterdam;
         Machine { state, context, trace: None, frames: Vec::new(), memory: Vec::new() }
     }
 
@@ -322,7 +323,7 @@ impl<'a, 's, S: Source, F: Fork> Machine<'a, 's, S, F> {
         let Some(frame) = self.frames.last_mut() else { return };
         frame.gas.merge(ended.gas, ended.end);
         if ended.is_account_paid && ended.end != End::Good {
-            frame.gas.give_back(rules.new_account);
+            frame.gas.give_back(rules, rules.new_account);
         }
         // The call has taken more from the stack than this adds.
         match ended.kind {
@@ -491,7 +492,10 @@ impl<'a, 's, S: Source, F: Fork> Machine<'a, 's, S, F> {
                 frame.push(self.context.transaction.blobs.get(at).map_or(Word::ZERO, |hash| Word::from_bytes(hash)))?;
             }
             0x4a => frame.push(self.context.block.blob_price)?,
-            0x4b => frame.push(Word::from_u64(self.context.block.slot))?,
+            0x4b => {
+                since(rules, Name::Amsterdam)?;
+                frame.push(Word::from_u64(self.context.block.slot))?;
+            }
             0x50 => {
                 frame.pop()?;
             }
@@ -574,6 +578,7 @@ impl<'a, 's, S: Source, F: Fork> Machine<'a, 's, S, F> {
             }
             // EIP-8024: the byte after the opcode is chosen so that it can't look like a push or a jump's target.
             0xe6 | 0xe7 => {
+                since(rules, Name::Amsterdam)?;
                 let byte = frame.byte();
                 if (91..128).contains(&byte) {
                     return Err(INVALID);
@@ -582,6 +587,7 @@ impl<'a, 's, S: Source, F: Fork> Machine<'a, 's, S, F> {
                 if opcode == 0xe6 { frame.duplicate(depth)? } else { frame.exchange(0, depth)? }
             }
             0xe8 => {
+                since(rules, Name::Amsterdam)?;
                 let byte = frame.byte();
                 if (82..128).contains(&byte) {
                     return Err(INVALID);
@@ -605,7 +611,7 @@ impl<'a, 's, S: Source, F: Fork> Machine<'a, 's, S, F> {
                 }
                 if self.state.is_empty(&heir) && !self.state.account(&frame.account).balance.is_zero() {
                     frame.gas.pay(rules.account_write)?;
-                    frame.gas.pay_state(rules.new_account)?;
+                    frame.gas.pay_state(rules, rules.new_account)?;
                 }
                 let balance = self.state.account(&frame.account).balance;
                 self.state.destroy(&frame.account, &heir);
@@ -672,7 +678,7 @@ impl<'a, 's, S: Source, F: Fork> Machine<'a, 's, S, F> {
             return Err(Exhausted.into());
         }
         let is_cold = self.state.warm_slot(&frame.account, &key);
-        frame.gas.pay(rules.warm + if is_cold { rules.cold_slot_more } else { 0 })?;
+        frame.gas.pay(rules.warm + if is_cold { rules.cold_store_more } else { 0 })?;
         let stored = self.state.store(&frame.account, &key, new);
         let (first, old) = (stored.first, stored.old);
         let is_first_change = new != old && first == old;
@@ -684,9 +690,9 @@ impl<'a, 's, S: Source, F: Fork> Machine<'a, 's, S, F> {
         }
         if first.is_zero() {
             if is_first_change {
-                frame.gas.pay_state(rules.new_slot)?;
+                frame.gas.pay_state(rules, rules.new_slot)?;
             } else if new.is_zero() {
-                frame.gas.give_back(rules.new_slot);
+                frame.gas.give_back(rules, rules.new_slot);
             }
         } else if new.is_zero() {
             frame.gas.refund += rules.slot_cleared;
@@ -724,8 +730,9 @@ impl<'a, 's, S: Source, F: Fork> Machine<'a, 's, S, F> {
         }
         let is_account_paid = opcode == 0xf1 && moves && self.state.is_empty(&to);
         if is_account_paid {
-            frame.gas.pay_state(rules.new_account)?;
+            frame.gas.pay_state(rules, rules.new_account)?;
         }
+        let is_account_paid = is_account_paid && rules.name >= Name::Amsterdam;
         let most = frame.gas.left - frame.gas.left / 64;
         let mut given = wanted.to_u64().map_or(most, |wanted| wanted.min(most));
         frame.gas.pay(given)?;
@@ -776,9 +783,9 @@ impl<'a, 's, S: Source, F: Fork> Machine<'a, 's, S, F> {
             Some(salt) => address_with_salt(&frame.account, &salt, &code),
             None => address_of(&frame.account, caller.nonce),
         };
-        let is_account_paid = self.state.is_empty(&account);
+        let is_account_paid = rules.name >= Name::Amsterdam && self.state.is_empty(&account);
         if is_account_paid {
-            frame.gas.pay_state(rules.new_account)?;
+            frame.gas.pay_state(rules, rules.new_account)?;
         }
         let given = frame.gas.left - frame.gas.left / 64;
         frame.gas.pay(given)?;
@@ -856,6 +863,11 @@ impl Frame {
     }
 }
 
+/// Before this fork the opcode was none.
+fn since(rules: &Rules, fork: Name) -> Result<(), Stop> {
+    if rules.name < fork { Err(INVALID) } else { Ok(()) }
+}
+
 /// A place or a length. No gas pays for more than this, so more is refused at once, before any sum can overflow.
 fn size(word: Word) -> Result<usize, Stop> {
     match word.to_u64() {
@@ -880,7 +892,7 @@ fn pay_for_code(rules: &Rules, gas: &mut Gas, code: &[u8]) -> Result<(), &'stati
     if code.first() == Some(&0xef) {
         return Err("invalid code: must not begin with 0xef");
     }
-    let paid = gas.pay(6 * words(code.len() as u64)).and_then(|_| gas.pay_state(rules.code_byte * code.len() as u64));
+    let paid = gas.pay(rules.code_word * words(code.len() as u64)).and_then(|_| gas.pay_state(rules, rules.code_byte * code.len() as u64));
     paid.map_err(|_| "contract creation code storage out of gas")
 }
 
@@ -920,8 +932,7 @@ fn price(rules: &Rules, opcode: u8) -> u64 {
         0x50 | 0x58..=0x5a | 0x5f => 2,
         0x5b => 1,
         0x40 => 20,
-        // Reading the code of another account costs twice, as it is apart from the account.
-        0x3b | 0x3c => 2 * rules.warm,
+        0x3b | 0x3c => rules.code_read,
         0x31 | 0x3f | 0x54 | 0x5c | 0x5d | 0xf1 | 0xf2 | 0xf4 | 0xfa => rules.warm,
         0xa0..=0xa4 => 375,
         0xff => rules.destruction,
