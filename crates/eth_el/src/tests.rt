@@ -21,7 +21,7 @@ use rpc::http::Service;
 use rpc::shape::data;
 
 use crate::answer::Answers;
-use crate::peer::{blocks_for, chain, headers_for, node, start, unknown, MOST_CALLERS};
+use crate::peer::{blocks_for, chain, headers_for, node, start, unknown, MOST_BLOCKS, MOST_CALLERS};
 use crate::{genesis, token};
 
 #[test]
@@ -72,7 +72,7 @@ fn the_engine_needs_a_token() {
     let (rules, header, state) = genesis::read(genesis).unwrap();
     let engine = Arc::new(Mutex::new(Engine::new(rules, header, state)));
     for (secret, right) in [(Some([1; 32]), "401 Unauthorized"), (None, "-32601")] {
-        let address = rpc::http::listen(0, Answers { engine: engine.clone(), secret, enode: None }).unwrap();
+        let address = rpc::http::listen(0, Answers { engine: engine.clone(), secret, peers: None }).unwrap();
         let mut socket = TcpStream::connect(address).unwrap();
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"engine_getPayloadV6","params":["0x00"]}"#;
         write!(socket, "POST / HTTP/1.1\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
@@ -112,7 +112,7 @@ fn a_transaction_with_blobs_is_shown() {
     let (hash, name) = (keccak256(&block.transactions[0]), block.header.hash());
     engine.take(block).unwrap();
     engine.head = name;
-    let answers = Answers { engine: Arc::new(Mutex::new(engine)), secret: None, enode: None };
+    let answers = Answers { engine: Arc::new(Mutex::new(engine)), secret: None, peers: None };
     let ask = |method: &str, parameters: String| answers.answer(&format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[{parameters}]}}"#), None);
     let shown = format!(r#""type":"0x3","nonce":"0x0","blockHash":{}"#, data(&name));
     let blobs = format!(r#""maxFeePerBlobGas":"0x9","blobVersionedHashes":[{0},{0}]"#, data(&[1; 32]));
@@ -175,8 +175,8 @@ fn missing_blocks_come_from_a_peer() {
     let hashes = [0, 1, 2, 3, 4, 5].map(|at| blocks[at].header.hash());
     assert_eq!((blocks_for(&full, &hashes).len(), blocks_for(&full, &[[1; 32], hashes[5]]).len()), (3, 1));
     let (full, caller, called) = (Arc::new(Mutex::new(full)), Arc::new(Mutex::new(engine_with(1))), Arc::new(Mutex::new(engine_with(1))));
-    let enode = start(called.clone(), anywhere(), Vec::new()).unwrap();
-    let enode = start(full, anywhere(), vec![node(&enode).unwrap()]).unwrap();
+    let enode = start(called.clone(), anywhere(), Vec::new()).unwrap().enode.clone();
+    let enode = start(full, anywhere(), vec![node(&enode).unwrap()]).unwrap().enode.clone();
     start(caller.clone(), anywhere(), vec![node(&format!("{enode}?discport=0")).unwrap()]).unwrap();
     for engine in [caller, called] {
         assert_eq!(wait(&engine, &blocks[5], Duration::from_secs(60)), Status::Valid(blocks[5].header.hash()));
@@ -190,7 +190,7 @@ fn a_bad_block_of_a_peer_is_remembered() {
     let blocks = grow(&mut other, 4, 1);
     let engine = engine_with(1);
     let (first, engine) = (engine.head, Arc::new(Mutex::new(engine)));
-    let enode = start(Arc::new(Mutex::new(other)), anywhere(), Vec::new()).unwrap();
+    let enode = start(Arc::new(Mutex::new(other)), anywhere(), Vec::new()).unwrap().enode.clone();
     start(engine.clone(), anywhere(), vec![node(&enode).unwrap()]).unwrap();
     assert_eq!(wait(&engine, &blocks[3], Duration::from_secs(60)), Status::Invalid(Some(first), "a bad block before it".to_string()));
     let first = engine.lock().unwrap().take(blocks[0].clone());
@@ -200,9 +200,9 @@ fn a_bad_block_of_a_peer_is_remembered() {
 #[test]
 fn a_fetch_has_a_most_number_of_blocks() {
     let mut full = engine_with(1);
-    let blocks = grow(&mut full, 1026, 0);
-    let enode = start(Arc::new(Mutex::new(full)), anywhere(), Vec::new()).unwrap();
-    for (last, most, is_good) in [(1025, 3, false), (1024, 100, true)] {
+    let blocks = grow(&mut full, MOST_BLOCKS as u64 + 2, 0);
+    let enode = start(Arc::new(Mutex::new(full)), anywhere(), Vec::new()).unwrap().enode.clone();
+    for (last, most, is_good) in [(MOST_BLOCKS + 1, 5, false), (MOST_BLOCKS, 100, true)] {
         let engine = Arc::new(Mutex::new(engine_with(1)));
         start(engine.clone(), anywhere(), vec![node(&enode).unwrap()]).unwrap();
         assert_eq!(matches!(wait(&engine, &blocks[last], Duration::from_secs(most)), Status::Valid(_)), is_good);
@@ -243,7 +243,7 @@ fn headers_of_a_fetch_lead_to_a_known_block() {
 /// Those that say nothing are sent away, and until then they don't keep more than their number of places.
 #[test]
 fn silent_callers_go() {
-    let enode = start(Arc::new(Mutex::new(engine_with(1))), anywhere(), Vec::new()).unwrap();
+    let enode = start(Arc::new(Mutex::new(engine_with(1))), anywhere(), Vec::new()).unwrap().enode.clone();
     let at = node(&enode).unwrap().1;
     let ends = |socket: &mut TcpStream, most: u64| {
         socket.set_read_timeout(Some(Duration::from_secs(most))).unwrap();
@@ -272,9 +272,43 @@ fn the_name_of_a_node_is_read() {
     for bad in [&good[1..], &good.replace("79be", "79bf"), &good.replace("0.1:", "0.1"), &good.replace('@', "")] {
         assert!(node(bad).is_none(), "{bad}");
     }
+}
+
+/// As ethereum/sync of Hive does it: the last payload and then its hash come once.
+#[test]
+fn a_node_is_added_and_gives_the_head() {
+    let mut full = engine_with(1);
+    let blocks = grow(&mut full, 6, 1);
+    let enode = start(Arc::new(Mutex::new(full)), anywhere(), Vec::new()).unwrap().enode.clone();
     let engine = Arc::new(Mutex::new(engine_with(1)));
-    let ask = |enode: Option<String>| Answers { engine: engine.clone(), secret: None, enode }.answer(r#"{"jsonrpc":"2.0","id":1,"method":"admin_nodeInfo","params":[]}"#, None);
-    assert!(ask(Some(good.to_string())).contains(&format!(r#""result":{{"enode":"{good}"}}"#)) && ask(None).contains("-32601"));
+    let mut answers = Answers { engine: engine.clone(), secret: None, peers: None };
+    let ask = |answers: &Answers, method: &str, text: &str| answers.answer(&format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":["{text}"]}}"#), None);
+    assert!(["admin_nodeInfo", "admin_addPeer"].iter().all(|method| ask(&answers, method, &enode).contains("-32601")));
+    let network = start(engine.clone(), anywhere(), Vec::new()).unwrap();
+    answers.peers = Some(network.clone());
+    assert!(ask(&answers, "admin_nodeInfo", "").contains(&format!(r#""result":{{"enode":"{}"}}"#, network.enode)));
+    assert!(ask(&answers, "net_peerCount", "").contains(r#""result":"0x0""#) && ask(&answers, "admin_addPeer", "enode").contains("-32602"));
+    // It is called once.
+    assert!((0..2).all(|_| ask(&answers, "admin_addPeer", &enode).contains(r#""result":true"#)));
+
+    let ends = |block: &Block| {
+        let state = parse(&format!(r#"{{"headBlockHash":{0},"safeBlockHash":{0},"finalizedBlockHash":{0}}}"#, data(&block.header.hash()))).unwrap();
+        assert!(engine.lock().unwrap().call("engine_forkchoiceUpdatedV2", &[state]).unwrap().contains(r#""SYNCING""#));
+        let start = Instant::now();
+        while engine.lock().unwrap().head != block.header.hash() && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        engine.lock().unwrap().head == block.header.hash()
+    };
+    // Nobody has a block that was wanted before.
+    engine.lock().unwrap().missing = Some([9; 32]);
+    assert!(ends(&blocks[2]));
+    assert_eq!(engine.lock().unwrap().take(blocks[5].clone()), Ok(Status::Syncing));
+    assert!(ends(&blocks[5]));
+    assert!(ask(&answers, "net_peerCount", "").contains(r#""result":"0x1""#));
+
+    let others: Vec<bool> = (1..=MOST_CALLERS).map(|port| ask(&answers, "admin_addPeer", &format!("{}@127.0.0.1:{port}", enode.split('@').next().unwrap())).contains("true")).collect();
+    assert!(others[..MOST_CALLERS - 1].iter().all(|one| *one) && !others[MOST_CALLERS - 1]);
 }
 
 /// The chain with which Hive asks a client by JSON-RPC, from the `tests` of ethereum/execution-apis at 074c220. Its blocks have all forks one
@@ -363,7 +397,7 @@ fn a_chain_of_all_forks_answers() {
     let (rules, header, state) = genesis::read(&std::fs::read_to_string("testdata/all-forks/genesis.json").unwrap()).unwrap();
     let mut engine = Engine::new(rules, header, state);
     crate::import(&mut engine, &std::fs::read("testdata/all-forks/chain.rlp").unwrap());
-    let answers = Answers { engine: Arc::new(Mutex::new(engine)), secret: None, enode: None };
+    let answers = Answers { engine: Arc::new(Mutex::new(engine)), secret: None, peers: None };
     let text = std::fs::read_to_string("testdata/all-forks/questions.txt").unwrap();
     let (mut name, mut question, mut count) = ("", "", 0);
     for line in text.lines() {
