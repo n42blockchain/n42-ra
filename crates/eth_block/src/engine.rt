@@ -72,6 +72,8 @@ pub struct Engine {
     made: BTreeMap<String, String>,
     /// In the order in which they came, each with its bytes in a block.
     pub pool: Vec<(Transaction, Vec<u8>)>,
+    /// The hashes of all that ever came into the pool, in this order.
+    pub arrived: Vec<Hash>,
     /// The block before the last one that came without it.
     pub missing: Option<Hash>,
     /// The last forkchoice, as long as its head isn't known.
@@ -88,7 +90,7 @@ impl Engine {
         let block = Block { header: first, transactions: Vec::new(), ommers: Vec::new(), withdrawals: Vec::new() };
         let ran = Ran { receipts: Vec::new(), requests: Vec::new(), access_list: Vec::new(), roots: Vec::new() };
         let blocks = BTreeMap::from([(head, Known::Good(Good { block, ran }))]);
-        Engine { rules, blocks, states: vec![(head, Arc::new(state))], head, safe: [0; 32], finalized: [0; 32], made: BTreeMap::new(), pool: Vec::new(), missing: None, waiting: None, blobs: BTreeMap::new() }
+        Engine { rules, blocks, states: vec![(head, Arc::new(state))], head, safe: [0; 32], finalized: [0; 32], made: BTreeMap::new(), pool: Vec::new(), arrived: Vec::new(), missing: None, waiting: None, blobs: BTreeMap::new() }
     }
 
     /// The result of a method, as JSON.
@@ -140,33 +142,8 @@ impl Engine {
                 Ok(format!("[{}]", names.collect::<Vec<String>>().join(",")))
             }
             _ if method == "eth_sendRawTransaction" => {
-                let mut transaction = parameters.first().ok_or("no transaction".to_string()).and_then(bytes).map_err(|what| (BAD_PARAMETERS, what))?;
-                let (_, good) = self.chain(self.head).next().ok_or((INTERNAL, "no head".to_string()))?;
-                let fork = self.rules.blobs_at(good.block.header.number, good.block.header.time).fork;
-                let mut blobs = Vec::new();
-                if transaction.first() == Some(&3) {
-                    let (inner, its_blobs) = blobs::read(&transaction, self.rules.chain, fork >= Name::Osaka).map_err(|what| (REFUSED, what))?;
-                    (transaction, blobs) = (inner, its_blobs);
-                }
-                let read = Transaction::read_with_blobs(&[&transaction], self.rules.chain).remove(0);
-                // The price may fall, and the limit of a block may rise.
-                let read = read.and_then(|read| read.check_by(fork.rules(), U256::ZERO, u64::MAX).map(|_| read)).map_err(|error| (REFUSED, format!("{error:?}")))?;
-                let hash = read.hash;
-                if !self.pool.iter().any(|(other, _)| other.hash == hash) {
-                    // One that still waits gives way to another with its nonce that pays more.
-                    let used = self.state(self.head).world.account(&read.sender).nonce;
-                    if let Some(at) = self.pool.iter().position(|(other, _)| other.nonce >= used && (other.sender, other.nonce) == (read.sender, read.nonce)) {
-                        let old = &self.pool[at].0;
-                        let pays_more = |new: U256, old: U256| new != old && new.subtract(old).is_some();
-                        if !pays_more(read.tip, old.tip) || !pays_more(read.fee, old.fee) || read.blobs.fee.subtract(old.blobs.fee).is_none() {
-                            return Err((REFUSED, "replacement transaction underpriced".to_string()));
-                        }
-                        self.pool.remove(at);
-                    }
-                    self.blobs.extend(blobs);
-                    self.pool.push((read, transaction));
-                }
-                Ok(format!("\"{}\"", show(&hash)))
+                let transaction = parameters.first().ok_or("no transaction".to_string()).and_then(bytes).map_err(|what| (BAD_PARAMETERS, what))?;
+                Ok(format!("\"{}\"", show(&self.send(transaction)?)))
             }
             _ if method == "testing_buildBlockV1" => {
                 let parent = parameters.first().ok_or("no parent".to_string()).and_then(array).map_err(|what| (BAD_PARAMETERS, what))?;
@@ -184,6 +161,47 @@ impl Engine {
             }
             _ => Err((UNKNOWN_METHOD, format!("the method {method} does not exist"))),
         }
+    }
+
+    /// Takes a transaction into the pool, one of type 3 with its blobs.
+    pub fn send(&mut self, mut transaction: Vec<u8>) -> Result<Hash, Failure> {
+        let (_, good) = self.chain(self.head).next().ok_or((INTERNAL, "no head".to_string()))?;
+        let fork = self.rules.blobs_at(good.block.header.number, good.block.header.time).fork;
+        let mut blobs = Vec::new();
+        if transaction.first() == Some(&3) {
+            let (inner, its_blobs) = blobs::read(&transaction, self.rules.chain, fork >= Name::Osaka).map_err(|what| (REFUSED, what))?;
+            (transaction, blobs) = (inner, its_blobs);
+        }
+        let read = Transaction::read_with_blobs(&[&transaction], self.rules.chain).remove(0);
+        // The price may fall, and the limit of a block may rise.
+        let read = read.and_then(|read| read.check_by(fork.rules(), U256::ZERO, u64::MAX).map(|_| read)).map_err(|error| (REFUSED, format!("{error:?}")))?;
+        let hash = read.hash;
+        if !self.pool.iter().any(|(other, _)| other.hash == hash) {
+            // One that still waits gives way to another with its nonce that pays more.
+            let used = self.state(self.head).world.account(&read.sender).nonce;
+            if let Some(at) = self.pool.iter().position(|(other, _)| other.nonce >= used && (other.sender, other.nonce) == (read.sender, read.nonce)) {
+                let old = &self.pool[at].0;
+                let pays_more = |new: U256, old: U256| new != old && new.subtract(old).is_some();
+                if !pays_more(read.tip, old.tip) || !pays_more(read.fee, old.fee) || read.blobs.fee.subtract(old.blobs.fee).is_none() {
+                    return Err((REFUSED, "replacement transaction underpriced".to_string()));
+                }
+                self.pool.remove(at);
+            }
+            self.blobs.extend(blobs);
+            self.pool.push((read, transaction));
+            self.arrived.push(hash);
+        }
+        Ok(hash)
+    }
+
+    /// One of the pool as `send` takes it.
+    pub fn pooled(&self, hash: &Hash) -> Option<Vec<u8>> {
+        let (one, bytes) = self.pool.iter().find(|(one, _)| one.hash == *hash)?;
+        if one.kind != 3 {
+            return Some(bytes.clone());
+        }
+        let blobs = one.blobs.hashes.iter().map(|hash| self.blobs.get(hash)).collect::<Option<Vec<&Blob>>>()?;
+        Some(blobs::write(bytes, &blobs))
     }
 
     fn show_bodies<'a>(&self, count: usize, blocks: impl Iterator<Item = Option<&'a Good>>) -> Result<String, Failure> {

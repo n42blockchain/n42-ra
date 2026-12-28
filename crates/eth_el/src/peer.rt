@@ -1,8 +1,10 @@
 //! Connections to other execution clients by RLPx and eth/69: they get headers and bodies from here, and blocks that are missing here are fetched from them.
+//! Each side names its new transactions, and the other one asks for those that it lacks.
 //!
 //! All that a peer sends is untrusted. A message has at most `MOST` bytes, and nothing of a second one is kept. Only one fetch runs at a time: its headers
 //! have to lead by their hashes from the block that the consensus client named to one that is known, and each body has to belong to one of them.
 
+use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -12,8 +14,8 @@ use std::time::{Duration, Instant};
 use eth_block::body::Block;
 use eth_block::engine::{array, Engine};
 use eth_block::header::Header;
-use eth_wire::blocks::{ask_headers, asked_headers, bodies, headers, read_bodies, read_headers, HeaderQuestion, Start, BODIES, GET_BODIES, GET_HEADERS, HEADERS, MOST_HEADERS};
-use eth_wire::eth::{ask, asked, read_status, status, Range, MOST_HASHES, STATUS};
+use eth_wire::blocks::{ask_headers, asked_headers, bodies, headers, pooled, read_bodies, read_headers, read_pooled, HeaderQuestion, Start, BODIES, GET_BODIES, GET_HEADERS, HEADERS, MOST_HEADERS};
+use eth_wire::eth::{ask, asked, news, read_news, read_status, status, Range, GET_POOLED, MOST_HASHES, NEWS, POOLED, STATUS};
 use eth_wire::fork::{Chain, Fork};
 use eth_wire::frame::{Receiver, Sender};
 use eth_wire::handshake::{connect, length, read_ack, read_auth, write_ack, write_auth, Once, Own};
@@ -32,8 +34,9 @@ pub(crate) const MOST_CALLERS: usize = 16;
 const ENOUGH: usize = 2 << 20;
 /// How many blocks a fetch has at most.
 pub(crate) const MOST_BLOCKS: usize = 4 * MOST_HEADERS as usize;
-/// Questions of eth/69 whose answers are always empty here: for transactions of the pool, and for receipts.
-const GET_POOLED: u8 = 9;
+/// Nothing more is taken from peers when the pool has so many transactions.
+const MOST_POOLED: usize = 512;
+/// A question of eth/69 whose answer is always empty here.
 const GET_RECEIPTS: u8 = 15;
 
 /// How long a connection waits for bytes before it looks what else there is to do.
@@ -297,6 +300,8 @@ impl<'a> Peer<'a> {
     fn follow(&mut self) -> Result<(), Refused> {
         let (mut heard, mut is_asked) = (Instant::now(), false);
         let (mut fetch, mut rest): (Option<Fetch<'a>>, Instant) = (None, heard);
+        // How many transactions this peer was told of, and those of its own that are to come, one by one, as an answer may leave out what is too long.
+        let (mut told, mut offered, mut is_coming) = (0, VecDeque::new(), false);
         loop {
             if fetch.as_ref().is_some_and(|one| Instant::now() > one.until) {
                 return Err(Refused);
@@ -312,6 +317,18 @@ impl<'a> Peer<'a> {
                             rest = Instant::now() + REST;
                         }
                     }
+                    Message::Eth(NEWS, data) => {
+                        let room = MOST_HASHES - offered.len();
+                        offered.extend(read_news(&data)?.into_iter().take(room));
+                    }
+                    Message::Eth(POOLED, data) => {
+                        let found = read_pooled(&data, 1)?;
+                        if std::mem::take(&mut is_coming) {
+                            // One that isn't good is no fault, as the pools have different rules.
+                            let mut engine = self.network.engine();
+                            found.into_iter().for_each(|one| drop(engine.send(one)));
+                        }
+                    }
                     Message::Eth(id, data) => self.answer(id, &data)?,
                     _ => return Err(Refused),
                 }
@@ -319,6 +336,17 @@ impl<'a> Peer<'a> {
             }
             if fetch.is_none() && Instant::now() >= rest {
                 fetch = self.begin()?;
+            }
+            told = self.tell(told)?;
+            while let Some(hash) = if is_coming { None } else { offered.pop_front() } {
+                let is_wanted = {
+                    let engine = self.network.engine();
+                    engine.pool.len() < MOST_POOLED && !engine.arrived.contains(&hash)
+                };
+                if is_wanted {
+                    self.send_eth(GET_POOLED, &ask(2, &[hash]))?;
+                    is_coming = true;
+                }
             }
             if !is_asked && heard.elapsed() > QUIET {
                 self.send(&ping())?;
@@ -340,10 +368,36 @@ impl<'a> Peer<'a> {
                 let found = blocks_for(&self.network.engine(), &hashes);
                 self.send_eth(BODIES, &bodies(id, &found))
             }
-            GET_POOLED | GET_RECEIPTS => self.send_eth(id + 1, &ask(asked(data)?.0, &[])),
+            GET_POOLED => {
+                let (id, hashes) = asked(data)?;
+                let (mut found, mut size) = (Vec::new(), 0);
+                {
+                    let engine = self.network.engine();
+                    for one in hashes.iter().filter_map(|hash| engine.pooled(hash)) {
+                        size += one.len();
+                        if size > ENOUGH && !found.is_empty() {
+                            break;
+                        }
+                        found.push(one);
+                    }
+                }
+                self.send_eth(POOLED, &pooled(id, &found))
+            }
+            GET_RECEIPTS => self.send_eth(id + 1, &ask(asked(data)?.0, &[])),
             STATUS => Err(Refused),
             _ => Ok(()),
         }
+    }
+
+    /// Names those that came into the pool after the first `told`, each in a message of its own. Returns how many have come.
+    fn tell(&mut self, told: usize) -> Result<usize, Refused> {
+        let (new, count) = {
+            let engine = self.network.engine();
+            let one = |hash: &Hash| engine.pooled(hash).map(|bytes| news(bytes.first().copied().filter(|kind| *kind < 0xc0).unwrap_or(0), bytes.len(), hash));
+            (engine.arrived[told..].iter().filter_map(one).collect::<Vec<Vec<u8>>>(), engine.arrived.len())
+        };
+        new.iter().try_for_each(|one| self.send_eth(NEWS, one))?;
+        Ok(count)
     }
 
     /// Asks for the headers before a block that the consensus client sent, if they are missing and nobody else fetches.

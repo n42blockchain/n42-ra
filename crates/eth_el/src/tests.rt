@@ -4,7 +4,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crypto::keccak256;
+use crypto::{keccak256, sha256};
+use eth_block::blobs::{write, Blob};
 use eth_block::body::Block;
 use eth_block::engine::{field, list, Engine, Status};
 use eth_block::header::Header;
@@ -12,8 +13,9 @@ use eth_block::run::{make, read_withdrawal, BUILDER_DEPOSITS, BUILDER_EXITS};
 use eth_block::state::State;
 use execute::block::{CONSOLIDATIONS, WITHDRAWALS};
 use execute::transaction::Transaction;
-use eth_wire::blocks::{ask_headers, bodies, HeaderQuestion, Start, BODIES, GET_BODIES, GET_HEADERS};
-use eth_wire::eth::{ask, status, Range, STATUS};
+use eth_wire::blocks::{ask_headers, bodies, pooled, HeaderQuestion, Start, BODIES, GET_BODIES, GET_HEADERS};
+use eth_wire::eth::{ask, asked, news, status, Range, GET_POOLED, NEWS, POOLED, STATUS};
+use eth_wire::message::{read, Message};
 use eth_wire::fork::{Chain, ForkId};
 use profile::Hash;
 use profile::json::{parse, parse_escaped, Json};
@@ -281,6 +283,80 @@ fn missing_blocks_come_from_a_peer() {
     for engine in [caller, called] {
         assert_eq!(wait(&engine, &blocks[5], Duration::from_secs(60)), Status::Valid(blocks[5].header.hash()));
     }
+}
+
+/// Before Osaka a blob has one proof, and since then one for each cell. All numbers of this one are 0.
+#[test]
+fn transactions_go_on_to_peers() {
+    let nothing = [&[0xc0][..], &[0; 47]].concat();
+    let mut hash = sha256(&nothing);
+    hash[0] = 1;
+    let keys = [5, 6].map(|byte| SecretKey::from_bytes(&[byte; 32]).unwrap());
+    for (fork, proofs) in [(r#""cancunTime":0"#, 1), (r#""cancunTime":0,"pragueTime":0,"osakaTime":0"#, 128)] {
+        let engine = || {
+            let numbers = r#"{"target":3,"max":6,"baseFeeUpdateFraction":3338477}"#;
+            let (rules, header, state) = genesis::read(&format!(r#"{{"config":{{"chainId":7,"shanghaiTime":0,{fork},"blobSchedule":{{"cancun":{numbers},"prague":{numbers},"osaka":{numbers}}}}},"gasLimit":"0x07270e00","alloc":{{}}}}"#)).unwrap();
+            Arc::new(Mutex::new(Engine::new(rules, header, state)))
+        };
+        let blob = Blob { blob: vec![0; 131_072], commitment: nothing.clone(), proof: nothing.repeat(proofs) };
+        let inner = transfer(&keys[0], 0, 10, 100, Some((9, hash)));
+        let sent = [write(&inner, &[&blob]), transfer(&keys[1], 0, 10, 100, None)];
+        let engines = [engine(), engine(), engine()];
+        // One came before the connection, and one comes later. The last engine has them only from the second.
+        send(&mut engines[0].lock().unwrap(), &sent[0]).unwrap();
+        let mut nodes = Vec::new();
+        for engine in &engines {
+            nodes = vec![node(&start(engine.clone(), anywhere(), nodes).unwrap().enode).unwrap()];
+        }
+        let has = |engine: &Mutex<Engine>, count: usize| {
+            let until = Instant::now() + Duration::from_secs(20);
+            while engine.lock().unwrap().arrived.len() < count && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let engine = engine.lock().unwrap();
+            assert_eq!(engine.arrived.iter().map(|hash| engine.pooled(hash).unwrap()).collect::<Vec<Vec<u8>>>(), sent[..count]);
+        };
+        engines.iter().for_each(|engine| has(engine, 1));
+        send(&mut engines[0].lock().unwrap(), &sent[1]).unwrap();
+        engines.iter().for_each(|engine| has(engine, 2));
+    }
+}
+
+/// Each transaction is named by itself, and one that wasn't asked for isn't taken.
+#[test]
+fn a_transaction_is_named_asked_for_and_given() {
+    let key = SecretKey::from_bytes(&[5; 32]).unwrap();
+    let all = [0, 1, 2].map(|nonce| transfer(&key, nonce, 10, 100, None));
+    let hashes = all.iter().map(|one| keccak256(one)).collect::<Vec<Hash>>();
+    let (mut first, engine) = (engine_with(1), Arc::new(Mutex::new(engine_with(1))));
+    let chain = chain(&first);
+    let range = Range { earliest: 0, latest: 0, hash: chain.genesis };
+    all[..2].iter().for_each(|one| drop(send(&mut engine.lock().unwrap(), one).unwrap()));
+    send(&mut first, &all[2]).unwrap();
+    let own = start(Arc::new(Mutex::new(first)), anywhere(), Vec::new()).unwrap();
+    let (key, at) = node(&start(engine.clone(), anywhere(), Vec::new()).unwrap().enode).unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    let mut peer = meet(&own, TcpStream::connect(at).unwrap(), Some(key), until).ok().unwrap();
+    peer.send_eth(STATUS, &status(69, &chain, &range, 0)).unwrap();
+    let mut next = |peer: &mut Peer<'_>, wanted: u8| match read(&peer.next(until).unwrap()).unwrap() {
+        Message::Eth(id, data) if id == wanted => data,
+        other => panic!("{other:?}"),
+    };
+    next(&mut peer, STATUS);
+    for at in 0..2 {
+        assert_eq!(next(&mut peer, NEWS), news(2, all[at].len(), &hashes[at]));
+    }
+    // The one that isn't there is left out.
+    peer.send_eth(GET_POOLED, &ask(5, &[hashes[1], hashes[2], hashes[0]])).unwrap();
+    assert_eq!(next(&mut peer, POOLED), pooled(5, &[all[1].clone(), all[0].clone()]));
+    peer.send_eth(POOLED, &pooled(2, &all[2..])).unwrap();
+    // It has the first one.
+    peer.send_eth(NEWS, &news(2, 1, &hashes[0])).unwrap();
+    peer.send_eth(NEWS, &news(2, 1, &hashes[2])).unwrap();
+    assert_eq!(asked(&next(&mut peer, GET_POOLED)).unwrap().1, [hashes[2]]);
+    assert_eq!(engine.lock().unwrap().arrived.len(), 2);
+    peer.send_eth(POOLED, &pooled(2, &all[2..])).unwrap();
+    assert_eq!(next(&mut peer, NEWS), news(2, all[2].len(), &hashes[2]));
 }
 
 /// The peer has another state after the same first block, so its blocks are bad here.
