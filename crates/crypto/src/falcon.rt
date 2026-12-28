@@ -1,0 +1,135 @@
+//! Checks signatures of Falcon-512 in the padded form, by the specification at falcon-sign.info. Whoever calls this may rely on one verdict
+//! of all clients, so each refusal here is a rule.
+
+use crate::shake256;
+
+/// The coefficients of a polynomial, modulo X^512 + 1.
+const COUNT: usize = 512;
+const MODULUS: u32 = 12289;
+/// Each is a byte that names the form and the size, and then the numbers. A signature has 40 bytes of nonce before them.
+const KEY: (u8, usize) = (0x09, 897);
+const SIGNATURE: (u8, usize) = (0x39, 666);
+/// The specification has no limit in this form, but its authors' program and PQClean do.
+const LARGEST: u32 = 2047;
+/// The square of the longest vector.
+const BOUND: u64 = 34_034_726;
+/// The powers of a root of X^512 + 1. The exponent is the place with its nine bits in reverse.
+static ROOTS: [u32; COUNT] = roots();
+
+const fn roots() -> [u32; COUNT] {
+    // A 1024th root of one: 11 generates the whole group, which has 12,288 elements.
+    let root = (11u32.pow(6) % MODULUS).pow(2) % MODULUS;
+    let (mut roots, mut power, mut at) = ([0; COUNT], 1, 0usize);
+    while at < COUNT {
+        roots[at.reverse_bits() >> (usize::BITS - 9)] = power;
+        power = power * root % MODULUS;
+        at += 1;
+    }
+    roots
+}
+
+pub fn verify(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    if (key.first(), key.len()) != (Some(&KEY.0), KEY.1) || (signature.first(), signature.len()) != (Some(&SIGNATURE.0), SIGNATURE.1) {
+        return false;
+    }
+    let (nonce, packed) = signature[1..].split_at(40);
+    let (Some(key), Some(second)) = (read_key(&key[1..]), read_signature(packed)) else { return false };
+    // The first half of the vector is the point of the message without the product of the key and the second half.
+    let product = multiply(key, second.map(|number| number.rem_euclid(MODULUS as i32) as u32));
+    let square = |number: i32| (number as i64 * number as i64) as u64;
+    let mut length: u64 = second.iter().map(|number| square(*number)).sum();
+    for (point, product) in point(nonce, message).iter().zip(&product) {
+        let first = (point + MODULUS - product) % MODULUS;
+        length += square(first as i32 - if first > MODULUS / 2 { MODULUS as i32 } else { 0 });
+    }
+    length <= BOUND
+}
+
+/// From the highest one of each byte on.
+fn bits(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    bytes.iter().flat_map(|byte| (0..8).rev().map(move |at| (*byte as u32 >> at) & 1))
+}
+
+fn number(bits: &mut impl Iterator<Item = u32>, count: usize) -> Option<u32> {
+    (0..count).try_fold(0, |number, _| Some(number << 1 | bits.next()?))
+}
+
+fn read_key(packed: &[u8]) -> Option<[u32; COUNT]> {
+    let (mut bits, mut key) = (bits(packed), [0; COUNT]);
+    for coefficient in &mut key {
+        *coefficient = number(&mut bits, 14).filter(|number| *number < MODULUS)?;
+    }
+    Some(key)
+}
+
+/// Each coefficient is its sign, the seven low bits of its size, and as many zeros as the rest says, with a one after them.
+fn read_signature(packed: &[u8]) -> Option<[i32; COUNT]> {
+    let (mut bits, mut all) = (bits(packed), [0; COUNT]);
+    for coefficient in &mut all {
+        let is_negative = bits.next()? == 1;
+        let mut size = number(&mut bits, 7)?;
+        while bits.next()? == 0 {
+            size += 128;
+        }
+        // There is one way to write zero.
+        if size > LARGEST || is_negative && size == 0 {
+            return None;
+        }
+        *coefficient = if is_negative { -(size as i32) } else { size as i32 };
+    }
+    // So has the whole: only zeros may follow.
+    bits.all(|bit| bit == 0).then_some(all)
+}
+
+fn point(nonce: &[u8], message: &[u8]) -> [u32; COUNT] {
+    let (mut bytes, mut point) = (shake256(&[nonce, message]), [0; COUNT]);
+    let mut next = || bytes.next().map_or(0, |byte| byte as u32);
+    for coefficient in &mut point {
+        *coefficient = loop {
+            let number = next() << 8 | next();
+            // The numbers above would make some coefficients more probable.
+            if number < 5 * MODULUS {
+                break number % MODULUS;
+            }
+        };
+    }
+    point
+}
+
+/// Modulo X^512 + 1, by the values at its roots.
+fn multiply(mut one: [u32; COUNT], mut other: [u32; COUNT]) -> [u32; COUNT] {
+    transform(&mut one);
+    transform(&mut other);
+    // The way back leaves everything 512 times as large, and 12,265 is the inverse of that.
+    one.iter_mut().zip(&other).for_each(|(one, other)| *one = *one * *other % MODULUS * 12265 % MODULUS);
+    let mut half = 1;
+    while half < COUNT {
+        let parts = COUNT / half / 2;
+        for (part, numbers) in one.chunks_exact_mut(2 * half).enumerate() {
+            // The inverse of the root on the way there.
+            let root = MODULUS - ROOTS[2 * parts - 1 - part];
+            let (low, high) = numbers.split_at_mut(half);
+            for (low, high) in low.iter_mut().zip(high) {
+                (*low, *high) = ((*low + *high) % MODULUS, (*low + MODULUS - *high) * root % MODULUS);
+            }
+        }
+        half *= 2;
+    }
+    one
+}
+
+/// The values at the roots, in the order of `ROOTS`.
+fn transform(all: &mut [u32; COUNT]) {
+    let mut half = COUNT / 2;
+    while half > 0 {
+        let parts = COUNT / half / 2;
+        for (part, numbers) in all.chunks_exact_mut(2 * half).enumerate() {
+            let (low, high) = numbers.split_at_mut(half);
+            for (low, high) in low.iter_mut().zip(high) {
+                let turned = *high * ROOTS[parts + part] % MODULUS;
+                (*low, *high) = ((*low + turned) % MODULUS, (*low + MODULUS - turned) % MODULUS);
+            }
+        }
+        half /= 2;
+    }
+}
