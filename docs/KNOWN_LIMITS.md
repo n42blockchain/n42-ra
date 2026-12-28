@@ -62,7 +62,6 @@
 - **JSON-RPC follows Ethereum's [execution-apis](https://github.com/ethereum/execution-apis),** and geth or reth where that says nothing. It differs on purpose in this:
   - A block shows its header's own fields, so that anybody can compute its hash: `sha3Uncles` is zero, `mobileRegistryRoot` is one more, and `withdrawals` are rewards, in gwei and with twice the block's number and the place as `index`, so that no two in the chain have the same. `withdrawalsRoot` is of the block's own bytes, which have the place alone and wei.
   - `eth_createAccessList` doesn't name the block's maker unless its slots are read, as every call reads that account to pay it.
-  - `debug_trace*` without a tracer is refused. Ethereum's default there is the log of all opcodes.
   - `eth_capabilities` counts a transaction as gone if its receipt is, as nobody finds it by its hash then. The state is there for 256 blocks, or for fewer if these changed much, as `oldestBlock` shows.
   - `eth_config` gives the genesis file's numbers for blobs, though no block may have any, and leaves out the contract for deposits, as only a genesis file could put one there.
   - `eth_sendRawTransactionSync` waits 20 s at most, and takes one of the 32 places for callers as long. A nonce with a gap before it waits too, and has no error of its own.
