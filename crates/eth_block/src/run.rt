@@ -1,7 +1,7 @@
 //! Runs a block and compares all that its header says of it.
 
 use crypto::keccak256;
-use evm::Name;
+use evm::{Name, Trace};
 use execute::block::{begin, collect, deposits, head_in, transact, BlockGas, Places, Read, Refusal, CONSOLIDATIONS, WITHDRAWALS};
 use execute::receipt::{bloom, requests_hash, Receipt};
 use execute::transaction::Transaction;
@@ -63,11 +63,7 @@ pub fn run(state: &mut State, block: &Block, rules: &Rules) -> Result<Ran, Wrong
     if rules.blobs_at(header.number, header.time).fork >= Name::Osaka && block.encode().len() > MOST_BYTES {
         return Err(Wrong::Header("block size"));
     }
-    let fork_at = |number: u64| rules.blobs_at(number, header.time).fork;
-    if fork_at(header.number) >= Name::Spurious && fork_at(header.number - 1) < Name::Spurious {
-        state.unmark();
-    }
-    let result = run_it(state, block, rules).and_then(|(found, ran)| {
+    let result = run_it(state, block, rules, &mut Vec::new()).and_then(|(found, ran)| {
         let rules = [
             (found.gas_used == header.gas_used, "gas used"),
             (found.blob_gas_used == header.blob_gas_used, "blob gas used"),
@@ -88,7 +84,7 @@ pub fn run(state: &mut State, block: &Block, rules: &Rules) -> Result<Ran, Wrong
 /// Leaves out the transactions that can't run, and puts into the header what the run of the others gives. It starts again for each one left out.
 pub fn make(state: &mut State, mut block: Block, rules: &Rules) -> Result<(Block, Ran), Wrong> {
     loop {
-        match run_it(state, &block, rules) {
+        match run_it(state, &block, rules, &mut Vec::new()) {
             Ok((found, ran)) => {
                 block.header = Header { state_root: state.finish(), transactions_root: list_root(&block.transactions), ..found };
                 return Ok((block, ran));
@@ -127,20 +123,36 @@ pub fn head_of(header: &Header, rules: &Rules) -> Option<(execute::block::Block<
     Some((known, head))
 }
 
-/// Gives the header too, with what the run gives in place of what it says, but for the root of the state.
-fn run_it(state: &mut State, block: &Block, rules: &Rules) -> Result<(Header, Ran), Wrong> {
+/// Runs a good block again on the one before it, with this trace and others like it.
+pub fn trace(state: &mut State, block: &Block, rules: &Rules, trace: Trace) -> Result<Vec<Trace>, Wrong> {
+    let mut traces = vec![trace];
+    run_it(state, block, rules, &mut traces)?;
+    Ok(traces)
+}
+
+/// Gives the header too, with what the run gives in place of what it says, but for the root of the state. If there is an empty trace, one for each transaction comes in its place.
+fn run_it(state: &mut State, block: &Block, rules: &Rules, traces: &mut Vec<Trace>) -> Result<(Header, Ran), Wrong> {
     let (header, limits) = (&block.header, rules.blobs_at(block.header.number, block.header.time));
+    let before = rules.blobs_at(header.number - 1, header.time).fork;
+    if limits.fork >= Name::Spurious && before < Name::Spurious {
+        state.unmark();
+    }
     state.world.follow(header.number - 1, header.parent);
     let (known, head) = head_of(header, rules).ok_or(Wrong::Header("excess blob gas"))?;
     let (mut list, mut read) = (AccessList::default(), Places::new());
     begin(&mut state.world, &known, &head, &mut read)?;
     list.end(0, read, &state.world);
 
+    let mut trace = traces.pop();
     let (mut receipts, mut roots, mut gas, mut blobs) = (Vec::new(), Vec::new(), BlockGas::default(), 0);
     for (at, transaction) in Transaction::read_with_blobs(&block.transactions, rules.chain).into_iter().enumerate() {
         // The maker is reached for its fee, even if that is zero.
         let mut read = Places::from([(header.maker, None)]);
-        receipts.push(run_one(state, &known, &head, limits, &mut gas, &mut blobs, at, transaction, &mut read)?);
+        receipts.push(run_one(state, &known, &head, limits, &mut gas, &mut blobs, at, transaction, &mut read, &mut trace)?);
+        if let Some(trace) = &mut trace {
+            let next = trace.next();
+            traces.push(std::mem::replace(trace, next));
+        }
         list.end(at as u64 + 1, read, &state.world);
         if limits.fork < Name::Byzantium {
             roots.push(state.finish());
@@ -205,6 +217,7 @@ pub(crate) fn run_one(
     at: usize,
     transaction: Read,
     read: &mut Places,
+    trace: &mut Option<Trace>,
 ) -> Result<Receipt, Wrong> {
     // Before Cancun there are none, which the check of every transaction says.
     if let (true, Ok(Transaction { kind: 3, to, blobs: its, .. })) = (limits.fork >= Name::Cancun, &transaction) {
@@ -216,7 +229,7 @@ pub(crate) fn run_one(
             return Err(Wrong::Blobs(at));
         }
     }
-    let receipt = transact(&mut state.world, block, head, gas, at, transaction, read)?;
+    let receipt = transact(&mut state.world, block, head, gas, at, transaction, read, trace)?;
     if limits.fork < Name::Cancun {
         state.clear_destroyed(read);
     }
