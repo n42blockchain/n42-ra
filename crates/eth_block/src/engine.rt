@@ -1,4 +1,4 @@
-//! What a consensus client asks of this one, by Ethereum's Engine API since Osaka: whether blocks are good, and which one is the head.
+//! What a consensus client asks of this one, by Ethereum's Engine API since Paris: whether blocks are good, and which one is the head.
 //! All blocks and the state after each stay in memory, and so does each transaction that was sent, so this is for tests and not for a node yet.
 
 use std::collections::BTreeMap;
@@ -59,7 +59,7 @@ pub struct Engine {
     pub head: Hash,
     pub safe: Hash,
     pub finalized: Hash,
-    /// The answers of `engine_getPayloadV5` and V6, each by its method and id.
+    /// The answers of `engine_getPayload`, each by the version of the method and its id.
     made: BTreeMap<String, String>,
     /// In the order in which they came.
     pub pool: Vec<Vec<u8>>,
@@ -77,28 +77,30 @@ impl Engine {
 
     /// The result of a method, as JSON.
     pub fn call(&mut self, method: &str, parameters: &[Json]) -> Result<String, Failure> {
-        match method {
-            "engine_newPayloadV4" => Ok(self.new_payload(Name::Osaka, parameters)?.show()),
-            "engine_newPayloadV5" => Ok(self.new_payload(Name::Amsterdam, parameters)?.show()),
-            "engine_forkchoiceUpdatedV3" | "engine_forkchoiceUpdatedV4" => {
+        let (name, version) = method.rsplit_once('V').unwrap_or((method, ""));
+        match (name, version.parse::<u8>().unwrap_or(0)) {
+            ("engine_newPayload", version @ 1..=5) => Ok(self.new_payload(version, parameters)?.show()),
+            ("engine_forkchoiceUpdated", version @ 1..=4) => {
                 let status = self.update_forkchoice(parameters)?;
                 let attributes = parameters.get(1).filter(|attributes| **attributes != Json::Null);
                 let id = match (attributes, &status) {
                     // It isn't the head if it is before the finalized one.
                     (Some(attributes), Status::Valid(head)) if *head == self.head => {
-                        let fork = if method.ends_with('3') { Name::Osaka } else { Name::Amsterdam };
-                        format!("\"{}\"", self.make(fork, attributes)?)
+                        format!("\"{}\"", self.make(version, attributes)?)
                     }
                     _ => "null".to_string(),
                 };
                 Ok(format!(r#"{{"payloadStatus":{},"payloadId":{id}}}"#, status.show()))
             }
-            "engine_getPayloadV5" | "engine_getPayloadV6" => match parameters {
-                [Json::Text(id)] if self.made.contains_key(&format!("{}{id}", other(method))) => Err(unsupported()),
-                [Json::Text(id)] => self.made.get(&format!("{method}{id}")).cloned().ok_or((UNKNOWN_PAYLOAD, "Unknown payload".to_string())),
+            ("engine_getPayload", version @ 1..=6) => match parameters {
+                [Json::Text(id)] => match self.made.get(&format!("{version}{id}")) {
+                    Some(answer) => Ok(answer.clone()),
+                    None if (1..=6).any(|other| self.made.contains_key(&format!("{other}{id}"))) => Err(unsupported()),
+                    None => Err((UNKNOWN_PAYLOAD, "Unknown payload".to_string())),
+                },
                 _ => Err((BAD_PARAMETERS, "not one id".to_string())),
             },
-            "eth_sendRawTransaction" => {
+            _ if method == "eth_sendRawTransaction" => {
                 let transaction = parameters.first().ok_or("no transaction".to_string()).and_then(bytes).map_err(|what| (BAD_PARAMETERS, what))?;
                 let read = Transaction::read(&transaction, self.rules.chain).map_err(|error| (REFUSED, format!("{error:?}")))?;
                 if !self.pool.contains(&transaction) {
@@ -110,24 +112,25 @@ impl Engine {
         }
     }
 
-    /// Makes a block on the head, and gives its id. The method is that of `fork`.
-    fn make(&mut self, fork: Name, attributes: &Json) -> Result<String, Failure> {
+    /// Makes a block on the head, and gives its id. `version` is that of the method.
+    fn make(&mut self, version: u8, attributes: &Json) -> Result<String, Failure> {
         let bad = |what: String| (BAD_ATTRIBUTES, format!("Invalid payload attributes: {what}"));
         let Some(Known::Good(parent)) = self.blocks.get(&self.head) else { return Err((INTERNAL, "no head".to_string())) };
         let time = small(attributes, "timestamp").map_err(bad)?;
-        if self.rules.blobs_at(time).fork != fork {
+        let fork = self.rules.blobs_at(time).fork;
+        if versions(fork)[1] != version && (fork, version) != (Name::Paris, 2) {
             return Err(unsupported());
         }
         let (is_old, before) = (fork < Name::Amsterdam, &parent.block.header);
         let start = || -> Result<Block, String> {
-            let withdrawals = list(field(attributes, "withdrawals")?)?.iter().map(withdrawal).collect::<Result<Vec<Vec<u8>>, String>>()?;
+            let withdrawals = if fork < Name::Shanghai { Vec::new() } else { withdrawals_of(attributes)? };
             let target = if is_old { before.gas_limit } else { small(attributes, "targetGasLimit")? };
             let next = before.next(&self.rules, time, target).ok_or("numbers")?;
             let header = Header {
                 maker: fixed(attributes, "suggestedFeeRecipient")?,
                 random: fixed(attributes, "prevRandao")?,
-                withdrawals_root: list_root(&withdrawals),
-                beacon_root: fixed(attributes, "parentBeaconBlockRoot")?,
+                withdrawals_root: if fork < Name::Shanghai { [0; 32] } else { list_root(&withdrawals) },
+                beacon_root: if fork < Name::Cancun { [0; 32] } else { fixed(attributes, "parentBeaconBlockRoot")? },
                 slot: if is_old { 0 } else { small(attributes, "slotNumber")? },
                 ..next
             };
@@ -135,8 +138,12 @@ impl Engine {
         };
         let (block, ran) = make(&mut parent.state.clone(), start().map_err(bad)?, &self.rules).map_err(|wrong| (INTERNAL, format!("{wrong:?}")))?;
         let id = show(&block.header.hash()[..8]);
-        let answer = show_payload(&block, &ran, self.rules.chain).ok_or((INTERNAL, "the value of the block".to_string()))?;
-        self.made.insert(format!("{}{id}", if is_old { "engine_getPayloadV5" } else { "engine_getPayloadV6" }), answer);
+        for version in 1..=6 {
+            if versions(fork)[2] == version || (fork, version) == (Name::Paris, 2) {
+                let answer = show_payload(version, &block, &ran, self.rules.chain).ok_or((INTERNAL, "the value of the block".to_string()))?;
+                self.made.insert(format!("{version}{id}"), answer);
+            }
+        }
         Ok(id)
     }
 
@@ -149,11 +156,15 @@ impl Engine {
         std::iter::successors(get(last), move |(_, good)| get(good.block.header.parent))
     }
 
-    /// `engine_newPayloadV4` and V5, by the fork that they are for.
-    pub(crate) fn new_payload(&mut self, fork: Name, parameters: &[Json]) -> Result<Status, Failure> {
-        let (block, said, blobs) = read(fork, parameters).map_err(|what| (BAD_PARAMETERS, what))?;
-        if self.rules.blobs_at(block.header.time).fork != fork {
+    /// `engine_newPayload` in one of its versions.
+    pub(crate) fn new_payload(&mut self, version: u8, parameters: &[Json]) -> Result<Status, Failure> {
+        let (block, said, blobs) = read(version, parameters).map_err(|what| (BAD_PARAMETERS, what))?;
+        let fork = self.rules.blobs_at(block.header.time).fork;
+        if versions(fork)[0] != version && (fork, version) != (Name::Paris, 2) {
             return Err(unsupported());
+        }
+        if block.header.fields != fields_of(fork) {
+            return Err((BAD_PARAMETERS, "withdrawals".to_string()));
         }
         let hash = block.header.hash();
         let bad = |what: &str| Ok(Status::Invalid(None, what.to_string()));
@@ -260,13 +271,20 @@ fn unsupported() -> Failure {
     (UNSUPPORTED_FORK, "Unsupported fork".to_string())
 }
 
-/// The one of the two methods that `method` isn't.
-fn other(method: &str) -> &'static str {
-    if method.ends_with('5') { "engine_getPayloadV6" } else { "engine_getPayloadV5" }
+/// Which versions of `engine_newPayload`, `engine_forkchoiceUpdated` and `engine_getPayload` a fork has. The second ones know Paris too.
+fn versions(fork: Name) -> [u8; 3] {
+    match fork {
+        Name::Paris => [1, 1, 1],
+        Name::Shanghai => [2, 2, 2],
+        Name::Cancun => [3, 3, 3],
+        Name::Prague => [4, 3, 4],
+        Name::Osaka => [4, 3, 5],
+        Name::Amsterdam => [5, 4, 6],
+    }
 }
 
-/// The answer of `engine_getPayloadV5` or V6, unless the value is too large.
-fn show_payload(block: &Block, ran: &Ran, chain: u64) -> Option<String> {
+/// The answer of `engine_getPayload`, unless the value is too large.
+fn show_payload(version: u8, block: &Block, ran: &Ran, chain: u64) -> Option<String> {
     let (header, mut value, mut before) = (&block.header, U256::ZERO, 0);
     for (transaction, receipt) in Transaction::read_with_blobs(&block.transactions, chain).iter().zip(&ran.receipts) {
         let (_, tip) = transaction.as_ref().ok()?.price(header.base_fee)?;
@@ -285,7 +303,7 @@ fn show_payload(block: &Block, ran: &Ran, chain: u64) -> Option<String> {
         ("blockHash", &header.hash()),
         ("blockAccessList", &ran.access_list),
     ] {
-        if name == "blockAccessList" && header.fields < 23 {
+        if name == "blockAccessList" && version < 6 {
             continue;
         }
         fields.push(format!(r#""{name}":"{}""#, show(bytes)));
@@ -299,7 +317,7 @@ fn show_payload(block: &Block, ran: &Ran, chain: u64) -> Option<String> {
         ("excessBlobGas", header.excess_blob_gas),
         ("slotNumber", header.slot),
     ] {
-        if name == "slotNumber" && header.fields < 23 {
+        if name.contains("lobGas") && version < 3 || name == "slotNumber" && version < 6 {
             continue;
         }
         fields.push(format!(r#""{name}":"{number:#x}""#));
@@ -310,15 +328,22 @@ fn show_payload(block: &Block, ran: &Ran, chain: u64) -> Option<String> {
         let (index, validator, address, amount) = read_withdrawal(withdrawal).ok()?;
         withdrawals.push(format!(r#"{{"index":"{index:#x}","validatorIndex":"{validator:#x}","address":"{}","amount":"{amount:#x}"}}"#, show(&address)));
     }
-    Some(format!(
-        r#"{{"executionPayload":{{{},"baseFeePerGas":"{}","transactions":[{}],"withdrawals":[{}]}},"blockValue":"{}","blobsBundle":{{"commitments":[],"proofs":[],"blobs":[]}},"shouldOverrideBuilder":false,"executionRequests":[{}]}}"#,
-        fields.join(","),
-        show_number(header.base_fee),
-        list(&block.transactions),
-        withdrawals.join(","),
-        show_number(value),
-        list(&ran.requests)
-    ))
+    fields.push(format!(r#""baseFeePerGas":"{}","transactions":[{}]"#, show_number(header.base_fee), list(&block.transactions)));
+    if header.fields > 16 {
+        fields.push(format!(r#""withdrawals":[{}]"#, withdrawals.join(",")));
+    }
+    let payload = format!("{{{}}}", fields.join(","));
+    if version == 1 {
+        return Some(payload);
+    }
+    let mut parts = vec![format!(r#""executionPayload":{payload},"blockValue":"{}""#, show_number(value))];
+    if version > 2 {
+        parts.push(r#""blobsBundle":{"commitments":[],"proofs":[],"blobs":[]},"shouldOverrideBuilder":false"#.to_string());
+    }
+    if version > 3 {
+        parts.push(format!(r#""executionRequests":[{}]"#, list(&ran.requests)));
+    }
+    Some(format!("{{{}}}", parts.join(",")))
 }
 
 fn show(bytes: &[u8]) -> String {
@@ -333,20 +358,28 @@ fn show_number(number: U256) -> String {
 }
 
 /// The block of a payload, the hash that it is said to have, and those that its blobs are said to have.
-pub(crate) fn read(fork: Name, parameters: &[Json]) -> Result<(Block, Hash, Vec<Hash>), String> {
-    let [payload, blobs, beacon_root, requests] = parameters else { return Err("not four parameters".to_string()) };
+pub(crate) fn read(version: u8, parameters: &[Json]) -> Result<(Block, Hash, Vec<Hash>), String> {
+    let nothing = Json::List(Vec::new());
+    let (payload, blobs, beacon_root, requests) = match (version, parameters) {
+        (..=2, [payload]) => (payload, &nothing, &nothing, &nothing),
+        (3, [payload, blobs, beacon_root]) => (payload, blobs, beacon_root, &nothing),
+        (4.., [payload, blobs, beacon_root, requests]) => (payload, blobs, beacon_root, requests),
+        _ => return Err("another number of parameters".to_string()),
+    };
+    let has = |name: &str| field(payload, name).is_ok_and(|value| *value != Json::Null);
+    if [("withdrawals", 2), ("blobGasUsed", 3), ("excessBlobGas", 3), ("blockAccessList", 5), ("slotNumber", 5)].iter().any(|(name, since)| version < *since && has(name)) {
+        return Err("a field of a later version".to_string());
+    }
     let requests = list(requests)?.iter().map(bytes).collect::<Result<Vec<Vec<u8>>, String>>()?;
     if requests.iter().any(|request| request.len() < 2) || requests.windows(2).any(|pair| pair[0][0] >= pair[1][0]) {
         return Err("executionRequests".to_string());
     }
     let transactions = list(field(payload, "transactions")?)?.iter().map(bytes).collect::<Result<Vec<Vec<u8>>, String>>()?;
-    let withdrawals = list(field(payload, "withdrawals")?)?.iter().map(withdrawal).collect::<Result<Vec<Vec<u8>>, String>>()?;
-    let is_old = fork < Name::Amsterdam;
-    if is_old && ["blockAccessList", "slotNumber"].iter().any(|name| field(payload, name).is_ok()) {
-        return Err("a field that this fork doesn't have".to_string());
-    }
+    let has_withdrawals = version > 2 || has("withdrawals");
+    let withdrawals = if has_withdrawals { withdrawals_of(payload)? } else { Vec::new() };
+    let fields = [if has_withdrawals { 17 } else { 16 }, 20, 21, 23][version.saturating_sub(2) as usize];
     let header = Header {
-        fields: fields_of(fork),
+        fields,
         parent: fixed(payload, "parentHash")?,
         ommers: keccak256(&[0xc0]),
         maker: fixed(payload, "feeRecipient")?,
@@ -363,16 +396,20 @@ pub(crate) fn read(fork: Name, parameters: &[Json]) -> Result<(Block, Hash, Vec<
         random: fixed(payload, "prevRandao")?,
         nonce: [0; 8],
         base_fee: number(payload, "baseFeePerGas")?,
-        withdrawals_root: list_root(&withdrawals),
-        blob_gas_used: small(payload, "blobGasUsed")?,
-        excess_blob_gas: small(payload, "excessBlobGas")?,
-        beacon_root: array(beacon_root)?,
-        requests_hash: requests_hash(&requests),
-        access_list_hash: if is_old { [0; 32] } else { keccak256(&bytes(field(payload, "blockAccessList")?)?) },
-        slot: if is_old { 0 } else { small(payload, "slotNumber")? },
+        withdrawals_root: if has_withdrawals { list_root(&withdrawals) } else { [0; 32] },
+        blob_gas_used: if version < 3 { 0 } else { small(payload, "blobGasUsed")? },
+        excess_blob_gas: if version < 3 { 0 } else { small(payload, "excessBlobGas")? },
+        beacon_root: if version < 3 { [0; 32] } else { array(beacon_root)? },
+        requests_hash: if version < 4 { [0; 32] } else { requests_hash(&requests) },
+        access_list_hash: if version < 5 { [0; 32] } else { keccak256(&bytes(field(payload, "blockAccessList")?)?) },
+        slot: if version < 5 { 0 } else { small(payload, "slotNumber")? },
     };
     let blobs = list(blobs)?.iter().map(array).collect::<Result<Vec<Hash>, String>>()?;
     Ok((Block { header, transactions, withdrawals }, fixed(payload, "blockHash")?, blobs))
+}
+
+fn withdrawals_of(object: &Json) -> Result<Vec<Vec<u8>>, String> {
+    list(field(object, "withdrawals")?)?.iter().map(withdrawal).collect()
 }
 
 fn withdrawal(json: &Json) -> Result<Vec<u8>, String> {
