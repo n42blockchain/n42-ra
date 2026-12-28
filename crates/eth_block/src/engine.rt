@@ -146,6 +146,20 @@ impl Engine {
                 }
                 Ok(format!("\"{}\"", show(&read.hash)))
             }
+            _ if method == "testing_buildBlockV1" => {
+                let parent = parameters.first().ok_or("no parent".to_string()).and_then(array).map_err(|what| (BAD_PARAMETERS, what))?;
+                let (block, ran) = self.build_for_test(parent, &parameters[1..])?;
+                let version = versions(self.rules.blobs_at(block.header.number, block.header.time).fork)[2];
+                show_payload(version, &block, &ran, self.rules.chain, &self.blobs).ok_or((INTERNAL, "the value of the block".to_string()))
+            }
+            _ if method == "testing_commitBlockV1" => {
+                let (block, _) = self.build_for_test(self.head, parameters)?;
+                match self.take(block)? {
+                    Status::Valid(hash) => self.head = hash,
+                    other => return Err((INTERNAL, format!("its own block isn't good: {other:?}"))),
+                }
+                Ok(format!("\"{}\"", show(&self.head)))
+            }
             _ => Err((UNKNOWN_METHOD, format!("the method {method} does not exist"))),
         }
     }
@@ -165,13 +179,36 @@ impl Engine {
     /// Makes a block on the head, and gives its id. `version` is that of the method.
     fn make(&mut self, version: u8, attributes: &Json) -> Result<String, Failure> {
         let bad = |what: String| (BAD_ATTRIBUTES, format!("Invalid payload attributes: {what}"));
-        let Some(Known::Good(parent)) = self.blocks.get(&self.head) else { return Err((INTERNAL, "no head".to_string())) };
-        let time = small(attributes, "timestamp").map_err(bad)?;
-        let fork = self.rules.blobs_at(parent.block.header.number + 1, time).fork;
+        let fork = self.fork_after(self.head, attributes)?;
         if versions(fork)[1] != version && (fork, version) != (Name::Paris, 2) {
             return Err(unsupported());
         }
+        let (block, ran) = self.build(self.head, attributes, None, Vec::new())?;
+        let id = show(&block.header.hash()[..8]);
+        for version in 1..=6 {
+            if versions(fork)[2] == version || (fork, version) == (Name::Paris, 2) {
+                let answer = show_payload(version, &block, &ran, self.rules.chain, &self.blobs).ok_or((INTERNAL, "the value of the block".to_string()))?;
+                self.made.insert(format!("{version}{id}"), answer);
+            }
+        }
+        Ok(id)
+    }
+
+    /// The fork of a block on this one that has these attributes.
+    fn fork_after(&self, parent: Hash, attributes: &Json) -> Result<Name, Failure> {
+        let (_, parent) = self.chain(parent).next().ok_or((INTERNAL, "no such block to build on".to_string()))?;
+        let time = small(attributes, "timestamp").map_err(|what| (BAD_ATTRIBUTES, format!("Invalid payload attributes: {what}")))?;
+        Ok(self.rules.blobs_at(parent.block.header.number + 1, time).fork)
+    }
+
+    /// A block with these transactions, or with those of the pool that can run.
+    fn build(&self, parent: Hash, attributes: &Json, transactions: Option<Vec<Vec<u8>>>, extra: Vec<u8>) -> Result<(Block, Ran), Failure> {
+        let bad = |what: String| (BAD_ATTRIBUTES, format!("Invalid payload attributes: {what}"));
+        let fork = self.fork_after(parent, attributes)?;
+        let (_, parent) = self.chain(parent).next().ok_or((INTERNAL, "no such block to build on".to_string()))?;
+        let time = small(attributes, "timestamp").map_err(bad)?;
         let (is_old, before) = (fork < Name::Amsterdam, &parent.block.header);
+        let (is_free, count) = (transactions.is_none(), transactions.as_ref().map_or(0, Vec::len));
         let start = || -> Result<Block, String> {
             let withdrawals = if fork < Name::Shanghai { Vec::new() } else { withdrawals_of(attributes)? };
             let target = if is_old { before.gas_limit } else { small(attributes, "targetGasLimit")? };
@@ -182,19 +219,28 @@ impl Engine {
                 withdrawals_root: if fork < Name::Shanghai { [0; 32] } else { list_root(&withdrawals) },
                 beacon_root: if fork < Name::Cancun { [0; 32] } else { fixed(attributes, "parentBeaconBlockRoot")? },
                 slot: if is_old { 0 } else { small(attributes, "slotNumber")? },
+                extra,
                 ..next
             };
-            if time > before.time { Ok(Block { header, transactions: self.pool.clone(), ommers: Vec::new(), withdrawals }) } else { Err("timestamp".to_string()) }
+            if time > before.time { Ok(Block { header, transactions: transactions.unwrap_or_else(|| self.pool.clone()), ommers: Vec::new(), withdrawals }) } else { Err("timestamp".to_string()) }
         };
         let (block, ran) = make(&mut parent.state.clone(), start().map_err(bad)?, &self.rules).map_err(|wrong| (INTERNAL, format!("{wrong:?}")))?;
-        let id = show(&block.header.hash()[..8]);
-        for version in 1..=6 {
-            if versions(fork)[2] == version || (fork, version) == (Name::Paris, 2) {
-                let answer = show_payload(version, &block, &ran, self.rules.chain, &self.blobs).ok_or((INTERNAL, "the value of the block".to_string()))?;
-                self.made.insert(format!("{version}{id}"), answer);
-            }
+        if !is_free && block.transactions.len() != count {
+            return Err((REFUSED, "a transaction can't be in this block".to_string()));
         }
-        Ok(id)
+        Ok((block, ran))
+    }
+
+    /// The methods with which tests build blocks: from the attributes, the transactions or null for those of the pool, and the extra data.
+    fn build_for_test(&mut self, parent: Hash, parameters: &[Json]) -> Result<(Block, Ran), Failure> {
+        let bad = |what: String| (BAD_PARAMETERS, what);
+        let attributes = parameters.first().ok_or(bad("no attributes".to_string()))?;
+        let transactions = match parameters.get(1) {
+            None | Some(Json::Null) => None,
+            Some(all) => Some(list(all).and_then(|all| all.iter().map(bytes).collect::<Result<Vec<Vec<u8>>, String>>()).map_err(bad)?),
+        };
+        let extra = parameters.get(2).filter(|extra| **extra != Json::Null).map_or(Ok(Vec::new()), bytes).map_err(bad)?;
+        self.build(parent, attributes, transactions, extra)
     }
 
     /// The good block with this hash, those before it, and their hashes.

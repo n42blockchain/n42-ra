@@ -5,14 +5,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crypto::keccak256;
 use eth_block::engine::{array, bytes, field, list as items, number as number_of, Engine, Failure, Good};
-use eth_block::header::BLOB_GAS;
+use eth_block::header::{Blobs, Header, BLOB_GAS};
+use eth_block::run::{BUILDER_DEPOSITS, BUILDER_EXITS};
+use evm::{Name, EXISTS};
+use execute::block::{BEACON_ROOTS, CONSOLIDATIONS, DEPOSITS, HISTORY, WITHDRAWALS};
 use execute::transaction::Transaction;
 use profile::json::{parse_escaped, Json};
 use profile::number::U256;
 use profile::{Address, Hash};
 use rpc::http::Service;
 use rpc::shape::{self, data, list, number, object, small};
-use rpc::{Subscriptions, Wrong};
+use rpc::{node, Subscriptions, Wrong};
 use verify::read::Recorded;
 
 use crate::calls::Place;
@@ -62,6 +65,115 @@ impl Service for Answers {
     }
 }
 
+/// Of this fork, with what belongs to it.
+fn configuration(engine: &Engine, one: &Blobs, genesis: Hash) -> String {
+    let mut contracts = Vec::new();
+    for (since, name, address) in [
+        (Name::Cancun, "BEACON_ROOTS_ADDRESS", BEACON_ROOTS),
+        (Name::Prague, "CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS", CONSOLIDATIONS),
+        (Name::Prague, "DEPOSIT_CONTRACT_ADDRESS", if engine.rules.has_deposits { DEPOSITS } else { [0; 20] }),
+        (Name::Prague, "HISTORY_STORAGE_ADDRESS", HISTORY),
+        (Name::Prague, "WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS", WITHDRAWALS),
+        (Name::Amsterdam, "BUILDER_DEPOSIT_CONTRACT_ADDRESS", BUILDER_DEPOSITS),
+        (Name::Amsterdam, "BUILDER_EXIT_CONTRACT_ADDRESS", BUILDER_EXITS),
+    ] {
+        if one.fork >= since {
+            contracts.push((name, address));
+        }
+    }
+    // EIP-6122. All forks by number come before those by time.
+    let mut passed = genesis.to_vec();
+    engine.rules.forks.iter().filter(|(_, since)| *since <= one.since).for_each(|(first, since)| passed.extend((first + since).to_be_bytes()));
+    node::configuration(one.since, engine.rules.chain, [one.target, one.most, one.fraction], node::crc32(&passed), one.fork, &contracts)
+}
+
+/// `eth_feeHistory`.
+fn fees(engine: &Engine, params: &[Json]) -> Result<String, Failure> {
+    let unread = || (FAILED, "a transaction or a price can't be read".to_string());
+    let (count, shares) = rpc::fees_wanted(params).map_err(|Wrong(code, what)| (code, what))?;
+    let (last, newest) = find(engine, params.get(1))?.ok_or((FAILED, "this block isn't here".to_string()))?;
+    let after = newest.block.header.next(&engine.rules, newest.block.header.time + 1, 0).ok_or_else(unread)?;
+    let blobs = |header: &Header| -> Result<String, Failure> {
+        let limits = engine.rules.blobs_at(header.number, header.time);
+        Ok(number(if limits.fork < Name::Cancun { U256::ZERO } else { limits.price(header.excess_blob_gas).ok_or_else(unread)? }))
+    };
+    let (mut prices, mut blob_prices, mut used, mut blobs_used, mut rewards) = (vec![number(after.base_fee)], vec![blobs(&after)?], Vec::new(), Vec::new(), Vec::new());
+    for (_, good) in engine.chain(last).take(count as usize) {
+        let header = &good.block.header;
+        prices.push(number(header.base_fee));
+        blob_prices.push(blobs(header)?);
+        used.push(format!("{:?}", header.gas_used as f64 / header.gas_limit.max(1) as f64));
+        let most = engine.rules.blobs_at(header.number, header.time).most * BLOB_GAS;
+        blobs_used.push(format!("{:?}", header.blob_gas_used as f64 / most.max(1) as f64));
+        let (mut tips, mut before) = (Vec::new(), 0);
+        for (transaction, receipt) in Transaction::read_with_blobs(&good.block.transactions, engine.rules.chain).into_iter().zip(&good.ran.receipts) {
+            let (_, tip) = transaction.ok().and_then(|transaction| transaction.price(header.base_fee)).ok_or_else(unread)?;
+            tips.push((tip, receipt.gas_used - before));
+            before = receipt.gas_used;
+        }
+        rewards.push(rpc::rewards(&shares, tips));
+    }
+    let first = newest.block.header.number + 1 - used.len() as u64;
+    let rising = |all: Vec<String>| list(all.into_iter().rev());
+    let mut fields = vec![
+        ("oldestBlock", small(first)),
+        ("baseFeePerGas", rising(prices)),
+        ("baseFeePerBlobGas", rising(blob_prices)),
+        ("gasUsedRatio", rising(used)),
+        ("blobGasUsedRatio", rising(blobs_used)),
+    ];
+    if !shares.is_empty() {
+        fields.push(("reward", rising(rewards)));
+    }
+    Ok(object(&fields))
+}
+
+/// Those of the pool that can still run after the head, by sender and nonce, each with its bytes and whether none is missing before it.
+fn waiting(engine: &Engine) -> Vec<(Transaction, Vec<u8>, bool)> {
+    let Some((_, good)) = engine.chain(engine.head).next() else { return Vec::new() };
+    let read = Transaction::read_with_blobs(&engine.pool, engine.rules.chain).into_iter().zip(&engine.pool);
+    let mut all: Vec<(Transaction, Vec<u8>, bool)> = read.filter_map(|(one, bytes)| Some((one.ok()?, bytes.clone(), false))).collect();
+    all.retain(|(one, _, _)| one.nonce >= good.state.world.account(&one.sender).nonce);
+    all.sort_by_key(|(one, _, _)| (one.sender, one.nonce));
+    let mut next = ([0; 20], 0);
+    for (one, _, is_ready) in &mut all {
+        if next.0 != one.sender {
+            next = (one.sender, good.state.world.account(&one.sender).nonce);
+        }
+        *is_ready = one.nonce == next.1;
+        next.1 += *is_ready as u64;
+    }
+    all
+}
+
+/// `eth_getProof`. A short key comes back as a number, and one of 32 bytes as it is.
+fn proof(good: &Good, address: Address, keys: &[Json]) -> Result<String, Failure> {
+    let bad = || (PARAMETERS, "a key of a slot is hex, and no longer than 32 bytes".to_string());
+    let (mut slots, mut names) = (Vec::new(), Vec::new());
+    for key in keys {
+        let Json::Text(text) = key else { return Err(bad()) };
+        let digits = text.strip_prefix("0x").filter(|digits| digits.len() <= 64).ok_or_else(bad)?;
+        let short = digits.trim_start_matches('0');
+        let key = U256::from_hex(&format!("0x{}", if short.is_empty() { "0" } else { short })).ok_or_else(bad)?;
+        names.push(if digits.len() > 62 { data(&key.to_bytes()) } else { number(key) });
+        slots.push(key.to_bytes());
+    }
+    let nodes = |nodes: Vec<Vec<u8>>| list(nodes.iter().map(|node| data(node)));
+    let (own, root, all) = good.state.prove(&address, &slots);
+    let account = good.state.world.account(&address);
+    let is_there = root != [0; 32];
+    let storage = names.into_iter().zip(all).map(|(key, (value, proof))| object(&[("key", key), ("value", number(value)), ("proof", nodes(proof))]));
+    Ok(object(&[
+        ("address", data(&address)),
+        ("accountProof", nodes(own)),
+        ("balance", number(account.balance)),
+        ("codeHash", data(if !is_there { &[0; 32] } else if account.code_hash == EXISTS { &crypto::NO_CODE } else { &account.code_hash })),
+        ("nonce", small(account.nonce)),
+        ("storageHash", data(&root)),
+        ("storageProof", list(storage)),
+    ]))
+}
+
 fn reply(id: &str, result: Result<String, Failure>) -> String {
     rpc::reply(id, result.map_err(|(code, what)| Wrong(code, what)))
 }
@@ -83,7 +195,7 @@ impl Answers {
         let is_engine = method.starts_with("engine_");
         let result = if is_engine && self.secret.is_none() {
             Err((NO_METHOD, format!("the method {method} isn't here")))
-        } else if is_engine || method == "eth_sendRawTransaction" {
+        } else if is_engine || method == "eth_sendRawTransaction" || method.starts_with("testing_") {
             engine.call(method, params)
         } else {
             look(&engine, method, params)
@@ -214,6 +326,35 @@ fn look(engine: &Engine, method: &str, params: &[Json]) -> Result<String, Failur
                 block_of(0)?.map(|(hash, good)| (hash, good, None))
             }.ok_or((FAILED, "this isn't here".to_string()))?;
             traces::block(engine, (hash, good), only, params.get(1)).map_err(|Wrong(code, what)| (code, what))?
+        }
+        "eth_getProof" => proof(find(engine, params.get(2))?.ok_or((FAILED, "this block isn't here".to_string()))?.1, address()?, items(at(1)?).map_err(bad)?)?,
+        "eth_config" => {
+            let header = &find(engine, None)?.ok_or_else(unread)?.1.block.header;
+            let genesis = engine.chain(engine.head).last().ok_or_else(unread)?.0;
+            let shown = |one: Option<&Blobs>| one.map_or(null.clone(), |one| configuration(engine, one, genesis));
+            let later = || engine.rules.blobs.iter().filter(|one| one.since > header.time);
+            object(&[("current", shown(Some(engine.rules.blobs_at(header.number, header.time)))), ("next", shown(later().next())), ("last", shown(later().last()))])
+        }
+        "eth_capabilities" => {
+            let (hash, good) = find(engine, None)?.ok_or_else(unread)?;
+            let whole = object(&[("disabled", "false".to_string()), ("oldestBlock", small(0))]);
+            let mut fields = vec![("head", object(&[("number", small(good.block.header.number)), ("hash", data(&hash))]))];
+            fields.extend(["state", "tx", "logs", "receipts", "blocks", "stateproofs"].map(|name| (name, whole.clone())));
+            object(&fields)
+        }
+        "eth_feeHistory" => fees(engine, params)?,
+        "txpool_status" => {
+            let all = waiting(engine);
+            let ready = all.iter().filter(|(_, _, is_ready)| *is_ready).count();
+            object(&[("pending", small(ready as u64)), ("queued", small((all.len() - ready) as u64))])
+        }
+        "txpool_content" | "txpool_contentFrom" => {
+            let (mut all, is_of_one) = (waiting(engine), method != "txpool_content");
+            if is_of_one {
+                let sender = address()?;
+                all.retain(|(one, _, _)| one.sender == sender);
+            }
+            rpc::waiting(all, is_of_one, false).map_err(|Wrong(code, what)| (code, what))?
         }
         "net_listening" => "true".to_string(),
         "net_peerCount" => small(0),
