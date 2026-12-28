@@ -1,0 +1,138 @@
+//! The messages of the `p2p` capability, version 5: Hello, Disconnect, Ping and Pong. Written from the RLPx specification.
+//!
+//! What is written and read here is the content of a frame. The first one is as it is, and all after it are compressed.
+
+use profile::rlp::{Reader, RlpError, Writer};
+use secp::PublicKey;
+use wire::snappy::{compress, expand};
+
+use crate::Refused;
+
+/// How long one message may be before it is compressed.
+pub const MOST: usize = 16 << 20;
+/// Where the ids of `eth` begin. It is the only capability that `hello` names, so no other one that both have can come before it.
+pub const ETH: u8 = 0x10;
+
+/// The first version that compresses. A peer with a later one speaks this one too.
+const VERSION: u64 = 5;
+/// An id is a number in RLP, so 0 has this form.
+const HELLO: u8 = 0x80;
+const DISCONNECT: u8 = 1;
+const PING: u8 = 2;
+const PONG: u8 = 3;
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Message {
+    Hello {
+        /// What the other program calls itself. A stranger chose these bytes.
+        name: Vec<u8>,
+        /// The highest version of `eth` that both have.
+        eth: Option<u64>,
+    },
+    /// With the reason, if there is one.
+    Disconnect(Option<u64>),
+    Ping,
+    Pong,
+    /// One of `eth`, with its id there.
+    Eth(u8, Vec<u8>),
+}
+
+/// The first message of a connection. `versions` are those of `eth`.
+pub fn hello(name: &str, versions: &[u64], own: &PublicKey) -> Vec<u8> {
+    let (mut all, mut capabilities) = (Writer::new(), Writer::new());
+    for version in versions {
+        let mut one = Writer::new();
+        one.string(b"eth");
+        one.u64(*version);
+        capabilities.list(one);
+    }
+    all.u64(VERSION);
+    all.string(name.as_bytes());
+    all.list(capabilities);
+    // A port that nobody uses any more.
+    all.u64(0);
+    all.string(&own.to_x_y());
+    [&[HELLO], &list(all)[..]].concat()
+}
+
+/// It can also be the first message, in place of Hello.
+pub fn disconnect(reason: u64, is_first: bool) -> Vec<u8> {
+    let mut all = Writer::new();
+    all.u64(reason);
+    let all = list(all);
+    if is_first { [&[DISCONNECT], &all[..]].concat() } else { packed(DISCONNECT, &all) }
+}
+
+pub fn ping() -> Vec<u8> {
+    packed(PING, &list(Writer::new()))
+}
+
+pub fn pong() -> Vec<u8> {
+    packed(PONG, &list(Writer::new()))
+}
+
+/// A message of `eth`, with its id there. `None` if it is too long, or if the id has two bytes.
+pub fn eth(id: u8, data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() > MOST || id >= 0x80 - ETH { None } else { Some(packed(ETH + id, data)) }
+}
+
+fn list(items: Writer) -> Vec<u8> {
+    let mut all = Writer::new();
+    all.list(items);
+    all.finish()
+}
+
+fn packed(id: u8, data: &[u8]) -> Vec<u8> {
+    [&[id], &compress(data)[..]].concat()
+}
+
+/// Reads the first message, which is Hello or Disconnect. `versions` are those of `eth` that this side has, and `key` is that of the handshake: a Hello
+/// with another one is refused.
+pub fn read_first(frame: &[u8], versions: &[u64], key: &PublicKey) -> Result<Message, Refused> {
+    match frame.split_first() {
+        Some((&HELLO, data)) => {
+            let (name, eth, found) = hello_items(data, versions).map_err(|_| Refused)?;
+            if found != key.to_x_y() { Err(Refused) } else { Ok(Message::Hello { name, eth }) }
+        }
+        Some((&DISCONNECT, data)) => read_disconnect(data),
+        _ => Err(Refused),
+    }
+}
+
+/// More items may follow, here and in each capability.
+fn hello_items(data: &[u8], versions: &[u64]) -> Result<(Vec<u8>, Option<u64>, [u8; 64]), RlpError> {
+    let mut items = Reader::new(data).list()?;
+    if items.u64()? < VERSION {
+        return Err(RlpError::Size);
+    }
+    let name = items.string()?.to_vec();
+    let (mut capabilities, mut eth) = (items.list()?, None);
+    while !capabilities.is_at_end() {
+        let mut one = capabilities.list()?;
+        let (name, version) = (one.string()?, one.u64()?);
+        if name == b"eth" && versions.contains(&version) {
+            eth = eth.max(Some(version));
+        }
+    }
+    items.u64()?;
+    Ok((name, eth, items.array()?))
+}
+
+fn read_disconnect(data: &[u8]) -> Result<Message, Refused> {
+    let mut items = Reader::new(data).list().map_err(|_| Refused)?;
+    Ok(Message::Disconnect(if items.is_at_end() { None } else { Some(items.u64().map_err(|_| Refused)?) }))
+}
+
+/// Reads any message after the first one of the other side.
+pub fn read(frame: &[u8]) -> Result<Message, Refused> {
+    let (&id, data) = frame.split_first().ok_or(Refused)?;
+    let data = expand(data, MOST).map_err(|_| Refused)?;
+    match id {
+        DISCONNECT => read_disconnect(&data),
+        PING => Ok(Message::Ping),
+        PONG => Ok(Message::Pong),
+        // From 80 on an id has two bytes, and no capability here has so many.
+        ETH..0x80 => Ok(Message::Eth(id - ETH, data)),
+        _ => Err(Refused),
+    }
+}
