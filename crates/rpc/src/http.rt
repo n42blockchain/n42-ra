@@ -70,14 +70,8 @@ fn serve(mut socket: TcpStream, service: &impl Service) -> std::io::Result<()> {
     socket.set_nodelay(true)?;
     let mut came: Vec<u8> = Vec::new();
     loop {
-        let end = loop {
-            if let Some(at) = came.windows(4).position(|four| four == b"\r\n\r\n") {
-                break at;
-            }
-            if came.len() > LONGEST_HEAD {
-                return refuse(&mut socket, "431 Request Header Fields Too Large");
-            }
-            more(&mut socket, &mut came)?;
+        let Some(end) = find(&mut socket, &mut came, b"\r\n\r\n")? else {
+            return refuse(&mut socket, "431 Request Header Fields Too Large");
         };
         let head = String::from_utf8_lossy(&came[..end]).to_string();
         came.drain(..end + 4);
@@ -107,10 +101,12 @@ fn serve(mut socket: TcpStream, service: &impl Service) -> std::io::Result<()> {
         if !field("content-type").is_some_and(|kind| kind.to_ascii_lowercase().starts_with("application/json")) {
             return refuse(&mut socket, "415 Unsupported Media Type");
         }
-        if field("transfer-encoding").is_some() {
+        // With a length too, two readers could see two ends.
+        let is_chunked = field("transfer-encoding").is_some_and(|kind| kind.eq_ignore_ascii_case("chunked")) && field("content-length").is_none();
+        if field("transfer-encoding").is_some() && !is_chunked {
             return refuse(&mut socket, "411 Length Required");
         }
-        let Some(length) = field("content-length").and_then(|length| length.parse::<usize>().ok()) else {
+        let Some(length) = field("content-length").map_or(is_chunked.then_some(0), |length| length.parse::<usize>().ok()) else {
             return refuse(&mut socket, "411 Length Required");
         };
         if length > service.longest_body() {
@@ -123,6 +119,12 @@ fn serve(mut socket: TcpStream, service: &impl Service) -> std::io::Result<()> {
             more(&mut socket, &mut came)?;
         }
         let mut body: Vec<u8> = came.drain(..length).collect();
+        if is_chunked {
+            match chunks(&mut socket, &mut came, service.longest_body())? {
+                Ok(whole) => body = whole,
+                Err(why) => return refuse(&mut socket, why),
+            }
+        }
         match field("content-encoding").map(|kind| kind.to_ascii_lowercase()).as_deref() {
             None | Some("identity") => {}
             Some("gzip") => match unpack(&body, service.longest_body()) {
@@ -136,6 +138,42 @@ fn serve(mut socket: TcpStream, service: &impl Service) -> std::io::Result<()> {
         give(&mut socket, "application/json", &text, is_last)?;
         if is_last {
             return Ok(());
+        }
+    }
+}
+
+/// Reads up to this mark. Nothing if it doesn't come soon enough.
+fn find(socket: &mut TcpStream, came: &mut Vec<u8>, mark: &[u8]) -> std::io::Result<Option<usize>> {
+    loop {
+        let at = came.windows(mark.len()).position(|part| part == mark);
+        if at.is_some() || came.len() > LONGEST_HEAD {
+            return Ok(at);
+        }
+        more(socket, came)?;
+    }
+}
+
+/// A body in chunks, each after its length in hex. Fields after the last one are refused.
+fn chunks(socket: &mut TcpStream, came: &mut Vec<u8>, longest: usize) -> std::io::Result<Result<Vec<u8>, &'static str>> {
+    let mut body = Vec::new();
+    loop {
+        let Some(end) = find(socket, came, b"\r\n")? else { return Ok(Err("400 Bad Request")) };
+        let line = String::from_utf8_lossy(&came[..end]).to_string();
+        let digits = line.split(';').next().unwrap_or("").trim();
+        let Some(length) = usize::from_str_radix(digits, 16).ok().filter(|_| !digits.starts_with('+')) else { return Ok(Err("400 Bad Request")) };
+        if length > longest - body.len() {
+            return Ok(Err("413 Content Too Large"));
+        }
+        came.drain(..end + 2);
+        while came.len() < length + 2 {
+            more(socket, came)?;
+        }
+        body.extend(came.drain(..length));
+        if came.drain(..2).as_slice() != b"\r\n" {
+            return Ok(Err("400 Bad Request"));
+        }
+        if length == 0 {
+            return Ok(Ok(body));
         }
     }
 }
