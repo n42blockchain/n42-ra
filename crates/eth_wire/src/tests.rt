@@ -6,6 +6,8 @@ use std::fs::read_to_string;
 use secp::{PublicKey, SecretKey};
 
 use crate::ecies::{open, seal, MORE};
+use crate::eth::{ask, asked, read_status, status, Range, MOST_HASHES};
+use crate::fork::{Chain, Fork, ForkId};
 use crate::frame::{Receiver, Sender};
 use crate::handshake::{connect, length, read_ack, read_auth, secrets, write_ack, write_auth, Once, Own};
 use crate::message::{disconnect, eth, hello, ping, pong, read, read_first, Message, MOST};
@@ -368,4 +370,134 @@ fn later_messages() {
     assert!(read(&eth(0, &most).unwrap()) == Ok(Message::Eth(0, most)) && eth(0, &vec![0; MOST + 1]).is_none());
     // One byte more, made without `eth`.
     assert!(read(&[&[0x10], &wire::snappy::compress(&vec![0; MOST + 1])[..]].concat()) == Err(Refused));
+}
+
+fn chain(name: &str) -> Chain {
+    let line = lines("testdata/eth-fork-ids.txt").into_iter().find(|line| line[..2] == ["chain", name]).unwrap();
+    let fork = |word: &String| match word.split_at(1) {
+        ("b", place) => Fork::Block(place.parse().unwrap()),
+        (_, place) => Fork::Time(place.parse().unwrap()),
+    };
+    Chain { network: line[2].parse().unwrap(), genesis: hex(&line[3]).try_into().unwrap(), forks: line[4..].iter().map(fork).collect() }
+}
+
+#[test]
+fn fork_ids_of_go_ethereum() {
+    let all = lines("testdata/eth-fork-ids.txt");
+    let id = |hash: &str, next: &str| ForkId { hash: hex(hash).try_into().unwrap(), next: next.parse().unwrap() };
+    let mut verdicts = 0u32;
+    for name in ["mainnet", "sepolia", "hoodi"] {
+        let chain = chain(name);
+        let of = |kind: &str| all.iter().filter(|line| line[..2] == [kind, name]).map(|line| &line[2..]).collect::<Vec<_>>();
+        let others: Vec<ForkId> = of("others")[0].iter().map(|word| word.split_once(':').unwrap()).map(|(hash, next)| id(hash, next)).collect();
+        for line in of("id") {
+            assert_eq!(chain.fork_id(line[0].parse().unwrap(), line[1].parse().unwrap()), id(&line[2], &line[3]), "{line:?}");
+        }
+        for line in of("accepts") {
+            let (number, time) = (line[0].parse().unwrap(), line[1].parse().unwrap());
+            assert_eq!(others.len(), line[2].len());
+            for (other, verdict) in others.iter().zip(line[2].bytes()) {
+                assert_eq!(chain.accepts(other, number, time), verdict == b'1', "{name} {number} {time} {other:?}");
+                verdicts += 1;
+            }
+        }
+    }
+    assert!(verdicts > 9000, "{verdicts}");
+}
+
+/// The list in EIP-2124, whose chain has no forks by time.
+#[test]
+fn fork_ids_of_eip_2124() {
+    let whole = chain("mainnet");
+    let chain = Chain { forks: whole.forks[..6].to_vec(), ..whole };
+    let cases = [
+        (7987396, 0x668db0afu32, 0, true),
+        (7987396, 0x668db0af, u64::MAX, true),
+        (7279999, 0xa00bc324, 0, true),
+        (7279999, 0xa00bc324, 7280000, true),
+        (7279999, 0xa00bc324, u64::MAX, true),
+        (7987396, 0xa00bc324, 7280000, true),
+        (7987396, 0x3edd5b10, 4370000, true),
+        (7279999, 0x668db0af, 0, true),
+        (4369999, 0xa00bc324, 0, true),
+        (7987396, 0xa00bc324, 0, false),
+        (7987396, 0x5cddc0e1, 0, false),
+        (7279999, 0x5cddc0e1, 0, false),
+        (7987396, 0xafec6b27, 0, false),
+        (88888888, 0x668db0af, 88888888, false),
+        (7279999, 0xa00bc324, 7279999, false),
+    ];
+    // A time later than all block numbers doesn't make a number pass.
+    for (number, hash, next, is_good) in cases {
+        assert_eq!(chain.accepts(&ForkId { hash: hash.to_be_bytes(), next }, number, 1_600_000_000), is_good, "{number} {hash:x} {next}");
+    }
+    assert!(chain.accepts(&ForkId { hash: 0x668db0afu32.to_be_bytes(), next: 88888888 }, 7987396, 1_600_000_000));
+    assert_eq!(chain.fork_id(7987396, 1_600_000_000), ForkId { hash: 0x668db0afu32.to_be_bytes(), next: 0 });
+}
+
+#[test]
+fn first_messages_with_go_ethereum() {
+    let all = lines("testdata/eth-first-messages.txt");
+    let chain = chain("mainnet");
+    for (version, latest, time) in [(69, 25_000_000, 1_765_000_000), (70, 15_000_000, 1_650_000_000), (71, 26_000_000, 1_900_000_000)] {
+        let of = |who: &str, id: &str| hex(&all.iter().find(|line| line[..3] == [format!("eth/{version}"), who.to_string(), id.to_string()]).unwrap()[3]);
+        let range = Range { earliest: 0, latest, hash: [9; 32] };
+        assert!(of("ours", "0") == status(version, &chain, &range, time));
+        assert!(of("ours", "17") == Range { earliest: 5, latest: latest + 1, hash: [10; 32] }.update());
+        assert!(of("ours", "5") == ask(77, &[[11; 32], [12; 32]]));
+
+        let expected = if version == 70 { Err(Refused) } else { Ok(Range { earliest: 15_537_394, latest, hash: [7; 32] }) };
+        assert_eq!(read_status(&of("theirs", "0"), version, &chain, &range, time), expected);
+        let last = |byte: u8| -> [u8; 32] { std::array::from_fn(|at| if at == 31 { byte } else { 0 }) };
+        assert_eq!(Range::read(&of("theirs", "17")), Ok(Range { earliest: 0, latest: latest + 1, hash: last(8) }));
+        assert_eq!(asked(&of("theirs", "5")), Ok(((1 << 63) + 5, vec![last(1), last(2), last(3)])));
+    }
+}
+
+#[test]
+fn another_chain_is_refused() {
+    let (chain, time) = (chain("mainnet"), 1_765_000_000);
+    let range = Range { earliest: 3, latest: 25_000_000, hash: [1; 32] };
+    let read = |data: &[u8]| read_status(data, 69, &chain, &range, time);
+    let good = status(69, &chain, &range, time);
+    assert_eq!(read(&good), Ok(range));
+    let other = |network: u64, genesis: [u8; 32], count: usize| Chain { network, genesis, forks: chain.forks[..count].to_vec() };
+    let all = chain.forks.len();
+    assert_eq!(read(&status(70, &chain, &range, time)), Err(Refused));
+    assert_eq!(read(&status(69, &other(2, chain.genesis, all), &range, time)), Err(Refused));
+    // With so few forks its hash is one of ours, but it doesn't know the next.
+    assert_eq!(read(&status(69, &other(1, chain.genesis, 3), &range, time)), Err(Refused));
+    // Another genesis, but our fork id: the hash of genesis begins after 1 + 1 + 1 + 1 + 1 bytes.
+    let mut changed = good.clone();
+    assert!(changed[5..37] == chain.genesis);
+    changed[36] ^= 1;
+    assert_eq!(read(&changed), Err(Refused));
+    // One item more, at the end and in the fork id, whose head is right behind genesis.
+    let longer = [&[good[0], good[1] + 1], &good[2..], &[0x80]].concat();
+    assert!(good[0] == 0xf8 && read(&longer) == Err(Refused));
+    let end = 38 + (good[37] - 0xc0) as usize;
+    let longer = [&[good[0], good[1] + 1], &good[2..37], &[good[37] + 1], &good[38..end], &[0x80], &good[end..]].concat();
+    assert_eq!(read(&longer), Err(Refused));
+    assert!((0..good.len()).all(|end| read(&good[..end]) == Err(Refused)));
+}
+
+#[test]
+fn ranges_and_questions_have_one_form() {
+    let range = |earliest, latest| Range::read(&Range { earliest, latest, hash: [1; 32] }.update()).is_ok();
+    assert!(range(5, 5) && range(0, u64::MAX) && !range(6, 5));
+    let update = Range { earliest: 1, latest: 2, hash: [3; 32] }.update();
+    assert!((0..update.len()).all(|end| Range::read(&update[..end]) == Err(Refused)));
+    // One item more.
+    assert_eq!(Range::read(&[&[update[0] + 1], &update[1..], &[0x80]].concat()), Err(Refused));
+
+    let hashes: Vec<[u8; 32]> = (0..=MOST_HASHES).map(|at| [at as u8; 32]).collect();
+    assert_eq!((asked(&ask(0, &[])), asked(&ask(1, &hashes[1..]))), (Ok((0, vec![])), Ok((1, hashes[1..].to_vec()))));
+    assert!(asked(&ask(1, &hashes)) == Ok((1, hashes[..MOST_HASHES].to_vec())));
+    let good = ask(7, &hashes[..2]);
+    assert!((0..good.len()).all(|end| asked(&good[..end]) == Err(Refused)));
+    // A hash with 31 bytes, one item more, and a string where the list should be.
+    let short = [&[0xe2, 7, 0xe0, 0x9f][..], &[1; 31]].concat();
+    assert!(asked(&[&[0xe3, 7, 0xe1, 0xa0][..], &[1; 32]].concat()).is_ok());
+    assert_eq!((asked(&short), asked(&[0xc3, 7, 0xc0, 0x80]), asked(&[0xc2, 7, 0x80])), (Err(Refused), Err(Refused), Err(Refused)));
+    assert_eq!(asked(&[0xc2, 7, 0xc0]), Ok((7, vec![])));
 }

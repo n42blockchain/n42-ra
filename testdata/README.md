@@ -29,6 +29,8 @@ and `tools/make-bls-testdata.sh` the others, except those that name another sour
 | `chacha20poly1305.txt` | The vectors of golang.org/x/crypto 0.59.0 with nonces of 12 bytes, by the same tool | Go's BSD-3-Clause license, as above |
 | `secp256k1-der.txt` | `ecdsa_secp256k1_sha256_bitcoin_test.json` of Project Wycheproof, as libsecp256k1 has it, by the same tool. It refuses an s above half the order | Wycheproof's Apache-2.0 license |
 | `secp256k1-ecdh.txt` | `testvectors_v1/ecdh_secp256k1_test.json` of Project Wycheproof cb2308fa39a7, by `tools/make-secp-testdata.sh`. 495 of its 752 cases: the others test how a key in DER is read, which nothing here does | Wycheproof's Apache-2.0 license |
+| `eth-first-messages.txt` | Status, ranges and questions between go-ethereum v1.17.12 and `eth_wire`, as its head says | None: only output |
+| `eth-fork-ids.txt` | Fork ids of three chains, and which others a node takes, from go-ethereum v1.17.12 | None: only output |
 | `rlpx-eip8.txt` | The vectors of the RLPx handshake in EIP-8 | CC0 |
 | `rlpx-frames.txt` | What go-ethereum v1.17.12 and `eth_wire` sent each other, as its head says | None: only output |
 | `rlpx-messages.txt` | The first and last messages between go-ethereum v1.17.12 and `eth_wire`, as its head says | None: only output |
