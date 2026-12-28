@@ -1,7 +1,7 @@
 # 三个部分：自研链、极限性能、以太坊 EL 和 CL（计划，2026-12-26）
 
 用户 2026-12-26 的要求：推进极限性能；为以太坊的执行层（EL）和共识层（CL）做计划；自研链、极限性能、以太坊是三个部分，互相隔离好，同时充分共用。
-本文只定结构、次序和验收。以太坊部分目前能读区块、按父块核对区块头、执行区块并核对区块头里的每一项，包括状态根和区块访问列表（`eth_block`）：`tests@v21.0.3` 里 Amsterdam 的 26,847 个区块测试全过（包括 Amsterdam 之后只改 blob 数的四个网络），5,960 个错误的块全部拒绝；用 Engine API 送同样内容的 26,890 个测试、83 个切换分支的测试（包括出块和交易池）和 94 个单独的交易也在进程内全过。程序是 `eth_el`（Engine API 加 JWT，全在内存里，只用于测试链，还没有节点之间的网络）：在 [Hive](https://github.com/ethereum/hive) 的真容器里，`consume-engine` 的 26,890 个、`consume-rlp` 的 26,847 个和 `consume-reorg` 的 83 个全过，只核对对错，没有核对报错的文字；从旧规则升级到 Amsterdam 的测试不支持，没有跑；16,907 个单笔交易的状态测试也全过，连状态根一起核对，没有跳过的。极限性能的程序是 `speed_node`，在 `perf/u1`。
+本文只定结构、次序和验收。以太坊部分目前能读区块、按父块核对区块头、执行区块并核对区块头里的每一项，包括状态根和区块访问列表（`eth_block`）：`tests@v21.0.3` 里 Osaka 和 Amsterdam 的 44,932 个区块测试全过（包括只改 blob 数的网络，以及从前者升级到后者的网络），7,843 个错误的块全部拒绝；用 Engine API 送同样内容的 44,996 个测试、169 个切换分支的测试（包括出块和交易池）和 188 个单独的交易也在进程内全过。程序是 `eth_el`（Engine API 加 JWT，全在内存里，只用于测试链，还没有节点之间的网络）：在 [Hive](https://github.com/ethereum/hive) 的真容器里，Amsterdam 的 `consume-engine` 26,890 个、`consume-rlp` 26,847 个和 `consume-reorg` 83 个全过，只核对对错，没有核对报错的文字；Osaka 还没有在 Hive 里跑，更早的分叉还不支持；31,571 个单笔交易的状态测试也全过，连状态根一起核对，没有跳过的。极限性能的程序是 `speed_node`，在 `perf/u1`。
 
 ## 1. 三个部分
 
@@ -23,7 +23,7 @@
 
 - 以太坊下一次升级是 Glamsterdam（EL 叫 Amsterdam，CL 叫 Gloas）。共识规范的主网配置写着 epoch 505600，即 2027-01-26 14:40:23 UTC；
   Sepolia 和 Hoodi 已经激活。EIP-7773 里主网那一行还空着，状态是 Last Call，截止 2026-12-31。
-- `evm` 只有 Amsterdam 一套规则，这正是主网将要用的。`execute` 每次 CI 都跑以太坊的 Amsterdam 状态测试（blob 交易除外）。
+- `evm` 有 Osaka 和 Amsterdam 两套规则。自研链编译时就定为 Amsterdam，不在运行时判断分叉。`execute` 每次 CI 都跑以太坊的 Amsterdam 状态测试（blob 交易除外）。
 - EIP-7773 排定的 EL 部分里，gas、日志、操作码和代码长度那些已经有了。区块访问列表（7928）、建造者请求（8282）、
   blob 交易和它的费用、存款请求、提款也有了，在 `eth_block` 里核对；预置工厂合约（7997）待核对。
 - 新的 Engine API：`engine_newPayloadV5`、`engine_forkchoiceUpdatedV4`、`engine_getPayloadV6`。payload 多了 `blockAccessList` 和 `slotNumber`。
@@ -31,7 +31,7 @@
 
 ## 3. 支持哪些分叉
 
-现在只有 Amsterdam 及以后。用户 2026-12-27 决定补齐从 Frontier 起的全部分叉，在 Amsterdam 的部分并入 `main` 之后开始，从新到旧。
+现在有 Osaka、之后只改 blob 数的网络和 Amsterdam。用户 2026-12-27 决定补齐从 Frontier 起的全部分叉，从新到旧。每个分叉的价格和上限在 `evm` 的 `rules.rt` 里各占一张表，解释器只有一份。
 每个分叉是一张规则表，只写与下一个较新分叉的差别；解释器只有一份。自研链的规则在编译时固定，不为此付时间。
 主网激活日不是本计划的期限：E0 到 E3 不为赶那一天而省掉验收。
 
