@@ -795,6 +795,92 @@ fn the_largest_time_and_slot_have_an_answer() {
     assert!(commit(most).contains(r#""error":"#));
 }
 
+/// What a consensus client asks of an engine: two chains with a fork that comes later, and answers that are wrong if one rule is.
+#[test]
+fn a_consensus_client_leads() {
+    let zero = data(&[0; 32]);
+    let ask = |answers: &Answers, method: &str, parameters: &str| answers.answer(&format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[{parameters}]}}"#), None);
+    let start = |config: &str, accounts: &str| {
+        let genesis = format!(r#"{{"config":{{"chainId":7,{config}}},"gasLimit":"0x07270e00","baseFeePerGas":"0x7","alloc":{{{accounts}}}}}"#);
+        let (rules, header, state) = genesis::read(&genesis).unwrap();
+        Answers { engine: Arc::new(Mutex::new(Engine::new(rules, header, state))), secret: Some([1; 32]), peers: None }
+    };
+    let attributes = |time: u64, more: &str| format!(r#"{{"timestamp":"{time:#x}","prevRandao":{zero},"suggestedFeeRecipient":{}{more}}}"#, data(&[0; 20]));
+    let result = |answer: &str| answer.split(r#""result":""#).nth(1).unwrap_or_else(|| panic!("{answer}"))[..66].to_string();
+    let id = |answer: &str| answer.split(r#""payloadId":"#).nth(1).unwrap_or_else(|| panic!("{answer}")).split('}').next().unwrap().to_string();
+    let payload = |answer: &str| answer.split(r#""executionPayload":"#).nth(1).unwrap().split(r#","blockValue""#).next().unwrap().to_string();
+    let choice = |[head, safe, finalized]: [&str; 3], attributes: &str| format!(r#"{{"headBlockHash":"{head}","safeBlockHash":"{safe}","finalizedBlockHash":"{finalized}"}},{attributes}"#);
+    let none = zero.trim_matches('"');
+
+    // Paris, and Shanghai from 5 on.
+    let old = start(r#""terminalTotalDifficulty":0,"shanghaiTime":5"#, "");
+    let first = result(&ask(&old, "testing_commitBlockV1", &format!("{},[]", attributes(1, ""))));
+    assert!(ask(&old, "engine_getPayloadBodiesByHashV1", &format!(r#"["{first}"]"#)).contains(r#""withdrawals":null"#));
+    let made = ask(&old, "engine_forkchoiceUpdatedV2", &choice([&first, none, none], &attributes(5, r#","withdrawals":[]"#)));
+    let own = payload(&ask(&old, "engine_getPayloadV2", &id(&made)));
+    assert!(!own.contains("lobGas") && own.contains(r#","withdrawals":[]"#), "{own}");
+    for wrong in [own.replace(r#","withdrawals":[]"#, ""), own.replace(r#""withdrawals""#, r#""blobGasUsed":"0x0","withdrawals""#)] {
+        assert!(ask(&old, "engine_newPayloadV2", &wrong).contains("-32602"), "{wrong}");
+    }
+    assert!(ask(&old, "engine_newPayloadV2", &own).contains(r#""VALID""#));
+
+    // Osaka, and Amsterdam from 100 on. Any signature has a sender.
+    let signed = |nonce: u64, tip: u64| {
+        let (mut parts, mut whole) = (Writer::new(), Writer::new());
+        [7, nonce, tip, 50, 21_000].iter().for_each(|number| parts.u64(*number));
+        parts.string(&[0x11; 20]);
+        parts.u64(0);
+        parts.string(&[]);
+        parts.list(Writer::new());
+        [1, 1, 5].iter().for_each(|number| parts.u64(*number));
+        whole.list(parts);
+        let bytes = [&[2][..], &whole.finish()].concat();
+        (data(&bytes), data(&Transaction::read_with_blobs(&[&bytes], 7).remove(0).unwrap().sender))
+    };
+    let (three, one, late) = (signed(0, 3), signed(0, 1), signed(3, 1));
+    let mut accounts = [WITHDRAWALS, CONSOLIDATIONS].map(|address| format!(r#"{}:{{"balance":"0x0","code":"0x00"}}"#, data(&address))).to_vec();
+    accounts.extend([&three, &one].map(|(_, sender)| format!(r#"{sender}:{{"balance":"0xde0b6b3a7640000"}}"#)));
+    let new = start(r#""osakaTime":0,"amsterdamTime":100,"bpo2Time":0,"blobSchedule":{"bpo2":{"target":14,"max":21,"baseFeeUpdateFraction":11684671}}"#, &accounts.join(","));
+    let genesis = data(&new.engine.lock().unwrap().head).trim_matches('"').to_string();
+    let next = |time: u64, more: &str| attributes(time, &format!(r#","parentBeaconBlockRoot":{zero},"withdrawals":[{{"index":"{time:#x}","validatorIndex":"0x0","address":{},"amount":"0x0"}}]{more}"#, data(&[2; 20])));
+    let [a, b, c] = [1, 2, 3].map(|time| result(&ask(&new, "testing_commitBlockV1", &format!("{},[]", next(time, "")))));
+    let choose = |blocks: [&str; 3], attributes: &str| ask(&new, "engine_forkchoiceUpdatedV3", &choice(blocks, attributes));
+
+    assert!(choose([&c, &b, &a], "null").contains(r#""VALID""#));
+    for (name, number) in [("safe", 2), ("finalized", 1)] {
+        assert!(ask(&new, "eth_getBlockByNumber", &format!(r#""{name}",false"#)).contains(&format!(r#""number":"{number:#x}""#)), "{name}");
+    }
+    let unknown = "0x".to_string() + &"09".repeat(32);
+    assert!(choose([&c, &unknown, &a], "null").contains("-38002") && choose([&c, &b, &unknown], "null").contains("-38002"));
+    // One before the finalized block is good, but doesn't become the head, and nothing is built on it.
+    let before = choose([&genesis, none, none], &next(4, ""));
+    assert!(before.contains(r#""VALID""#) && before.contains(r#""payloadId":null"#), "{before}");
+    assert!(ask(&new, "eth_blockNumber", "").contains(r#""0x3""#));
+    let bodies = ask(&new, "engine_getPayloadBodiesByRangeV1", r#""0x1","0x2""#);
+    let place = |index: u64| bodies.find(&format!(r#""index":"{index:#x}""#));
+    assert!(place(1).is_some() && place(1) < place(2) && place(3).is_none(), "{bodies}");
+
+    // The time has to rise, and says which version is right.
+    assert!(choose([&c, &b, &a], &next(3, "")).contains("-38003"));
+    assert!(choose([&c, &b, &a], &next(100, r#","slotNumber":"0x1","targetGasLimit":"0x7270e00""#)).contains("-38005"));
+
+    // Of these three, one comes twice, and one has nonces missing before it.
+    for (bytes, _) in [&three, &three, &one, &late] {
+        assert!(ask(&new, "eth_sendRawTransaction", bytes).contains("result"));
+    }
+    assert!(ask(&new, "txpool_status", "").contains(r#"{"pending":"0x2","queued":"0x1"}"#));
+    let built = ask(&new, "engine_getPayloadV5", &id(&choose([&c, &b, &a], &next(4, ""))));
+    let own = payload(&built);
+    assert!(built.contains(&format!(r#""blockValue":"{:#x}""#, 4 * 21_000)) && !own.contains("slotNumber"), "{built}");
+    let send = |payload: &str, requests: &str| ask(&new, "engine_newPayloadV4", &format!("{payload},[],{zero},[{requests}]"));
+    assert!(send(&own, r#""0x0001","0x0002""#).contains("-32602") && send(&own, r#""0x00""#).contains("-32602"));
+    let hash = own.split(r#""blockHash":""#).nth(1).unwrap()[..66].to_string();
+    assert!(send(&own.replace(&hash, &unknown), "").contains(r#""validationError":"block hash""#));
+    assert!(send(&own, "").contains(r#""VALID""#) && choose([&hash, &b, &a], "null").contains(r#""VALID""#));
+    // Half of the gas pays 1, and the other half 3.
+    assert!(ask(&new, "eth_feeHistory", r#""0x1","latest",[60]"#).contains(r#""reward":[["0x3"]]"#));
+}
+
 fn sorted(json: Json) -> Json {
     match json {
         Json::Object(all) => {
