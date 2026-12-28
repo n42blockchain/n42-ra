@@ -16,6 +16,7 @@ and `tools/make-bls-testdata.sh` the others, except those that name another sour
 | `falcon/{wallet,go}.json` | One transaction of type 5 each, signed by N42's wallet with PQClean and by N42-gov5's branch in Go, from `crates/n42/tx-types/tests/testdata` of N42-rs at 2d7e88b63 | MIT or Apache-2.0, as N42-rs |
 | `genesis/pq-digests.json` | The digests of settings with `pqTxBlock`, which N42's clients share | Of the same project: only numbers |
 | `falcon/transfers.txt` | The sender, and then 25 transactions of type 5 for chain 1144 with the nonces from 0 on, each one wei to `0x2222…22`. Signed by PQClean's `falcon-padded-512` at 0586a824 with a key that was made for them | Our own |
+| `falcon/gaps.json` | Blocks with one transaction of type 5 each, for all clients: two that are good, and six with one thing wrong. Signed by the same program with a key from a fixed seed. `about` in it says what a block stands on | Our own |
 | `blake3.txt` | `testdata/vectors.json` of the Go module lukechampine.com/blake3: the lengths and the first 32 bytes of each digest | MIT |
 | `bls-hash.txt` | RFC 9380's vectors for BLS12381G2_XMD:SHA-256_SSWU_RO_, from the bindings of blst 0.3.17 | blst's Apache-2.0 license, whose text is in `../LICENSE-APACHE` |
 | `bls-points.txt` | Vectors for EIP-2537 from Ethereum's execution tests, as N42-gov5 has them | MIT, by the authors of execution-spec-tests |
