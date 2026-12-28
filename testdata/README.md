@@ -10,6 +10,7 @@ and `tools/make-bls-testdata.sh` the others, except those that name another sour
 | `ed25519-edge.txt` | `ed25519vectors.json.gz` of the same, from C2SP's ed25519vectors. The verdicts are ours, from its flags and our rule | `LICENSE-CURVE25519-VOI` (BSD-3-Clause) |
 | `sha2.txt` | GNU coreutils' digests of random messages | None |
 | `keccak.txt` | OpenSSL's Keccak-256 digests of random messages | None |
+| `shake256.txt` | NIST's byte-oriented vectors for SHAKE256 (`shakebytetestvectors.zip` of its Cryptographic Algorithm Validation Program): all short messages, two long ones, and the longest outputs with those about one block | None, as a work of the US government |
 | `blake3.txt` | `testdata/vectors.json` of the Go module lukechampine.com/blake3: the lengths and the first 32 bytes of each digest | MIT |
 | `bls-hash.txt` | RFC 9380's vectors for BLS12381G2_XMD:SHA-256_SSWU_RO_, from the bindings of blst 0.3.17 | blst's Apache-2.0 license, whose text is in `../LICENSE-APACHE` |
 | `bls-points.txt` | Vectors for EIP-2537 from Ethereum's execution tests, as N42-gov5 has them | MIT, by the authors of execution-spec-tests |
