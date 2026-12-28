@@ -27,7 +27,11 @@ case $mode in build|release|test) ;; *) die "usage: build.sh [build|release|test
 names=(); declare -A kind deps
 while read -r name what below; do
   [[ -z $name || $name = \#* ]] && continue
-  for it in $below; do [ -n "${kind[$it]:-}" ] || die "$name depends on $it, which isn't above it"; done
+  for it in $below; do
+    [ -n "${kind[$it]:-}" ] || die "$name depends on $it, which isn't above it"
+    # The own chain takes nothing from the parts beside it, nor one of these from the other (docs/THREE_PARTS.md).
+    [[ $it != @(eth|speed)_* || $name = "${it%%_*}"_* ]] || die "$name depends on $it, which is of another part"
+  done
   names+=("$name"); kind[$name]=$what; deps[$name]=$below
 done < crates.list
 

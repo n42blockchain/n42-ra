@@ -10,6 +10,12 @@ and `tools/make-bls-testdata.sh` the others, except those that name another sour
 | `ed25519-edge.txt` | `ed25519vectors.json.gz` of the same, from C2SP's ed25519vectors. The verdicts are ours, from its flags and our rule | `LICENSE-CURVE25519-VOI` (BSD-3-Clause) |
 | `sha2.txt` | GNU coreutils' digests of random messages | None |
 | `keccak.txt` | OpenSSL's Keccak-256 digests of random messages | None |
+| `shake256.txt` | NIST's byte-oriented vectors for SHAKE256 (`shakebytetestvectors.zip` of its Cryptographic Algorithm Validation Program): all short messages, two long ones, and the longest outputs with those about one block | None, as a work of the US government |
+| `falcon.txt` | Keys, messages and signatures of Falcon-512 in the padded form, with the verdict. PQClean's `falcon-padded-512` at 0586a824 made the first 20. The others were changed, or have a key that was computed for the signature, by a program that isn't here. The rules are those of the specification v1.2 at falcon-sign.info, and PQClean says the same of each but `without-padding`, which it takes: here a signature has 666 bytes. Test keys only | Our own |
+| `falcon-limit.json` | Coefficients of 2,047, 2,048 and 2,100 of both signs, in signatures that are short enough, from the same program. The specification has no limit in this form, and PQClean refuses those above 2,047, which is the rule here. Hex without a prefix | Our own |
+| `falcon/{wallet,go}.json` | One transaction of type 5 each, signed by N42's wallet with PQClean and by N42-gov5's branch in Go, from `crates/n42/tx-types/tests/testdata` of N42-rs at 2d7e88b63 | MIT or Apache-2.0, as N42-rs |
+| `genesis/pq-digests.json` | The digests of settings with `pqTxBlock`, which N42's clients share | Of the same project: only numbers |
+| `falcon/transfers.txt` | The sender, and then 25 transactions of type 5 for chain 1144 with the nonces from 0 on, each one wei to `0x2222бн22`. Signed by PQClean's `falcon-padded-512` at 0586a824 with a key that was made for them | Our own |
 | `blake3.txt` | `testdata/vectors.json` of the Go module lukechampine.com/blake3: the lengths and the first 32 bytes of each digest | MIT |
 | `bls-hash.txt` | RFC 9380's vectors for BLS12381G2_XMD:SHA-256_SSWU_RO_, from the bindings of blst 0.3.17 | blst's Apache-2.0 license, whose text is in `../LICENSE-APACHE` |
 | `bls-points.txt` | Vectors for EIP-2537 from Ethereum's execution tests, as N42-gov5 has them | MIT, by the authors of execution-spec-tests |

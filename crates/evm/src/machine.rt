@@ -8,6 +8,7 @@ use crypto::keccak256;
 
 use crate::gas::{self, words, End, Exhausted, Gas};
 use crate::precompile;
+use crate::rules::{Fork, Name, Rules, STIPEND};
 use crate::run::{Block, Transaction};
 use crate::state::{Code, Mark, Source, State};
 use crate::trace::Trace;
@@ -114,24 +115,29 @@ impl From<Exhausted> for Stop {
 }
 
 /// The transaction and the block, for the opcodes that ask for them.
-pub struct Context<'a> {
-    pub block: &'a Block,
+pub struct Context<'a, F> {
+    pub block: &'a Block<F>,
     pub transaction: &'a Transaction,
     pub price: Word,
 }
 
-pub struct Machine<'a, 's, S: Source> {
+pub struct Machine<'a, 's, S: Source, F: Fork> {
     pub state: State<'s, S>,
-    pub context: Context<'a>,
+    pub context: Context<'a, F>,
     /// If anybody wants to see the calls.
     pub trace: Option<Trace>,
     frames: Vec<Frame>,
     memory: Vec<u8>,
 }
 
-impl<'a, 's, S: Source> Machine<'a, 's, S> {
-    pub fn new(state: State<'s, S>, context: Context<'a>) -> Machine<'a, 's, S> {
+impl<'a, 's, S: Source, F: Fork> Machine<'a, 's, S, F> {
+    pub fn new(mut state: State<'s, S>, context: Context<'a, F>) -> Machine<'a, 's, S, F> {
+        state.is_old = context.block.fork.rules().name < Name::Amsterdam;
         Machine { state, context, trace: None, frames: Vec::new(), memory: Vec::new() }
+    }
+
+    fn rules(&self) -> &'a Rules {
+        self.context.block.fork.rules()
     }
 
     /// Runs a transaction's own call to its end, with all calls below it.
@@ -301,7 +307,7 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
         let mut output = output;
         if let (Kind::Creation(address), End::Good) = (frame.kind, end) {
             let output = std::mem::take(&mut output);
-            match pay_for_code(&mut frame.gas, &output) {
+            match pay_for_code(self.rules(), &mut frame.gas, &output) {
                 Ok(()) => self.state.set_code(&address, output),
                 Err(why) => end = End::Halt(why),
             }
@@ -313,10 +319,11 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
     }
 
     fn give_to_caller(&mut self, ended: Ended) {
+        let rules = self.rules();
         let Some(frame) = self.frames.last_mut() else { return };
         frame.gas.merge(ended.gas, ended.end);
         if ended.is_account_paid && ended.end != End::Good {
-            frame.gas.give_back(gas::NEW_ACCOUNT);
+            frame.gas.give_back(rules, rules.new_account);
         }
         // The call has taken more from the stack than this adds.
         match ended.kind {
@@ -349,7 +356,8 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
     }
 
     fn step(&mut self, frame: &mut Frame, opcode: u8) -> Result<(), Stop> {
-        frame.gas.pay(price(opcode))?;
+        let rules = self.rules();
+        frame.gas.pay(price(rules, opcode))?;
         match opcode {
             0x00 => return Err(Stop::End(End::Good, Vec::new())),
             0x01 => frame.two(|a, b| a.add(b))?,
@@ -480,12 +488,14 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
             }
             0x48 => frame.push(self.context.block.base_fee)?,
             0x49 => {
-                // There are no transactions with blobs.
-                frame.pop()?;
-                frame.push(Word::ZERO)?;
+                let at = frame.pop()?.to_u64().unwrap_or(u64::MAX) as usize;
+                frame.push(self.context.transaction.blobs.get(at).map_or(Word::ZERO, |hash| Word::from_bytes(hash)))?;
             }
-            0x4a => frame.push(Word::ONE)?,
-            0x4b => frame.push(Word::from_u64(self.context.block.slot))?,
+            0x4a => frame.push(self.context.block.blob_price)?,
+            0x4b => {
+                since(rules, Name::Amsterdam)?;
+                frame.push(Word::from_u64(self.context.block.slot))?;
+            }
             0x50 => {
                 frame.pop()?;
             }
@@ -507,7 +517,7 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
             0x54 => {
                 let key = frame.pop()?.to_bytes();
                 if self.state.warm_slot(&frame.account, &key) {
-                    frame.gas.pay(gas::COLD_SLOT_MORE)?;
+                    frame.gas.pay(rules.cold_slot_more)?;
                 }
                 let value = self.state.load(&frame.account, &key);
                 frame.push(value)?;
@@ -568,6 +578,7 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
             }
             // EIP-8024: the byte after the opcode is chosen so that it can't look like a push or a jump's target.
             0xe6 | 0xe7 => {
+                since(rules, Name::Amsterdam)?;
                 let byte = frame.byte();
                 if (91..128).contains(&byte) {
                     return Err(INVALID);
@@ -576,6 +587,7 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
                 if opcode == 0xe6 { frame.duplicate(depth)? } else { frame.exchange(0, depth)? }
             }
             0xe8 => {
+                since(rules, Name::Amsterdam)?;
                 let byte = frame.byte();
                 if (82..128).contains(&byte) {
                     return Err(INVALID);
@@ -595,11 +607,11 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
                 frame.must_not_be_static()?;
                 let heir = frame.pop()?.to_address();
                 if self.state.warm(&heir) {
-                    frame.gas.pay(gas::COLD_ACCOUNT_MORE + gas::WARM)?;
+                    frame.gas.pay(rules.cold_account_more + rules.warm)?;
                 }
                 if self.state.is_empty(&heir) && !self.state.account(&frame.account).balance.is_zero() {
-                    frame.gas.pay(gas::ACCOUNT_WRITE)?;
-                    frame.gas.pay_state(gas::NEW_ACCOUNT)?;
+                    frame.gas.pay(rules.account_write)?;
+                    frame.gas.pay_state(rules, rules.new_account)?;
                 }
                 let balance = self.state.account(&frame.account).balance;
                 self.state.destroy(&frame.account, &heir);
@@ -621,7 +633,7 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
 
     /// Pays for reaching an account, whose first access costs more.
     fn reach(&mut self, frame: &mut Frame, address: &Address) -> Result<(), Exhausted> {
-        if self.state.warm(address) { frame.gas.pay(gas::COLD_ACCOUNT_MORE) } else { Ok(()) }
+        if self.state.warm(address) { frame.gas.pay(self.rules().cold_account_more) } else { Ok(()) }
     }
 
     /// Takes an address from the stack, and reaches it.
@@ -659,43 +671,42 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
     }
 
     fn store(&mut self, frame: &mut Frame) -> Result<(), Stop> {
+        let rules = self.rules();
         frame.must_not_be_static()?;
         let (key, new) = (frame.pop()?.to_bytes(), frame.pop()?);
-        if frame.gas.left <= gas::STIPEND {
+        if frame.gas.left <= STIPEND {
             return Err(Exhausted.into());
         }
+        let is_cold = self.state.warm_slot(&frame.account, &key);
+        frame.gas.pay(rules.warm + if is_cold { rules.cold_store_more } else { 0 })?;
         let stored = self.state.store(&frame.account, &key, new);
         let (first, old) = (stored.first, stored.old);
         let is_first_change = new != old && first == old;
-        let mut price = gas::WARM;
-        if stored.was_cold {
-            price += gas::COLD_SLOT_MORE;
-        }
         if is_first_change {
-            price += gas::SLOT_WRITE;
+            frame.gas.pay(rules.slot_write)?;
         }
-        frame.gas.pay(price)?;
         if new == old {
             return Ok(());
         }
         if first.is_zero() {
             if is_first_change {
-                frame.gas.pay_state(gas::NEW_SLOT)?;
+                frame.gas.pay_state(rules, rules.new_slot)?;
             } else if new.is_zero() {
-                frame.gas.give_back(gas::NEW_SLOT);
+                frame.gas.give_back(rules, rules.new_slot);
             }
         } else if new.is_zero() {
-            frame.gas.refund += gas::SLOT_CLEARED;
+            frame.gas.refund += rules.slot_cleared;
         } else if old.is_zero() {
-            frame.gas.refund -= gas::SLOT_CLEARED;
+            frame.gas.refund -= rules.slot_cleared;
         }
         if !is_first_change && new == first {
-            frame.gas.refund += gas::SLOT_WRITE as i64;
+            frame.gas.refund += rules.slot_write as i64;
         }
         Ok(())
     }
 
     fn start_call(&mut self, frame: &mut Frame, opcode: u8) -> Result<(), Stop> {
+        let rules = self.rules();
         let (wanted, to) = (frame.pop()?, frame.pop()?.to_address());
         let has_value = opcode == 0xf1 || opcode == 0xf2;
         let value = if has_value { frame.pop()? } else { Word::ZERO };
@@ -708,24 +719,25 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
         let (from, length) = self.room(frame, from, length)?;
         let (output, longest) = self.room(frame, output, longest)?;
         if moves {
-            frame.gas.pay(gas::CALL_VALUE)?;
+            frame.gas.pay(rules.call_value)?;
         }
         self.reach(frame, &to)?;
         let mut code = self.state.code_of(&to);
         if let Some(delegate) = code.delegate() {
-            frame.gas.pay(gas::WARM)?;
+            frame.gas.pay(rules.warm)?;
             self.reach(frame, &delegate)?;
             code = self.state.code_of(&delegate);
         }
         let is_account_paid = opcode == 0xf1 && moves && self.state.is_empty(&to);
         if is_account_paid {
-            frame.gas.pay_state(gas::NEW_ACCOUNT)?;
+            frame.gas.pay_state(rules, rules.new_account)?;
         }
+        let is_account_paid = is_account_paid && rules.name >= Name::Amsterdam;
         let most = frame.gas.left - frame.gas.left / 64;
         let mut given = wanted.to_u64().map_or(most, |wanted| wanted.min(most));
         frame.gas.pay(given)?;
         if moves {
-            given += gas::STIPEND;
+            given += STIPEND;
         }
         let account = if opcode == 0xf1 || opcode == 0xfa { to } else { frame.account };
         Err(Stop::Call(Call {
@@ -745,15 +757,16 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
     }
 
     fn start_creation(&mut self, frame: &mut Frame, has_salt: bool) -> Result<(), Stop> {
+        let rules = self.rules();
         frame.must_not_be_static()?;
         let (value, from, length) = (frame.pop()?, frame.pop()?, frame.pop()?);
         let salt = if has_salt { Some(frame.pop()?.to_bytes()) } else { None };
         let bytes = size(length)?;
-        if bytes > gas::LONGEST_INITIAL_CODE {
+        if bytes > rules.longest_initial_code {
             return Err(Stop::Halt("max initcode size exceeded"));
         }
         let hashing = if has_salt { 6 } else { 0 };
-        frame.gas.pay(gas::CREATION + (2 + hashing) * words(bytes as u64))?;
+        frame.gas.pay(rules.creation + (2 + hashing) * words(bytes as u64))?;
         let (from, length) = self.room(frame, from, length)?;
 
         frame.returned = Vec::new();
@@ -770,9 +783,9 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
             Some(salt) => address_with_salt(&frame.account, &salt, &code),
             None => address_of(&frame.account, caller.nonce),
         };
-        let is_account_paid = self.state.is_empty(&account);
+        let is_account_paid = rules.name >= Name::Amsterdam && self.state.is_empty(&account);
         if is_account_paid {
-            frame.gas.pay_state(gas::NEW_ACCOUNT)?;
+            frame.gas.pay_state(rules, rules.new_account)?;
         }
         let given = frame.gas.left - frame.gas.left / 64;
         frame.gas.pay(given)?;
@@ -781,7 +794,7 @@ impl<'a, 's, S: Source> Machine<'a, 's, S> {
     }
 }
 
-fn given<'m>(input: Input, context: &'m Context<'_>, memory: &'m [u8]) -> &'m [u8] {
+fn given<'m, F>(input: Input, context: &'m Context<'_, F>, memory: &'m [u8]) -> &'m [u8] {
     match input {
         Input::Transaction => &context.transaction.data,
         Input::None => &[],
@@ -850,6 +863,11 @@ impl Frame {
     }
 }
 
+/// Before this fork the opcode was none.
+fn since(rules: &Rules, fork: Name) -> Result<(), Stop> {
+    if rules.name < fork { Err(INVALID) } else { Ok(()) }
+}
+
 /// A place or a length. No gas pays for more than this, so more is refused at once, before any sum can overflow.
 fn size(word: Word) -> Result<usize, Stop> {
     match word.to_u64() {
@@ -866,15 +884,15 @@ fn copy_padded(bytes: &[u8], from: Word, to: &mut [u8]) {
     to[length..].fill(0);
 }
 
-fn pay_for_code(gas: &mut Gas, code: &[u8]) -> Result<(), &'static str> {
-    if code.len() > gas::LONGEST_CODE {
+fn pay_for_code(rules: &Rules, gas: &mut Gas, code: &[u8]) -> Result<(), &'static str> {
+    if code.len() > rules.longest_code {
         return Err("max code size exceeded");
     }
     // EIP-3541: codes that begin with 0xef mean something else.
     if code.first() == Some(&0xef) {
         return Err("invalid code: must not begin with 0xef");
     }
-    let paid = gas.pay(6 * words(code.len() as u64)).and_then(|_| gas.pay_state(gas::CODE_BYTE * code.len() as u64));
+    let paid = gas.pay(rules.code_word * words(code.len() as u64)).and_then(|_| gas.pay_state(rules, rules.code_byte * code.len() as u64));
     paid.map_err(|_| "contract creation code storage out of gas")
 }
 
@@ -902,7 +920,7 @@ fn address_with_salt(creator: &Address, salt: &Hash, code: &[u8]) -> Address {
 }
 
 /// What an opcode costs at least. The rest depends on what it does.
-fn price(opcode: u8) -> u64 {
+fn price(rules: &Rules, opcode: u8) -> u64 {
     match opcode {
         0x01 | 0x03 | 0x10..=0x1d | 0x35 | 0x37 | 0x39 | 0x3e | 0x49 | 0x51..=0x53 | 0x5e => 3,
         0x60..=0x9f | 0xe6..=0xe8 => 3,
@@ -914,11 +932,10 @@ fn price(opcode: u8) -> u64 {
         0x50 | 0x58..=0x5a | 0x5f => 2,
         0x5b => 1,
         0x40 => 20,
-        // Reading the code of another account costs twice, as it is apart from the account.
-        0x3b | 0x3c => 2 * gas::WARM,
-        0x31 | 0x3f | 0x54 | 0x5c | 0x5d | 0xf1 | 0xf2 | 0xf4 | 0xfa => gas::WARM,
+        0x3b | 0x3c => rules.code_read,
+        0x31 | 0x3f | 0x54 | 0x5c | 0x5d | 0xf1 | 0xf2 | 0xf4 | 0xfa => rules.warm,
         0xa0..=0xa4 => 375,
-        0xff => gas::DESTRUCTION,
+        0xff => rules.destruction,
         _ => 0,
     }
 }

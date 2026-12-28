@@ -1,6 +1,6 @@
 //! What a transaction reads and changes. Every change can be taken back, down to a mark.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
@@ -10,7 +10,7 @@ use crate::precompile;
 use crate::word::Word;
 use crate::{Address, Hash, Log};
 
-/// The state before the transaction.
+/// The state before the transaction. It is asked only for what the transaction gets to see, so not for what is just warm or too dear (EIP-7928).
 pub trait Source {
     /// An account that doesn't exist is an empty one.
     fn account(&self, address: &Address) -> Account;
@@ -86,12 +86,14 @@ pub fn delegation(to: &Address) -> Vec<u8> {
     code
 }
 
+/// An account, or one of its slots.
+type Place = (Address, Option<Hash>);
+
 #[derive(Clone)]
 struct Known {
     /// Before the transaction.
     first: Account,
     account: Account,
-    is_warm: bool,
     /// Created and destroyed in this transaction (EIP-6780).
     is_new: bool,
     is_destroyed: bool,
@@ -102,12 +104,12 @@ struct Slot {
     /// Before the transaction.
     first: Word,
     value: Word,
-    is_warm: bool,
 }
 
 enum Change {
     Account(Address, Known),
     Slot((Address, Hash), Slot),
+    Warm(Place),
     Passing((Address, Hash), Word),
 }
 
@@ -121,8 +123,11 @@ pub struct State<'a, S: Source> {
     pub source: &'a S,
     /// The maker of the block in a transaction, where its account and the precompiles are warm from the start.
     pub maker: Option<Address>,
+    /// Before Amsterdam moved ether left no log (EIP-7708), and a destroyed account took its ether along (EIP-8246).
+    pub is_old: bool,
     accounts: BTreeMap<Address, Known>,
     slots: BTreeMap<(Address, Hash), Slot>,
+    warm: BTreeSet<Place>,
     /// EIP-1153: these last for the transaction only.
     passing: BTreeMap<(Address, Hash), Word>,
     /// Each with a count of this transaction's own, as threads that all count at one place wait for each other.
@@ -135,7 +140,6 @@ pub struct State<'a, S: Source> {
 pub struct Stored {
     pub first: Word,
     pub old: Word,
-    pub was_cold: bool,
 }
 
 impl<'a, S: Source> State<'a, S> {
@@ -143,8 +147,10 @@ impl<'a, S: Source> State<'a, S> {
         State {
             source,
             maker: None,
+            is_old: false,
             accounts: BTreeMap::new(),
             slots: BTreeMap::new(),
+            warm: BTreeSet::new(),
             passing: BTreeMap::new(),
             codes: BTreeMap::new(),
             changes: Vec::new(),
@@ -166,6 +172,9 @@ impl<'a, S: Source> State<'a, S> {
                 Some(Change::Slot(place, slot)) => {
                     self.slots.insert(place, slot);
                 }
+                Some(Change::Warm(place)) => {
+                    self.warm.remove(&place);
+                }
                 Some(Change::Passing(place, value)) => {
                     self.passing.insert(place, value);
                 }
@@ -179,8 +188,7 @@ impl<'a, S: Source> State<'a, S> {
             return known.clone();
         }
         let account = self.source.account(address);
-        let is_warm = self.maker.is_some_and(|maker| *address == maker || precompile::number(address).is_some());
-        let known = Known { first: account.clone(), account, is_warm, is_new: false, is_destroyed: false };
+        let known = Known { first: account.clone(), account, is_new: false, is_destroyed: false };
         self.accounts.insert(*address, known.clone());
         known
     }
@@ -200,14 +208,16 @@ impl<'a, S: Source> State<'a, S> {
 
     /// Returns whether the account was cold.
     pub fn warm(&mut self, address: &Address) -> bool {
-        let known = self.known(address);
-        if known.is_warm {
-            return false;
+        let is_warm = self.maker.is_some_and(|maker| *address == maker || precompile::number(address).is_some());
+        !is_warm && self.warm_place((*address, None))
+    }
+
+    fn warm_place(&mut self, place: Place) -> bool {
+        let was_cold = self.warm.insert(place);
+        if was_cold {
+            self.changes.push(Change::Warm(place));
         }
-        let mut after = known.clone();
-        after.is_warm = true;
-        self.change(address, known, after);
-        true
+        was_cold
     }
 
     pub fn set_balance(&mut self, address: &Address, balance: Word) {
@@ -241,7 +251,9 @@ impl<'a, S: Source> State<'a, S> {
         let sum = self.account(to).balance.add_or_most(value);
         self.set_balance(from, rest);
         self.set_balance(to, sum);
-        self.logs.push(Log::of_transfer(from, to, value));
+        if !self.is_old {
+            self.logs.push(Log::of_transfer(from, to, value));
+        }
         true
     }
 
@@ -290,11 +302,19 @@ impl<'a, S: Source> State<'a, S> {
         // It has all of that, so this can't fail.
         self.transfer(address, heir, balance);
         let known = self.known(address);
-        if known.is_new && !known.is_destroyed {
+        if known.is_new && (self.is_old || !known.is_destroyed) {
             let mut after = known.clone();
             after.is_destroyed = true;
+            if self.is_old {
+                after.account.balance = Word::ZERO;
+            }
             self.change(address, known, after);
         }
+    }
+
+    /// Whether ether that this account gets after the transaction is lost.
+    pub fn loses(&self, address: &Address) -> bool {
+        self.is_old && self.accounts.get(address).is_some_and(|known| known.is_destroyed)
     }
 
     fn slot(&mut self, place: &(Address, Hash)) -> Slot {
@@ -302,20 +322,14 @@ impl<'a, S: Source> State<'a, S> {
             return *slot;
         }
         let first = self.source.slot(&place.0, &place.1);
-        let slot = Slot { first, value: first, is_warm: false };
+        let slot = Slot { first, value: first };
         self.slots.insert(*place, slot);
         slot
     }
 
     /// Returns whether the slot was cold.
     pub fn warm_slot(&mut self, address: &Address, key: &Hash) -> bool {
-        let place = (*address, *key);
-        let slot = self.slot(&place);
-        if !slot.is_warm {
-            self.changes.push(Change::Slot(place, slot));
-            self.slots.insert(place, Slot { is_warm: true, ..slot });
-        }
-        !slot.is_warm
+        self.warm_place((*address, Some(*key)))
     }
 
     pub fn load(&mut self, address: &Address, key: &Hash) -> Word {
@@ -326,8 +340,8 @@ impl<'a, S: Source> State<'a, S> {
         let place = (*address, *key);
         let slot = self.slot(&place);
         self.changes.push(Change::Slot(place, slot));
-        self.slots.insert(place, Slot { value, is_warm: true, ..slot });
-        Stored { first: slot.first, old: slot.value, was_cold: !slot.is_warm }
+        self.slots.insert(place, Slot { value, ..slot });
+        Stored { first: slot.first, old: slot.value }
     }
 
     pub fn load_passing(&self, address: &Address, key: &Hash) -> Word {
@@ -350,6 +364,9 @@ impl<'a, S: Source> State<'a, S> {
             if known.is_destroyed {
                 account.nonce = 0;
                 account.code_hash = NO_CODE;
+                if self.is_old {
+                    account.balance = Word::ZERO;
+                }
                 destroyed.insert(address, ());
             }
             let old = known.first;

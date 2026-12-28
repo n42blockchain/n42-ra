@@ -38,6 +38,9 @@
 - **A node without a member's key needs somebody who lets it in.** Without the line `bls` in its file with keys, `n42` follows the
   chain and answers questions, and signs nothing. Members let in only the peers that they name, so one of them, or another such node, has to
   name it. It checks all votes that it hears, though it needs only blocks and commits.
+- **Only accounts can be safe from quantum computers, and only with transactions of type 5.** `config.pqTxBlock` in the genesis file names the first block that may have them; without it a chain has none. They carry a key and
+  a signature of padded Falcon-512, which `n42` checks and never makes. Falcon's standard isn't final, and this claims no conformity to it. The votes of the members, the connections between nodes and all other accounts aren't
+  safe in this way. The key and the signature, 1,563 bytes, cost no gas. In place of that a block holds one for each 80,000 of its gas limit at most.
 - **JSON-RPC is there in part, and only with `--http PORT`, on 127.0.0.1.** The state is there after each of the last 256
   final blocks, and after none before the last start: a question about an older one gets the error 4444, which says
   which ones there are. What those blocks replaced is in memory, up to about a million values. These took 80 MB, as measured
@@ -142,7 +145,8 @@
 - **An answer with blocks is unpacked up to 64 MiB a block,** though the chain's gas allows about 1 MB. `n42` has at most 16 such questions open at
   once, so peers that answer falsely can fill 1 GiB, beside the 256 MiB of whole blocks that may wait.
 - **A block whose transactions all depend on each other gains nothing from several threads.** With 2000 calls that write the same slot, one
-  took about 4.3 microseconds on a busy computer, against about 2 for calls that don't meet. The gas limit bounds this as before.
+  took about 4.3 microseconds on a busy computer, against about 2 for calls that don't meet. Each may run twice, so on a computer with few free cores such a block takes up to twice
+  as long as one after the other. If `n42` may use only one processor, nothing runs twice; but it counts those that it may run on, not a container's quota.
 - **`n42` ends if the computer's clock goes back by more than a second,** with 75, so a service starts it again. Its deadlines would be too far away. A start with the right time
   goes on. If it jumps forward, the member gives up its view once.
 - **The same message can't go out twice by gossip within 30 s,** as the standard has it. A member that connects
