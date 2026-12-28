@@ -159,7 +159,7 @@
 - **`n42` works best in a full mesh.** It passes on blocks, transactions and messages of others that it has checked. But one that lost its record asks only
   those that it is connected with, and needs a quorum of them.
 - **`eth_el` is for test chains only.** It checks Ethereum's blocks from Frontier to Amsterdam, but not all that a public network needs:
-  - Everything is in memory and lost at the end. Blocks, receipts and sent transactions are never dropped. The state is kept after the first block and after the last 32 that ran. An older one is made again by running
+  - Everything is in memory and lost at the end. Blocks and receipts are never dropped, and a sent transaction only when a final block has used its nonce. The state is kept after the first block and after the last 32 that ran. An older one is made again by running
     the blocks since the last kept one, each time that somebody asks, and the engine takes no block meanwhile. On a chain of 3,000 blocks that took 8 s.
   - The seal of a proof of work isn't checked, total difficulty isn't added up, a difficulty that rises by the number of the block isn't known, and the fork of the DAO is refused.
   - Before Byzantium the whole root is made again for each transaction, so long blocks of that time are slow.
