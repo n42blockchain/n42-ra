@@ -14,6 +14,7 @@ use profile::rlp::Writer;
 use profile::trie::list_root;
 use profile::Hash;
 
+use crate::blobs::{self, Blob};
 use crate::body::Block;
 use crate::header::{fields_of, Header, Rules};
 use crate::run::{make, read_withdrawal, run, Ran, Wrong};
@@ -25,11 +26,16 @@ pub type Failure = (i64, String);
 const UNKNOWN_PAYLOAD: i64 = -38001;
 const BAD_FORKCHOICE: i64 = -38002;
 const BAD_ATTRIBUTES: i64 = -38003;
+const TOO_MANY: i64 = -38004;
 const UNSUPPORTED_FORK: i64 = -38005;
 const UNKNOWN_METHOD: i64 = -32601;
 const REFUSED: i64 = -32000;
 const BAD_PARAMETERS: i64 = -32602;
 const INTERNAL: i64 = -32603;
+/// So many bodies are given at once.
+const MOST_BODIES: usize = 1024;
+/// The methods and their newest versions.
+const METHODS: [(&str, u8); 5] = [("newPayload", 5), ("forkchoiceUpdated", 4), ("getPayload", 6), ("getPayloadBodiesByHash", 1), ("getPayloadBodiesByRange", 1)];
 
 /// `PayloadStatusV1`.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -63,6 +69,7 @@ pub struct Engine {
     made: BTreeMap<String, String>,
     /// In the order in which they came.
     pub pool: Vec<Vec<u8>>,
+    blobs: BTreeMap<Hash, Blob>,
 }
 
 impl Engine {
@@ -72,7 +79,7 @@ impl Engine {
         let block = Block { header: first, transactions: Vec::new(), withdrawals: Vec::new() };
         let ran = Ran { receipts: Vec::new(), requests: Vec::new(), access_list: Vec::new() };
         let blocks = BTreeMap::from([(head, Known::Good(Good { block, ran, state }))]);
-        Engine { rules, blocks, head, safe: [0; 32], finalized: [0; 32], made: BTreeMap::new(), pool: Vec::new() }
+        Engine { rules, blocks, head, safe: [0; 32], finalized: [0; 32], made: BTreeMap::new(), pool: Vec::new(), blobs: BTreeMap::new() }
     }
 
     /// The result of a method, as JSON.
@@ -100,9 +107,41 @@ impl Engine {
                 },
                 _ => Err((BAD_PARAMETERS, "not one id".to_string())),
             },
+            ("engine_getPayloadBodiesByHash", 1) => {
+                let hashes = parameters.first().ok_or("no hashes".to_string()).and_then(list).and_then(|all| all.iter().map(array).collect::<Result<Vec<Hash>, String>>());
+                let hashes = hashes.map_err(|what| (BAD_PARAMETERS, what))?;
+                self.show_bodies(hashes.len(), hashes.iter().map(|hash| self.chain(*hash).next().map(|(_, good)| good)))
+            }
+            ("engine_getPayloadBodiesByRange", 1) => {
+                let number = |at: usize| match parameters.get(at) {
+                    Some(Json::Text(text)) => U256::from_hex(text).and_then(|number| number.to_u64()).filter(|number| *number > 0),
+                    _ => None,
+                };
+                let (Some(first), Some(count)) = (number(0), number(1)) else { return Err((BAD_PARAMETERS, "start and count".to_string())) };
+                let wanted = |good: &&Good| good.block.header.number >= first && good.block.header.number - first < count;
+                if count > MOST_BODIES as u64 {
+                    return Err((TOO_MANY, "too many bodies".to_string()));
+                }
+                let mut found: Vec<&Good> = self.chain(self.head).map(|(_, good)| good).filter(wanted).collect();
+                found.reverse();
+                self.show_bodies(found.len(), found.into_iter().map(Some))
+            }
+            _ if method == "engine_exchangeCapabilities" => {
+                let names = METHODS.iter().flat_map(|(name, last)| (1..=*last).map(move |version| format!("\"engine_{name}V{version}\"")));
+                Ok(format!("[{}]", names.collect::<Vec<String>>().join(",")))
+            }
             _ if method == "eth_sendRawTransaction" => {
-                let transaction = parameters.first().ok_or("no transaction".to_string()).and_then(bytes).map_err(|what| (BAD_PARAMETERS, what))?;
-                let read = Transaction::read(&transaction, self.rules.chain).map_err(|error| (REFUSED, format!("{error:?}")))?;
+                let mut transaction = parameters.first().ok_or("no transaction".to_string()).and_then(bytes).map_err(|what| (BAD_PARAMETERS, what))?;
+                if transaction.first() == Some(&3) {
+                    let time = self.chain(self.head).next().map_or(0, |(_, good)| good.block.header.time);
+                    if self.rules.blobs_at(time).fork >= Name::Osaka {
+                        return Err((REFUSED, "blobs with the proofs of Osaka aren't supported".to_string()));
+                    }
+                    let (inner, blobs) = blobs::read(&transaction, self.rules.chain).map_err(|what| (REFUSED, what))?;
+                    transaction = inner;
+                    self.blobs.extend(blobs);
+                }
+                let read = Transaction::read_with_blobs(&[&transaction], self.rules.chain).remove(0).map_err(|error| (REFUSED, format!("{error:?}")))?;
                 if !self.pool.contains(&transaction) {
                     self.pool.push(transaction);
                 }
@@ -110,6 +149,18 @@ impl Engine {
             }
             _ => Err((UNKNOWN_METHOD, format!("the method {method} does not exist"))),
         }
+    }
+
+    fn show_bodies<'a>(&self, count: usize, blocks: impl Iterator<Item = Option<&'a Good>>) -> Result<String, Failure> {
+        if count > MOST_BODIES {
+            return Err((TOO_MANY, "too many bodies".to_string()));
+        }
+        let body = |good: &Good| {
+            let withdrawals = if good.block.header.fields > 16 { show_withdrawals(&good.block)? } else { "null".to_string() };
+            Some(format!(r#"{{"transactions":[{}],"withdrawals":{withdrawals}}}"#, show_list(&good.block.transactions)))
+        };
+        let bodies = blocks.map(|good| good.and_then(body).unwrap_or("null".to_string()));
+        Ok(format!("[{}]", bodies.collect::<Vec<String>>().join(",")))
     }
 
     /// Makes a block on the head, and gives its id. `version` is that of the method.
@@ -140,7 +191,7 @@ impl Engine {
         let id = show(&block.header.hash()[..8]);
         for version in 1..=6 {
             if versions(fork)[2] == version || (fork, version) == (Name::Paris, 2) {
-                let answer = show_payload(version, &block, &ran, self.rules.chain).ok_or((INTERNAL, "the value of the block".to_string()))?;
+                let answer = show_payload(version, &block, &ran, self.rules.chain, &self.blobs).ok_or((INTERNAL, "the value of the block".to_string()))?;
                 self.made.insert(format!("{version}{id}"), answer);
             }
         }
@@ -285,10 +336,17 @@ fn versions(fork: Name) -> [u8; 3] {
 }
 
 /// The answer of `engine_getPayload`, unless the value is too large.
-fn show_payload(version: u8, block: &Block, ran: &Ran, chain: u64) -> Option<String> {
-    let (header, mut value, mut before) = (&block.header, U256::ZERO, 0);
+fn show_payload(version: u8, block: &Block, ran: &Ran, chain: u64, blobs: &BTreeMap<Hash, Blob>) -> Option<String> {
+    let (header, mut value, mut before, mut bundle) = (&block.header, U256::ZERO, 0, [Vec::new(), Vec::new(), Vec::new()]);
     for (transaction, receipt) in Transaction::read_with_blobs(&block.transactions, chain).iter().zip(&ran.receipts) {
-        let (_, tip) = transaction.as_ref().ok()?.price(header.base_fee)?;
+        let transaction = transaction.as_ref().ok()?;
+        for hash in &transaction.blobs.hashes {
+            let blob = blobs.get(hash)?;
+            bundle[0].push(blob.commitment.clone());
+            bundle[1].push(blob.proof.clone());
+            bundle[2].push(blob.blob.clone());
+        }
+        let (_, tip) = transaction.price(header.base_fee)?;
         value = value.add(tip.multiply(receipt.gas_used - before)?)?;
         before = receipt.gas_used;
     }
@@ -323,15 +381,9 @@ fn show_payload(version: u8, block: &Block, ran: &Ran, chain: u64) -> Option<Str
         }
         fields.push(format!(r#""{name}":"{number:#x}""#));
     }
-    let list = |all: &[Vec<u8>]| all.iter().map(|one| format!("\"{}\"", show(one))).collect::<Vec<String>>().join(",");
-    let mut withdrawals = Vec::new();
-    for withdrawal in &block.withdrawals {
-        let (index, validator, address, amount) = read_withdrawal(withdrawal).ok()?;
-        withdrawals.push(format!(r#"{{"index":"{index:#x}","validatorIndex":"{validator:#x}","address":"{}","amount":"{amount:#x}"}}"#, show(&address)));
-    }
-    fields.push(format!(r#""baseFeePerGas":"{}","transactions":[{}]"#, show_number(header.base_fee), list(&block.transactions)));
+    fields.push(format!(r#""baseFeePerGas":"{}","transactions":[{}]"#, show_number(header.base_fee), show_list(&block.transactions)));
     if header.fields > 16 {
-        fields.push(format!(r#""withdrawals":[{}]"#, withdrawals.join(",")));
+        fields.push(format!(r#""withdrawals":{}"#, show_withdrawals(block)?));
     }
     let payload = format!("{{{}}}", fields.join(","));
     if version == 1 {
@@ -339,12 +391,26 @@ fn show_payload(version: u8, block: &Block, ran: &Ran, chain: u64) -> Option<Str
     }
     let mut parts = vec![format!(r#""executionPayload":{payload},"blockValue":"{}""#, show_number(value))];
     if version > 2 {
-        parts.push(r#""blobsBundle":{"commitments":[],"proofs":[],"blobs":[]},"shouldOverrideBuilder":false"#.to_string());
+        let [commitments, proofs, blobs] = bundle.map(|all| show_list(&all));
+        parts.push(format!(r#""blobsBundle":{{"commitments":[{commitments}],"proofs":[{proofs}],"blobs":[{blobs}]}},"shouldOverrideBuilder":false"#));
     }
     if version > 3 {
-        parts.push(format!(r#""executionRequests":[{}]"#, list(&ran.requests)));
+        parts.push(format!(r#""executionRequests":[{}]"#, show_list(&ran.requests)));
     }
     Some(format!("{{{}}}", parts.join(",")))
+}
+
+fn show_list(all: &[Vec<u8>]) -> String {
+    all.iter().map(|one| format!("\"{}\"", show(one))).collect::<Vec<String>>().join(",")
+}
+
+fn show_withdrawals(block: &Block) -> Option<String> {
+    let mut withdrawals = Vec::new();
+    for withdrawal in &block.withdrawals {
+        let (index, validator, address, amount) = read_withdrawal(withdrawal).ok()?;
+        withdrawals.push(format!(r#"{{"index":"{index:#x}","validatorIndex":"{validator:#x}","address":"{}","amount":"{amount:#x}"}}"#, show(&address)));
+    }
+    Some(format!("[{}]", withdrawals.join(",")))
 }
 
 fn show(bytes: &[u8]) -> String {

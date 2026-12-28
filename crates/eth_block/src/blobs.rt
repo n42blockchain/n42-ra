@@ -1,0 +1,100 @@
+//! The blobs of a transaction, which come beside it by EIP-4844 and aren't in a block.
+
+use bls::raw::is_value_proved;
+use crypto::sha256;
+use evm::Word;
+use execute::transaction::Transaction;
+use profile::rlp::{Reader};
+use profile::Hash;
+
+/// The numbers in a blob.
+const COUNT: usize = 4096;
+/// The order of the group, by which a blob's numbers count.
+const ORDER: Word = Word([0xffff_ffff_0000_0001, 0x53bd_a402_fffe_5bfe, 0x3339_d808_09a1_d805, 0x73ed_a753_299d_7d48]);
+/// One divided by the 4096th root of one that EIP-4844 takes.
+const ROOT: Word = Word([0x961a_252d_d854_3362, 0x5046_d178_6418_3203, 0x4ae2_5ffa_b9dc_5986, 0x391b_2856_c609_b478]);
+/// One divided by 4096.
+const SHARE: Word = Word([0x400f_ffff_0010_0001, 0xd368_6828_bfce_5c19, 0x5eb6_a46a_8921_3de7, 0x73e6_6878_b46a_e370]);
+
+#[derive(Clone)]
+pub struct Blob {
+    pub blob: Vec<u8>,
+    pub commitment: Vec<u8>,
+    pub proof: Vec<u8>,
+}
+
+/// The transaction as a block has it, and its blobs by their hashes. Each has its proof, and they are those that the transaction names.
+pub fn read(bytes: &[u8], chain: u64) -> Result<(Vec<u8>, Vec<(Hash, Blob)>), String> {
+    let wrong = |_| "a transaction of type 3 has its blobs, commitments and proofs beside it".to_string();
+    let mut whole = Reader::new(bytes.get(1..).unwrap_or(&[]));
+    let mut parts = whole.list().map_err(wrong)?;
+    whole.finish().map_err(wrong)?;
+    let inner = [&[3], parts.string_or_list().map_err(wrong)?].concat();
+    let mut lists = Vec::new();
+    for _ in 0..3 {
+        let (mut list, mut items) = (parts.list().map_err(wrong)?, Vec::new());
+        while !list.is_at_end() {
+            items.push(list.string().map_err(wrong)?.to_vec());
+        }
+        lists.push(items);
+    }
+    parts.finish().map_err(wrong)?;
+    let hashes = Transaction::read_with_blobs(&[&inner], chain).remove(0).map_err(|error| format!("{error:?}"))?.blobs.hashes;
+    if lists.iter().any(|list| list.len() != hashes.len()) {
+        return Err("not as many blobs as hashes".to_string());
+    }
+    let (proofs, commitments) = (lists.remove(2), lists.remove(1));
+    let mut found = Vec::new();
+    for (((hash, blob), commitment), proof) in hashes.into_iter().zip(lists.remove(0)).zip(commitments).zip(proofs) {
+        let blob = Blob { blob, commitment, proof };
+        if !is_proved(&hash, &blob) {
+            return Err("a blob isn't the one of its hash".to_string());
+        }
+        found.push((hash, blob));
+    }
+    Ok((inner, found))
+}
+
+pub fn is_proved(hash: &Hash, all: &Blob) -> bool {
+    if all.blob.len() != COUNT * 32 || all.commitment.len() != 48 || all.proof.len() != 48 {
+        return false;
+    }
+    let mut values: Vec<Word> = all.blob.chunks_exact(32).map(Word::from_bytes).collect();
+    if values.iter().any(|value| !value.is_below(ORDER)) {
+        return false;
+    }
+    let mut start = b"FSBLOBVERIFY_V1_".to_vec();
+    start.extend((COUNT as u128).to_be_bytes());
+    let challenge = sha256(&[&start[..], &all.blob, &all.commitment].concat());
+    let point = Word::from_bytes(&challenge).divide(ORDER).1;
+
+    // Neighbours are the values at a root and at its negative. They give the value of a polynomial of half the size at the
+    // square: the even part, and `point` times the odd one. Each step doubles the result.
+    let mut powers = vec![Word::ONE; COUNT / 2];
+    let (mut root, mut size) = (ROOT, COUNT / 2);
+    while size > 1 {
+        // The order of the bits is turned round, so the lowest power stands in the upper half.
+        size /= 2;
+        for at in (size..COUNT / 2).step_by(size * 2) {
+            for power in &mut powers[at..at + size] {
+                *power = power.multiply_modulo(root, ORDER);
+            }
+        }
+        root = root.multiply_modulo(root, ORDER);
+    }
+    let mut at = point;
+    while values.len() > 1 {
+        values = values
+            .chunks_exact(2)
+            .zip(&powers)
+            .map(|(pair, power)| {
+                let negative = ORDER.subtract(pair[1]);
+                let odd = pair[0].add_modulo(negative, ORDER).multiply_modulo(*power, ORDER).multiply_modulo(at, ORDER);
+                pair[0].add_modulo(pair[1], ORDER).add_modulo(odd, ORDER)
+            })
+            .collect();
+        at = at.multiply_modulo(at, ORDER);
+    }
+    let value = values[0].multiply_modulo(SHARE, ORDER);
+    is_value_proved(&[&hash[..], &point.to_bytes(), &value.to_bytes(), &all.commitment, &all.proof].concat())
+}
