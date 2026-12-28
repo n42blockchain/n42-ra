@@ -80,6 +80,7 @@ move, if `n42_disk_free_bytes` is under 4 GiB, or if `n42_equivocations_total` g
 | `peers` | A node among many peers: connections, gossip, and requests for blocks |
 | `ask` | Asks other members for reports of their views and for ways out of a view, and answers them, as state machines |
 | `eth_block` | Ethereum's blocks, the rules of its header, and running them, the beginning of another program ([docs/THREE_PARTS.md](docs/THREE_PARTS.md)); the crates of the own chain don't use it |
+| `eth_wire` | AES for the network of Ethereum's execution clients. Its time depends on the key, so it isn't hardened for a public network. Nothing uses it yet |
 | `eth_el` | An execution client for test chains with Ethereum's rules since Amsterdam, around `eth_block`: the Engine API and a part of `eth_*`, all in memory |
 | `trial`, `storm`, `bench` | The simulator of the engine, the crash test of the store, and the check of the optimized cryptography |
 
