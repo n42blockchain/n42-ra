@@ -1,6 +1,7 @@
 //! The interpreter. Calls push a frame onto a vector, so that deep ones need no deep native stack.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -11,7 +12,7 @@ use crate::precompile;
 use crate::rules::{Fork, Name, Rules, STIPEND};
 use crate::run::{Block, Transaction};
 use crate::state::{Code, Mark, Source, State};
-use crate::trace::Trace;
+use crate::trace::{Step, Trace};
 use crate::word::Word;
 use crate::{Address, Hash, Log, NotSupported};
 
@@ -352,6 +353,11 @@ impl<'a, 's, S: Source, F: Fork> Machine<'a, 's, S, F> {
     }
 
     fn steps(&mut self, frame: &mut Frame) -> Stop {
+        while self.trace.as_ref().is_some_and(|trace| trace.wants_step()) {
+            if let Err(stop) = self.seen_step(frame) {
+                return stop;
+            }
+        }
         loop {
             // The code ends with as many zeros as needed, and 0 stops.
             let opcode = frame.code.bytes.get(frame.at).copied().unwrap_or(0);
@@ -360,6 +366,44 @@ impl<'a, 's, S: Source, F: Fork> Machine<'a, 's, S, F> {
                 return stop;
             }
         }
+    }
+
+    /// The same step as without a trace, for which it is written down.
+    fn seen_step(&mut self, frame: &mut Frame) -> Result<(), Stop> {
+        let opcode = frame.code.bytes.get(frame.at).copied().unwrap_or(0);
+        let Some((trace, wanted)) = self.trace.as_ref().and_then(|trace| Some((trace, trace.wanted.as_ref()?))) else { return Ok(()) };
+        let has_storage = wanted.has_storage;
+        let mut step = Step {
+            depth: self.frames.len() + 1,
+            at: frame.at,
+            opcode,
+            gas: frame.gas.left,
+            cost: 0,
+            refund: trace.refund + frame.gas.refund + self.frames.iter().map(|frame| frame.gas.refund).sum::<i64>(),
+            error: None,
+            stack: if wanted.has_stack { frame.stack.clone() } else { Vec::new() },
+            memory: if wanted.has_memory { self.memory[frame.base..].to_vec() } else { Vec::new() },
+            returned: if wanted.has_returned { frame.returned.clone() } else { Vec::new() },
+            storage: BTreeMap::new(),
+        };
+        let top = |depth: usize| frame.place(depth).map_or(Word::ZERO, |at| frame.stack[at]);
+        let (key, new) = (top(0).to_bytes(), top(1));
+        frame.at += 1;
+        let result = self.step(frame, opcode);
+        match &result {
+            Err(Stop::Halt(why)) => step.error = Some(*why),
+            Err(Stop::Creation(creation)) => step.cost = step.gas - frame.gas.left - creation.gas.left,
+            _ => step.cost = step.gas.saturating_sub(frame.gas.left),
+        }
+        let slot = match opcode {
+            0x54 if has_storage && result.is_ok() => frame.stack.last().map(|value| (key, *value)),
+            0x55 if has_storage && result.is_ok() => Some((key, new)),
+            _ => None,
+        };
+        if let Some(trace) = &mut self.trace {
+            trace.add_step(step, frame.account, slot);
+        }
+        result
     }
 
     fn step(&mut self, frame: &mut Frame, opcode: u8) -> Result<(), Stop> {

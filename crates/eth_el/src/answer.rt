@@ -12,14 +12,19 @@ use profile::number::U256;
 use profile::{Address, Hash};
 use rpc::http::Service;
 use rpc::shape::{self, data, list, number, object, small};
-use rpc::Subscriptions;
+use rpc::{Subscriptions, Wrong};
 use verify::read::Recorded;
+
+use crate::calls::Place;
+use crate::traces;
 
 const PARSE: i64 = -32700;
 const REQUEST: i64 = -32600;
 const NO_METHOD: i64 = -32601;
 const PARAMETERS: i64 = -32602;
 const FAILED: i64 = -32000;
+/// What a transaction should pay its block's maker, in wei per gas.
+const TIP: u64 = 1_000_000;
 /// A block of 8 MiB with its access list, in hexadecimal.
 const LONGEST_PAYLOAD: usize = 64 << 20;
 
@@ -59,10 +64,7 @@ impl Service for Answers {
 }
 
 fn reply(id: &str, result: Result<String, Failure>) -> String {
-    match result {
-        Ok(result) => format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#),
-        Err((code, what)) => format!(r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":{code},"message":"{}"}}}}"#, what.replace('\\', "/").replace('"', "'")),
-    }
+    rpc::reply(id, result.map_err(|(code, what)| Wrong(code, what)))
 }
 
 impl Answers {
@@ -113,6 +115,14 @@ fn look(engine: &Engine, method: &str, params: &[Json]) -> Result<String, Failur
         Ok::<_, Failure>((hash, engine.chain(engine.head).find_map(|(block, good)| of(good).map(|at| (block, good, at)))))
     };
     let unread = || (FAILED, "a transaction can't be read".to_string());
+    let block_of = |place: usize| find(engine, Some(at(place)?));
+    let known = |place: usize| block_of(place)?.map(|(_, good)| good).ok_or((FAILED, "this block isn't here".to_string()));
+    // What the header after the head has at least.
+    let next = || {
+        let (_, good) = find(engine, None)?.ok_or_else(unread)?;
+        let header = &good.block.header;
+        header.next(&engine.rules, header.time + 1, header.gas_limit).ok_or_else(unread)
+    };
     Ok(match method {
         "web3_clientVersion" => "\"n42-ra/eth_el\"".to_string(),
         "net_version" => format!("\"{chain}\""),
@@ -152,18 +162,67 @@ fn look(engine: &Engine, method: &str, params: &[Json]) -> Result<String, Failur
             },
         },
         "eth_getTransactionReceipt" => match place()? {
-            (_, Some((hash, good, at))) => {
-                let mut receipt = shape::receipt(&recorded(hash, good), &good.ran.receipts, at, chain).ok_or_else(unread)?;
-                let transaction = Transaction::read_with_blobs(&good.block.transactions[at..=at], chain).remove(0).map_err(|_| unread())?;
-                if transaction.kind == 3 {
-                    let price = engine.rules.blobs_at(good.block.header.time).price(good.block.header.excess_blob_gas).ok_or_else(unread)?;
-                    receipt.pop();
-                    receipt += &format!(r#","blobGasUsed":{},"blobGasPrice":{}}}"#, small(transaction.blobs.hashes.len() as u64 * BLOB_GAS), number(price));
-                }
-                receipt
-            }
+            (_, Some((hash, good, at))) => receipt(engine, hash, good, at).ok_or_else(unread)?,
             _ => null,
         },
+        "eth_getBlockReceipts" => match block_of(0)? {
+            None => null,
+            Some((hash, good)) => list((0..good.block.transactions.len()).map(|at| receipt(engine, hash, good, at)).collect::<Option<Vec<String>>>().ok_or_else(unread)?.into_iter()),
+        },
+        "eth_getHeaderByNumber" | "eth_getHeaderByHash" => block_of(0)?.map_or(null, |(hash, good)| object(&header(hash, good))),
+        "eth_getBlockTransactionCountByNumber" | "eth_getBlockTransactionCountByHash" => block_of(0)?.map_or(null, |(_, good)| small(good.block.transactions.len() as u64)),
+        "eth_getTransactionByBlockNumberAndIndex" | "eth_getTransactionByBlockHashAndIndex" => {
+            let at = number_of(&Json::Object(vec![("index".to_string(), at(1)?.clone())]), "index").map_err(bad)?.to_u64().unwrap_or(u64::MAX);
+            match block_of(0)?.filter(|(_, good)| at < good.block.transactions.len() as u64) {
+                None => null,
+                Some((hash, good)) => shape::transaction(&recorded(hash, good), at as usize, chain).ok_or_else(unread)?,
+            }
+        }
+        "debug_getRawHeader" => data(&known(0)?.block.header.encode()),
+        "debug_getRawBlock" => data(&known(0)?.block.encode()),
+        "debug_getRawReceipts" => {
+            let good = known(0)?;
+            list(good.ran.encode_receipts(&good.block.transactions).iter().map(|receipt| data(receipt)))
+        }
+        "debug_getRawTransaction" => place()?.1.map_or(null, |(_, good, at)| data(&good.block.transactions[at])),
+        "eth_getStorageValues" => {
+            let Json::Object(all) = at(0)? else { return Err(bad("no object".to_string())) };
+            if all.iter().all(|(_, slots)| *slots == Json::List(Vec::new())) {
+                return Err(bad("empty request".to_string()));
+            }
+            let (state, mut found) = (state(1)?, Vec::new());
+            for (name, slots) in all {
+                let address = array(&Json::Text(name.clone())).map_err(bad)?;
+                let slots = items(slots).map_err(bad)?.iter().map(array).collect::<Result<Vec<Hash>, String>>().map_err(bad)?;
+                found.push((name.as_str(), list(slots.iter().map(|slot| data(&state.slot(&address, slot).to_bytes())))));
+            }
+            object(&found)
+        }
+        "eth_call" | "eth_estimateGas" | "eth_createAccessList" => {
+            let place = find(engine, params.get(1))?.ok_or((FAILED, "this block isn't here".to_string()))?;
+            Place::new(engine, place, params).and_then(|place| place.answer(method)).map_err(|Wrong(code, what)| (code, what))?
+        }
+        "debug_traceCall" => {
+            let place = find(engine, params.get(1))?.ok_or((FAILED, "this block isn't here".to_string()))?;
+            traces::call(engine, place, params).map_err(|Wrong(code, what)| (code, what))?
+        }
+        "debug_traceBlockByNumber" | "debug_traceBlockByHash" | "debug_traceTransaction" => {
+            let (hash, good, only) = if method == "debug_traceTransaction" {
+                place()?.1.map(|(hash, good, at)| (hash, good, Some(at)))
+            } else {
+                block_of(0)?.map(|(hash, good)| (hash, good, None))
+            }.ok_or((FAILED, "this isn't here".to_string()))?;
+            traces::block(engine, (hash, good), only, params.get(1)).map_err(|Wrong(code, what)| (code, what))?
+        }
+        "net_listening" => "true".to_string(),
+        "net_peerCount" => small(0),
+        "eth_baseFee" => number(next()?.base_fee),
+        "eth_blobBaseFee" => {
+            let next = next()?;
+            number(engine.rules.blobs_at(next.number, next.time).price(next.excess_blob_gas).ok_or_else(unread)?)
+        }
+        "eth_maxPriorityFeePerGas" => small(TIP),
+        "eth_gasPrice" => number(next()?.base_fee.add(U256::from_u64(TIP)).ok_or_else(unread)?),
         "eth_getLogs" => logs(engine, at(0)?)?,
         _ => return Err((NO_METHOD, format!("the method {method} isn't here"))),
     })
@@ -214,13 +273,38 @@ fn recorded(hash: Hash, good: &Good) -> Recorded {
     Recorded { hash, header, transactions: good.block.transactions.clone(), rewards: Vec::new() }
 }
 
+fn receipt(engine: &Engine, hash: Hash, good: &Good, at: usize) -> Option<String> {
+    let mut receipt = shape::receipt(&recorded(hash, good), &good.ran.receipts, at, engine.rules.chain)?;
+    if let Some(root) = good.ran.roots.get(at) {
+        receipt = receipt.replace(r#""status":"0x1""#, &format!(r#""root":{}"#, data(root))).replace(r#""status":"0x0""#, &format!(r#""root":{}"#, data(root)));
+    }
+    let transaction = Transaction::read_with_blobs(&good.block.transactions[at..=at], engine.rules.chain).remove(0).ok()?;
+    if transaction.kind == 3 {
+        let price = engine.rules.blobs_at(good.block.header.number, good.block.header.time).price(good.block.header.excess_blob_gas)?;
+        receipt.pop();
+        receipt += &format!(r#","blobGasUsed":{},"blobGasPrice":{}}}"#, small(transaction.blobs.hashes.len() as u64 * BLOB_GAS), number(price));
+    }
+    Some(receipt)
+}
+
 fn block(hash: Hash, good: &Good, transactions: Vec<String>) -> Result<String, Failure> {
-    let header = &good.block.header;
     let withdrawals = good.block.withdrawals.iter().map(|bytes| {
         let (index, validator, address, amount) = eth_block::run::read_withdrawal(bytes).ok()?;
         Some(object(&[("index", small(index)), ("validatorIndex", small(validator)), ("address", data(&address)), ("amount", small(amount))]))
     });
     let withdrawals = withdrawals.collect::<Option<Vec<String>>>().ok_or((FAILED, "a withdrawal can't be read".to_string()))?;
+    let mut all = header(hash, good);
+    all.push(("size", small(good.block.encode().len() as u64)));
+    all.push(("uncles", list(good.block.ommers.iter().map(|ommer| data(&ommer.hash())))));
+    all.push(("transactions", list(transactions.into_iter())));
+    if good.block.header.fields > 16 {
+        all.push(("withdrawals", list(withdrawals.into_iter())));
+    }
+    Ok(object(&all))
+}
+
+fn header(hash: Hash, good: &Good) -> Vec<(&'static str, String)> {
+    let header = &good.block.header;
     let mut all = vec![
         ("number", small(header.number)),
         ("hash", data(&hash)),
@@ -238,15 +322,11 @@ fn block(hash: Hash, good: &Good, transactions: Vec<String>) -> Result<String, F
         ("gasLimit", small(header.gas_limit)),
         ("gasUsed", small(header.gas_used)),
         ("timestamp", small(header.time)),
-        ("size", small(good.block.encode().len() as u64)),
-        ("uncles", "[]".to_string()),
-        ("transactions", list(transactions.into_iter())),
     ];
     // Each with the number of fields that a header has at least where it is shown.
     let later = [
         (16, "baseFeePerGas", number(header.base_fee)),
         (17, "withdrawalsRoot", data(&header.withdrawals_root)),
-        (17, "withdrawals", list(withdrawals.into_iter())),
         (20, "blobGasUsed", small(header.blob_gas_used)),
         (20, "excessBlobGas", small(header.excess_blob_gas)),
         (20, "parentBeaconBlockRoot", data(&header.beacon_root)),
@@ -255,14 +335,23 @@ fn block(hash: Hash, good: &Good, transactions: Vec<String>) -> Result<String, F
         (23, "slotNumber", small(header.slot)),
     ];
     all.extend(later.into_iter().filter(|(since, _, _)| *since <= header.fields).map(|(_, name, value)| (name, value)));
-    Ok(object(&all))
+    all
 }
 
 fn logs(engine: &Engine, filter: &Json) -> Result<String, Failure> {
     let bad = |what: String| (PARAMETERS, what);
     let none = || (FAILED, "this block isn't here".to_string());
     let end = |name: &str| Ok::<_, Failure>(find(engine, field(filter, "blockHash").or(field(filter, name)).ok())?.ok_or_else(none)?);
-    let ((_, first), (last, _)) = (end("fromBlock")?, end("toBlock")?);
+    let is_given = |name: &str| field(filter, name).is_ok_and(|value| *value != Json::Null);
+    if is_given("blockHash") && (is_given("fromBlock") || is_given("toBlock")) {
+        return Err(bad("both a hash and a range".to_string()));
+    }
+    // A number that isn't there yet is a mistake of the caller, and a hash that isn't known is none.
+    let outside = |failure: Failure| if is_given("blockHash") { failure } else { bad("a block after the head".to_string()) };
+    let ((_, first), (last, after)) = (end("fromBlock").map_err(outside)?, end("toBlock").map_err(outside)?);
+    if first.block.header.number > after.block.header.number {
+        return Err(bad("the range ends before it begins".to_string()));
+    }
     let addresses: Vec<Address> = match field(filter, "address") {
         Ok(Json::List(all)) => all.iter().map(array).collect::<Result<Vec<Address>, String>>().map_err(bad)?,
         Ok(Json::Text(text)) => vec![array(&Json::Text(text.clone())).map_err(bad)?],

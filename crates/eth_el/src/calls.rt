@@ -1,0 +1,70 @@
+//! Calls that nobody signed, on the state after a block and in that block.
+
+use eth_block::engine::{Engine, Good};
+use eth_block::run::head_of;
+use evm::{Done, Fork, Name, Trace, Word};
+use execute::transaction::Transaction;
+use profile::json::Json;
+use profile::Hash;
+use rpc::calls::{access_list_of, changed, least_gas_of, moved, output, read_any, run_on, Access};
+use rpc::shape::{object, small};
+use rpc::Wrong;
+
+/// As much as geth gives a call at most.
+const MOST_GAS: u64 = 50_000_000;
+
+/// Where a call runs, and what it is.
+pub struct Place<'a> {
+    engine: &'a Engine,
+    hash: Hash,
+    good: &'a Good,
+    params: &'a [Json],
+    pub fork: Name,
+    pub transaction: Transaction,
+}
+
+impl<'a> Place<'a> {
+    /// The parameters are the call, its block, and the changes of the state and of the block.
+    pub fn new(engine: &'a Engine, (hash, good): (Hash, &'a Good), params: &'a [Json]) -> Result<Place<'a>, Wrong> {
+        let header = &good.block.header;
+        let fork = engine.rules.blobs_at(header.number, header.time).fork;
+        let call = params.first().ok_or(Wrong(-32602, "no call".to_string()))?;
+        if params.get(3).is_some_and(|changes| rpc::member(changes, "withdrawals").is_some()) {
+            return Err(Wrong(-32602, "a call has no withdrawals".to_string()));
+        }
+        let has = |name: &str| rpc::member(call, name).is_some_and(|value| *value != Json::Null);
+        if fork < Name::London && (has("maxFeePerGas") || has("maxPriorityFeePerGas")) {
+            return Err(Wrong(-32000, "such fees come with London".to_string()));
+        }
+        let mut transaction = read_any(call, MOST_GAS.min(header.gas_limit).min(fork.rules().most))?;
+        // Without a word on the kind it is the oldest one that the fork has.
+        if transaction.kind == 2 && fork < Name::London {
+            transaction.kind = has("accessList") as u8;
+            transaction.names_chain = transaction.kind != 0;
+        }
+        Ok(Place { engine, hash, good, params, fork, transaction })
+    }
+
+    pub fn run(&self, gas: u64, access: Access, trace: Option<Trace>) -> Result<(Done, Access), Wrong> {
+        let number = self.good.block.header.number;
+        let mut changed = changed(self.params.get(2))?;
+        changed.hashes.insert(number, self.hash);
+        let (_, mut head) = head_of(&self.good.block.header, &self.engine.rules).ok_or(Wrong(-32000, "the price of blobs".to_string()))?;
+        moved(&mut head, self.params.get(3))?;
+        // Whoever offers no fee pays none, and execution-apis has it that the block then has none either.
+        if self.transaction.fee.is_zero() {
+            head.base_fee = Word::ZERO;
+        }
+        run_on(&self.good.state.world, changed, &head, Transaction { gas, access, ..self.transaction.clone() }, trace)
+    }
+
+    pub fn answer(&self, method: &str) -> Result<String, Wrong> {
+        let (gas, access) = (self.transaction.gas, self.transaction.access.clone());
+        match method {
+            "eth_call" => output(&self.run(gas, access, None)?.0),
+            "eth_estimateGas" => Ok(small(least_gas_of(gas, |gas| Ok(self.run(gas, access.clone(), None)?.0))?)),
+            _ if self.fork.rules().last_kind == 0 => Err(Wrong(-32000, "access lists come with Berlin".to_string())),
+            _ => access_list_of(access, |access| self.run(gas, access, None)),
+        }
+    }
+}
