@@ -5,7 +5,7 @@
 #
 # All values are in hexadecimal, and "-" is an empty one. For each test: test NAME, block CHAIN NUMBER TIME MAKER
 # GAS_LIMIT BASE_FEE RANDOM SLOT EXCESS_BLOB_GAS FORK TARGET MOST FRACTION, the last three for blobs, before ADDRESS NONCE BALANCE CODE [SLOT=VALUE ...] for each account, tx RAW, then
-# refused REASON, or result STATUS GAS (none before Byzantium) with log ADDRESS TOPIC,..|- DATA for each log, and after ... for all accounts.
+# refused REASON, or result STATUS GAS (no STATUS before Byzantium) with log ADDRESS TOPIC,..|- DATA for each log, and after ... for all accounts.
 set -euo pipefail
 fixtures=$(realpath "$1"); mkdir -p "$2"; out=$(realpath "$2")
 cat > "$out/flatten.jq" <<'JQ'
@@ -19,8 +19,7 @@ to_entries[] | .key as $name | .value as $test | $test.post | to_entries[] | .ke
   ($test.pre | accounts("before")),
   "tx \($post.txbytes | hex)",
   (if $post.expectException then "refused \($post.expectException | gsub("TransactionException."; ""))"
-   elif $post.receipt == null then "result - -"
-   else ($post.receipt | "result \(if .status then 1 else 0 end) \(.cumulativeGasUsed | hex)",
+   else ($post.receipt | "result \(if .status == null then "-" elif .status then 1 else 0 end) \(.cumulativeGasUsed | hex)",
      (.logs[] | "log \(.address | hex) \([.topics[] | hex] | join(",") | if . == "" then "-" else . end) \(.data | hex)")) end),
   ($post.state | accounts("after"))
 JQ
