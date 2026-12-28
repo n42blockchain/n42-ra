@@ -15,7 +15,7 @@ and `tools/make-bls-testdata.sh` the others, except those that name another sour
 | `falcon-limit.json` | Coefficients of 2,047, 2,048 and 2,100 of both signs, in signatures that are short enough, from the same program. The specification has no limit in this form, and PQClean refuses those above 2,047, which is the rule here. Hex without a prefix | Our own |
 | `falcon/{wallet,go}.json` | One transaction of type 5 each, signed by N42's wallet with PQClean and by N42-gov5's branch in Go, from `crates/n42/tx-types/tests/testdata` of N42-rs at 2d7e88b63 | MIT or Apache-2.0, as N42-rs |
 | `genesis/pq-digests.json` | The digests of settings with `pqTxBlock`, which N42's clients share | Of the same project: only numbers |
-| `falcon/transfers.txt` | The sender, and then 25 transactions of type 5 for chain 1144 with the nonces from 0 on, each one wei to `0x2222¡­22`. Signed by PQClean's `falcon-padded-512` at 0586a824 with a key that was made for them | Our own |
+| `falcon/transfers.txt` | The sender, and then 25 transactions of type 5 for chain 1144 with the nonces from 0 on, each one wei to `0x2222â€¦22`. Signed by PQClean's `falcon-padded-512` at 0586a824 with a key that was made for them | Our own |
 | `blake3.txt` | `testdata/vectors.json` of the Go module lukechampine.com/blake3: the lengths and the first 32 bytes of each digest | MIT |
 | `bls-hash.txt` | RFC 9380's vectors for BLS12381G2_XMD:SHA-256_SSWU_RO_, from the bindings of blst 0.3.17 | blst's Apache-2.0 license, whose text is in `../LICENSE-APACHE` |
 | `bls-points.txt` | Vectors for EIP-2537 from Ethereum's execution tests, as N42-gov5 has them | MIT, by the authors of execution-spec-tests |
@@ -53,7 +53,7 @@ and `tools/make-bls-testdata.sh` the others, except those that name another sour
 | `profile-views.txt` | The vectors V7, AM33, AM36, AM46 and AM48 of N42's shared standard, from n42-rs at 1025d576e, by `tools/make-views-testdata.sh` | MIT or Apache-2.0. V7 and AM33 come from N42-gov5, as in the next line |
 | `evidence.txt` | The evidence of the vector V2 of N42's shared standard, and a small pool of gov5's own tests, from n42-rs at 1025d576e, by `tools/make-evidence-testdata.sh` | MIT or Apache-2.0. Both come from N42-gov5, as in the last line |
 | `empty-accounts/` | Two chains of 27 blocks with random transactions, and their genesis files, as go-ethereum v1.17.12 makes them. A small Go program that isn't here chose the transactions | None: only output |
-| `all-forks/` | `chain.rlp` and `genesis.json` in `tests` of ethereum/execution-apis at 074c220: 60 blocks through all of Ethereum's forks. `questions.txt` has 24 of its files, without their comments | CC0-1.0 |
+| `all-forks/` | `chain.rlp` and `genesis.json` in `tests` of ethereum/execution-apis at 074c220: 60 blocks through all of Ethereum's forks. `questions.txt` has 24 of its files, without their comments. `prestate.txt`: what `prestateTracer` of go-ethereum v1.17.12 says of the transactions of blocks 45 and 56, only output | CC0-1.0 |
 | `lost-records-view-1.json` | Two more, in the first view of a chain | Our own |
 | `folders-20261223.txt` | The folders of a member as the version of that day wrote them, with a made-up record. A later version has to read them too, so nobody ever makes this file anew | Our own |
 | `lost-records.json` | Ten cases in which members lose their records, for N42's shared standard. ra's own, by hand | Our own |

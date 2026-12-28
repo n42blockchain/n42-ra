@@ -1,7 +1,7 @@
 //! On a chain that the other clients made.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::read_to_string;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -1314,9 +1314,92 @@ fn a_trace_of_a_block_pays_what_the_receipts_say() {
     assert!(called.starts_with(&format!("{{\"output\":\"{output}\",\"stateDiff\":null,\"trace\":[{{\"type\":\"create\"")) && called.ends_with(",\"subtraces\":0,\"traceAddress\":[]}],\"vmTrace\":null}"), "{called}");
     assert_eq!(result(&worker, "trace_call", "[{\"data\":\"0x\"},[\"trace\",\"stateDiff\"]]"), "-32602");
     let hash = data(&keccak256(blocks[..FINAL].iter().flat_map(|block| &block.transactions).next().unwrap()));
-    for options in ["", ",{}", ",{\"tracer\":\"prestateTracer\"}"] {
+    let both = ",{\"tracer\":\"prestateTracer\",\"tracerConfig\":{\"diffMode\":true,\"includeEmpty\":true}}";
+    for options in ["", ",{}", ",{\"tracer\":\"noopTracer\"}", both] {
         assert_eq!(result(&worker, "debug_traceTransaction", &format!("[{hash}{options}]")), "-32602");
     }
+}
+
+/// What was before each transaction of a block, and what each changed, leads from one state to the next.
+#[test]
+fn the_accounts_of_a_trace_are_those_of_the_state() {
+    let (worker, blocks) = worker();
+    let worker = RefCell::new(worker);
+    let (mut count, mut slot_count) = (0, 0);
+    for (number, block) in (1u64..).zip(&blocks[..FINAL]) {
+        let trace = |config: &str| {
+            let text = result(&worker, "debug_traceBlockByNumber", &format!("[{},{{\"tracer\":\"prestateTracer\",\"tracerConfig\":{{{config}}}}}]", small(number)));
+            let Ok(Json::List(all)) = parse(&text) else { panic!("{text}") };
+            all.iter().map(|one| member(one, "result").unwrap().clone()).collect::<Vec<Json>>()
+        };
+        let state = |name: &str, more: &str, number: u64| parse(&result(&worker, name, &format!("[{more},{}]", small(number)))).unwrap();
+        let mut now: BTreeMap<String, Json> = BTreeMap::new();
+        let (plain, changed) = (trace(""), trace("\"diffMode\":true"));
+        assert_eq!((plain.len(), changed.len()), (block.transactions.len(), block.transactions.len()));
+        for (all, one) in plain.iter().zip(&changed) {
+            let (Json::Object(all), Some(Json::Object(pre)), Some(Json::Object(post))) = (all, member(one, "pre"), member(one, "post")) else { panic!() };
+            for (address, before) in all {
+                let balance = now.get(address).cloned().unwrap_or_else(|| state("eth_getBalance", &format!("\"{address}\""), number - 1));
+                assert_eq!(member(before, "balance"), Some(&balance), "{number} {address}");
+            }
+            // Each that was there is as it is among all.
+            assert!(pre.iter().all(|(address, before)| all.iter().any(|(other, all)| other == address && member(all, "balance") == member(before, "balance"))));
+            for (address, after) in post {
+                now.extend(member(after, "balance").map(|balance| (address.clone(), balance.clone())));
+                let last = changed.iter().rev().find_map(|one| member(member(one, "post")?, address)).unwrap();
+                if let (true, Some(Json::Object(slots))) = (last == after, member(after, "storage")) {
+                    for (key, value) in slots {
+                        assert_eq!(&state("eth_getStorageAt", &format!("\"{address}\",\"{key}\""), number), value);
+                        slot_count += 1;
+                    }
+                }
+            }
+            count += post.len();
+        }
+    }
+    assert!(count > 20 && slot_count > 5, "{count} {slot_count}");
+}
+
+#[test]
+fn a_trace_shows_which_accounts_a_call_changed() {
+    let (worker, _) = worker();
+    let worker = RefCell::new(worker);
+    let word = |byte: u8| format!("\"0x{byte:064x}\"");
+    let (sender, to) = (data(&[0x55; 20]), data(&[0xaa; 20]));
+    let ask = |tracer: &str, config: &str, code: &str| {
+        let slots = format!("\"state\":{{{}:{},{}:{}}}", word(1), word(7), word(2), word(8));
+        let changes = format!("{{{sender}:{{\"balance\":\"0x10\"}},{to}:{{\"balance\":\"0x1\",\"nonce\":\"0x1\",\"code\":\"0x{code}\",{slots}}}}}");
+        let call = format!("{{\"from\":{sender},\"to\":{to},\"value\":\"0x3\"}}");
+        result(&worker, "debug_traceCall", &format!("[{call},\"latest\",{{\"tracer\":\"{tracer}\",\"tracerConfig\":{{{config}}},\"stateOverrides\":{changes}}}]"))
+    };
+    // Reads slot 1, makes slot 2 zero and slot 3 nine, and stores in slot 4 what is there. Then it creates a contract without a code, with 2 of its ether.
+    let code = "60015450600060025560096003556000600455600060006002f000";
+    let of = |bytes: &[u8]| format!("\"code\":{},\"codeHash\":{}", data(bytes), data(&keccak256(bytes)));
+    let own = of(&(0..code.len() / 2).map(|at| u8::from_str_radix(&code[2 * at..][..2], 16).unwrap()).collect::<Vec<u8>>());
+    let new = data(&keccak256(&[&[0xd6, 0x94][..], &[0xaa; 20], &[1]].concat())[12..]);
+    let slots = |all: &[(u8, u8)]| all.iter().map(|(key, value)| format!("{}:{}", word(*key), word(*value))).collect::<Vec<String>>().join(",");
+    let made = format!("{new}:{{\"balance\":\"0x2\",\"nonce\":1}}");
+    let show = |post: [String; 3], pre: [String; 2]| {
+        let in_order = |mut all: Vec<String>| { all.sort(); all.join(",") };
+        format!("{{\"post\":{{{}}},\"pre\":{{{}}}}}", in_order(post.to_vec()), in_order(pre.to_vec()))
+    };
+    let paid = format!("{sender}:{{\"balance\":\"0xd\",\"nonce\":1}}");
+    let before = format!("{sender}:{{\"balance\":\"0x10\"}}");
+    let has = |more: &str| format!("{to}:{{\"balance\":\"0x1\"{more}}}");
+    let is = |more: &str| format!("{to}:{{\"balance\":\"0x2\",\"nonce\":2{more}}}");
+    let (after, first) = (format!(",\"storage\":{{{}}}", slots(&[(3, 9)])), format!(",{own},\"nonce\":1,\"storage\":{{{}}}", slots(&[(2, 8)])));
+    assert_eq!(ask("prestateTracer", "\"diffMode\":true", code), show([paid.clone(), is(&after), made.clone()], [before.clone(), has(&first)]));
+    let hash = &own[own.find(",").unwrap()..];
+    assert_eq!(ask("prestateTracer", "\"diffMode\":true,\"disableStorage\":true,\"disableCode\":true", code), show([paid, is(""), made], [before.clone(), has(&format!("{hash},\"nonce\":1"))]));
+    let all = ask("prestateTracer", "", code);
+    assert!(all.contains(&format!("\"storage\":{{{}}}", slots(&[(1, 7), (2, 8), (3, 0), (4, 0)]))) && all.contains(&own) && !all.contains(&new), "{all}");
+    assert!(ask("prestateTracer", "\"includeEmpty\":true", code).contains(&format!("{new}:{{\"balance\":\"0x0\"}}")));
+    // What was taken back isn't there, but the sender's nonce is.
+    let nothing = ask("prestateTracer", "\"diffMode\":true", &format!("{}fd", &code[..code.len() - 2]));
+    assert_eq!(nothing, format!("{{\"post\":{{{sender}:{{\"nonce\":1}}}},\"pre\":{{{before}}}}}"));
+    // The input of ten calls with 1 MiB each has no place in it.
+    let large = format!("{}00", "60006000621000006000600060045af150".repeat(10));
+    assert_eq!((ask("callTracer", "", &large).as_str(), ask("prestateTracer", "", &large).contains(&to)), ("-32000", true));
 }
 
 #[test]
