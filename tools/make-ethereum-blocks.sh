@@ -1,5 +1,5 @@
 #!/bin/bash
-# make-ethereum-blocks.sh FIXTURES OUT: flattens Ethereum's block tests for the forks since Paris into 48 files, OUT/0.txt to 47.txt.
+# make-ethereum-blocks.sh FIXTURES OUT: flattens Ethereum's block tests for all forks into 48 files, OUT/0.txt to 47.txt.
 # FIXTURES is the unpacked fixtures.tar.gz of a release of github.com/ethereum/execution-specs, such as tests@v21.0.3.
 # They are too long for this repository. `ETHEREUM_BLOCKS=OUT ./build.sh test eth_block` runs them.
 #
@@ -22,7 +22,7 @@ to_entries[] | .key as $name | .value |
   (.blocks[] | if .expectException then "wrong \(.expectException) \(.rlp | hex)" else "block \(.blockHeader.hash | hex) \(.rlp | hex)" end),
   (.postState | accounts("after"))
 JQ
-flatten() { find "$fixtures"/blockchain_tests/for_{paris,shanghai,cancun,prague,osaka,bpo,amsterdam}* -name '*.json' | LC_ALL=C sort | awk -v n="$1" 'NR % 16 == n' | tr '\n' '\0' |
+flatten() { find "$fixtures"/blockchain_tests/for_{frontier,homestead,tangerinewhistle,spuriousdragon,byzantium,constantinoplefix,istanbul,berlin,london,paris,shanghai,cancun,prague,osaka,bpo,amsterdam}* -name '*.json' | LC_ALL=C sort | awk -v n="$1" 'NR % 16 == n' | tr '\n' '\0' |
   xargs -0 jq -r -f "$out/flatten.jq" > "$out/$1.part"; }
 for part in {0..15}; do flatten "$part" & done
 for part in {0..15}; do wait -n; done
