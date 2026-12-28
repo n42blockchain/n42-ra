@@ -1,0 +1,195 @@
+//! `eth_simulateV1`: blocks that never were, after one that was.
+
+use crypto::keccak256;
+use eth_block::body::Block;
+use eth_block::engine::{withdrawals_of, Engine, Good};
+use eth_block::header::Header;
+use eth_block::run::{end, head_of, start};
+use evm::{End, Name};
+use execute::block::{call_on, settle, Places};
+use execute::transaction::Transaction;
+use execute::world::{from_word, to_word};
+use profile::json::Json;
+use profile::number::U256;
+use profile::trie::list_root;
+use rpc::calls::{moved, refused, with_code};
+use rpc::shape::made;
+use rpc::simulate::{lists, Ran};
+use rpc::{small_number, Wrong};
+
+use crate::answer::{block as shown, recorded};
+use crate::calls::{overrides, transaction, MOST_GAS};
+
+/// As the standard has it, also with those that only fill a gap between two numbers.
+const MOST_BLOCKS: u64 = 256;
+/// Between two blocks, in seconds.
+const STEP: u64 = 12;
+
+fn wrong(code: i64, what: &str) -> Wrong {
+    Wrong(code, what.to_string())
+}
+
+fn given<'a>(object: &'a Json, name: &str) -> Option<&'a Json> {
+    rpc::member(object, name).filter(|value| **value != Json::Null)
+}
+
+pub fn simulate(engine: &Engine, base: &Good, params: &[Json]) -> Result<String, Wrong> {
+    let payload = params.first().ok_or(wrong(-32602, "no blocks"))?;
+    let is_set = |name: &str| given(payload, name) == Some(&Json::Bool(true));
+    let is_strict = is_set("validation");
+    let wanted = match given(payload, "blockStateCalls") {
+        Some(Json::List(all)) if !all.is_empty() => all,
+        _ => return Err(wrong(-32602, "empty input")),
+    };
+    let (mut state, mut before) = (base.state.clone(), base.block.header.clone());
+    let (first, mut left, mut all) = (before.number, MOST_GAS, Vec::new());
+    for one in wanted {
+        // Those with a meaning of their own here. The others are as in `eth_call`.
+        let mut own = given(one, "blockOverrides").cloned();
+        let (mut withdrawals, mut blob_price) = (Vec::new(), None);
+        if let Some(Json::Object(fields)) = &mut own {
+            if fields.iter().any(|(name, value)| name == "withdrawals" && *value != Json::Null) {
+                withdrawals = withdrawals_of(&Json::Object(fields.clone())).map_err(|what| wrong(-32602, &what))?;
+            }
+            if let Some((_, price)) = fields.iter().find(|(name, value)| name == "blobBaseFee" && *value != Json::Null) {
+                blob_price = Some(U256::from_bytes(&rpc::word(std::slice::from_ref(price), 0)?).unwrap_or(U256::ZERO));
+            }
+            fields.retain(|(name, _)| !["withdrawals", "blobBaseFee"].contains(&name.as_str()));
+        }
+        let target = own.as_ref().and_then(|own| given(own, "number")).map(small_number).transpose()?;
+        let next = before.number.checked_add(1).ok_or(wrong(-38020, "there is no next number"))?;
+        let target = target.unwrap_or(next);
+        if target < next {
+            return Err(Wrong(-38020, format!("block numbers must be in order: {target} <= {}", before.number)));
+        }
+        if target - first > MOST_BLOCKS {
+            return Err(wrong(-38026, "too many blocks"));
+        }
+        for at in next..=target {
+            let is_target = at == target;
+            // What the block would have by itself, and then what is wanted.
+            let mut place = evm::Block {
+                fork: (),
+                chain: engine.rules.chain,
+                number: at,
+                time: before.time.checked_add(STEP).ok_or(wrong(-38021, "there is no next time"))?,
+                maker: before.maker,
+                gas_limit: before.gas_limit,
+                base_fee: evm::Word::ZERO,
+                random: [0; 32],
+                slot: 0,
+                blob_price: evm::Word::ZERO,
+            };
+            let own = own.as_ref().filter(|_| is_target);
+            moved(&mut place, own)?;
+            if place.time <= before.time {
+                return Err(Wrong(-38021, format!("block timestamps must be in order: {} <= {}", place.time, before.time)));
+            }
+            let fork = engine.rules.blobs_at(at, place.time).fork;
+            if is_set("traceTransfers") && fork < Name::Amsterdam {
+                return Err(wrong(-32000, "transfers have logs only since Amsterdam"));
+            }
+            let is_free = !is_strict || own.is_some_and(|own| given(own, "baseFeePerGas").is_some());
+            let withdrawals = if is_target { std::mem::take(&mut withdrawals) } else { Vec::new() };
+            let next = before.next(&engine.rules, place.time, before.gas_limit).ok_or(wrong(-32000, "there is no next header"))?;
+            let header = Header {
+                maker: place.maker,
+                random: place.random,
+                gas_limit: place.gas_limit,
+                base_fee: if is_free { from_word(place.base_fee) } else { next.base_fee },
+                difficulty: if fork < Name::Paris { before.difficulty } else { U256::ZERO },
+                withdrawals_root: if fork < Name::Shanghai { [0; 32] } else { list_root(&withdrawals) },
+                beacon_root: [0; 32],
+                slot: if fork < Name::Amsterdam { 0 } else { before.slot + 1 },
+                ..next
+            };
+            let mut block = Block { header, transactions: Vec::new(), ommers: Vec::new(), withdrawals };
+            let (changed, mut rules) = overrides(fork, given(one, "stateOverrides").filter(|_| is_target))?;
+            if !is_strict {
+                (rules.rules.most, rules.rules.most_regular) = (u64::MAX, u64::MAX);
+            }
+            state.change(changed.accounts.into_iter().map(|(address, other)| {
+                (address, other.nonce, other.balance.map(from_word), other.code_hash.map(|hash| changed.codes[&hash].bytes.clone()), other.is_all == Some(true), other.slots)
+            }));
+            let (known, mut head) = head_of(&block.header, &engine.rules, rules).ok_or(wrong(-32000, "the price of blobs"))?;
+            head.blob_price = blob_price.take().filter(|_| is_target).map_or(head.blob_price, to_word);
+            let failed = |wrong: eth_block::run::Wrong| Wrong(-32000, format!("the block can't be: {wrong:?}"));
+            let mut running = start(&mut state, &known, &head).map_err(failed)?;
+            let calls = match given(one, "calls").filter(|_| is_target) {
+                None => &[][..],
+                Some(Json::List(calls)) => calls,
+                Some(_) => return Err(wrong(-32602, "calls that are no list")),
+            };
+            let mut ran = Vec::new();
+            for call in calls {
+                let mut wanted = transaction(call, fork, u64::MAX)?;
+                // EIP-8037 counts the two kinds of gas apart.
+                let (work, fresh) = (place.gas_limit.saturating_sub(running.gas.regular), place.gas_limit.saturating_sub(running.gas.state));
+                let room = if work >= head.fork.rules.most_regular { fresh } else { work.min(fresh) };
+                if given(call, "gas").is_none() {
+                    wanted.gas = room;
+                } else if wanted.gas > room {
+                    return Err(Wrong(-38015, format!("block gas limit reached: {} > {room}", wanted.gas)));
+                }
+                wanted.gas = wanted.gas.min(left);
+                let nonce = state.world.account(&wanted.sender).nonce;
+                wanted.nonce = given(call, "nonce").map_or(Ok(nonce), small_number)?;
+                if is_strict && wanted.nonce != nonce {
+                    let (code, what) = if wanted.nonce < nonce { (-38010, "low") } else { (-38011, "high") };
+                    return Err(Wrong(code, format!("nonce too {what}: {} instead of {nonce}", wanted.nonce)));
+                }
+                if nonce == u64::MAX {
+                    return Err(wrong(-32603, "nonce has max value"));
+                }
+                if is_strict && wanted.fee.subtract(block.header.base_fee).is_none() {
+                    return Err(wrong(-38012, "max fee per gas less than block base fee"));
+                }
+                check_blobs(&wanted, from_word(head.blob_price), is_strict)?;
+                running.blobs += wanted.blobs.hashes.len() as u64;
+                if running.blobs > engine.rules.blobs_at(at, place.time).most {
+                    return Err(wrong(-38015, "too many blobs for a block"));
+                }
+                let bytes = wanted.unsigned(engine.rules.chain);
+                wanted.hash = keccak256(&bytes);
+                // As in geth, a contract gets its address by the nonce of the state.
+                let to_run = Transaction { nonce, ..wanted.clone() };
+                let new = to_run.to.is_none().then(|| made(&to_run));
+                let mut read = Places::from([(place.maker, None)]);
+                let mut done = with_code(call_on(&state.world, &head, to_run, &mut read).map_err(refused)?, new);
+                left -= done.paid;
+                let (end, output, paid, used) = (done.end, std::mem::take(&mut done.output), done.paid, Some(done.used));
+                let receipt = settle(&mut state.world, &known, &mut running.gas, done);
+                if fork < Name::Cancun {
+                    state.clear_destroyed(&read);
+                }
+                let logs = receipt.logs.clone();
+                running.add(&mut state, fork, receipt, read);
+                block.transactions.push(bytes);
+                ran.push(Ran { transaction: wanted, end, output, paid, used, logs });
+            }
+            let (found, results) = end(&mut state, &block, &engine.rules, &head, &mut running).map_err(failed)?;
+            block.header = Header { state_root: state.finish(), transactions_root: list_root(&block.transactions), ..found };
+            let (hash, good) = (block.header.hash(), Good { block, ran: results, state });
+            let (transactions, calls) = lists(&recorded(hash, &good), &ran, is_set("returnFullTransactions"));
+            let mut text = shown(hash, &good, transactions).map_err(|(code, what)| Wrong(code, what))?;
+            text.pop();
+            all.push(format!("{text},\"calls\":{calls}}}"));
+            (state, before) = (good.state, good.block.header);
+        }
+    }
+    Ok(format!("[{}]", all.join(",")))
+}
+
+/// A call without an offer for its blobs is free if nothing has to hold.
+fn check_blobs(call: &Transaction, price: U256, is_strict: bool) -> Result<(), Wrong> {
+    if call.kind != 3 {
+        return Ok(());
+    }
+    if call.to.is_none() || call.blobs.hashes.iter().any(|hash| hash[0] != 1) {
+        return Err(wrong(-32000, "blobs without a receiver, or of another version"));
+    }
+    if (is_strict || !call.blobs.fee.is_zero()) && call.blobs.fee.subtract(price).is_none() {
+        return Err(wrong(-32000, "max fee per blob gas less than the block's"));
+    }
+    Ok(())
+}
