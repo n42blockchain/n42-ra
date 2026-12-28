@@ -1,17 +1,70 @@
 //! Calls that nobody signed, on the state after a block and in that block.
 
+use std::collections::BTreeMap;
+
 use eth_block::engine::{Engine, Good};
 use eth_block::run::head_of;
-use evm::{Done, Fork, Name, Trace, Word};
+use evm::{Done, Fork, Name, Rules, Trace, Word};
 use execute::transaction::Transaction;
 use profile::json::Json;
-use profile::Hash;
-use rpc::calls::{access_list_of, changed, least_gas_of, moved, output, read_any, run_on, Access};
+use profile::{Address, Hash};
+use rpc::calls::{access_list_of, changed_any, least_gas_of, moved, output, read_any, run_on, Access, Changed, MOVE};
 use rpc::shape::{object, small};
-use rpc::Wrong;
+use rpc::{address, Wrong};
 
 /// As much as geth gives a call at most.
-const MOST_GAS: u64 = 50_000_000;
+pub const MOST_GAS: u64 = 50_000_000;
+
+/// The rules of a fork for a call that nobody signed, which may have moved the precompiles.
+pub struct Own {
+    pub rules: Rules,
+    moved: BTreeMap<Address, Option<u16>>,
+}
+
+impl Fork for Own {
+    fn rules(&self) -> &Rules {
+        &self.rules
+    }
+
+    fn precompile(&self, address: &Address) -> Option<u16> {
+        self.moved.get(address).copied().unwrap_or_else(|| evm::precompile_in(self.rules.name, address))
+    }
+}
+
+/// The changes of the state, and of the precompiles.
+pub fn overrides(fork: Name, all: Option<&Json>) -> Result<(Changed, Own), Wrong> {
+    let mut moved = BTreeMap::new();
+    if let Some(Json::Object(accounts)) = all {
+        for (name, fields) in accounts {
+            let from = address(&[Json::Text(name.clone())], 0)?;
+            let number = evm::precompile_in(fork, &from);
+            let get = |name: &str| rpc::member(fields, name).filter(|value| **value != Json::Null);
+            if let Some(to) = get(MOVE) {
+                let number = number.ok_or(Wrong(-32000, "only a precompile can move".to_string()))?;
+                moved.insert(address(std::slice::from_ref(to), 0)?, Some(number));
+                moved.entry(from).or_insert(None);
+            } else if number.is_some() && get("code").is_some() {
+                moved.entry(from).or_insert(None);
+            }
+        }
+    }
+    Ok((changed_any(all)?, Own { rules: fork.rules().clone(), moved }))
+}
+
+/// What a call says, as a transaction of this fork.
+pub fn transaction(call: &Json, fork: Name, most: u64) -> Result<Transaction, Wrong> {
+    let has = |name: &str| rpc::member(call, name).is_some_and(|value| *value != Json::Null);
+    if fork < Name::London && (has("maxFeePerGas") || has("maxPriorityFeePerGas")) {
+        return Err(Wrong(-32000, "such fees come with London".to_string()));
+    }
+    let mut transaction = read_any(call, most)?;
+    // Without a word on the kind it is the oldest one that the fork has.
+    if transaction.kind == 2 && fork < Name::London {
+        transaction.kind = has("accessList") as u8;
+        transaction.names_chain = transaction.kind != 0;
+    }
+    Ok(transaction)
+}
 
 /// Where a call runs, and what it is.
 pub struct Place<'a> {
@@ -32,24 +85,15 @@ impl<'a> Place<'a> {
         if params.get(3).is_some_and(|changes| rpc::member(changes, "withdrawals").is_some()) {
             return Err(Wrong(-32602, "a call has no withdrawals".to_string()));
         }
-        let has = |name: &str| rpc::member(call, name).is_some_and(|value| *value != Json::Null);
-        if fork < Name::London && (has("maxFeePerGas") || has("maxPriorityFeePerGas")) {
-            return Err(Wrong(-32000, "such fees come with London".to_string()));
-        }
-        let mut transaction = read_any(call, MOST_GAS.min(header.gas_limit).min(fork.rules().most))?;
-        // Without a word on the kind it is the oldest one that the fork has.
-        if transaction.kind == 2 && fork < Name::London {
-            transaction.kind = has("accessList") as u8;
-            transaction.names_chain = transaction.kind != 0;
-        }
+        let transaction = transaction(call, fork, MOST_GAS.min(header.gas_limit).min(fork.rules().most))?;
         Ok(Place { engine, hash, good, params, fork, transaction })
     }
 
     pub fn run(&self, gas: u64, access: Access, trace: Option<Trace>) -> Result<(Done, Access), Wrong> {
         let number = self.good.block.header.number;
-        let mut changed = changed(self.params.get(2))?;
+        let (mut changed, own) = overrides(self.fork, self.params.get(2))?;
         changed.hashes.insert(number, self.hash);
-        let (_, mut head) = head_of(&self.good.block.header, &self.engine.rules).ok_or(Wrong(-32000, "the price of blobs".to_string()))?;
+        let (_, mut head) = head_of(&self.good.block.header, &self.engine.rules, own).ok_or(Wrong(-32000, "the price of blobs".to_string()))?;
         moved(&mut head, self.params.get(3))?;
         // Whoever offers no fee pays none, and execution-apis has it that the block then has none either.
         if self.transaction.fee.is_zero() {

@@ -1,7 +1,7 @@
 //! Runs a block and compares all that its header says of it.
 
 use crypto::keccak256;
-use evm::{Name, Trace};
+use evm::{Fork, Name, Trace};
 use execute::block::{begin, collect, deposits, head_in, transact, BlockGas, Places, Read, Refusal, CONSOLIDATIONS, WITHDRAWALS};
 use execute::receipt::{bloom, requests_hash, Receipt};
 use execute::transaction::Transaction;
@@ -102,8 +102,8 @@ pub fn make(state: &mut State, mut block: Block, rules: &Rules) -> Result<(Block
     }
 }
 
-/// What the EVM and its caller know of a block with this header.
-pub fn head_of(header: &Header, rules: &Rules) -> Option<(execute::block::Block<'static>, evm::Block<Name>)> {
+/// What the EVM and its caller know of a block with this header. The fork is its own, or what a call wants in its place.
+pub fn head_of<F: Fork>(header: &Header, rules: &Rules, fork: F) -> Option<(execute::block::Block<'static>, evm::Block<F>)> {
     let limits = rules.blobs_at(header.number, header.time);
     let known = execute::block::Block {
         chain: rules.chain,
@@ -119,7 +119,7 @@ pub fn head_of(header: &Header, rules: &Rules) -> Option<(execute::block::Block<
         transactions: &[],
         rewards: &[],
     };
-    let head = evm::Block { slot: header.slot, blob_price: to_word(limits.price(header.excess_blob_gas)?), ..head_in(limits.fork, &known) };
+    let head = evm::Block { slot: header.slot, blob_price: to_word(limits.price(header.excess_blob_gas)?), ..head_in(fork, &known) };
     Some((known, head))
 }
 
@@ -137,30 +137,61 @@ fn run_it(state: &mut State, block: &Block, rules: &Rules, traces: &mut Vec<Trac
     if limits.fork >= Name::Spurious && before < Name::Spurious {
         state.unmark();
     }
-    state.world.follow(header.number - 1, header.parent);
-    let (known, head) = head_of(header, rules).ok_or(Wrong::Header("excess blob gas"))?;
-    let (mut list, mut read) = (AccessList::default(), Places::new());
-    begin(&mut state.world, &known, &head, &mut read)?;
-    list.end(0, read, &state.world);
-
+    let (known, head) = head_of(header, rules, limits.fork).ok_or(Wrong::Header("excess blob gas"))?;
+    let mut running = start(state, &known, &head)?;
     let mut trace = traces.pop();
-    let (mut receipts, mut roots, mut gas, mut blobs) = (Vec::new(), Vec::new(), BlockGas::default(), 0);
     for (at, transaction) in Transaction::read_with_blobs(&block.transactions, rules.chain).into_iter().enumerate() {
         // The maker is reached for its fee, even if that is zero.
         let mut read = Places::from([(header.maker, None)]);
-        receipts.push(run_one(state, &known, &head, limits, &mut gas, &mut blobs, at, transaction, &mut read, &mut trace)?);
+        let receipt = run_one(state, &known, &head, limits, &mut running.gas, &mut running.blobs, at, transaction, &mut read, &mut trace)?;
+        running.add(state, limits.fork, receipt, read);
         if let Some(trace) = &mut trace {
             let next = trace.next();
             traces.push(std::mem::replace(trace, next));
         }
-        list.end(at as u64 + 1, read, &state.world);
-        if limits.fork < Name::Byzantium {
-            roots.push(state.finish());
+    }
+    let ended = end(state, block, &head, &mut running)?;
+    if limits.fork >= Name::Amsterdam && !running.list.fits(header.gas_limit) {
+        return Err(Wrong::Header("size of the access list"));
+    }
+    Ok(ended)
+}
+
+/// A block of which some transactions have run.
+pub struct Running {
+    list: AccessList,
+    receipts: Vec<Receipt>,
+    roots: Vec<Hash>,
+    pub gas: BlockGas,
+    /// How many there were so far.
+    pub blobs: u64,
+}
+
+impl Running {
+    /// After a transaction that reached these places.
+    pub fn add(&mut self, state: &mut State, fork: Name, receipt: Receipt, read: Places) {
+        self.receipts.push(receipt);
+        self.list.end(self.receipts.len() as u64, read, &state.world);
+        if fork < Name::Byzantium {
+            self.roots.push(state.finish());
         }
     }
-    let world = &mut state.world;
-    if limits.fork < Name::Paris {
-        let reward = U256::from_u64(if limits.fork < Name::Byzantium { 5 } else if limits.fork < Name::Constantinople { 3 } else { 2 });
+}
+
+/// What comes before the transactions.
+pub fn start<F: Fork>(state: &mut State, known: &execute::block::Block<'_>, head: &evm::Block<F>) -> Result<Running, Wrong> {
+    state.world.follow(known.number - 1, known.parent);
+    let (mut list, mut read) = (AccessList::default(), Places::new());
+    begin(&mut state.world, known, head, &mut read)?;
+    list.end(0, read, &state.world);
+    Ok(Running { list, receipts: Vec::new(), roots: Vec::new(), gas: BlockGas::default(), blobs: 0 })
+}
+
+/// What comes after them. The block has them all, and the header that comes has all but the root of the state.
+pub fn end<F: Fork>(state: &mut State, block: &Block, head: &evm::Block<F>, running: &mut Running) -> Result<(Header, Ran), Wrong> {
+    let (header, fork, world) = (&block.header, head.fork.rules().name, &mut state.world);
+    if fork < Name::Paris {
+        let reward = U256::from_u64(if fork < Name::Byzantium { 5 } else if fork < Name::Constantinople { 3 } else { 2 });
         let mut maker = world.account(&header.maker);
         let reward = reward.multiply(1_000_000_000_000_000_000).ok_or(Wrong::Header("maker"))?;
         let part = |times: u64, of: u64| reward.multiply(times).and_then(|all| all.divide(of)).map(|(part, _)| part).ok_or(Wrong::Header("ommers"));
@@ -181,25 +212,21 @@ fn run_it(state: &mut State, block: &Block, rules: &Rules, traces: &mut Vec<Trac
         read.insert((address, None));
     }
     let contracts = [(1, WITHDRAWALS), (2, CONSOLIDATIONS), (3, BUILDER_DEPOSITS), (4, BUILDER_EXITS)];
-    let is_old = limits.fork < Name::Amsterdam;
+    let is_old = fork < Name::Amsterdam;
     let mut requests = Vec::new();
-    if limits.fork >= Name::Prague {
-        requests = deposits(&receipts)?;
-        requests.extend(collect(world, &head, if is_old { &contracts[..2] } else { &contracts }, &mut read)?);
+    if fork >= Name::Prague {
+        requests = deposits(&running.receipts)?;
+        requests.extend(collect(world, head, if is_old { &contracts[..2] } else { &contracts }, &mut read)?);
     }
-    list.end(block.transactions.len() as u64 + 1, read, world);
-
-    if !is_old && !list.fits(header.gas_limit) {
-        return Err(Wrong::Header("size of the access list"));
-    }
-    let access_list = if is_old { Vec::new() } else { list.encode(world) };
-    let ran = Ran { receipts, requests, access_list, roots };
+    running.list.end(block.transactions.len() as u64 + 1, read, world);
+    let access_list = if is_old { Vec::new() } else { running.list.encode(world) };
+    let ran = Ran { receipts: std::mem::take(&mut running.receipts), requests, access_list, roots: std::mem::take(&mut running.roots) };
     let found = Header {
-        gas_used: gas.regular.max(gas.state),
-        blob_gas_used: blobs * BLOB_GAS,
+        gas_used: running.gas.regular.max(running.gas.state),
+        blob_gas_used: running.blobs * BLOB_GAS,
         receipts_root: list_root(&ran.encode_receipts(&block.transactions)),
         bloom: bloom(&ran.receipts),
-        requests_hash: if limits.fork < Name::Prague { [0; 32] } else { requests_hash(&ran.requests) },
+        requests_hash: if fork < Name::Prague { [0; 32] } else { requests_hash(&ran.requests) },
         access_list_hash: if is_old { [0; 32] } else { keccak256(&ran.access_list) },
         ..header.clone()
     };
