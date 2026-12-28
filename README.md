@@ -21,7 +21,7 @@ It uses no library but Rattle's own: cryptography, storage, consensus and networ
 - **It is a normal node that answers questions.** With `--http` it has a part of Ethereum's JSON-RPC, also over WebSocket, with the state after each of the last 256
   final blocks, and `n42_getProof` with proofs of the binary state tree, the same bytes as those of gov5 and n42-rs. A node without a
   member's key follows the chain and answers too.
-- **Accounts can be safe from quantum computers.** Where the genesis file allows it, transactions of type 5 carry a Falcon-512 signature.
+- **Transactions can have a post-quantum signature.** Where the genesis file allows it, those of type 5 carry one of Falcon-512. The members' own votes don't.
 - **A new node can take the state from its peers.** `--give-state` and `--take-state` are off by default. A member may start from
   it as after `--import`: with `--floor`, and silent until the others have a commit above that.
 - **`n42` is only for throwaway chains.** [PROFILE1.md](docs/PROFILE1.md) has the steps to more, and [NODE_DESIGN.md](docs/NODE_DESIGN.md) the design
