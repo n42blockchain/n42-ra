@@ -220,6 +220,9 @@ impl<'a, 's, S: Source, F: Fork> Machine<'a, 's, S, F> {
                 return Ok(Some(ended));
             }
         }
+        if self.rules().name < Name::Spurious {
+            self.state.exist(&call.account);
+        }
         if let Some(number) = precompile::number(self.rules().name, &call.code_at) {
             let input = given(call.input, &self.context, &self.memory);
             ended.end = match precompile::run(self.rules().name, number, input, ended.gas.left)? {
@@ -306,7 +309,11 @@ impl<'a, 's, S: Source, F: Fork> Machine<'a, 's, S, F> {
         self.memory.truncate(frame.base);
         let mut output = output;
         if let (Kind::Creation(address), End::Good) = (frame.kind, end) {
-            let output = std::mem::take(&mut output);
+            let mut output = std::mem::take(&mut output);
+            // Then a code that isn't paid for was left out, and the creation was good.
+            if self.rules().name == Name::Frontier && frame.gas.left < self.rules().code_byte * output.len() as u64 {
+                output.clear();
+            }
             match pay_for_code(self.rules(), &mut frame.gas, &output) {
                 Ok(()) => self.state.set_code(&address, output),
                 Err(why) => end = End::Halt(why),
@@ -373,7 +380,7 @@ impl<'a, 's, S: Source, F: Fork> Machine<'a, 's, S, F> {
             }
             0x0a => {
                 let (base, exponent) = (frame.pop()?, frame.pop()?);
-                frame.gas.pay(50 * exponent.bits().div_ceil(8) as u64)?;
+                frame.gas.pay(rules.exponent_byte * exponent.bits().div_ceil(8) as u64)?;
                 frame.push(base.power(exponent))?;
             }
             0x0b => frame.two(|at, value| value.extend_sign(at))?,
@@ -388,9 +395,18 @@ impl<'a, 's, S: Source, F: Fork> Machine<'a, 's, S, F> {
             0x18 => frame.two(|a, b| a.xor(b))?,
             0x19 => frame.one(|a| a.not())?,
             0x1a => frame.two(|at, value| value.byte(at))?,
-            0x1b => frame.two(|by, value| value.left_by(by))?,
-            0x1c => frame.two(|by, value| value.right_by(by))?,
-            0x1d => frame.two(|by, value| value.right_signed_by(by))?,
+            0x1b => {
+                since(rules, Name::Constantinople)?;
+                frame.two(|by, value| value.left_by(by))?;
+            }
+            0x1c => {
+                since(rules, Name::Constantinople)?;
+                frame.two(|by, value| value.right_by(by))?;
+            }
+            0x1d => {
+                since(rules, Name::Constantinople)?;
+                frame.two(|by, value| value.right_signed_by(by))?;
+            }
             0x1e => {
                 since(rules, Name::Osaka)?;
                 frame.one(|a| Word::from_u64(256 - a.bits() as u64))?;
@@ -451,8 +467,12 @@ impl<'a, 's, S: Source, F: Fork> Machine<'a, 's, S, F> {
                 let code = self.state.code_of(&address);
                 copy_padded(&code.bytes, from, &mut self.memory[to..to + length]);
             }
-            0x3d => frame.push(Word::from_u64(frame.returned.len() as u64))?,
+            0x3d => {
+                since(rules, Name::Byzantium)?;
+                frame.push(Word::from_u64(frame.returned.len() as u64))?;
+            }
             0x3e => {
+                since(rules, Name::Byzantium)?;
                 let (to, from, length) = (frame.pop()?, frame.pop()?, frame.pop()?);
                 let (start, size) = (size(from)?, size(length)?);
                 if start + size > frame.returned.len() {
@@ -463,6 +483,7 @@ impl<'a, 's, S: Source, F: Fork> Machine<'a, 's, S, F> {
                 self.memory[to..to + size].copy_from_slice(&frame.returned[start..start + size]);
             }
             0x3f => {
+                since(rules, Name::Constantinople)?;
                 let address = self.other(frame)?;
                 let hash = if self.state.is_empty(&address) { [0; 32] } else { self.state.account(&address).code_hash };
                 frame.push(Word::from_bytes(&hash))?;
@@ -484,12 +505,19 @@ impl<'a, 's, S: Source, F: Fork> Machine<'a, 's, S, F> {
             0x43 => frame.push(Word::from_u64(self.context.block.number))?,
             0x44 => frame.push(Word::from_bytes(&self.context.block.random))?,
             0x45 => frame.push(Word::from_u64(self.context.block.gas_limit))?,
-            0x46 => frame.push(Word::from_u64(self.context.block.chain))?,
+            0x46 => {
+                since(rules, Name::Istanbul)?;
+                frame.push(Word::from_u64(self.context.block.chain))?;
+            }
             0x47 => {
+                since(rules, Name::Istanbul)?;
                 let balance = self.state.account(&frame.account).balance;
                 frame.push(balance)?;
             }
-            0x48 => frame.push(self.context.block.base_fee)?,
+            0x48 => {
+                since(rules, Name::London)?;
+                frame.push(self.context.block.base_fee)?;
+            }
             0x49 => {
                 since(rules, Name::Cancun)?;
                 let at = frame.pop()?.to_u64().unwrap_or(u64::MAX) as usize;
@@ -608,9 +636,17 @@ impl<'a, 's, S: Source, F: Fork> Machine<'a, 's, S, F> {
                 let (high, low) = ((byte ^ 143) as usize / 16, (byte ^ 143) as usize % 16);
                 if high < low { frame.exchange(high + 1, low + 1)? } else { frame.exchange(low + 1, 29 - high)? }
             }
-            0xf0 | 0xf5 => return self.start_creation(frame, opcode == 0xf5),
-            0xf1 | 0xf2 | 0xf4 | 0xfa => return self.start_call(frame, opcode),
+            0xf5 => {
+                since(rules, Name::Constantinople)?;
+                return self.start_creation(frame, true);
+            }
+            0xf0 => return self.start_creation(frame, false),
+            0xf1 | 0xf2 | 0xf4 | 0xfa => {
+                since(rules, match opcode { 0xf4 => Name::Homestead, 0xfa => Name::Byzantium, _ => Name::Frontier })?;
+                return self.start_call(frame, opcode);
+            }
             0xf3 | 0xfd => {
+                since(rules, if opcode == 0xfd { Name::Byzantium } else { Name::Frontier })?;
                 let (from, length) = (frame.pop()?, frame.pop()?);
                 let (from, length) = self.room(frame, from, length)?;
                 let output = self.memory[from..from + length].to_vec();
@@ -619,15 +655,26 @@ impl<'a, 's, S: Source, F: Fork> Machine<'a, 's, S, F> {
             0xff => {
                 frame.must_not_be_static()?;
                 let heir = frame.pop()?.to_address();
-                if self.state.warm(&heir) {
+                if self.state.warm(&heir) && rules.name >= Name::Berlin {
                     frame.gas.pay(rules.cold_account_more + rules.warm)?;
                 }
-                if self.state.is_empty(&heir) && !self.state.account(&frame.account).balance.is_zero() {
+                // Before EIP-161 it is for an account that doesn't exist, and before EIP-150 for none.
+                let is_paid = match rules.name {
+                    Name::Frontier | Name::Homestead => false,
+                    Name::Tangerine => true,
+                    _ => !self.state.account(&frame.account).balance.is_zero(),
+                };
+                if is_paid && self.state.is_empty(&heir) {
                     frame.gas.pay(rules.account_write)?;
                     frame.gas.pay_state(rules, rules.new_account)?;
                 }
                 let balance = self.state.account(&frame.account).balance;
-                self.state.destroy(&frame.account, &heir);
+                if rules.name < Name::Spurious {
+                    self.state.exist(&heir);
+                }
+                if self.state.destroy(&frame.account, &heir) {
+                    frame.gas.refund += rules.destroyed;
+                }
                 if let Some(trace) = &mut self.trace {
                     trace.begin(self.state.logs.len(), opcode, frame.account, heir, balance, 0, &[]);
                     trace.end(self.state.logs.len(), End::Good, &Gas::new(0, 0), &[]);
@@ -687,11 +734,14 @@ impl<'a, 's, S: Source, F: Fork> Machine<'a, 's, S, F> {
         let rules = self.rules();
         frame.must_not_be_static()?;
         let (key, new) = (frame.pop()?.to_bytes(), frame.pop()?);
+        if rules.name < Name::Istanbul {
+            return self.store_as_once(frame, &key, new);
+        }
         if frame.gas.left <= STIPEND {
             return Err(Exhausted.into());
         }
         let is_cold = self.state.warm_slot(&frame.account, &key);
-        frame.gas.pay(rules.warm + if is_cold { rules.cold_store_more } else { 0 })?;
+        frame.gas.pay(rules.load + if is_cold { rules.cold_store_more } else { 0 })?;
         let stored = self.state.store(&frame.account, &key, new);
         let (first, old) = (stored.first, stored.old);
         let is_first_change = new != old && first == old;
@@ -718,6 +768,17 @@ impl<'a, 's, S: Source, F: Fork> Machine<'a, 's, S, F> {
         Ok(())
     }
 
+    /// Before EIP-2200 only the value before the store counts.
+    fn store_as_once(&mut self, frame: &mut Frame, key: &Hash, new: Word) -> Result<(), Stop> {
+        let old = self.state.load(&frame.account, key);
+        frame.gas.pay(if old.is_zero() && !new.is_zero() { 20_000 } else { 5_000 })?;
+        if !old.is_zero() && new.is_zero() {
+            frame.gas.refund += 15_000;
+        }
+        self.state.store(&frame.account, key, new);
+        Ok(())
+    }
+
     fn start_call(&mut self, frame: &mut Frame, opcode: u8) -> Result<(), Stop> {
         let rules = self.rules();
         let (wanted, to) = (frame.pop()?, frame.pop()?.to_address());
@@ -741,13 +802,17 @@ impl<'a, 's, S: Source, F: Fork> Machine<'a, 's, S, F> {
             self.reach(frame, &delegate)?;
             code = self.state.code_of(&delegate);
         }
-        let is_account_paid = opcode == 0xf1 && moves && self.state.is_empty(&to);
+        // Before EIP-161 it exists afterwards even if no ether moves.
+        let is_account_paid = opcode == 0xf1 && (moves || rules.name < Name::Spurious) && self.state.is_empty(&to);
         if is_account_paid {
             frame.gas.pay_state(rules, rules.new_account)?;
         }
         let is_account_paid = is_account_paid && rules.name >= Name::Amsterdam;
         let most = frame.gas.left - frame.gas.left / 64;
         let mut given = wanted.to_u64().map_or(most, |wanted| wanted.min(most));
+        if rules.name < Name::Tangerine {
+            given = wanted.to_u64().ok_or(Exhausted)?;
+        }
         frame.gas.pay(given)?;
         if moves {
             given += STIPEND;
@@ -800,7 +865,7 @@ impl<'a, 's, S: Source, F: Fork> Machine<'a, 's, S, F> {
         if is_account_paid {
             frame.gas.pay_state(rules, rules.new_account)?;
         }
-        let given = frame.gas.left - frame.gas.left / 64;
+        let given = if rules.name < Name::Tangerine { frame.gas.left } else { frame.gas.left - frame.gas.left / 64 };
         frame.gas.pay(given)?;
         let gas = Gas::new(given, frame.gas.reservoir);
         Err(Stop::Creation(Creation { opcode: if has_salt { 0xf5 } else { 0xf0 }, caller: frame.account, account, code, value, gas, is_account_paid }))
@@ -902,7 +967,7 @@ fn pay_for_code(rules: &Rules, gas: &mut Gas, code: &[u8]) -> Result<(), &'stati
         return Err("max code size exceeded");
     }
     // EIP-3541: codes that begin with 0xef mean something else.
-    if code.first() == Some(&0xef) {
+    if code.first() == Some(&0xef) && rules.name >= Name::London {
         return Err("invalid code: must not begin with 0xef");
     }
     let paid = gas.pay(rules.code_word * words(code.len() as u64)).and_then(|_| gas.pay_state(rules, rules.code_byte * code.len() as u64));
@@ -946,7 +1011,9 @@ fn price(rules: &Rules, opcode: u8) -> u64 {
         0x5b => 1,
         0x40 => 20,
         0x3b | 0x3c => rules.code_read,
-        0x31 | 0x3f | 0x54 | 0x5c | 0x5d | 0xf1 | 0xf2 | 0xf4 | 0xfa => rules.warm,
+        0x5c | 0x5d | 0xf1 | 0xf2 | 0xf4 | 0xfa => rules.warm,
+        0x54 => rules.load,
+        0x31 | 0x3f => rules.balance,
         0xa0..=0xa4 => 375,
         0xff => rules.destruction,
         _ => 0,

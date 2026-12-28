@@ -63,7 +63,7 @@ move, if `n42_disk_free_bytes` is under 4 GiB, or if `n42_equivocations_total` g
 | `profile` | The genesis file, headers, consensus messages and state tree of Profile 1 |
 | `evidence` | The hash of the simulated committee's evidence, which each header of Profile 1 has for its parent |
 | `bn254` | Sums, multiples and pairings on BN254, for the EVM |
-| `evm` | Ethereum's virtual machine with the rules of Ethereum's forks since Paris; the own chain has Amsterdam's alone |
+| `evm` | Ethereum's virtual machine with the rules of all of Ethereum's forks; the own chain has Amsterdam's alone |
 | `execute` | Transactions, receipts, requests, and whole blocks of Profile 1 |
 | `verify` | Reads, checks and runs the blocks of a Profile 1 chain in a row, and keeps them on the disk |
 | `pool` | Transactions of Profile 1 that wait for a block, without input or output |
@@ -80,7 +80,7 @@ move, if `n42_disk_free_bytes` is under 4 GiB, or if `n42_equivocations_total` g
 | `peers` | A node among many peers: connections, gossip, and requests for blocks |
 | `ask` | Asks other members for reports of their views and for ways out of a view, and answers them, as state machines |
 | `eth_block` | Ethereum's blocks, the rules of its header, and running them, the beginning of another program ([docs/THREE_PARTS.md](docs/THREE_PARTS.md)); the crates of the own chain don't use it |
-| `eth_el` | An execution client for test chains with Ethereum's rules since Paris, around `eth_block`: the Engine API and a part of `eth_*`, all in memory |
+| `eth_el` | An execution client for test chains with all of Ethereum's rules, around `eth_block`: the Engine API and a part of `eth_*`, all in memory |
 | `trial`, `storm`, `bench` | The simulator of the engine, the crash test of the store, and the check of the optimized cryptography |
 
 ## How it is checked
