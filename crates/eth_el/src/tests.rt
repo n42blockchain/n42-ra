@@ -4,13 +4,15 @@ use std::sync::{Arc, Mutex};
 
 use crypto::keccak256;
 use eth_block::body::Block;
-use eth_block::engine::{Engine, Status};
+use eth_block::engine::{list, Engine, Status};
 use eth_block::header::Header;
 use eth_block::run::{make, BUILDER_DEPOSITS, BUILDER_EXITS};
 use execute::block::{CONSOLIDATIONS, WITHDRAWALS};
 use execute::transaction::Transaction;
+use profile::json::{parse, parse_escaped, Json};
 use profile::number::U256;
 use profile::rlp::{Reader, Writer};
+use profile::Hash;
 use rpc::http::Service;
 use rpc::shape::data;
 
@@ -153,4 +155,73 @@ fn a_chain_goes_through_all_forks() {
     let others = |count: u8| (0..count).map(|at| Header { extra: vec![at], ..own.clone() }).collect::<Vec<Header>>();
     assert_eq!(with(others(3)), "too many ommers");
     assert!(with(others(2)).contains("state root"));
+}
+
+/// Before Shanghai there are no withdrawals, and since then the code that makes a contract has a longest size.
+#[test]
+fn shanghai_has_withdrawals_and_a_longest_code() {
+    let (rules, header, state) = genesis::read(&std::fs::read_to_string("testdata/all-forks/genesis.json").unwrap()).unwrap();
+    let mut engine = Engine::new(rules, header, state);
+    let chain = std::fs::read("testdata/all-forks/chain.rlp").unwrap();
+    crate::import(&mut engine, &chain);
+    let zero = "00".repeat(32);
+    // 49,153 bytes, one too many. Whoever sends it, the signature is one.
+    let signature = "a05620163c1c60b8e79c827610d50d89a9dbff17febe1e604c539f902de467f68da010bb198840c4c29c297d4b36b0c6d057cfa5df4d5b01ef8ab4e3ae12c1ccde59";
+    let long = |size: usize| {
+        let inner = format!("800a83ffffff8080b9{size:04x}{}1b{signature}", "00".repeat(size));
+        parse(&format!("[\"0xf9{:04x}{inner}\"]", inner.len() / 2)).unwrap()
+    };
+    let blocks: Vec<(Hash, u64)> = engine.chain(engine.head).map(|(hash, good)| (hash, good.block.header.time)).collect();
+    for (time, withdrawals, code, is_good) in [(389, "[]", 49_152, false), (389, "null", 49_153, true), (419, "[]", 49_152, true), (419, "[]", 49_153, false)] {
+        let (hash, last) = blocks.iter().find(|(_, one)| *one <= time).unwrap();
+        let hash = data(hash);
+        let wanted = format!(r#"[{{"headBlockHash":{hash},"safeBlockHash":"0x{zero}","finalizedBlockHash":"0x{zero}"}},{{"timestamp":"{:#x}","prevRandao":"0x{zero}","suggestedFeeRecipient":"0x{}","withdrawals":{withdrawals}}}]"#, last + 1, "00".repeat(20));
+        let made = engine.call("engine_forkchoiceUpdatedV2", list(&parse(&wanted).unwrap()).unwrap());
+        let sent = engine.call("eth_sendRawTransaction", list(&long(code)).unwrap());
+        if code == 49_152 {
+            assert_eq!((made.is_ok(), sent.is_ok()), (is_good, true));
+        } else {
+            assert_eq!((made.is_ok(), sent.map_err(|(_, what)| what).map(|_| ())), (true, if is_good { Ok(()) } else { Err("CodeTooLong".to_string()) }));
+        }
+    }
+}
+
+/// Questions of execution-apis about this chain, with its answers.
+#[test]
+fn a_chain_of_all_forks_answers() {
+    let (rules, header, state) = genesis::read(&std::fs::read_to_string("testdata/all-forks/genesis.json").unwrap()).unwrap();
+    let mut engine = Engine::new(rules, header, state);
+    crate::import(&mut engine, &std::fs::read("testdata/all-forks/chain.rlp").unwrap());
+    let answers = Answers { engine: Arc::new(Mutex::new(engine)), secret: None };
+    let text = std::fs::read_to_string("testdata/all-forks/questions.txt").unwrap();
+    let (mut name, mut question, mut count) = ("", "", 0);
+    for line in text.lines() {
+        match line.split_at(3) {
+            ("// ", rest) => name = rest,
+            (">> ", rest) => question = rest,
+            (_, right) => {
+                let own = answers.answer(question, None);
+                // Everybody has other words for an error, so only its number counts.
+                let is_right = match right.split_once(r#""error":{"code":"#) {
+                    Some((_, error)) => own.contains(&format!(r#""error":{{"code":{},"#, error.split(',').next().unwrap())),
+                    None => sorted(parse_escaped(&own).unwrap()) == sorted(parse_escaped(right).unwrap()),
+                };
+                assert!(is_right, "{name}: {own}");
+                count += 1;
+            }
+        }
+    }
+    assert_eq!(count, 26);
+}
+
+fn sorted(json: Json) -> Json {
+    match json {
+        Json::Object(all) => {
+            let mut all: Vec<(String, Json)> = all.into_iter().map(|(name, value)| (name, sorted(value))).collect();
+            all.sort_by(|one, other| one.0.cmp(&other.0));
+            Json::Object(all)
+        }
+        Json::List(all) => Json::List(all.into_iter().map(sorted).collect()),
+        other => other,
+    }
 }
