@@ -1,7 +1,18 @@
 # 三个部分：自研链、极限性能、以太坊 EL 和 CL（计划，2026-12-26）
 
 用户 2026-12-26 的要求：推进极限性能；为以太坊的执行层（EL）和共识层（CL）做计划；自研链、极限性能、以太坊是三个部分，互相隔离好，同时充分共用。
-本文只定结构、次序和验收。以太坊部分目前能读区块、按父块核对区块头、执行区块并核对区块头里的每一项，包括状态根和区块访问列表（`eth_block`）：`tests@v21.0.3` 里 Osaka 和 Amsterdam 的 44,932 个区块测试全过（包括只改 blob 数的网络，以及从前者升级到后者的网络），7,843 个错误的块全部拒绝；用 Engine API 送同样内容的 44,996 个测试、169 个切换分支的测试（包括出块和交易池）和 188 个单独的交易也在进程内全过。程序是 `eth_el`（Engine API 加 JWT，全在内存里，只用于测试链，还没有节点之间的网络）：在 [Hive](https://github.com/ethereum/hive) 的真容器里，Amsterdam 的 `consume-engine` 26,890 个、`consume-rlp` 26,847 个和 `consume-reorg` 83 个全过，只核对对错，没有核对报错的文字；Osaka 还没有在 Hive 里跑，更早的分叉还不支持；31,571 个单笔交易的状态测试也全过，连状态根一起核对，没有跳过的。极限性能的程序是 `speed_node`，在 `perf/u1`。
+本文只定结构、次序和验收。以太坊部分目前能读区块、按父块核对区块头、执行区块并核对区块头里的每一项，包括状态根和区块访问列表（`eth_block`），从 Frontier 到 Amsterdam 的全部分叉都支持。`tests@v21.0.3` 在进程内 0 个失败：83,559 个单笔交易的状态测试、750 个单独的交易、104,901 个区块测试、用 Engine API 送的 83,694 个、切换分支的 416 个。程序是 `eth_el`（Engine API 加 JWT，全在内存里，只用于测试链，可以和别的客户端交换区块和交易）。[Hive](https://github.com/ethereum/hive) 的真容器里跑完的见下表，其余的还没有跑完；`consume-*` 只核对对错，没有核对报错的文字。不支持的见 [KNOWN_LIMITS.md](KNOWN_LIMITS.md)。极限性能的程序是 `speed_node`，在 `perf/u1`。
+
+| Hive 的组（Hive `28abc34d`，2026-12-28） | 用例 | 失败 | `eth_el` 的版本 |
+|---|---|---|---|
+| `ethereum/engine` | 383 | 0 | `86ec68d` |
+| `ethereum/sync` | 2 | 0 | `86ec68d` |
+| `ethereum/rpc-compat` | 471 | 0 | `86ec68d` |
+| `consume-reorg` | 416 | 0 | `86ec68d` |
+| `consume-sync` | 18 | 0 | `86ec68d` |
+| `consume-enginex`，分七段跑 | 83,694 | 0 | `9d90a71` |
+
+`ethereum/engine` 另有 19 个 Paris 用例被 Hive 自己跳过（“fork configuration is not possible”）。它在 `9d90a71` 上第一次跑时有 9 个失败，改好后才全过。`consume-engine` 和 `consume-rlp` 还没有跑完。
 
 ## 1. 三个部分
 
@@ -23,7 +34,7 @@
 
 - 以太坊下一次升级是 Glamsterdam（EL 叫 Amsterdam，CL 叫 Gloas）。共识规范的主网配置写着 epoch 505600，即 2027-01-26 14:40:23 UTC；
   Sepolia 和 Hoodi 已经激活。EIP-7773 里主网那一行还空着，状态是 Last Call，截止 2026-12-31。
-- `evm` 有 Osaka 和 Amsterdam 两套规则。自研链编译时就定为 Amsterdam，不在运行时判断分叉。`execute` 每次 CI 都跑以太坊的 Amsterdam 状态测试（blob 交易除外）。
+- `evm` 有以太坊全部分叉的规则。自研链编译时就定为 Amsterdam，不在运行时判断分叉。`execute` 每次 CI 都跑以太坊的 Amsterdam 状态测试（blob 交易除外）。
 - EIP-7773 排定的 EL 部分里，gas、日志、操作码和代码长度那些已经有了。区块访问列表（7928）、建造者请求（8282）、
   blob 交易和它的费用、存款请求、提款也有了，在 `eth_block` 里核对；预置工厂合约（7997）待核对。
 - 新的 Engine API：`engine_newPayloadV5`、`engine_forkchoiceUpdatedV4`、`engine_getPayloadV6`。payload 多了 `blockAccessList` 和 `slotNumber`。
@@ -31,7 +42,7 @@
 
 ## 3. 支持哪些分叉
 
-现在有 Osaka、之后只改 blob 数的网络和 Amsterdam。用户 2026-12-27 决定补齐从 Frontier 起的全部分叉，从新到旧。每个分叉的价格和上限在 `evm` 的 `rules.rt` 里各占一张表，解释器只有一份。
+从 Frontier 到 Amsterdam 的全部分叉（用户 2026-12-27 决定），包括只改 blob 数的网络。每个分叉的价格和上限在 `evm` 的 `rules.rt` 里各占一张表，解释器只有一份。
 每个分叉是一张规则表，只写与下一个较新分叉的差别；解释器只有一份。自研链的规则在编译时固定，不为此付时间。
 主网激活日不是本计划的期限：E0 到 E3 不为赶那一天而省掉验收。
 
@@ -39,7 +50,7 @@
 
 | 部分 | 三者共用 | 以太坊自己的 |
 |---|---|---|
-| 密码学 | `crypto`、`secp`、`bls`、`bn254` | AES、HMAC（RLPx 和 JWT 用），一个新 crate |
+| 密码学 | `crypto`、`secp`、`bls`、`bn254` | AES 和 RLPx 在 `eth_wire`，JWT 在 `eth_el` |
 | EVM | `evm` 全部 | 无 |
 | 执行 | `execute`：交易、并行试跑、系统调用、收据。提款和我们的奖励是同一种形式，信标根和我们的证据根在同一个位置 | blob 交易、存款和建造者请求、访问列表 |
 | 状态 | `World` 的缓存、回退、批次；换树时只抽出它现在用到的几个动作 | Merkle Patricia 树，代替 `profile::twigs`；账户的编码也不同，里面有存储根 |
