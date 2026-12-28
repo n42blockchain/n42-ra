@@ -53,7 +53,7 @@ and `tools/make-bls-testdata.sh` the others, except those that name another sour
 | `profile-views.txt` | The vectors V7, AM33, AM36, AM46 and AM48 of N42's shared standard, from n42-rs at 1025d576e, by `tools/make-views-testdata.sh` | MIT or Apache-2.0. V7 and AM33 come from N42-gov5, as in the next line |
 | `evidence.txt` | The evidence of the vector V2 of N42's shared standard, and a small pool of gov5's own tests, from n42-rs at 1025d576e, by `tools/make-evidence-testdata.sh` | MIT or Apache-2.0. Both come from N42-gov5, as in the last line |
 | `empty-accounts/` | Two chains of 27 blocks with random transactions, and their genesis files, as go-ethereum v1.17.12 makes them. A small Go program that isn't here chose the transactions | None: only output |
-| `all-forks/` | `chain.rlp` and `genesis.json` in `tests` of ethereum/execution-apis at 074c220: 60 blocks through all of Ethereum's forks. `questions.txt` has 24 of its files, without their comments | CC0-1.0 |
+| `all-forks/` | `chain.rlp` and `genesis.json` in `tests` of ethereum/execution-apis at 074c220: 60 blocks through all of Ethereum's forks. `questions.txt` has 24 of its files, without their comments. `prestate.txt`: what `prestateTracer` of go-ethereum v1.17.12 says of the transactions of blocks 45 and 56, only output | CC0-1.0 |
 | `lost-records-view-1.json` | Two more, in the first view of a chain | Our own |
 | `folders-20261223.txt` | The folders of a member as the version of that day wrote them, with a made-up record. A later version has to read them too, so nobody ever makes this file anew | Our own |
 | `lost-records.json` | Ten cases in which members lose their records, for N42's shared standard. ra's own, by hand | Our own |

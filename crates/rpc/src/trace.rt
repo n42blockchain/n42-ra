@@ -1,7 +1,7 @@
-//! What transactions did, call by call, as geth's `callTracer` and Parity's `trace_block` show it.
+//! What transactions did, call by call, as geth's `callTracer` and Parity's `trace_block` show it, and to which accounts, as its `prestateTracer` does.
 
 use crypto::keccak256;
-use evm::{precompile, End, Log, Trace, Traced};
+use evm::{precompile, Account, Code, End, Log, Trace, Traced, Word};
 use execute::block::Refusal;
 use execute::replay::{replay, Replayed};
 use execute::world::from_word;
@@ -23,34 +23,60 @@ pub struct Wanted {
     /// Only the first call.
     is_short: bool,
     has_logs: bool,
+    /// The accounts in place of the calls.
+    state: Option<Accounts>,
+}
+
+/// What is wanted of the accounts.
+#[derive(Clone, Copy)]
+struct Accounts {
+    /// Only what changed, before and after.
+    is_diff: bool,
+    has_code: bool,
+    has_slots: bool,
+    has_empty: bool,
+}
+
+impl Wanted {
+    pub fn trace(&self, room: usize) -> Trace {
+        let mut trace = Trace::new(room);
+        trace.reached = self.state.map(|_| Vec::new());
+        trace
+    }
 }
 
 pub fn wanted(options: Option<&Json>) -> Result<Wanted, Wrong> {
     let options = options.unwrap_or(&Json::Null);
-    if member(options, "tracer") != Some(&Json::Text("callTracer".to_string())) {
-        return Err(input("only the tracer callTracer is here"));
-    }
+    let is_state = match member(options, "tracer") {
+        Some(Json::Text(name)) if name == "callTracer" => false,
+        Some(Json::Text(name)) if name == "prestateTracer" => true,
+        _ => return Err(input("only the tracers callTracer and prestateTracer are here")),
+    };
     let config = member(options, "tracerConfig").unwrap_or(&Json::Null);
     let is_set = |name: &str| member(config, name) == Some(&Json::Bool(true));
-    Ok(Wanted { is_short: is_set("onlyTopCall"), has_logs: is_set("withLog") })
+    let accounts = Accounts { is_diff: is_set("diffMode"), has_code: !is_set("disableCode"), has_slots: !is_set("disableStorage"), has_empty: is_set("includeEmpty") };
+    if is_state && accounts.is_diff && accounts.has_empty {
+        return Err(input("diffMode and includeEmpty can't be together"));
+    }
+    Ok(Wanted { is_short: is_set("onlyTopCall"), has_logs: is_set("withLog"), state: is_state.then_some(accounts) })
 }
 
 /// The calls of a block's transactions, or of `only` that one.
 pub fn block<D: Disk + 'static>(hands: &Hands<'_, D>, block: Recorded, only: Option<usize>, options: Option<&Json>) -> Result<Vec<String>, Wrong> {
     let wanted = wanted(options)?;
-    let all = replayed(hands, block, only)?;
+    let all = replayed(hands, block, only, wanted.trace(ROOM))?;
     if wanted.has_logs {
         fit(all.iter().flat_map(|one| &one.logs))?;
     }
     all.iter().map(|one| shown(&one.trace, &one.logs, one.first_log, one.gas, one.paid, wanted)).collect()
 }
 
-fn replayed<D: Disk + 'static>(hands: &Hands<'_, D>, block: Recorded, only: Option<usize>) -> Result<Vec<Replayed>, Wrong> {
+fn replayed<D: Disk + 'static>(hands: &Hands<'_, D>, block: Recorded, only: Option<usize>, trace: Trace) -> Result<Vec<Replayed>, Wrong> {
     let most_gas = hands.outside.most_gas();
     hands.on(move |worker| {
         let before = block.header.number.checked_sub(1).ok_or(failed("genesis has no transactions"))?;
         let block = worker.checks().to_run(&block);
-        replay(then(worker, before)?, &block, only, ROOM, most_gas).map_err(|refusal| match refusal {
+        replay(then(worker, before)?, &block, only, trace, most_gas).map_err(|refusal| match refusal {
             Refusal::TooMuchGas => failed(&format!("a member runs no more than {most_gas} gas again for a question")),
             other => failed(&format!("it can't run again: {other:?}")),
         })
@@ -62,7 +88,7 @@ pub fn flat<D: Disk + 'static>(hands: &Hands<'_, D>, block: Recorded, only: Opti
     let (number, hash) = (block.header.number, block.hash);
     let hashes: Vec<Hash> = block.transactions.iter().map(|bytes| keccak256(bytes)).collect();
     let (mut all, mut length) = (Vec::new(), 0);
-    for (at, Replayed { trace, .. }) in replayed(hands, block, only)?.iter().enumerate() {
+    for (at, Replayed { trace, .. }) in replayed(hands, block, only, Trace::new(ROOM))?.iter().enumerate() {
         let at = only.unwrap_or(at);
         all.extend(listed(trace, &mut length, wanted, &[
             ("blockHash", data(&hash)),
@@ -109,7 +135,7 @@ pub fn replays<D: Disk + 'static>(hands: &Hands<'_, D>, block: Recorded, only: O
     only_calls(kinds)?;
     let hashes: Vec<Hash> = block.transactions.iter().skip(only.unwrap_or(0)).map(|bytes| keccak256(bytes)).collect();
     let mut length = 0;
-    replayed(hands, block, only)?.iter().zip(&hashes).map(|(one, hash)| full(&one.trace, &mut length, Some(hash))).collect()
+    replayed(hands, block, only, Trace::new(ROOM))?.iter().zip(&hashes).map(|(one, hash)| full(&one.trace, &mut length, Some(hash))).collect()
 }
 
 /// The parameters are the call, the kinds, and the others of `eth_call`.
@@ -198,7 +224,7 @@ pub fn call<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<
     let from = |at: usize| params.get(at).cloned().unwrap_or(Json::Null);
     let of = |name: &str| params.get(2).and_then(|options| member(options, name)).cloned().unwrap_or(Json::Null);
     let params = [from(0), from(1), of("stateOverrides"), of("blockOverrides")];
-    let done = calls::run(hands, &params, None, Some(Trace::new(ROOM)))?.0;
+    let done = calls::run(hands, &params, None, Some(wanted.trace(ROOM)))?.0;
     if wanted.has_logs {
         fit(done.changes.logs.iter())?;
     }
@@ -214,8 +240,11 @@ fn fit<'a>(logs: impl Iterator<Item = &'a Log>) -> Result<(), Wrong> {
 }
 
 /// The first call has the numbers of the transaction, as it paid before it.
-pub fn shown(trace: &Trace, logs: &[Log], first_log: usize, gas: u64, paid: u64, Wanted { is_short, has_logs }: Wanted) -> Result<String, Wrong> {
+pub fn shown(trace: &Trace, logs: &[Log], first_log: usize, gas: u64, paid: u64, Wanted { is_short, has_logs, state }: Wanted) -> Result<String, Wrong> {
     whole(trace)?;
+    if let Some(wanted) = state {
+        return Ok(accounts(trace, wanted));
+    }
     let mut logs_of = vec![Vec::new(); trace.calls.len()];
     for (index, ((owner, begun), log)) in trace.logs.iter().zip(logs).enumerate().filter(|_| has_logs) {
         let begun = if is_short { 0 } else { *begun as u64 };
@@ -241,6 +270,49 @@ pub fn shown(trace: &Trace, logs: &[Log], first_log: usize, gas: u64, paid: u64,
         }
     }
     Ok(text)
+}
+
+fn accounts(trace: &Trace, wanted: Accounts) -> String {
+    let (mut pre, mut post) = (Vec::new(), Vec::new());
+    for one in trace.reached.iter().flatten() {
+        let (address, first) = (data(&one.address), &one.first.0);
+        let changed = |(_, before, after): &&(Hash, Word, Word)| before != after;
+        let is_changed = one.last.as_ref().is_none_or(|(last, _)| last != first) || wanted.has_slots && one.slots.iter().any(|slot| changed(&slot));
+        if wanted.is_diff && !is_changed {
+            continue;
+        }
+        if wanted.has_empty || !first.is_empty() {
+            // One that was destroyed is shown with all.
+            let slots = one.slots.iter().filter(|slot| !wanted.is_diff || one.last.is_none() || changed(slot) && !slot.1.is_zero());
+            pre.push((address.clone(), account(&one.first, None, slots.map(|(key, before, _)| (key, before)), wanted)));
+        }
+        if let Some(last) = &one.last {
+            let slots = one.slots.iter().filter(|slot| changed(slot) && !slot.2.is_zero());
+            post.push((address, account(last, Some(first), slots.map(|(key, _, after)| (key, after)), wanted)));
+        }
+    }
+    let shown = |all: Vec<(String, String)>| object(&all.iter().map(|(address, one)| (address.trim_matches('"'), one.clone())).collect::<Vec<_>>());
+    if wanted.is_diff { object(&[("post", shown(post)), ("pre", shown(pre))]) } else { shown(pre) }
+}
+
+/// All that isn't empty, or what isn't as it was before.
+fn account<'a>((now, code): &(Account, std::sync::Arc<Code>), before: Option<&Account>, slots: impl Iterator<Item = (&'a Hash, &'a Word)>, wanted: Accounts) -> String {
+    let mut fields = Vec::new();
+    if before.is_none_or(|before| before.balance != now.balance) {
+        fields.push(("balance", number(from_word(now.balance))));
+    }
+    if before.map_or(!code.bytes.is_empty(), |before| before.code_hash != now.code_hash) {
+        fields.extend(wanted.has_code.then(|| ("code", data(&code.bytes))));
+        fields.push(("codeHash", data(&now.code_hash)));
+    }
+    if now.nonce != 0 && before.is_none_or(|before| before.nonce != now.nonce) {
+        fields.push(("nonce", now.nonce.to_string()));
+    }
+    let slots: Vec<(String, String)> = slots.filter(|_| wanted.has_slots).map(|(key, value)| (data(key), data(&value.to_bytes()))).collect();
+    if !slots.is_empty() {
+        fields.push(("storage", object(&slots.iter().map(|(key, value)| (key.trim_matches('"'), value.clone())).collect::<Vec<_>>())));
+    }
+    object(&fields)
 }
 
 fn one(call: &Traced, logs: &[String], gas: u64, used: u64) -> String {
