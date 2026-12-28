@@ -4,12 +4,14 @@ use std::collections::BTreeMap;
 
 use crate::gas::{self, End, Exhausted, Gas};
 use crate::machine::{address_of, Call, Context, Creation, Input, Machine};
+use crate::rules::{Amsterdam, Fork};
 use crate::state::{delegation, Changes, Source, State};
 use crate::trace::Trace;
 use crate::word::Word;
 use crate::{Address, Hash, NotSupported};
 
-pub struct Block {
+pub struct Block<F = Amsterdam> {
+    pub fork: F,
     pub chain: u64,
     pub number: u64,
     pub time: u64,
@@ -68,12 +70,13 @@ pub struct Done {
 }
 
 /// Writes the calls down if there is a trace for them.
-pub fn run<S: Source>(
+pub fn run<S: Source, F: Fork>(
     source: &S,
-    block: &Block,
+    block: &Block<F>,
     transaction: &Transaction,
     trace: Option<Trace>,
 ) -> Result<Done, NotSupported> {
+    let rules = block.fork.rules();
     let mut state = State::new(source);
     state.maker = Some(block.maker);
     let sender = &transaction.sender;
@@ -93,7 +96,7 @@ pub fn run<S: Source>(
         }
     }
 
-    let regular = transaction.gas.min(gas::MOST_REGULAR).saturating_sub(transaction.due);
+    let regular = transaction.gas.min(rules.most_regular).saturating_sub(transaction.due);
     let first = Gas::new(regular, transaction.gas.saturating_sub(transaction.due + regular));
     let context = Context { block, transaction, price: transaction.price };
     let mut machine = Machine::new(state, context);
@@ -124,7 +127,7 @@ pub fn run<S: Source>(
     gas.left = 0;
     gas.merge(ended.gas, ended.end);
     if ended.is_account_paid && ended.end != End::Good {
-        gas.give_back(gas::NEW_ACCOUNT);
+        gas.give_back(rules.new_account);
         if matches!(ended.end, End::Halt(_)) {
             gas.left = 0;
         }
@@ -132,21 +135,21 @@ pub fn run<S: Source>(
     Ok(finish(machine.state, block, transaction, gas, ended.end, ended.output, machine.trace))
 }
 
-/// EIP-8037: a call by the system itself has this much gas, and besides enough for 16 new slots.
 const SYSTEM_GAS: u64 = 30_000_000;
-const SYSTEM_STATE_GAS: u64 = 16 * gas::NEW_SLOT;
 const SYSTEM: Address = [
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, //
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
 ];
 
 /// Calls a contract as the block itself does, before or after its transactions. Nobody pays, and no nonce rises.
-pub fn run_system<S: Source>(
+pub fn run_system<S: Source, F: Fork>(
     source: &S,
-    block: &Block,
+    block: &Block<F>,
     to: Address,
     data: Vec<u8>,
 ) -> Result<(End, Vec<u8>, Changes), NotSupported> {
+    // EIP-8037: besides that gas, it has enough for 16 new slots.
+    let state_gas = 16 * block.fork.rules().new_slot;
     let transaction = Transaction {
         sender: SYSTEM,
         nonce: 0,
@@ -155,7 +158,7 @@ pub fn run_system<S: Source>(
         data,
         access: Vec::new(),
         authorizations: Vec::new(),
-        gas: SYSTEM_GAS + SYSTEM_STATE_GAS,
+        gas: SYSTEM_GAS + state_gas,
         due: 0,
         floor: 0,
         price: Word::ZERO,
@@ -175,7 +178,7 @@ pub fn run_system<S: Source>(
         value: Word::ZERO,
         input: Input::Transaction,
         is_static: false,
-        gas: Gas::new(SYSTEM_GAS, SYSTEM_STATE_GAS),
+        gas: Gas::new(SYSTEM_GAS, state_gas),
         is_account_paid: false,
         output: (0, 0),
     })?;
@@ -188,12 +191,13 @@ enum Begun {
 }
 
 /// What happens after the checks and before the first opcode.
-fn begin<S: Source>(
+fn begin<S: Source, F: Fork>(
     state: &mut State<'_, S>,
-    block: &Block,
+    block: &Block<F>,
     transaction: &Transaction,
     gas: &mut Gas,
 ) -> Result<Begun, Exhausted> {
+    let rules = block.fork.rules();
     authorize(state, block, transaction, gas)?;
     let caller = transaction.sender;
     let value = transaction.value;
@@ -201,7 +205,7 @@ fn begin<S: Source>(
         let account = address_of(&caller, transaction.nonce);
         let is_account_paid = state.is_empty(&account);
         if is_account_paid {
-            gas.pay_state(gas::NEW_ACCOUNT)?;
+            gas.pay_state(rules.new_account)?;
         }
         let code = transaction.data.clone();
         let own = Gas::new(gas.left, gas.reservoir);
@@ -210,13 +214,13 @@ fn begin<S: Source>(
     state.warm(&to);
     let is_account_paid = !value.is_zero() && state.is_empty(&to);
     if is_account_paid {
-        gas.pay_state(gas::NEW_ACCOUNT)?;
+        gas.pay_state(rules.new_account)?;
     }
     let mut code = state.code_of(&to);
     if let Some(delegate) = code.delegate() {
-        gas.pay(gas::WARM)?;
+        gas.pay(rules.warm)?;
         if state.warm(&delegate) {
-            gas.pay(gas::COLD_ACCOUNT_MORE)?;
+            gas.pay(rules.cold_account_more)?;
         }
         code = state.code_of(&delegate);
     }
@@ -237,12 +241,13 @@ fn begin<S: Source>(
 }
 
 /// EIP-7702. An authorization that doesn't hold has no effect, except that its account is warm.
-fn authorize<S: Source>(
+fn authorize<S: Source, F: Fork>(
     state: &mut State<'_, S>,
-    block: &Block,
+    block: &Block<F>,
     transaction: &Transaction,
     gas: &mut Gas,
 ) -> Result<(), Exhausted> {
+    let rules = block.fork.rules();
     // The accounts that are written anyway, for which the transaction has paid already.
     let mut written: BTreeMap<Address, ()> = BTreeMap::new();
     written.insert(transaction.sender, ());
@@ -265,15 +270,15 @@ fn authorize<S: Source>(
             continue;
         }
         if state.is_empty(&signer) {
-            gas.pay_state(gas::NEW_ACCOUNT)?;
+            gas.pay_state(rules.new_account)?;
         }
         if written.insert(signer, ()).is_none() {
-            gas.pay(gas::ACCOUNT_WRITE)?;
+            gas.pay(rules.account_write)?;
         }
         let ends = authorization.address == [0; 20];
         let had_code = state.source.account(&signer).code_hash != crypto::NO_CODE;
         if !ends && !has_code && !had_code && paid.insert(signer, ()).is_none() {
-            gas.pay_state(gas::NEW_DELEGATION)?;
+            gas.pay_state(rules.new_delegation)?;
         }
         state.set_code(&signer, if ends { Vec::new() } else { delegation(&authorization.address) });
         state.raise_nonce(&signer);
@@ -281,9 +286,9 @@ fn authorize<S: Source>(
     Ok(())
 }
 
-fn finish<S: Source>(
+fn finish<S: Source, F>(
     mut state: State<'_, S>,
-    block: &Block,
+    block: &Block<F>,
     transaction: &Transaction,
     gas: Gas,
     end: End,
