@@ -22,6 +22,7 @@ use profile::rlp::{Reader, Writer};
 use profile::trie::list_root;
 use rpc::http::Service;
 use rpc::shape::data;
+use secp::SecretKey;
 
 use crate::answer::Answers;
 use crate::peer::{blocks_for, chain, headers_for, meet, node, run, start, unknown, Peer, MOST_BLOCKS, MOST_CALLERS};
@@ -110,7 +111,7 @@ fn a_transaction_with_blobs_is_shown() {
     let (rules, header, mut state) = genesis::read(&genesis).unwrap();
     let block = Block { header: header.next(&rules, 12, 120_000_000).unwrap(), transactions: vec![bytes], ommers: Vec::new(), withdrawals: Vec::new() };
     let mut engine = Engine::new(rules.clone(), header, state.clone());
-    engine.pool = block.transactions.clone();
+    engine.pool = vec![(Transaction::read_with_blobs(&block.transactions, 7).remove(0).unwrap(), block.transactions[0].clone())];
     let (block, _) = make(&mut state, block, &rules).unwrap();
     assert_eq!((block.transactions.len(), block.header.blob_gas_used), (1, 262_144));
     let (hash, name) = (keccak256(&block.transactions[0]), block.header.hash());
@@ -145,6 +146,66 @@ fn engine_with(balance: u64) -> Engine {
     let text = r#"{"config":{"chainId":7,"terminalTotalDifficulty":0,"shanghaiTime":0},"gasLimit":"0x07270e00","alloc":{"00000000000000000000000000000000000000aa":{"balance":"BALANCE"}}}"#;
     let read = |balance: u64| genesis::read(&text.replace("BALANCE", &balance.to_string())).unwrap();
     Engine::new(read(1).0, read(1).1, read(balance).2)
+}
+
+/// A transfer as a block has it. It pays so much per unit of gas, and may name a blob and what it pays for that.
+fn transfer(key: &SecretKey, nonce: u64, tip: u64, fee: u64, blob: Option<(u64, Hash)>) -> Vec<u8> {
+    let kind = if blob.is_some() { 3 } else { 2 };
+    let write = |signature: Option<(u64, [u8; 64])>| {
+        let mut fields = Writer::new();
+        [7, nonce, tip, fee, 100_000].iter().for_each(|number| fields.u64(*number));
+        fields.string(&[0x11; 20]);
+        fields.u64(0);
+        fields.string(&[]);
+        fields.list(Writer::new());
+        if let Some((price, hash)) = &blob {
+            let mut hashes = Writer::new();
+            hashes.string(hash);
+            fields.u64(*price);
+            fields.list(hashes);
+        }
+        if let Some((parity, signature)) = &signature {
+            fields.u64(*parity);
+            signature.chunks(32).for_each(|part| fields.u256(U256::from_bytes(part).unwrap()));
+        }
+        let mut all = Writer::new();
+        all.list(fields);
+        [vec![kind], all.finish()].concat()
+    };
+    let signature = key.sign(&keccak256(&write(None)));
+    let sender = &keccak256(&key.public().to_x_y())[12..];
+    let is_its = |bytes: &Vec<u8>| Transaction::read_with_blobs(&[bytes], 7).remove(0).is_ok_and(|one| one.sender == *sender);
+    [0, 1].map(|parity| write(Some((parity, signature)))).into_iter().find(is_its).unwrap()
+}
+
+fn send(engine: &mut Engine, transaction: &[u8]) -> Result<String, String> {
+    engine.call("eth_sendRawTransaction", &[Json::Text(data(transaction).trim_matches('"').to_string())]).map_err(|(_, what)| what)
+}
+
+/// Both prices have to rise for that. One that was in a block stays, as its block may leave the chain.
+#[test]
+fn a_waiting_transaction_gives_way_to_one_that_pays_more() {
+    let mut engine = engine_with(1);
+    let key = SecretKey::from_bytes(&[5; 32]).unwrap();
+    let first = transfer(&key, 0, 10, 100, None);
+    for one in [&first, &transfer(&key, 1, 10, 100, None), &first] {
+        send(&mut engine, one).unwrap();
+    }
+    for (tip, fee) in [(9, 101), (10, 101), (11, 100), (11, 99)] {
+        assert_eq!(send(&mut engine, &transfer(&key, 0, tip, fee, None)), Err("replacement transaction underpriced".to_string()));
+    }
+    assert_eq!(engine.pool.len(), 2);
+    let better = transfer(&key, 0, 11, 101, None);
+    send(&mut engine, &better).unwrap();
+    assert!(engine.pool.len() == 2 && engine.pool.iter().all(|(_, bytes)| *bytes != first) && engine.pool[1].1 == better);
+    // Another sender with that nonce is another matter.
+    send(&mut engine, &transfer(&SecretKey::from_bytes(&[6; 32]).unwrap(), 0, 1, 7, None)).unwrap();
+    assert_eq!(engine.pool.len(), 3);
+    let used = data(&keccak256(&key.public().to_x_y())[12..]);
+    let (rules, header, state) = genesis::read(&format!(r#"{{"config":{{"chainId":7,"shanghaiTime":0}},"gasLimit":"0x07270e00","alloc":{{{used}:{{"balance":"1","nonce":"1"}}}}}}"#)).unwrap();
+    let mut engine = Engine::new(rules, header, state);
+    [&first, &better].iter().for_each(|one| drop(send(&mut engine, one).unwrap()));
+    assert_eq!(engine.pool.len(), 2);
 }
 
 /// Runs and keeps a chain of so many blocks, each with so many withdrawals.

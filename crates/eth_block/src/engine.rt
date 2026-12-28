@@ -70,8 +70,8 @@ pub struct Engine {
     pub finalized: Hash,
     /// The answers of `engine_getPayload`, each by the version of the method and its id.
     made: BTreeMap<String, String>,
-    /// In the order in which they came.
-    pub pool: Vec<Vec<u8>>,
+    /// In the order in which they came, each with its bytes in a block.
+    pub pool: Vec<(Transaction, Vec<u8>)>,
     /// The block before the last one that came without it.
     pub missing: Option<Hash>,
     /// The last forkchoice, as long as its head isn't known.
@@ -143,18 +143,30 @@ impl Engine {
                 let mut transaction = parameters.first().ok_or("no transaction".to_string()).and_then(bytes).map_err(|what| (BAD_PARAMETERS, what))?;
                 let (_, good) = self.chain(self.head).next().ok_or((INTERNAL, "no head".to_string()))?;
                 let fork = self.rules.blobs_at(good.block.header.number, good.block.header.time).fork;
+                let mut blobs = Vec::new();
                 if transaction.first() == Some(&3) {
-                    let (inner, blobs) = blobs::read(&transaction, self.rules.chain, fork >= Name::Osaka).map_err(|what| (REFUSED, what))?;
-                    transaction = inner;
-                    self.blobs.extend(blobs);
+                    let (inner, its_blobs) = blobs::read(&transaction, self.rules.chain, fork >= Name::Osaka).map_err(|what| (REFUSED, what))?;
+                    (transaction, blobs) = (inner, its_blobs);
                 }
                 let read = Transaction::read_with_blobs(&[&transaction], self.rules.chain).remove(0);
                 // The price may fall, and the limit of a block may rise.
                 let read = read.and_then(|read| read.check_by(fork.rules(), U256::ZERO, u64::MAX).map(|_| read)).map_err(|error| (REFUSED, format!("{error:?}")))?;
-                if !self.pool.contains(&transaction) {
-                    self.pool.push(transaction);
+                let hash = read.hash;
+                if !self.pool.iter().any(|(other, _)| other.hash == hash) {
+                    // One that still waits gives way to another with its nonce that pays more.
+                    let used = self.state(self.head).world.account(&read.sender).nonce;
+                    if let Some(at) = self.pool.iter().position(|(other, _)| other.nonce >= used && (other.sender, other.nonce) == (read.sender, read.nonce)) {
+                        let old = &self.pool[at].0;
+                        let pays_more = |new: U256, old: U256| new != old && new.subtract(old).is_some();
+                        if !pays_more(read.tip, old.tip) || !pays_more(read.fee, old.fee) || read.blobs.fee.subtract(old.blobs.fee).is_none() {
+                            return Err((REFUSED, "replacement transaction underpriced".to_string()));
+                        }
+                        self.pool.remove(at);
+                    }
+                    self.blobs.extend(blobs);
+                    self.pool.push((read, transaction));
                 }
-                Ok(format!("\"{}\"", show(&read.hash)))
+                Ok(format!("\"{}\"", show(&hash)))
             }
             _ if method == "testing_buildBlockV1" => {
                 let parent = parameters.first().ok_or("no parent".to_string()).and_then(array).map_err(|what| (BAD_PARAMETERS, what))?;
@@ -220,15 +232,14 @@ impl Engine {
         let size = if fork < Name::Osaka { 48 } else { 48 * CELLS };
         // Beside them there are the header and the withdrawals.
         let mut left = MOST_BYTES - (1 << 16);
-        let read = Transaction::read_with_blobs(&self.pool, self.rules.chain).into_iter().zip(&self.pool);
-        let mut fits = |(transaction, bytes): &(Result<Transaction, _>, &Vec<u8>)| {
-            let is_good = transaction.as_ref().is_ok_and(|one| one.nonce >= state.world.account(&one.sender).nonce && one.blobs.hashes.iter().all(|hash| self.blobs.get(hash).is_some_and(|blob| blob.proof.len() == size)));
+        let mut fits = |(one, bytes): &&(Transaction, Vec<u8>)| {
+            let is_good = one.nonce >= state.world.account(&one.sender).nonce && one.blobs.hashes.iter().all(|hash| self.blobs.get(hash).is_some_and(|blob| blob.proof.len() == size));
             // The list has some bytes more for each.
             let is_in = is_good && bytes.len() + 8 <= left;
             left -= if is_in { bytes.len() + 8 } else { 0 };
             is_in
         };
-        read.filter(|one| fits(one)).map(|(_, bytes)| bytes.clone()).collect()
+        self.pool.iter().filter(|one| fits(one)).map(|(_, bytes)| bytes.clone()).collect()
     }
 
     /// A block with these transactions, or with those of the pool that can run.
