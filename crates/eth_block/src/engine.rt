@@ -1,7 +1,8 @@
 //! What a consensus client asks of this one, by Ethereum's Engine API since Paris: whether blocks are good, and which one is the head.
-//! All blocks and the state after each stay in memory, and so does each transaction that was sent, so this is for tests and not for a node yet.
+//! All blocks stay in memory, and so does each transaction that was sent, so this is for tests and not for a node yet.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crypto::keccak256;
 use evm::{Fork, Name};
@@ -46,12 +47,14 @@ pub enum Status {
     Syncing,
 }
 
-/// A block that ran, and the state after it.
+/// A block that ran.
 pub struct Good {
     pub block: Block,
     pub ran: Ran,
-    pub state: State,
 }
+
+/// So many states are kept beside the first one, each of them whole. This bounds the memory and not how far a chain can go back: an older state is made again.
+const STATES: usize = 32;
 
 enum Known {
     Good(Good),
@@ -74,6 +77,8 @@ pub struct Engine {
     /// The last forkchoice, as long as its head isn't known.
     waiting: Option<[Hash; 3]>,
     blobs: BTreeMap<Hash, Blob>,
+    /// After the first block, and after those that ran last.
+    states: Vec<(Hash, Arc<State>)>,
 }
 
 impl Engine {
@@ -82,8 +87,8 @@ impl Engine {
         let head = first.hash();
         let block = Block { header: first, transactions: Vec::new(), ommers: Vec::new(), withdrawals: Vec::new() };
         let ran = Ran { receipts: Vec::new(), requests: Vec::new(), access_list: Vec::new(), roots: Vec::new() };
-        let blocks = BTreeMap::from([(head, Known::Good(Good { block, ran, state }))]);
-        Engine { rules, blocks, head, safe: [0; 32], finalized: [0; 32], made: BTreeMap::new(), pool: Vec::new(), missing: None, waiting: None, blobs: BTreeMap::new() }
+        let blocks = BTreeMap::from([(head, Known::Good(Good { block, ran }))]);
+        Engine { rules, blocks, states: vec![(head, Arc::new(state))], head, safe: [0; 32], finalized: [0; 32], made: BTreeMap::new(), pool: Vec::new(), missing: None, waiting: None, blobs: BTreeMap::new() }
     }
 
     /// The result of a method, as JSON.
@@ -248,7 +253,8 @@ impl Engine {
             };
             if time > before.time { Ok(Block { header, transactions: transactions.unwrap_or_else(|| self.fitting(fork)), ommers: Vec::new(), withdrawals }) } else { Err("timestamp".to_string()) }
         };
-        let (block, ran) = make(&mut parent.state.clone(), start().map_err(bad)?, &self.rules).map_err(|wrong| (INTERNAL, format!("{wrong:?}")))?;
+        let mut state = State::clone(&self.state(parent.block.header.hash()));
+        let (block, ran) = make(&mut state, start().map_err(bad)?, &self.rules).map_err(|wrong| (INTERNAL, format!("{wrong:?}")))?;
         if !is_free && block.transactions.len() != count {
             return Err((REFUSED, "a transaction can't be in this block".to_string()));
         }
@@ -274,6 +280,23 @@ impl Engine {
             _ => None,
         };
         std::iter::successors(get(last), move |(_, good)| get(good.block.header.parent))
+    }
+
+    /// The one after this good block. If it isn't kept any more, the blocks since the last one that is run again.
+    pub fn state(&self, last: Hash) -> Arc<State> {
+        let mut later: Vec<&Block> = Vec::new();
+        for (hash, good) in self.chain(last) {
+            if let Some((_, state)) = self.states.iter().find(|(kept, _)| *kept == hash) {
+                if later.is_empty() {
+                    return state.clone();
+                }
+                let mut state = State::clone(state);
+                later.iter().rev().for_each(|block| drop(run(&mut state, block, &self.rules).expect("it ran before")));
+                return Arc::new(state);
+            }
+            later.push(&good.block);
+        }
+        unreachable!("the first state is always kept")
     }
 
     /// Each stands on one of the last blocks beside this chain, and neither a block of it nor an ommer of one is it.
@@ -345,7 +368,7 @@ impl Engine {
             }
             (None, Some(Known::Bad(last, _))) => Err((*last, "a bad block before it".to_string())),
             (None, Some(Known::Good(before))) => {
-                let mut state = before.state.clone();
+                let mut state = State::clone(&self.state(parent));
                 // The whole block has a largest size, so it is read as it would be sent.
                 let checked = Block::read(&block.encode()).and_then(|_| block.header.check_after(&before.block.header, &self.rules)).and_then(|_| self.check_ommers(&block)).map_err(str::to_string);
                 let ran = checked.and_then(|_| match run(&mut state, &block, &self.rules) {
@@ -355,14 +378,18 @@ impl Engine {
                 });
                 match ran {
                     Ok(Err(failure)) => return Err(failure),
-                    Ok(Ok(ran)) => Ok(Good { block, ran, state }),
+                    Ok(Ok(ran)) => Ok((Good { block, ran }, state)),
                     Err(what) => Err((parent, what)),
                 }
             }
         };
         Ok(match result {
-            Ok(good) => {
+            Ok((good, state)) => {
                 self.blocks.insert(hash, Known::Good(good));
+                self.states.push((hash, Arc::new(state)));
+                if self.states.len() > 1 + STATES {
+                    self.states.remove(1);
+                }
                 Status::Valid(hash)
             }
             Err((last, what)) => {
