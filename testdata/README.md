@@ -19,6 +19,7 @@ and `tools/make-bls-testdata.sh` the others, except those that name another sour
 | `secp256k1.txt` | Random, changed and extreme signatures, with the keys that libsecp256k1 (the crate secp256k1 0.33.1) recovers. A small Rust program made it, which isn't here | None |
 | `evm-random.txt` | 300 random transactions and what revm 43.0.3 (MIT) did with each. Its lines are described above `check` in `crates/evm/src/tests.rt`. A longer file of the same kind can be named in `EVM_CASES` | Our own |
 | `secp256k1-carry.txt` | Signatures that need a rare carry when numbers are split, with the addresses that libsecp256k1 finds. From the same review as the next line | Our own |
+| `kzg-cells.txt` | The proofs of `compute_cells_and_kzg_proofs_case_valid_6` of ethereum/c-kzg-4844: of a blob whose number 3211 is 1 and whose others are 0 | Apache-2.0 |
 | `kzg.txt` | Proofs for polynomials of a low degree with the points of Ethereum's KZG ceremony, half of them wrong, from the independent review of the curves. Its program in Python isn't here | Our own |
 | `execute-revm.txt` | Transactions that the independent review of the EVM chose, with what revm 43 made of them. The review's program isn't here | Our own |
 | `execute-random.txt` | Random blocks that only move ether, with what N42-gov5 at 1259da274 made of them. A test program that isn't here made it | Our own |
