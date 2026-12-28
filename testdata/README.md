@@ -20,6 +20,7 @@ and `tools/make-bls-testdata.sh` the others, except those that name another sour
 | `evm-random.txt` | 300 random transactions and what revm 43.0.3 (MIT) did with each. Its lines are described above `check` in `crates/evm/src/tests.rt`. A longer file of the same kind can be named in `EVM_CASES` | Our own |
 | `secp256k1-carry.txt` | Signatures that need a rare carry when numbers are split, with the addresses that libsecp256k1 finds. From the same review as the next line | Our own |
 | `kzg-cells.txt` | The proofs of `compute_cells_and_kzg_proofs_case_valid_6` of ethereum/c-kzg-4844: of a blob whose number 3211 is 1 and whose others are 0 | Apache-2.0 |
+| `kzg-forged.txt` | Made by us with go-eth-kzg v1.5.0 and gnark-crypto: proofs of cells that would hold if the random number left out its powers, the proofs, the commitment or the blob. The first three have the parts that differ from `kzg-cells.txt`, and the last the numbers of a blob, one for each 64. The program in Go isn't here | Our own |
 | `kzg.txt` | Proofs for polynomials of a low degree with the points of Ethereum's KZG ceremony, half of them wrong, from the independent review of the curves. Its program in Python isn't here | Our own |
 | `execute-revm.txt` | Transactions that the independent review of the EVM chose, with what revm 43 made of them. The review's program isn't here | Our own |
 | `execute-random.txt` | Random blocks that only move ether, with what N42-gov5 at 1259da274 made of them. A test program that isn't here made it | Our own |
@@ -45,6 +46,7 @@ and `tools/make-bls-testdata.sh` the others, except those that name another sour
 | `snappy/` | A part of Newton's Opticks, and what the C++ version of Snappy made of it, from golang/snappy v1.0.0, by the same tool. `plain.sz` has the frames that this module's `NewBufferedWriter` makes of the text | The text is in the public domain, and the module under a BSD license |
 | `profile-views.txt` | The vectors V7, AM33, AM36, AM46 and AM48 of N42's shared standard, from n42-rs at 1025d576e, by `tools/make-views-testdata.sh` | MIT or Apache-2.0. V7 and AM33 come from N42-gov5, as in the next line |
 | `evidence.txt` | The evidence of the vector V2 of N42's shared standard, and a small pool of gov5's own tests, from n42-rs at 1025d576e, by `tools/make-evidence-testdata.sh` | MIT or Apache-2.0. Both come from N42-gov5, as in the last line |
+| `empty-accounts/` | Two chains of 27 blocks with random transactions, and their genesis files, as go-ethereum v1.17.12 makes them. A small Go program that isn't here chose the transactions | None: only output |
 | `all-forks/` | `chain.rlp` and `genesis.json` in `tests` of ethereum/execution-apis at 074c220: 60 blocks through all of Ethereum's forks. `questions.txt` has 24 of its files, without their comments | CC0-1.0 |
 | `lost-records-view-1.json` | Two more, in the first view of a chain | Our own |
 | `folders-20261223.txt` | The folders of a member as the version of that day wrote them, with a made-up record. A later version has to read them too, so nobody ever makes this file anew | Our own |
