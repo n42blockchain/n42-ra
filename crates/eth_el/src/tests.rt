@@ -1,6 +1,7 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crypto::keccak256;
 use eth_block::body::Block;
@@ -9,14 +10,18 @@ use eth_block::header::Header;
 use eth_block::run::{make, BUILDER_DEPOSITS, BUILDER_EXITS};
 use execute::block::{CONSOLIDATIONS, WITHDRAWALS};
 use execute::transaction::Transaction;
+use eth_wire::blocks::{HeaderQuestion, Start};
+use eth_wire::fork::ForkId;
+use profile::Hash;
 use profile::json::{parse, parse_escaped, Json};
 use profile::number::U256;
 use profile::rlp::{Reader, Writer};
-use profile::Hash;
+use profile::trie::list_root;
 use rpc::http::Service;
 use rpc::shape::data;
 
 use crate::answer::Answers;
+use crate::peer::{blocks_for, chain, headers_for, node, start, unknown, MOST_CALLERS};
 use crate::{genesis, token};
 
 #[test]
@@ -67,7 +72,7 @@ fn the_engine_needs_a_token() {
     let (rules, header, state) = genesis::read(genesis).unwrap();
     let engine = Arc::new(Mutex::new(Engine::new(rules, header, state)));
     for (secret, right) in [(Some([1; 32]), "401 Unauthorized"), (None, "-32601")] {
-        let address = rpc::http::listen(0, Answers { engine: engine.clone(), secret }).unwrap();
+        let address = rpc::http::listen(0, Answers { engine: engine.clone(), secret, enode: None }).unwrap();
         let mut socket = TcpStream::connect(address).unwrap();
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"engine_getPayloadV6","params":["0x00"]}"#;
         write!(socket, "POST / HTTP/1.1\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
@@ -107,7 +112,7 @@ fn a_transaction_with_blobs_is_shown() {
     let (hash, name) = (keccak256(&block.transactions[0]), block.header.hash());
     engine.take(block).unwrap();
     engine.head = name;
-    let answers = Answers { engine: Arc::new(Mutex::new(engine)), secret: None };
+    let answers = Answers { engine: Arc::new(Mutex::new(engine)), secret: None, enode: None };
     let ask = |method: &str, parameters: String| answers.answer(&format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[{parameters}]}}"#), None);
     let shown = format!(r#""type":"0x3","nonce":"0x0","blockHash":{}"#, data(&name));
     let blobs = format!(r#""maxFeePerBlobGas":"0x9","blobVersionedHashes":[{0},{0}]"#, data(&[1; 32]));
@@ -116,6 +121,160 @@ fn a_transaction_with_blobs_is_shown() {
     }
     let receipt = ask("eth_getTransactionReceipt", data(&hash));
     assert!(receipt.contains(r#""status":"0x1""#) && receipt.ends_with(r#""type":"0x3","blobGasUsed":"0x40000","blobGasPrice":"0x1"}}"#), "{receipt}");
+}
+
+/// Its first block is the same whatever the balance is.
+fn engine_with(balance: u64) -> Engine {
+    let text = r#"{"config":{"chainId":7,"terminalTotalDifficulty":0,"shanghaiTime":0},"gasLimit":"0x07270e00","alloc":{"00000000000000000000000000000000000000aa":{"balance":"BALANCE"}}}"#;
+    let read = |balance: u64| genesis::read(&text.replace("BALANCE", &balance.to_string())).unwrap();
+    Engine::new(read(1).0, read(1).1, read(balance).2)
+}
+
+/// Runs and keeps a chain of so many blocks, each with so many withdrawals.
+fn grow(engine: &mut Engine, count: u64, withdrawals: u64) -> Vec<Block> {
+    let mut withdrawal = Writer::new();
+    [1, 1].iter().for_each(|number| withdrawal.u64(*number));
+    withdrawal.string(&[0xbb; 20]);
+    withdrawal.u64(1);
+    let mut one = Writer::new();
+    one.list(withdrawal);
+    let withdrawals = vec![one.finish(); withdrawals as usize];
+    let root = list_root(&withdrawals);
+    (0..count).map(|_| {
+        let (_, parent) = engine.chain(engine.head).next().unwrap();
+        let header = parent.block.header.next(&engine.rules, parent.block.header.time + 1, 120_000_000).unwrap();
+        let block = Block { header: Header { withdrawals_root: root, ..header }, transactions: Vec::new(), ommers: Vec::new(), withdrawals: withdrawals.clone() };
+        let (block, _) = make(&mut parent.state.clone(), block, &engine.rules).unwrap();
+        engine.head = block.header.hash();
+        assert!(matches!(engine.take(block.clone()), Ok(Status::Valid(_))));
+        block
+    }).collect()
+}
+
+/// What an engine says of a block in the end, or after so long.
+fn wait(engine: &Mutex<Engine>, block: &Block, most: Duration) -> Status {
+    let start = Instant::now();
+    loop {
+        let status = engine.lock().unwrap().take(block.clone()).unwrap();
+        if status != Status::Syncing || start.elapsed() > most {
+            return status;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn anywhere() -> std::net::SocketAddr {
+    "127.0.0.1:0".parse().unwrap()
+}
+
+/// The bodies are too large for one answer. Whoever was called fetches as well as who has called.
+#[test]
+fn missing_blocks_come_from_a_peer() {
+    let mut full = engine_with(1);
+    let blocks = grow(&mut full, 6, 30_000);
+    let hashes = [0, 1, 2, 3, 4, 5].map(|at| blocks[at].header.hash());
+    assert_eq!((blocks_for(&full, &hashes).len(), blocks_for(&full, &[[1; 32], hashes[5]]).len()), (3, 1));
+    let (full, caller, called) = (Arc::new(Mutex::new(full)), Arc::new(Mutex::new(engine_with(1))), Arc::new(Mutex::new(engine_with(1))));
+    let enode = start(called.clone(), anywhere(), Vec::new()).unwrap();
+    let enode = start(full, anywhere(), vec![node(&enode).unwrap()]).unwrap();
+    start(caller.clone(), anywhere(), vec![node(&format!("{enode}?discport=0")).unwrap()]).unwrap();
+    for engine in [caller, called] {
+        assert_eq!(wait(&engine, &blocks[5], Duration::from_secs(60)), Status::Valid(blocks[5].header.hash()));
+    }
+}
+
+/// The peer has another state after the same first block, so its blocks are bad here.
+#[test]
+fn a_bad_block_of_a_peer_is_remembered() {
+    let mut other = engine_with(2);
+    let blocks = grow(&mut other, 4, 1);
+    let engine = engine_with(1);
+    let (first, engine) = (engine.head, Arc::new(Mutex::new(engine)));
+    let enode = start(Arc::new(Mutex::new(other)), anywhere(), Vec::new()).unwrap();
+    start(engine.clone(), anywhere(), vec![node(&enode).unwrap()]).unwrap();
+    assert_eq!(wait(&engine, &blocks[3], Duration::from_secs(60)), Status::Invalid(Some(first), "a bad block before it".to_string()));
+    let first = engine.lock().unwrap().take(blocks[0].clone());
+    assert!(matches!(first, Ok(Status::Invalid(_, what)) if what == r#"Header("state root")"#));
+}
+
+#[test]
+fn a_fetch_has_a_most_number_of_blocks() {
+    let mut full = engine_with(1);
+    let blocks = grow(&mut full, 1026, 0);
+    let enode = start(Arc::new(Mutex::new(full)), anywhere(), Vec::new()).unwrap();
+    for (last, most, is_good) in [(1025, 3, false), (1024, 100, true)] {
+        let engine = Arc::new(Mutex::new(engine_with(1)));
+        start(engine.clone(), anywhere(), vec![node(&enode).unwrap()]).unwrap();
+        assert_eq!(matches!(wait(&engine, &blocks[last], Duration::from_secs(most)), Status::Valid(_)), is_good);
+    }
+}
+
+#[test]
+fn headers_are_given_as_asked() {
+    let mut engine = engine_with(1);
+    let blocks = grow(&mut engine, 9, 0);
+    let ask = |start: Start, most: u64, skip: u64, falls: bool| headers_for(&engine, &HeaderQuestion { start, most, skip, falls }).iter().map(|header| header.number).collect::<Vec<u64>>();
+    assert_eq!(ask(Start::Number(2), 3, 1, false), [2, 4, 6]);
+    assert_eq!(ask(Start::Hash(blocks[6].header.hash()), 9, 1, false), [7, 9]);
+    assert_eq!(ask(Start::Hash(blocks[6].header.hash()), 3, 2, true), [7, 4, 1]);
+    assert_eq!(ask(Start::Number(9), 1, u64::MAX, true), [9]);
+    assert_eq!(ask(Start::Number(9), 5, u64::MAX, false), [9]);
+    assert!(ask(Start::Number(10), 1, 0, false).is_empty() && ask(Start::Hash([1; 32]), 1, 0, true).is_empty() && ask(Start::Number(3), 0, 0, false).is_empty());
+    // This one isn't on the chain of the head any more, neither while that is shorter nor later.
+    engine.head = blocks[4].header.hash();
+    let after = |engine: &Engine| headers_for(&engine, &HeaderQuestion { start: Start::Hash(blocks[6].header.hash()), most: 3, skip: 0, falls: false }).len();
+    assert_eq!(after(&engine), 0);
+    grow(&mut engine, 4, 1);
+    assert_eq!(after(&engine), 0);
+}
+
+#[test]
+fn headers_of_a_fetch_lead_to_a_known_block() {
+    let mut full = engine_with(1);
+    let blocks = grow(&mut full, 4, 0);
+    let mut engine = engine_with(1);
+    engine.take(blocks[0].clone()).unwrap();
+    let headers = |places: &[usize]| places.iter().map(|at| blocks[*at].header.clone()).collect::<Vec<_>>();
+    let numbers = |places: &[usize]| unknown(&engine, blocks[3].header.hash(), headers(places)).map(|found| found.iter().map(|header| header.number).collect::<Vec<u64>>());
+    assert_eq!((numbers(&[3, 2, 1, 0]), numbers(&[3, 2, 1]), numbers(&[3, 2]), numbers(&[])), (Ok(vec![2, 3, 4]), Ok(vec![2, 3, 4]), Ok(Vec::new()), Ok(Vec::new())));
+    assert!(numbers(&[2, 1]).is_err() && numbers(&[3, 1]).is_err() && numbers(&[3, 2, 1, 1]).is_err());
+}
+
+/// Those that say nothing are sent away, and until then they don't keep more than their number of places.
+#[test]
+fn silent_callers_go() {
+    let enode = start(Arc::new(Mutex::new(engine_with(1))), anywhere(), Vec::new()).unwrap();
+    let at = node(&enode).unwrap().1;
+    let ends = |socket: &mut TcpStream, most: u64| {
+        socket.set_read_timeout(Some(Duration::from_secs(most))).unwrap();
+        matches!(socket.read(&mut [0]), Ok(0))
+    };
+    let mut silent: Vec<TcpStream> = (0..MOST_CALLERS).map(|_| TcpStream::connect(at).unwrap()).collect();
+    assert!(ends(&mut TcpStream::connect(at).unwrap(), 3) && !ends(&mut silent[0], 1));
+    assert!(silent.iter_mut().all(|socket| ends(socket, 20)));
+    assert!(!ends(&mut TcpStream::connect(at).unwrap(), 1));
+}
+
+/// What go-ethereum 1.17.12 says for the same file and these numbers and times.
+#[test]
+fn a_chain_has_the_fork_ids_of_go_ethereum() {
+    let (rules, header, state) = genesis::read(&std::fs::read_to_string("testdata/all-forks/genesis.json").unwrap()).unwrap();
+    let chain = chain(&Engine::new(rules, header, state));
+    for (number, time, hash, next) in [(0, 0, 0xa82ab029u32, 3), (5, 50, 0xdc074a09, 6), (30, 300, 0xd1d0f323, 33), (40, 400, 0x2bc551e0, 420), (60, 600, 0xf141e5fa, 0)] {
+        assert_eq!(chain.fork_id(number, time), ForkId { hash: hash.to_be_bytes(), next });
+    }
+}
+
+#[test]
+fn the_name_of_a_node_is_read() {
+    let good = "enode://79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8@127.0.0.1:30303";
+    assert!(node(good).is_some_and(|(_, at)| at == "127.0.0.1:30303".parse().unwrap()));
+    for bad in [&good[1..], &good.replace("79be", "79bf"), &good.replace("0.1:", "0.1"), &good.replace('@', "")] {
+        assert!(node(bad).is_none(), "{bad}");
+    }
+    let engine = Arc::new(Mutex::new(engine_with(1)));
+    let ask = |enode: Option<String>| Answers { engine: engine.clone(), secret: None, enode }.answer(r#"{"jsonrpc":"2.0","id":1,"method":"admin_nodeInfo","params":[]}"#, None);
+    assert!(ask(Some(good.to_string())).contains(&format!(r#""result":{{"enode":"{good}"}}"#)) && ask(None).contains("-32601"));
 }
 
 /// The chain with which Hive asks a client by JSON-RPC, from the `tests` of ethereum/execution-apis at 074c220. Its blocks have all forks one
@@ -204,7 +363,7 @@ fn a_chain_of_all_forks_answers() {
     let (rules, header, state) = genesis::read(&std::fs::read_to_string("testdata/all-forks/genesis.json").unwrap()).unwrap();
     let mut engine = Engine::new(rules, header, state);
     crate::import(&mut engine, &std::fs::read("testdata/all-forks/chain.rlp").unwrap());
-    let answers = Answers { engine: Arc::new(Mutex::new(engine)), secret: None };
+    let answers = Answers { engine: Arc::new(Mutex::new(engine)), secret: None, enode: None };
     let text = std::fs::read_to_string("testdata/all-forks/questions.txt").unwrap();
     let (mut name, mut question, mut count) = ("", "", 0);
     for line in text.lines() {

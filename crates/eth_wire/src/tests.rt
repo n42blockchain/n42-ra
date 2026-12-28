@@ -1,0 +1,634 @@
+//! The examples of FIPS 197 and of NIST SP 800-38A, and one that OpenSSL made. For RLPx those of EIP-8, and connections with go-ethereum.
+
+use std::collections::BTreeMap;
+use std::fs::read_to_string;
+
+use eth_block::body::Block;
+use eth_block::header::Header;
+use secp::{PublicKey, SecretKey};
+
+use crate::blocks::{ask_headers, asked_headers, bodies, headers, read_bodies, read_headers, HeaderQuestion, Start, MOST_HEADERS};
+use crate::ecies::{open, seal, MORE};
+use crate::eth::{ask, asked, read_status, status, Range, MOST_HASHES};
+use crate::fork::{Chain, Fork, ForkId};
+use crate::frame::{Receiver, Sender};
+use crate::handshake::{connect, length, read_ack, read_auth, secrets, write_ack, write_auth, Once, Own};
+use crate::message::{disconnect, eth, hello, ping, pong, read, read_first, Message, MOST};
+use crate::{Aes, Ctr, Refused};
+
+const KEY_128: &str = "2b7e151628aed2a6abf7158809cf4f3c";
+const KEY_256: &str = "603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4";
+
+fn hex(text: &str) -> Vec<u8> {
+    let digits: Vec<u8> = text.chars().filter_map(|digit| digit.to_digit(16)).map(|digit| digit as u8).collect();
+    digits.chunks(2).map(|two| two[0] << 4 | two[1]).collect()
+}
+
+fn block(text: &str) -> [u8; 16] {
+    hex(text).try_into().unwrap()
+}
+
+/// FIPS 197, appendix C.1 and C.3.
+#[test]
+fn blocks_of_fips_197() {
+    let key: Vec<u8> = (0..32u8).collect();
+    let plain = block("00112233445566778899aabbccddeeff");
+    assert_eq!(Aes::new(&key[..16]).unwrap().encrypt(&plain), block("69c4e0d86a7b0430d8cdb78070b4c55a"));
+    assert_eq!(Aes::new(&key).unwrap().encrypt(&plain), block("8ea2b7ca516745bfeafc49904b496089"));
+}
+
+#[test]
+fn a_key_has_128_or_256_bits() {
+    for length in 0..70usize {
+        assert_eq!(Aes::new(&vec![1; length]).is_some(), length == 16 || length == 32, "{length}");
+    }
+}
+
+/// SP 800-38A, F.5.1 and F.5.5, in one go and in parts of every length.
+#[test]
+fn counter_mode_of_sp_800_38a() {
+    let plain = hex("6bc1bee22e409f96e93d7e117393172a ae2d8a571e03ac9c9eb76fac45af8e51 30c81c46a35ce411e5fbc1191a0a52ef f69f2445df4f9b17ad2b417be66c3710");
+    for (key, expected) in [
+        (KEY_128, "874d6191b620e3261bef6864990db6ce 9806f66b7970fdff8617187bb9fffdff 5ae4df3edbd5d35e5b4f09020db03eab 1e031dda2fbe03d1792170a0f3009cee"),
+        (KEY_256, "601ec313775789a5b7a7f504bbf3d228 f443e3ca4d62b59aca84e990cacaf5c5 2b0930daa23de94ce87017ba2d84988d dfc9c58db67aada613c2dd08457941a6"),
+    ] {
+        for part in 1..=plain.len() {
+            let mut mode = Ctr::new(Aes::new(&hex(key)).unwrap(), block("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"));
+            let mut bytes = plain.clone();
+            bytes.chunks_mut(part).for_each(|some| mode.apply(some));
+            assert_eq!(bytes, hex(expected), "{part}");
+        }
+    }
+}
+
+/// `openssl enc -aes-128-ctr` with the last counter there is: the next one is 0.
+#[test]
+fn the_counter_begins_again() {
+    let mut bytes = vec![0; 48];
+    Ctr::new(Aes::new(&hex(KEY_128)).unwrap(), [0xff; 16]).apply(&mut bytes);
+    assert_eq!(bytes, hex("8af2860142f786f409307c1a3f7eaaac 7df76b0c1ab899b33e42f047b91b546f 57127d4034b1bebfaef466b9c7726fc6"));
+}
+
+const LONGEST: usize = (1 << 24) - 1;
+
+fn key(byte: u8) -> SecretKey {
+    SecretKey::from_bytes(&[byte; 32]).unwrap()
+}
+
+fn own(byte: u8) -> Own {
+    Own { key: key(byte), ephemeral: key(byte + 1), nonce: [byte + 2; 32] }
+}
+
+fn once(padding: usize) -> Once {
+    Once { key: key(4), start: [5; 16], padding: vec![6; padding] }
+}
+
+fn lines(name: &str) -> Vec<Vec<String>> {
+    let text = read_to_string(name).unwrap();
+    text.lines().filter(|line| !line.starts_with('#')).map(|line| line.split(' ').map(|word| word.to_string()).collect()).collect()
+}
+
+#[test]
+fn the_handshake_of_eip_8() {
+    let all: BTreeMap<String, Vec<u8>> = lines("testdata/rlpx-eip8.txt").iter().map(|line| (line[0].clone(), hex(&line[1]))).collect();
+    let number = |name: &str| -> [u8; 32] { all[name].clone().try_into().unwrap() };
+    let side = |name: &str| Own {
+        key: SecretKey::from_bytes(&number(&format!("key-{name}"))).unwrap(),
+        ephemeral: SecretKey::from_bytes(&number(&format!("ephemeral-{name}"))).unwrap(),
+        nonce: number(&format!("nonce-{name}")),
+    };
+    let (a, b) = (side("a"), side("b"));
+    let expected = (number("cipher"), number("tags"));
+    for (auth, ack) in [("auth2", "ack2"), ("auth3", "ack3")] {
+        let initiator = read_auth(&b, &all[auth]).ok().unwrap();
+        assert!(initiator.key == a.key.public());
+        let recipient = read_ack(&a, b.key.public(), &all[ack]).ok().unwrap();
+        assert!(secrets(&b, &initiator, false) == expected && secrets(&a, &recipient, true) == expected);
+        if auth == "auth2" {
+            let (_, receiver) = connect(&b, &initiator, false, &all[ack], &all[auth], LONGEST);
+            assert_eq!(receiver.digest_with(b"foo"), number("foo"));
+        }
+    }
+    // The form from before EIP-8.
+    assert!(read_auth(&b, &all["auth1"]).is_err() && read_ack(&a, b.key.public(), &all["ack1"]).is_err());
+}
+
+/// Our side of each connection makes the same bytes again, which go-ethereum has read, and reads what go-ethereum sent.
+#[test]
+fn connections_with_go_ethereum() {
+    let all = lines("testdata/rlpx-frames.txt");
+    let mut frames = 0u32;
+    for role in ["initiator", "recipient", "long"] {
+        let of = |who: &str, what: &str| -> Vec<u8> { hex(&all.iter().find(|line| line[..3] == [role, who, what]).unwrap()[3]) };
+        let (sent, received) = (of("ours", "handshake"), of("theirs", "handshake"));
+        let is_initiator = role != "recipient";
+        let own = Own { nonce: [3; 32], ..own(1) };
+        let other = if is_initiator {
+            assert!(write_auth(&own, &key(7).public(), &once(120)).unwrap() == sent);
+            read_ack(&own, key(7).public(), &received)
+        } else {
+            read_auth(&own, &received)
+        };
+        let other = other.ok().unwrap();
+        assert!(other.key == key(7).public());
+        assert!(is_initiator || write_ack(&own, &other, &once(120)).unwrap() == sent);
+        let (mut sender, mut receiver) = connect(&own, &other, is_initiator, &sent, &received, LONGEST);
+        for line in all.iter().filter(|line| line[0] == role && line[2] != "handshake") {
+            let message = match line[2].strip_prefix("snappy:") {
+                Some(message) => hex(message),
+                None => {
+                    let length: usize = line[2].parse().unwrap();
+                    [&[0x10][..], &(0..length).map(|at| (at * 31 + length) as u8).collect::<Vec<u8>>()].concat()
+                }
+            };
+            let frame = hex(&line[3]);
+            if line[1] == "ours" {
+                assert!(sender.frame(&message).unwrap() == frame);
+            } else {
+                assert!(receiver.read(&mut &frame[..]) == Ok(Some(message)));
+            }
+            frames += 1;
+        }
+    }
+    assert_eq!(frames, 29);
+}
+
+/// Both ends of one direction.
+fn direction(most: usize) -> (Sender, Receiver) {
+    let (cipher, tags, start) = ([1; 32], [2; 32], [3; 32]);
+    (Sender::new(&cipher, &tags, &start, b"packet"), Receiver::new(&cipher, &tags, &start, b"packet", most))
+}
+
+#[test]
+fn frames_can_come_in_any_parts() {
+    let (mut sender, mut receiver) = direction(LONGEST);
+    let messages: Vec<Vec<u8>> = [0usize, 1, 16, 40].iter().map(|length| vec![*length as u8; *length]).collect();
+    let stream: Vec<u8> = messages.iter().flat_map(|message| sender.frame(message).unwrap()).collect();
+    let (mut kept, mut found) = (Vec::new(), Vec::new());
+    for byte in &stream {
+        kept.push(*byte);
+        let mut rest = &kept[..];
+        found.extend(receiver.read(&mut rest).unwrap());
+        kept = rest.to_vec();
+    }
+    assert!(found == messages && kept.is_empty());
+}
+
+#[test]
+fn the_length_of_a_message_has_limits() {
+    let (mut sender, mut receiver) = direction(100);
+    assert!(sender.frame(&vec![0; LONGEST + 1]).is_none());
+    assert!(receiver.read(&mut &sender.frame(&[7; 100]).unwrap()[..]) == Ok(Some(vec![7; 100])));
+    // Known from the header, before the rest has come.
+    assert!(receiver.read(&mut &sender.frame(&[7; 101]).unwrap()[..32]) == Err(Refused));
+    let (mut sender, mut receiver) = direction(LONGEST);
+    let long = vec![9; LONGEST];
+    assert!(receiver.read(&mut &sender.frame(&long).unwrap()[..]) == Ok(Some(long)));
+}
+
+/// Any changed bit of a frame is found, and what came before the end of a frame is no message.
+#[test]
+fn changed_frames_are_refused() {
+    let whole = direction(LONGEST).0.frame(&[1; 20]).unwrap();
+    assert_eq!(whole.len(), 32 + 32 + 16);
+    for at in 0..whole.len() {
+        let (_, mut receiver) = direction(LONGEST);
+        let mut changed = whole.clone();
+        changed[at] ^= 1 << (at % 8);
+        assert!(receiver.read(&mut &changed[..]) == Err(Refused), "{at}");
+        // The header is good for itself, so only the rest was refused, and there is no second try.
+        assert!(receiver.read(&mut &whole[if at < 32 { 0 } else { 32 }..]).is_err());
+    }
+    for end in 0..whole.len() {
+        let (_, mut receiver) = direction(LONGEST);
+        assert!(receiver.read(&mut &whole[..end]) == Ok(None));
+    }
+    // A frame can't come twice, or out of its turn.
+    let (mut sender, mut receiver) = direction(LONGEST);
+    let (first, second) = (sender.frame(&[1]).unwrap(), sender.frame(&[2]).unwrap());
+    assert!(receiver.read(&mut &first[..]).is_ok() && receiver.read(&mut &first[..]).is_err());
+    let (_, mut receiver) = direction(LONGEST);
+    assert!(receiver.read(&mut &second[..]).is_err());
+}
+
+/// Every start of a packet, every changed byte, and one byte more.
+#[test]
+fn changed_packets_are_refused() {
+    let (a, b) = (own(1), own(11));
+    let auth = write_auth(&a, &b.key.public(), &once(0)).unwrap();
+    let ack = write_ack(&b, &read_auth(&b, &auth).ok().unwrap(), &once(0)).unwrap();
+    for (packet, is_auth) in [(auth, true), (ack, false)] {
+        let read = |packet: &[u8]| if is_auth { read_auth(&b, packet).is_ok() } else { read_ack(&a, b.key.public(), packet).is_ok() };
+        assert!(read(&packet) && length([packet[0], packet[1]]) == Ok(packet.len()));
+        assert!((0..packet.len()).all(|end| !read(&packet[..end])));
+        assert!(!read(&[&packet[..], &[0]].concat()));
+        for at in 0..packet.len() {
+            let mut changed = packet.clone();
+            changed[at] ^= 1 << (at % 8);
+            assert!(!read(&changed), "{at}");
+        }
+    }
+    // For somebody else.
+    let auth = write_auth(&a, &b.key.public(), &once(100)).unwrap();
+    assert!(read_auth(&own(21), &auth).is_err());
+}
+
+#[test]
+fn a_packet_has_2048_bytes_at_most() {
+    let (a, b) = (own(1), own(11));
+    let auth = |padding: usize| write_auth(&a, &b.key.public(), &once(padding));
+    let room = 2048 - auth(0).unwrap().len();
+    let longest = auth(room).unwrap();
+    assert!(longest.len() == 2048 && read_auth(&b, &longest).is_ok() && auth(room + 1).is_none());
+    assert_eq!((length([7, 254]), length([7, 255]), length([255, 255])), (Ok(2048), Err(Refused), Err(Refused)));
+    // One byte longer, and good in all else.
+    let size = 2047u16.to_be_bytes();
+    let body = [&open(&b.key, &longest[2..], &longest[..2]).unwrap()[..], &[6]].concat();
+    let longer = [&size[..], &seal(&b.key.public(), &key(4), [5; 16], &body, &size)].concat();
+    assert!(longer.len() == 2049 && open(&b.key, &longer[2..], &size).is_ok() && read_auth(&b, &longer).is_err());
+}
+
+/// Packets with a good seal and bad contents.
+#[test]
+fn bad_items_are_refused() {
+    use profile::rlp::Writer;
+    let (a, b) = (own(1), own(11));
+    let sealed = |body: &[u8]| {
+        let size = ((body.len() + MORE) as u16).to_be_bytes();
+        [&size[..], &seal(&b.key.public(), &key(4), [5; 16], body, &size)].concat()
+    };
+    let list = |items: &[&[u8]]| {
+        let (mut all, mut body) = (Writer::new(), Writer::new());
+        items.iter().for_each(|item| all.string(item));
+        body.list(all);
+        body.finish()
+    };
+    let auth = write_auth(&a, &b.key.public(), &once(0)).unwrap();
+    let body = open(&b.key, &auth[2..], &auth[..2]).unwrap();
+    // The list has a head of 2 bytes, then come 2 + 65, 2 + 64, 1 + 32 and 1.
+    let (signature, public, nonce) = (&body[4..69], &body[71..135], &body[136..168]);
+    let read = |items: &[&[u8]]| read_auth(&b, &sealed(&list(items))).is_ok();
+    assert!(read(&[signature, public, nonce, &[4]]));
+    assert!(read(&[signature, public, nonce, &[77], &[1, 2, 3], b"more"]));
+    // One is missing, or has another length.
+    assert!(!read(&[signature, public, nonce]) && !read(&[signature, public, &nonce[1..], &[4]]) && !read(&[signature, &public[1..], nonce, &[4]]));
+    assert!(!read(&[&signature[1..], public, nonce, &[4]]));
+    // A point that isn't on the curve, a signature without a key, and one that says neither even nor odd.
+    let off = [&public[..63], &[public[63] ^ 1]].concat();
+    let third = [&signature[..64], &[2]].concat();
+    assert!(!read(&[signature, &off, nonce, &[4]]) && !read(&[&[0; 65], public, nonce, &[4]]) && !read(&[&third, public, nonce, &[4]]));
+    assert!(read_auth(&b, &sealed(b"")).is_err() && read_auth(&b, &sealed(&[0x80])).is_err());
+    let ack = |items: &[&[u8]]| read_ack(&b, a.key.public(), &sealed(&list(items))).is_ok();
+    assert!(ack(&[public, nonce, &[4]]) && ack(&[public, nonce, &[9], b"more"]));
+    assert!(!ack(&[&off, nonce, &[4]]) && !ack(&[public, nonce]) && !ack(&[public, &nonce[1..], &[4]]));
+}
+
+/// The tag holds, so only the first byte and the point can be wrong.
+#[test]
+fn a_seal_needs_a_good_point() {
+    let own = key(1);
+    let sealed = seal(&own.public(), &key(2), [3; 16], b"text", b"beside");
+    assert_eq!((sealed.len(), open(&own, &sealed, b"beside")), (MORE + 4, Ok(b"text".to_vec())));
+    assert_eq!(open(&own, &sealed, b"besides"), Err(Refused));
+    for form in 0..=255u8 {
+        assert_eq!(open(&own, &[&[form][..], &sealed[1..]].concat(), b"beside").is_ok(), form == 4);
+    }
+    assert!((0..=MORE).all(|length| open(&own, &vec![4; length], b"").is_err()));
+    assert!(PublicKey::from_x_y(&sealed[1..65].try_into().unwrap()).is_some());
+}
+
+#[test]
+fn messages_with_go_ethereum() {
+    let all = lines("testdata/rlpx-messages.txt");
+    let of = |case: &str, who: &str| -> Vec<Vec<u8>> { all.iter().filter(|line| line[..2] == [case, who]).map(|line| hex(&line[3])).collect() };
+    let data = |start: &[u8], byte: u8| [start, &[byte; 500]].concat();
+    let public = key(1).public();
+    let sent = eth(2, &data(&[0xf9, 1, 0xf4], 8)).unwrap();
+    assert!(of("whole", "ours") == [hello("n42", &[68, 69, 70], &public), ping(), sent, pong(), disconnect(8, false)]);
+    assert!(of("alone", "ours") == [hello("n42", &[68], &public)] && of("first", "ours") == [disconnect(4, true)]);
+
+    let first = |case: &str, versions: &[u64]| read_first(&of(case, "theirs")[0], versions, &key(7).public());
+    let hello = |eth| Ok(Message::Hello { name: b"p2ppeer/go-ethereum".to_vec(), eth });
+    assert!(first("whole", &[68, 69, 70]) == hello(Some(70)) && first("alone", &[68]) == hello(None) && first("first", &[70]) == hello(Some(70)));
+    let later = |case: &str| -> Vec<Message> { of(case, "theirs")[1..].iter().map(|frame| read(frame).unwrap()).collect() };
+    let made_up = Message::Eth(1, data(&[0xf9, 1, 0xf8, 70, 0xb9, 1, 0xf4], 7));
+    assert!(later("whole") == [made_up, Message::Pong, Message::Ping, Message::Disconnect(Some(8))]);
+    assert!(later("alone") == [Message::Disconnect(Some(3))] && later("first").is_empty());
+}
+
+#[test]
+fn the_first_message() {
+    use profile::rlp::Writer;
+    let public = key(1).public();
+    let mine = [69, 71];
+    // Capabilities with a third item, and more items at the end.
+    let frame = |id: u8, version: u64, capabilities: &[(&str, u64)], key: &[u8]| {
+        let (mut all, mut items, mut list) = (Writer::new(), Writer::new(), Writer::new());
+        for (name, version) in capabilities {
+            let mut one = Writer::new();
+            one.string(name.as_bytes());
+            one.u64(*version);
+            one.u64(1);
+            list.list(one);
+        }
+        items.u64(version);
+        items.string(b"\xff");
+        items.list(list);
+        items.u64(30303);
+        items.string(key);
+        items.string(b"more");
+        all.list(items);
+        [&[id], &all.finish()[..]].concat()
+    };
+    let x_y = public.to_x_y();
+    let chosen = |capabilities: &[(&str, u64)]| match read_first(&frame(0x80, 5, capabilities, &x_y), &mine, &public) {
+        Ok(Message::Hello { name, eth }) if name == b"\xff" => eth,
+        _ => panic!("no Hello"),
+    };
+    assert_eq!(chosen(&[("eth", 71), ("eth", 69), ("snap", 1)]), Some(71));
+    assert_eq!(chosen(&[("eth", 68), ("eth", 69), ("eth", 70), ("eth", 72), ("snap", 71)]), Some(69));
+    assert_eq!((chosen(&[]), chosen(&[("eth", 70), ("ETH", 71), ("snap", 69)])), (None, None));
+
+    let good = frame(0x80, 6, &[("eth", 69)], &x_y);
+    let first = |frame: &[u8]| read_first(frame, &mine, &public);
+    assert!(first(&good).is_ok() && (0..good.len()).all(|end| first(&good[..end]) == Err(Refused)));
+    // An older version, the key of another, half a key, and other messages.
+    assert_eq!(first(&frame(0x80, 4, &[], &x_y)), Err(Refused));
+    assert_eq!((first(&frame(0x80, 5, &[], &key(2).public().to_x_y())), first(&frame(0x80, 5, &[], &x_y[..63]))), (Err(Refused), Err(Refused)));
+    assert_eq!((first(&frame(0, 5, &[], &x_y)), first(&[2, 0xc0]), first(&ping())), (Err(Refused), Err(Refused), Err(Refused)));
+    assert_eq!((first(&disconnect(0, true)), first(&[1, 0xc0])), (Ok(Message::Disconnect(Some(0))), Ok(Message::Disconnect(None))));
+    assert_eq!((first(&[1, 0xc1]), first(&[1, 0xc1, 0xc0]), first(&[1])), (Err(Refused), Err(Refused), Err(Refused)));
+}
+
+#[test]
+fn later_messages() {
+    assert_eq!((read(&disconnect(16, false)), read(&[1, 1, 0, 0xc0])), (Ok(Message::Disconnect(Some(16))), Ok(Message::Disconnect(None))));
+    // A second Hello, ids that nobody has, one that begins a number of two bytes, no id, and data that isn't compressed.
+    let one = |id: u8| read(&[id, 1, 0, 0xc0]);
+    assert!([0x80, 0, 4, 15, 0x81, 0xff].iter().all(|id| one(*id) == Err(Refused)));
+    assert_eq!((read(&[]), read(&[2, 0xc0]), read(&[1, 1, 0, 0xc1])), (Err(Refused), Err(Refused), Err(Refused)));
+    assert_eq!((one(0x10), one(0x7f)), (Ok(Message::Eth(0, vec![0xc0])), Ok(Message::Eth(111, vec![0xc0]))));
+    assert!(eth(111, &[]).is_some() && eth(112, &[]).is_none());
+    let most = vec![0; MOST];
+    assert!(read(&eth(0, &most).unwrap()) == Ok(Message::Eth(0, most)) && eth(0, &vec![0; MOST + 1]).is_none());
+    // One byte more, made without `eth`.
+    assert!(read(&[&[0x10], &wire::snappy::compress(&vec![0; MOST + 1])[..]].concat()) == Err(Refused));
+}
+
+fn chain(name: &str) -> Chain {
+    let line = lines("testdata/eth-fork-ids.txt").into_iter().find(|line| line[..2] == ["chain", name]).unwrap();
+    let fork = |word: &String| match word.split_at(1) {
+        ("b", place) => Fork::Block(place.parse().unwrap()),
+        (_, place) => Fork::Time(place.parse().unwrap()),
+    };
+    Chain { network: line[2].parse().unwrap(), genesis: hex(&line[3]).try_into().unwrap(), forks: line[4..].iter().map(fork).collect() }
+}
+
+#[test]
+fn fork_ids_of_go_ethereum() {
+    let all = lines("testdata/eth-fork-ids.txt");
+    let id = |hash: &str, next: &str| ForkId { hash: hex(hash).try_into().unwrap(), next: next.parse().unwrap() };
+    let mut verdicts = 0u32;
+    for name in ["mainnet", "sepolia", "hoodi"] {
+        let chain = chain(name);
+        let of = |kind: &str| all.iter().filter(|line| line[..2] == [kind, name]).map(|line| &line[2..]).collect::<Vec<_>>();
+        let others: Vec<ForkId> = of("others")[0].iter().map(|word| word.split_once(':').unwrap()).map(|(hash, next)| id(hash, next)).collect();
+        for line in of("id") {
+            assert_eq!(chain.fork_id(line[0].parse().unwrap(), line[1].parse().unwrap()), id(&line[2], &line[3]), "{line:?}");
+        }
+        for line in of("accepts") {
+            let (number, time) = (line[0].parse().unwrap(), line[1].parse().unwrap());
+            assert_eq!(others.len(), line[2].len());
+            for (other, verdict) in others.iter().zip(line[2].bytes()) {
+                assert_eq!(chain.accepts(other, number, time), verdict == b'1', "{name} {number} {time} {other:?}");
+                verdicts += 1;
+            }
+        }
+    }
+    assert!(verdicts > 9000, "{verdicts}");
+}
+
+/// The list in EIP-2124, whose chain has no forks by time.
+#[test]
+fn fork_ids_of_eip_2124() {
+    let whole = chain("mainnet");
+    let chain = Chain { forks: whole.forks[..6].to_vec(), ..whole };
+    let cases = [
+        (7987396, 0x668db0afu32, 0, true),
+        (7987396, 0x668db0af, u64::MAX, true),
+        (7279999, 0xa00bc324, 0, true),
+        (7279999, 0xa00bc324, 7280000, true),
+        (7279999, 0xa00bc324, u64::MAX, true),
+        (7987396, 0xa00bc324, 7280000, true),
+        (7987396, 0x3edd5b10, 4370000, true),
+        (7279999, 0x668db0af, 0, true),
+        (4369999, 0xa00bc324, 0, true),
+        (7987396, 0xa00bc324, 0, false),
+        (7987396, 0x5cddc0e1, 0, false),
+        (7279999, 0x5cddc0e1, 0, false),
+        (7987396, 0xafec6b27, 0, false),
+        (88888888, 0x668db0af, 88888888, false),
+        (7279999, 0xa00bc324, 7279999, false),
+    ];
+    // A time later than all block numbers doesn't make a number pass.
+    for (number, hash, next, is_good) in cases {
+        assert_eq!(chain.accepts(&ForkId { hash: hash.to_be_bytes(), next }, number, 1_600_000_000), is_good, "{number} {hash:x} {next}");
+    }
+    assert!(chain.accepts(&ForkId { hash: 0x668db0afu32.to_be_bytes(), next: 88888888 }, 7987396, 1_600_000_000));
+    assert_eq!(chain.fork_id(7987396, 1_600_000_000), ForkId { hash: 0x668db0afu32.to_be_bytes(), next: 0 });
+}
+
+#[test]
+fn first_messages_with_go_ethereum() {
+    let all = lines("testdata/eth-first-messages.txt");
+    let chain = chain("mainnet");
+    for (version, latest, time) in [(69, 25_000_000, 1_765_000_000), (70, 15_000_000, 1_650_000_000), (71, 26_000_000, 1_900_000_000)] {
+        let of = |who: &str, id: &str| hex(&all.iter().find(|line| line[..3] == [format!("eth/{version}"), who.to_string(), id.to_string()]).unwrap()[3]);
+        let range = Range { earliest: 0, latest, hash: [9; 32] };
+        assert!(of("ours", "0") == status(version, &chain, &range, time));
+        assert!(of("ours", "17") == Range { earliest: 5, latest: latest + 1, hash: [10; 32] }.update());
+        assert!(of("ours", "5") == ask(77, &[[11; 32], [12; 32]]));
+
+        let expected = if version == 70 { Err(Refused) } else { Ok(Range { earliest: 15_537_394, latest, hash: [7; 32] }) };
+        assert_eq!(read_status(&of("theirs", "0"), version, &chain, &range, time), expected);
+        let last = |byte: u8| -> [u8; 32] { std::array::from_fn(|at| if at == 31 { byte } else { 0 }) };
+        assert_eq!(Range::read(&of("theirs", "17")), Ok(Range { earliest: 0, latest: latest + 1, hash: last(8) }));
+        assert_eq!(asked(&of("theirs", "5")), Ok(((1 << 63) + 5, vec![last(1), last(2), last(3)])));
+    }
+}
+
+#[test]
+fn another_chain_is_refused() {
+    let (chain, time) = (chain("mainnet"), 1_765_000_000);
+    let range = Range { earliest: 3, latest: 25_000_000, hash: [1; 32] };
+    let read = |data: &[u8]| read_status(data, 69, &chain, &range, time);
+    let good = status(69, &chain, &range, time);
+    assert_eq!(read(&good), Ok(range));
+    let other = |network: u64, genesis: [u8; 32], count: usize| Chain { network, genesis, forks: chain.forks[..count].to_vec() };
+    let all = chain.forks.len();
+    assert_eq!(read(&status(70, &chain, &range, time)), Err(Refused));
+    assert_eq!(read(&status(69, &other(2, chain.genesis, all), &range, time)), Err(Refused));
+    // With so few forks its hash is one of ours, but it doesn't know the next.
+    assert_eq!(read(&status(69, &other(1, chain.genesis, 3), &range, time)), Err(Refused));
+    // Another genesis, but our fork id: the hash of genesis begins after 1 + 1 + 1 + 1 + 1 bytes.
+    let mut changed = good.clone();
+    assert!(changed[5..37] == chain.genesis);
+    changed[36] ^= 1;
+    assert_eq!(read(&changed), Err(Refused));
+    // One item more, at the end and in the fork id, whose head is right behind genesis.
+    let longer = [&[good[0], good[1] + 1], &good[2..], &[0x80]].concat();
+    assert!(good[0] == 0xf8 && read(&longer) == Err(Refused));
+    let end = 38 + (good[37] - 0xc0) as usize;
+    let longer = [&[good[0], good[1] + 1], &good[2..37], &[good[37] + 1], &good[38..end], &[0x80], &good[end..]].concat();
+    assert_eq!(read(&longer), Err(Refused));
+    assert!((0..good.len()).all(|end| read(&good[..end]) == Err(Refused)));
+}
+
+#[test]
+fn ranges_and_questions_have_one_form() {
+    let range = |earliest, latest| Range::read(&Range { earliest, latest, hash: [1; 32] }.update()).is_ok();
+    assert!(range(5, 5) && range(0, u64::MAX) && !range(6, 5));
+    let update = Range { earliest: 1, latest: 2, hash: [3; 32] }.update();
+    assert!((0..update.len()).all(|end| Range::read(&update[..end]) == Err(Refused)));
+    // One item more.
+    assert_eq!(Range::read(&[&[update[0] + 1], &update[1..], &[0x80]].concat()), Err(Refused));
+
+    let hashes: Vec<[u8; 32]> = (0..=MOST_HASHES).map(|at| [at as u8; 32]).collect();
+    assert_eq!((asked(&ask(0, &[])), asked(&ask(1, &hashes[1..]))), (Ok((0, vec![])), Ok((1, hashes[1..].to_vec()))));
+    assert!(asked(&ask(1, &hashes)) == Ok((1, hashes[..MOST_HASHES].to_vec())));
+    let good = ask(7, &hashes[..2]);
+    assert!((0..good.len()).all(|end| asked(&good[..end]) == Err(Refused)));
+    // A hash with 31 bytes, one item more, and a string where the list should be.
+    let short = [&[0xe2, 7, 0xe0, 0x9f][..], &[1; 31]].concat();
+    assert!(asked(&[&[0xe3, 7, 0xe1, 0xa0][..], &[1; 32]].concat()).is_ok());
+    assert_eq!((asked(&short), asked(&[0xc3, 7, 0xc0, 0x80]), asked(&[0xc2, 7, 0x80])), (Err(Refused), Err(Refused), Err(Refused)));
+    assert_eq!(asked(&[0xc2, 7, 0xc0]), Ok((7, vec![])));
+}
+
+/// The line of testdata/eth-blocks.txt with this word.
+fn packet_of(word: &str) -> Vec<u8> {
+    hex(&lines("testdata/eth-blocks.txt").iter().find(|line| line[0] == word).unwrap()[1])
+}
+
+fn known_blocks() -> (Vec<Header>, Vec<Block>) {
+    let headers = read_headers(&packet_of("headers"), 7).unwrap().1;
+    let blocks = read_bodies(&packet_of("bodies"), &headers).ok().unwrap().1;
+    (headers, blocks)
+}
+
+#[test]
+fn blocks_of_go_ethereum() {
+    let hashes: Vec<Vec<u8>> = lines("testdata/eth-blocks.txt").iter().filter(|line| line[0] == "hash").map(|line| hex(&line[1])).collect();
+    let (found, blocks) = known_blocks();
+    assert_eq!(found.iter().map(|header| header.hash().to_vec()).collect::<Vec<_>>(), hashes);
+    assert_eq!(found.iter().map(|header| header.fields).collect::<Vec<_>>(), [16, 16, 17, 17, 20, 21, 23]);
+    assert_eq!((found[6].slot, found[0].number), (12345, 1000));
+    assert_eq!(blocks.iter().map(|block| (block.transactions.len(), block.withdrawals.len())).collect::<Vec<_>>(), [(3, 0), (0, 0), (1, 2), (0, 0), (4, 1), (1, 0), (2, 1)]);
+    assert!(blocks.iter().all(|block| Block::read(&block.encode()).is_ok()));
+    assert!(headers(1 << 40, &found) == packet_of("headers") && bodies(7, &blocks) == packet_of("bodies"));
+}
+
+#[test]
+fn answers_with_headers() {
+    let (found, _) = known_blocks();
+    assert_eq!(read_headers(&packet_of("headers"), 6), Err(Refused));
+    assert_eq!(read_headers(&headers(3, &[]), 0), Ok((3, vec![])));
+    let good = headers(3, &found[..1]);
+    assert!(read_headers(&good, 1).is_ok() && (0..good.len()).all(|end| read_headers(&good[..end], 1) == Err(Refused)));
+    // An item behind the list.
+    assert_eq!(read_headers(&[0xc3, 3, 0xc0, 0x80], 1), Err(Refused));
+}
+
+#[test]
+fn answers_with_bodies() {
+    use profile::rlp::Writer;
+    let (found, blocks) = known_blocks();
+    let good = packet_of("bodies");
+    assert!((0..good.len()).step_by(7).all(|end| read_bodies(&good[..end], &found).is_err()));
+    // Some may be missing. An empty block of Shanghai isn't taken for one of Paris.
+    for chosen in [&[3usize][..], &[0, 6], &[1, 2, 5], &[]] {
+        let some: Vec<Block> = chosen.iter().map(|at| blocks[*at].clone()).collect();
+        let (id, read) = read_bodies(&bodies(9, &some), &found).ok().unwrap();
+        assert!(id == 9 && read.iter().map(|block| block.header.number).eq(chosen.iter().map(|at| 1000 + *at as u64)));
+    }
+    // In another order, twice, and one that nobody asked for.
+    let two = |first: usize, second: usize| bodies(9, &[blocks[first].clone(), blocks[second].clone()]);
+    assert!(read_bodies(&two(0, 2), &found).is_ok() && read_bodies(&two(2, 0), &found).is_err() && read_bodies(&two(2, 2), &found).is_err());
+    assert!(read_bodies(&two(0, 2), &found[1..]).is_err());
+
+    // The header says which ommers a block has, and there are two at most.
+    let with = |named: usize, sent: usize| {
+        let mut block = Block { ommers: vec![found[0].clone(); named], ..blocks[1].clone() };
+        block.header.ommers = crypto::keccak256(&block.encode_ommers());
+        let header = block.header.clone();
+        block.ommers.resize(sent, found[0].clone());
+        read_bodies(&bodies(9, &[block]), &[header]).map(|(_, read)| read[0].ommers.len())
+    };
+    assert_eq!((with(2, 2), with(2, 1), with(0, 1), with(3, 3)), (Ok(2), Err(Refused), Err(Refused), Err(Refused)));
+
+    let is_good = |data: &[u8]| read_bodies(data, &found).is_ok();
+    // Empty ones of Paris and Shanghai, and then with an ommer that is no header, with a fourth list, and with an item behind them.
+    assert!(is_good(&[0xc5, 7, 0xc3, 0xc2, 0xc0, 0xc0]) && is_good(&[0xc6, 7, 0xc4, 0xc3, 0xc0, 0xc0, 0xc0]));
+    assert!(!is_good(&[0xc6, 7, 0xc4, 0xc3, 0xc0, 0xc1, 0xc0]) && !is_good(&[0xc7, 7, 0xc5, 0xc4, 0xc0, 0xc0, 0xc0, 0xc0]) && !is_good(&[0xc6, 7, 0xc3, 0xc2, 0xc0, 0xc0, 0x80]));
+    // The transaction without a type as a string, for which the root is the same.
+    let made = |is_string: bool| {
+        let (mut transactions, mut withdrawals, mut body, mut list, mut all, mut whole) = (Writer::new(), Writer::new(), Writer::new(), Writer::new(), Writer::new(), Writer::new());
+        let one = &blocks[2].transactions[0];
+        if is_string { transactions.string(one) } else { transactions.encoded(one) }
+        blocks[2].withdrawals.iter().for_each(|one| withdrawals.encoded(one));
+        body.list(transactions);
+        body.list(Writer::new());
+        body.list(withdrawals);
+        list.list(body);
+        all.u64(9);
+        all.list(list);
+        whole.list(all);
+        whole.finish()
+    };
+    assert!(is_good(&made(false)) && !is_good(&made(true)));
+}
+
+#[test]
+fn questions_for_headers() {
+    let question = |start, most, skip, falls| HeaderQuestion { start, most, skip, falls };
+    for (word, id, asked) in [
+        ("by-number", 5, question(Start::Number(25_000_000), 192, 63, true)),
+        ("by-hash", u64::MAX, question(Start::Hash([0x22; 32]), 1, 0, false)),
+        ("from-genesis", 0, question(Start::Number(0), 1024, 0, false)),
+    ] {
+        assert!(ask_headers(id, &asked) == packet_of(word));
+        assert_eq!(asked_headers(&packet_of(word)), Ok((id, asked)));
+        let packet = packet_of(word);
+        assert!((0..packet.len()).all(|end| asked_headers(&packet[..end]) == Err(Refused)));
+    }
+    let many = question(Start::Number(1), u64::MAX, u64::MAX, false);
+    assert_eq!(asked_headers(&ask_headers(1, &many)), Ok((1, HeaderQuestion { most: MOST_HEADERS, ..many })));
+    // From block 1, and then: a direction 2, a number with a zero in front, one too large, an item more inside and one behind.
+    assert!(asked_headers(&[0xc6, 7, 0xc4, 1, 1, 0x80, 1]).is_ok());
+    for bad in [
+        &[0xc6, 7, 0xc4, 1, 1, 0x80, 2][..],
+        &[0xc8, 7, 0xc6, 0x82, 0, 1, 1, 0x80, 1],
+        &[0xcf, 7, 0xcd, 0x89, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x80, 1],
+        &[0xc7, 7, 0xc5, 1, 1, 0x80, 1, 1],
+        &[0xc7, 7, 0xc4, 1, 1, 0x80, 1, 1],
+    ] {
+        assert_eq!(asked_headers(bad), Err(Refused), "{bad:?}");
+    }
+}
+
+#[test]
+fn a_body_has_a_most_number_of_items() {
+    let (headers, blocks) = known_blocks();
+    let read = |count: usize, is_paid: bool| {
+        let mut block = blocks[if is_paid { 3 } else { 1 }].clone();
+        let items = vec![vec![0xc1, 1]; count];
+        let root = profile::trie::list_root(&items);
+        if is_paid {
+            (block.withdrawals, block.header.withdrawals_root) = (items, root);
+        } else {
+            (block.transactions, block.header.transactions_root) = (items, root);
+        }
+        read_bodies(&bodies(1, std::slice::from_ref(&block)), &[headers[0].clone(), block.header]).is_ok()
+    };
+    assert!(read(1 << 16, false) && read(1 << 16, true) && !read((1 << 16) + 1, false) && !read((1 << 16) + 1, true));
+}

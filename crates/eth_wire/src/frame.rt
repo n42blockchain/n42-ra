@@ -1,0 +1,139 @@
+//! The frames of RLPx after the handshake, each with one message. Written from the RLPx specification.
+//!
+//! Both directions use the same key and the same start of the counter. That is a known weakness of RLPx, which no client can mend alone.
+
+use crypto::Keccak256;
+
+use crate::{is_same, Aes, Ctr, Refused};
+
+const BLOCK: usize = 16;
+/// The header and its tag.
+const HEAD: usize = 2 * BLOCK;
+/// After the length: the list of two zeros, which no reader uses.
+const HEADER_DATA: [u8; 3] = [0xc2, 0x80, 0x80];
+/// What a header can say.
+const LONGEST: usize = (1 << 24) - 1;
+
+/// One direction.
+struct Half {
+    mode: Ctr,
+    key: Aes,
+    hash: Keccak256,
+}
+
+impl Half {
+    fn new(cipher: &[u8; 32], tags: &[u8; 32], start: &[u8; 32], packet: &[u8]) -> Half {
+        let mut hash = Keccak256::new();
+        hash.update(start);
+        hash.update(packet);
+        Half { mode: Ctr::new(Aes::new(cipher).unwrap(), [0; 16]), key: Aes::new(tags).unwrap(), hash }
+    }
+
+    fn digest(&self) -> [u8; BLOCK] {
+        self.hash.clone().finish()[..BLOCK].try_into().unwrap()
+    }
+
+    fn tag(&mut self, with: &[u8]) -> [u8; BLOCK] {
+        let mut seed = self.key.encrypt(&self.digest());
+        seed.iter_mut().zip(with).for_each(|(seed, with)| *seed ^= with);
+        self.hash.update(&seed);
+        self.digest()
+    }
+
+    /// The tag of a message that is encrypted.
+    fn body_tag(&mut self, body: &[u8]) -> [u8; BLOCK] {
+        self.hash.update(body);
+        let digest = self.digest();
+        self.tag(&digest)
+    }
+}
+
+pub struct Sender(Half);
+
+impl Sender {
+    pub(crate) fn new(cipher: &[u8; 32], tags: &[u8; 32], start: &[u8; 32], packet: &[u8]) -> Sender {
+        Sender(Half::new(cipher, tags, start, packet))
+    }
+
+    /// The next frame. `None` if the message is longer than a header can say.
+    pub fn frame(&mut self, message: &[u8]) -> Option<Vec<u8>> {
+        if message.len() > LONGEST {
+            return None;
+        }
+        let mut frame = Vec::with_capacity(HEAD + message.len().next_multiple_of(BLOCK) + BLOCK);
+        frame.extend_from_slice(&(message.len() as u32).to_be_bytes()[1..]);
+        frame.extend_from_slice(&HEADER_DATA);
+        frame.resize(BLOCK, 0);
+        self.0.mode.apply(&mut frame);
+        let tag = self.0.tag(&frame);
+        frame.extend_from_slice(&tag);
+        frame.extend_from_slice(message);
+        frame.resize(HEAD + message.len().next_multiple_of(BLOCK), 0);
+        self.0.mode.apply(&mut frame[HEAD..]);
+        let tag = self.0.body_tag(&frame[HEAD..]);
+        frame.extend_from_slice(&tag);
+        Some(frame)
+    }
+}
+
+pub struct Receiver {
+    half: Half,
+    most: usize,
+    /// The length of the message whose header was good.
+    next: Option<usize>,
+}
+
+impl Receiver {
+    /// Longer messages than `most` are refused by their header.
+    pub(crate) fn new(cipher: &[u8; 32], tags: &[u8; 32], start: &[u8; 32], packet: &[u8], most: usize) -> Receiver {
+        Receiver { half: Half::new(cipher, tags, start, packet), most, next: None }
+    }
+
+    /// Takes the next message from the start of `bytes`, or `None` as long as it isn't all there. Even then it may take the header.
+    /// The caller keeps the rest, and gives it again with more behind it. Once something was refused, the connection is of no more use.
+    pub fn read(&mut self, bytes: &mut &[u8]) -> Result<Option<Vec<u8>>, Refused> {
+        let length = match self.next {
+            Some(length) => length,
+            None => {
+                let Some(head) = take(bytes, HEAD) else { return Ok(None) };
+                let (header, tag) = head.split_at(BLOCK);
+                if !is_same(&self.half.tag(header), tag) {
+                    return Err(Refused);
+                }
+                let mut header = header.to_vec();
+                self.half.mode.apply(&mut header);
+                let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+                if length > self.most {
+                    return Err(Refused);
+                }
+                self.next = Some(length);
+                length
+            }
+        };
+        let padded = length.next_multiple_of(BLOCK);
+        let Some(all) = take(bytes, padded + BLOCK) else { return Ok(None) };
+        let (body, tag) = all.split_at(padded);
+        if !is_same(&self.half.body_tag(body), tag) {
+            return Err(Refused);
+        }
+        let mut message = body.to_vec();
+        self.half.mode.apply(&mut message);
+        message.truncate(length);
+        self.next = None;
+        Ok(Some(message))
+    }
+
+    #[cfg(test)]
+    pub fn digest_with(&self, more: &[u8]) -> [u8; 32] {
+        let mut hash = self.half.hash.clone();
+        hash.update(more);
+        hash.finish()
+    }
+}
+
+/// The first `count` bytes, if so many are there.
+fn take<'a>(bytes: &mut &'a [u8], count: usize) -> Option<&'a [u8]> {
+    let (first, rest) = bytes.split_at_checked(count)?;
+    *bytes = rest;
+    Some(first)
+}

@@ -1,0 +1,132 @@
+//! AES forwards from FIPS 197, and its counter mode from NIST SP 800-38A. RLPx never runs the cipher backwards.
+
+const fn double(value: u8) -> u8 {
+    value << 1 ^ (value >> 7) * 0x1b
+}
+
+/// For each byte its S-box value s in a column of MixColumns: 2 s, s, s and 3 s.
+const TABLE: [u32; 256] = table();
+
+const fn table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    // `power` goes through all numbers but 0 as powers of 3, and `inverse` through theirs.
+    let (mut power, mut inverse) = (1u8, 1u8);
+    let mut count = 0u32;
+    while count < 255 {
+        power ^= double(power);
+        inverse ^= inverse << 1;
+        inverse ^= inverse << 2;
+        inverse ^= inverse << 4;
+        inverse ^= (inverse >> 7) * 0x09;
+        let s = inverse ^ inverse.rotate_left(1) ^ inverse.rotate_left(2) ^ inverse.rotate_left(3) ^ inverse.rotate_left(4) ^ 0x63;
+        table[power as usize] = column(s);
+        count += 1;
+    }
+    table[0] = column(0x63);
+    table
+}
+
+const fn column(s: u8) -> u32 {
+    u32::from_be_bytes([double(s), s, s, double(s) ^ s])
+}
+
+fn substitute(word: u32) -> u32 {
+    u32::from_be_bytes(word.to_be_bytes().map(|byte| (TABLE[byte as usize] >> 8) as u8))
+}
+
+/// A key for the block cipher.
+pub struct Aes {
+    /// Four words for each round, and four before the first.
+    words: Vec<u32>,
+}
+
+impl Aes {
+    /// `None` unless the key has 128 or 256 bits.
+    pub fn new(key: &[u8]) -> Option<Aes> {
+        if key.len() != 16 && key.len() != 32 {
+            return None;
+        }
+        let mut words: Vec<u32> = key.chunks(4).map(|four| u32::from_be_bytes([four[0], four[1], four[2], four[3]])).collect();
+        let (count, mut round) = (words.len(), 1u8);
+        for at in count..4 * (count + 7) {
+            let mut word = words[at - 1];
+            if at % count == 0 {
+                word = substitute(word.rotate_left(8)) ^ (round as u32) << 24;
+                round = double(round);
+            } else if at % count == 4 {
+                // Only with 256 bits.
+                word = substitute(word);
+            }
+            words.push(words[at - count] ^ word);
+        }
+        Some(Aes { words })
+    }
+
+    pub fn encrypt(&self, block: &[u8; 16]) -> [u8; 16] {
+        let input = u128::from_be_bytes(*block);
+        let mut state = [0u32; 4];
+        for at in 0..4usize {
+            state[at] = (input >> (96 - 32 * at)) as u32 ^ self.words[at];
+        }
+        let last = self.words.len() - 4;
+        for round in (4..last).step_by(4) {
+            state = shifted(&state, |bytes| {
+                TABLE[bytes[0] as usize]
+                    ^ TABLE[bytes[1] as usize].rotate_right(8)
+                    ^ TABLE[bytes[2] as usize].rotate_right(16)
+                    ^ TABLE[bytes[3] as usize].rotate_right(24)
+            });
+            for at in 0..4usize {
+                state[at] ^= self.words[round + at];
+            }
+        }
+        state = shifted(&state, |bytes| substitute(u32::from_be_bytes(bytes)));
+        let mut output = 0u128;
+        for at in 0..4usize {
+            output = output << 32 | (state[at] ^ self.words[last + at]) as u128;
+        }
+        output.to_be_bytes()
+    }
+}
+
+/// ShiftRows, and then `mix` for each column.
+fn shifted(state: &[u32; 4], mix: impl Fn([u8; 4]) -> u32) -> [u32; 4] {
+    let mut result = [0u32; 4];
+    for at in 0..4usize {
+        result[at] = mix([
+            (state[at] >> 24) as u8,
+            (state[(at + 1) % 4] >> 16) as u8,
+            (state[(at + 2) % 4] >> 8) as u8,
+            state[(at + 3) % 4] as u8,
+        ]);
+    }
+    result
+}
+
+/// The counter mode. It goes on where the last call ended, wherever that was in a block, as RLPx has one stream for all messages.
+pub struct Ctr {
+    aes: Aes,
+    counter: u128,
+    pad: [u8; 16],
+    /// How many bytes of `pad` are used up.
+    used: usize,
+}
+
+impl Ctr {
+    pub fn new(aes: Aes, start: [u8; 16]) -> Ctr {
+        Ctr { aes, counter: u128::from_be_bytes(start), pad: [0; 16], used: 16 }
+    }
+
+    /// Encrypts, or decrypts, which is the same.
+    pub fn apply(&mut self, bytes: &mut [u8]) {
+        for byte in bytes {
+            if self.used == 16 {
+                self.pad = self.aes.encrypt(&self.counter.to_be_bytes());
+                self.counter = self.counter.wrapping_add(1);
+                self.used = 0;
+            }
+            *byte ^= self.pad[self.used];
+            self.used += 1;
+        }
+    }
+}
