@@ -1,0 +1,393 @@
+//! Connections to other execution clients by RLPx and eth/69: they get headers and bodies from here, and blocks that are missing here are fetched from them.
+//!
+//! All that a peer sends is untrusted. A message has at most `MOST` bytes, and nothing of a second one is kept. Only one fetch runs at a time: its headers
+//! have to lead by their hashes from the block that the consensus client named to one that is known, and each body has to belong to one of them.
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use eth_block::body::Block;
+use eth_block::engine::{array, Engine};
+use eth_block::header::Header;
+use eth_wire::blocks::{ask_headers, asked_headers, bodies, headers, read_bodies, read_headers, HeaderQuestion, Start, BODIES, GET_BODIES, GET_HEADERS, HEADERS, MOST_HEADERS};
+use eth_wire::eth::{ask, asked, read_status, status, Range, STATUS};
+use eth_wire::fork::{Chain, Fork};
+use eth_wire::frame::{Receiver, Sender};
+use eth_wire::handshake::{connect, length, read_ack, read_auth, write_ack, write_auth, Once, Own};
+use eth_wire::message::{eth, hello, ping, pong, read, read_first, Message, MOST};
+use eth_wire::Refused;
+use profile::json::Json;
+use profile::Hash;
+use secp::{PublicKey, SecretKey};
+use stream::link::random;
+
+const VERSION: u64 = 69;
+const NAME: &str = "n42-ra/eth_el";
+/// How many may connect to this program at once.
+pub(crate) const MOST_CALLERS: usize = 16;
+/// How many bytes of blocks an answer has when nothing more is added.
+const ENOUGH: usize = 2 << 20;
+/// Questions of eth/69 whose answers are always empty here: for transactions of the pool, and for receipts.
+const GET_POOLED: u8 = 9;
+const GET_RECEIPTS: u8 = 15;
+
+/// How long a connection waits for bytes before it looks what else there is to do.
+const TICK: Duration = Duration::from_millis(50);
+/// For all until both have sent Status.
+const START: Duration = Duration::from_secs(5);
+/// A peer that is silent for so long gets a Ping, and is given up after four times that.
+const QUIET: Duration = Duration::from_secs(15);
+/// For a whole fetch.
+const FETCH: Duration = Duration::from_secs(60);
+/// Between two of them from one peer, and between two attempts to reach a node.
+const REST: Duration = Duration::from_secs(1);
+
+struct Network {
+    engine: Arc<Mutex<Engine>>,
+    key: SecretKey,
+    chain: Chain,
+    is_fetching: AtomicBool,
+}
+
+/// Listens there, and connects to these nodes again whenever they are gone. Gives the enode of this one.
+pub fn start(engine: Arc<Mutex<Engine>>, at: SocketAddr, nodes: Vec<(PublicKey, SocketAddr)>) -> std::io::Result<String> {
+    let listener = TcpListener::bind(at)?;
+    let key = secret().map_err(|_| std::io::Error::new(ErrorKind::Other, "no random numbers"))?;
+    let at = listener.local_addr()?;
+    let name: String = key.public().to_x_y().iter().map(|byte| format!("{byte:02x}")).collect();
+    let chain = chain(&engine.lock().unwrap());
+    let network = Arc::new(Network { chain, engine, key, is_fetching: AtomicBool::new(false) });
+    for (key, at) in nodes {
+        let network = network.clone();
+        std::thread::Builder::new().name("peer".to_string()).spawn(move || loop {
+            if let Ok(socket) = TcpStream::connect_timeout(&at, START) {
+                let _ = talk(&network, socket, Some(key));
+            }
+            std::thread::sleep(REST);
+        })?;
+    }
+    let callers = Arc::new(AtomicUsize::new(0));
+    std::thread::Builder::new().name("peers".to_string()).spawn(move || loop {
+        let Ok((socket, _)) = listener.accept() else {
+            // There may be no more descriptors for a while.
+            std::thread::sleep(TICK);
+            continue;
+        };
+        if callers.fetch_add(1, Ordering::SeqCst) >= MOST_CALLERS {
+            callers.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        }
+        let (network, its_callers) = (network.clone(), callers.clone());
+        let thread = std::thread::Builder::new().name("peer".to_string()).spawn(move || {
+            // The other side isn't told what was wrong.
+            let _ = talk(&network, socket, None);
+            its_callers.fetch_sub(1, Ordering::SeqCst);
+        });
+        if thread.is_err() {
+            callers.fetch_sub(1, Ordering::SeqCst);
+        }
+    })?;
+    Ok(format!("enode://{name}@{at}"))
+}
+
+/// The key and the address in "enode://KEY@IP:PORT", and what may follow after a question mark.
+pub fn node(text: &str) -> Option<(PublicKey, SocketAddr)> {
+    let (key, at) = text.strip_prefix("enode://")?.split_once('@')?;
+    let key = PublicKey::from_x_y(&array(&Json::Text(format!("0x{key}"))).ok()?)?;
+    Some((key, at.split('?').next()?.parse().ok()?))
+}
+
+/// The forks that come after the first block. All of these are by time, and those that only change the numbers for blobs count too.
+fn chain(engine: &Engine) -> Chain {
+    let (genesis, first) = engine.chain(engine.head).last().unwrap();
+    let forks = engine.rules.blobs.iter().filter(|one| one.since > first.block.header.time).map(|one| Fork::Time(one.since)).collect();
+    Chain { network: engine.rules.chain, genesis, forks }
+}
+
+fn secret() -> Result<SecretKey, Refused> {
+    SecretKey::from_bytes(&random().map_err(|_| Refused)?).ok_or(Refused)
+}
+
+fn once() -> Result<Once, Refused> {
+    let start = random().map_err(|_| Refused)?;
+    Ok(Once { key: secret()?, start: *start.first_chunk().unwrap(), padding: vec![0; 100 + start[31] as usize] })
+}
+
+impl Network {
+    fn engine(&self) -> MutexGuard<'_, Engine> {
+        self.engine.lock().unwrap_or_else(|gone| gone.into_inner())
+    }
+}
+
+/// `to` is the key of the node if this side has called it.
+fn talk(network: &Network, mut socket: TcpStream, to: Option<PublicKey>) -> Result<(), Refused> {
+    let until = Instant::now() + START;
+    socket.set_read_timeout(Some(TICK)).map_err(|_| Refused)?;
+    socket.set_write_timeout(Some(START)).map_err(|_| Refused)?;
+    socket.set_nodelay(true).map_err(|_| Refused)?;
+    let own = Own { key: network.key.clone(), ephemeral: secret()?, nonce: random().map_err(|_| Refused)? };
+    let mut bytes = Vec::new();
+    let (other, sent, received) = match to {
+        Some(key) => {
+            let sent = write_auth(&own, &key, &once()?).ok_or(Refused)?;
+            socket.write_all(&sent).map_err(|_| Refused)?;
+            let received = packet(&mut socket, &mut bytes, until)?;
+            (read_ack(&own, key, &received)?, sent, received)
+        }
+        None => {
+            let received = packet(&mut socket, &mut bytes, until)?;
+            let other = read_auth(&own, &received)?;
+            let sent = write_ack(&own, &other, &once()?).ok_or(Refused)?;
+            socket.write_all(&sent).map_err(|_| Refused)?;
+            (other, sent, received)
+        }
+    };
+    let (sender, receiver) = connect(&own, &other, to.is_some(), &sent, &received, MOST);
+    let mut peer = Peer { network, socket, bytes, sender, receiver };
+    peer.send(&hello(NAME, &[VERSION], &network.key.public()))?;
+    let Message::Hello { eth: Some(VERSION), .. } = read_first(&peer.next(until)?, &[VERSION], &other.key)? else { return Err(Refused) };
+    let (range, time) = {
+        let engine = network.engine();
+        let (hash, good) = engine.chain(engine.head).next().ok_or(Refused)?;
+        (Range { earliest: 0, latest: good.block.header.number, hash }, good.block.header.time)
+    };
+    peer.send_eth(STATUS, &status(VERSION, &network.chain, &range, time))?;
+    loop {
+        match read(&peer.next(until)?)? {
+            Message::Ping => peer.send(&pong())?,
+            Message::Eth(STATUS, data) => {
+                read_status(&data, VERSION, &network.chain, &range, time)?;
+                return peer.follow();
+            }
+            _ => return Err(Refused),
+        }
+    }
+}
+
+/// The next packet of the handshake.
+fn packet(socket: &mut TcpStream, bytes: &mut Vec<u8>, until: Instant) -> Result<Vec<u8>, Refused> {
+    loop {
+        if let Some(start) = bytes.first_chunk::<2>() {
+            let length = length(*start)?;
+            if bytes.len() >= length {
+                return Ok(bytes.drain(..length).collect());
+            }
+        }
+        fill(socket, bytes, until)?;
+    }
+}
+
+/// Waits a little for more bytes.
+fn fill(socket: &mut TcpStream, bytes: &mut Vec<u8>, until: Instant) -> Result<(), Refused> {
+    let mut some = [0; 1 << 14];
+    match socket.read(&mut some) {
+        _ if Instant::now() > until => Err(Refused),
+        Ok(0) => Err(Refused),
+        Ok(count) => {
+            bytes.extend_from_slice(&some[..count]);
+            Ok(())
+        }
+        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => Ok(()),
+        Err(_) => Err(Refused),
+    }
+}
+
+struct Peer<'a> {
+    network: &'a Network,
+    socket: TcpStream,
+    /// What has come and isn't read yet.
+    bytes: Vec<u8>,
+    sender: Sender,
+    receiver: Receiver,
+}
+
+/// Another one may fetch when this is gone.
+struct Turn<'a>(&'a AtomicBool);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Of the blocks from one that is known to one that is wanted.
+struct Fetch<'a> {
+    wanted: Hash,
+    /// Those whose bodies are missing, each on the one before it. None as long as the headers are asked for.
+    headers: Vec<Header>,
+    until: Instant,
+    _turn: Turn<'a>,
+}
+
+impl<'a> Peer<'a> {
+    fn send(&mut self, message: &[u8]) -> Result<(), Refused> {
+        let frame = self.sender.frame(message).ok_or(Refused)?;
+        self.socket.write_all(&frame).map_err(|_| Refused)
+    }
+
+    fn send_eth(&mut self, id: u8, data: &[u8]) -> Result<(), Refused> {
+        self.send(&eth(id, data).ok_or(Refused)?)
+    }
+
+    /// The next message, if all of it is there.
+    fn frame(&mut self) -> Result<Option<Vec<u8>>, Refused> {
+        let mut rest = &self.bytes[..];
+        let message = self.receiver.read(&mut rest)?;
+        let used = self.bytes.len() - rest.len();
+        self.bytes.drain(..used);
+        Ok(message)
+    }
+
+    fn next(&mut self, until: Instant) -> Result<Vec<u8>, Refused> {
+        loop {
+            if let Some(message) = self.frame()? {
+                return Ok(message);
+            }
+            fill(&mut self.socket, &mut self.bytes, until)?;
+        }
+    }
+
+    /// All after the first messages, until one side ends it.
+    fn follow(&mut self) -> Result<(), Refused> {
+        let (mut heard, mut is_asked) = (Instant::now(), false);
+        let (mut fetch, mut rest): (Option<Fetch<'a>>, Instant) = (None, heard);
+        loop {
+            while let Some(message) = self.frame()? {
+                (heard, is_asked) = (Instant::now(), false);
+                match read(&message)? {
+                    Message::Ping => self.send(&pong())?,
+                    Message::Pong => {}
+                    Message::Eth(id @ (HEADERS | BODIES), data) => {
+                        if let Some(one) = fetch.take() {
+                            fetch = self.take(one, id, &data)?;
+                            rest = Instant::now() + REST;
+                        }
+                    }
+                    Message::Eth(id, data) => self.answer(id, &data)?,
+                    _ => return Err(Refused),
+                }
+            }
+            if fetch.is_none() && Instant::now() >= rest {
+                fetch = self.begin()?;
+            }
+            if fetch.as_ref().is_some_and(|one| Instant::now() > one.until) {
+                return Err(Refused);
+            }
+            if !is_asked && heard.elapsed() > QUIET {
+                self.send(&ping())?;
+                is_asked = true;
+            }
+            fill(&mut self.socket, &mut self.bytes, heard + 4 * QUIET)?;
+        }
+    }
+
+    fn answer(&mut self, id: u8, data: &[u8]) -> Result<(), Refused> {
+        match id {
+            GET_HEADERS => {
+                let (id, question) = asked_headers(data)?;
+                let found = headers_for(&self.network.engine(), &question);
+                self.send_eth(HEADERS, &headers(id, &found))
+            }
+            GET_BODIES => {
+                let (id, hashes) = asked(data)?;
+                let found = blocks_for(&self.network.engine(), &hashes);
+                self.send_eth(BODIES, &bodies(id, &found))
+            }
+            GET_POOLED | GET_RECEIPTS => self.send_eth(id + 1, &ask(asked(data)?.0, &[])),
+            STATUS => Err(Refused),
+            _ => Ok(()),
+        }
+    }
+
+    /// Asks for the headers before a block that the consensus client sent, if they are missing and nobody else fetches.
+    fn begin(&mut self) -> Result<Option<Fetch<'a>>, Refused> {
+        let network = self.network;
+        let wanted = {
+            let engine = network.engine();
+            engine.missing.filter(|hash| !engine.knows(hash))
+        };
+        let Some(wanted) = wanted else { return Ok(None) };
+        if network.is_fetching.swap(true, Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let fetch = Fetch { wanted, headers: Vec::new(), until: Instant::now() + FETCH, _turn: Turn(&network.is_fetching) };
+        self.send_eth(GET_HEADERS, &ask_headers(0, &HeaderQuestion { start: Start::Hash(wanted), most: MOST_HEADERS, skip: 0, falls: true }))?;
+        Ok(Some(fetch))
+    }
+
+    /// Goes on with an answer. Nothing is left of the fetch if that was the last one, or if this peer doesn't have enough for it.
+    /// No more than one question is open, and what belongs to the wanted block shows by the hashes, so the id of the answer tells nothing new.
+    fn take(&mut self, mut fetch: Fetch<'a>, id: u8, data: &[u8]) -> Result<Option<Fetch<'a>>, Refused> {
+        if (id == HEADERS) != fetch.headers.is_empty() {
+            return Err(Refused);
+        }
+        if id == HEADERS {
+            let (_, found) = read_headers(data, MOST_HEADERS as usize)?;
+            fetch.headers = unknown(&self.network.engine(), fetch.wanted, found)?;
+            if fetch.headers.is_empty() {
+                return Ok(None);
+            }
+        } else {
+            for block in read_bodies(data, &fetch.headers)?.1 {
+                // It remembers a bad one, and all after it. Peers may leave out bodies, and it doesn't run what comes after those.
+                self.network.engine().take(block).map_err(|_| Refused)?;
+            }
+            // What is still missing is for the next fetch.
+            return Ok(None);
+        }
+        let hashes: Vec<Hash> = fetch.headers.iter().map(|header| header.hash()).collect();
+        self.send_eth(GET_BODIES, &ask(1, &hashes))?;
+        Ok(Some(fetch))
+    }
+}
+
+/// Those after the last known block up to the wanted one, from headers that go back from there. None if they don't go back so far.
+pub(crate) fn unknown(engine: &Engine, wanted: Hash, mut found: Vec<Header>) -> Result<Vec<Header>, Refused> {
+    let mut next = wanted;
+    for header in &found {
+        if header.hash() != next {
+            return Err(Refused);
+        }
+        next = header.parent;
+    }
+    let count = found.iter().position(|header| engine.knows(&header.parent)).map_or(0, |last| last + 1);
+    found.truncate(count);
+    found.reverse();
+    Ok(found)
+}
+
+pub(crate) fn headers_for(engine: &Engine, question: &HeaderQuestion) -> Vec<Header> {
+    let start = match question.start {
+        Start::Number(number) => engine.chain(engine.head).find(|(_, good)| good.block.header.number == number),
+        Start::Hash(hash) => engine.chain(hash).next(),
+    };
+    let Some((hash, first)) = start else { return Vec::new() };
+    let (step, most) = (question.skip.saturating_add(1), question.most);
+    if question.falls {
+        return engine.chain(hash).step_by(step as usize).take(most as usize).map(|(_, good)| good.block.header.clone()).collect();
+    }
+    // Only the chain of the head goes on after it.
+    let first = first.block.header.number;
+    let is_asked = |number: u64| (number - first) % step == 0 && (number - first) / step < most;
+    let after = engine.chain(engine.head).take_while(|(_, good)| good.block.header.number >= first);
+    let mut found: Vec<(Hash, &Header)> = after.map(|(hash, good)| (hash, &good.block.header)).filter(|(_, header)| is_asked(header.number)).collect();
+    if found.last().is_none_or(|(last, _)| *last != hash) {
+        found.clear();
+    }
+    found.into_iter().rev().map(|(_, header)| header.clone()).collect()
+}
+
+pub(crate) fn blocks_for(engine: &Engine, hashes: &[Hash]) -> Vec<Block> {
+    let (mut found, mut size) = (Vec::new(), 0);
+    for (_, good) in hashes.iter().filter_map(|hash| engine.chain(*hash).next()) {
+        if size >= ENOUGH {
+            break;
+        }
+        size += good.block.encode().len();
+        found.push(good.block.clone());
+    }
+    found
+}
