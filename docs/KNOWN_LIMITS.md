@@ -55,7 +55,7 @@
   `eth_syncing` relies on the heights that peers tell, which may be old. `n42_getProof` gives the proofs of the state's binary tree, as n42-rs does, not of a
   key that isn't there, and not after the latest final block, as no final header has that root yet. The hashes that it needs are kept only while `--http` is on, 64 KiB for
   2048 writes, so a member has to have it from its first start. `eth_getProof` isn't there, as Ethereum's form can't show this tree.
-  Traces are there with geth's `callTracer`, or as Parity's kind `trace`, and with nothing else. All of these run a block again whose state before is kept. That took at most 2 ms for blocks of 28 million
+  Traces are there with geth's `callTracer` and `prestateTracer`, or as Parity's kind `trace`, and with nothing else. All of these run a block again whose state before is kept. That took at most 2 ms for blocks of 28 million
   gas that wrote many slots, with 9 to 13 calls; blocks of many small calls weren't measured. Calls that take more than 8 MiB together get an error.
   Estimates may differ between clients: some give the least gas that suffices, some allow 1.5 % more, some give at least 21000.
   Calls with blobs, a price for them, or a moved or replaced precompile get an error. Nothing here signs, and nothing will.
