@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::RandomState;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use evm::{Changes, Code, Source, Word};
 use prim::parts::in_parts;
@@ -13,6 +13,7 @@ use profile::number::U256;
 use profile::twigs::{self, Back, Change, Fresh, Kept, Past, Twigs};
 use profile::{Address, Hash};
 
+use crate::block::{Place, Tried};
 use crate::codes::Codes;
 
 /// Nonce and balance of an account before a block that changed one of them.
@@ -97,11 +98,46 @@ fn plain(account: Account) -> evm::Account {
 /// Whoever writes a contract picks its slots, so the hasher has random keys.
 pub(crate) type Table<K, V> = HashMap<K, V, RandomState>;
 
+type SetAccount = (u64, Option<Account>);
+type SetSlot = (u64, U256);
+
+/// What the block that is running has set, each with the mark of the transaction that did it last. All else is in the tree.
+#[derive(Clone, Default)]
+struct Part {
+    accounts: Table<Address, SetAccount>,
+    slots: Table<(Address, Hash), SetSlot>,
+}
+
+impl Part {
+    fn mark(&self, (address, slot): &Place) -> u64 {
+        let mark = match slot {
+            Some(slot) => self.slots.get(&(*address, *slot)).map(|(mark, _)| *mark),
+            None => self.accounts.get(address).map(|(mark, _)| *mark),
+        };
+        mark.unwrap_or(0)
+    }
+}
+
+/// So many parts can be written at once.
+const PARTS: usize = 16;
+
+fn part_of(address: &Address) -> usize {
+    address[19] as usize % PARTS
+}
+
+/// EIP-161: this removes an account that is empty.
+fn kept(account: Account) -> Option<Account> {
+    (!account.is_empty()).then_some(account)
+}
+
+fn from_evm(evm::Account { nonce, balance, code_hash }: evm::Account) -> Account {
+    Account { nonce, balance: from_word(balance), code_hash }
+}
+
 #[derive(Clone)]
 pub struct World {
-    /// What the block that is running has set, each with the mark of the transaction that did it last. All else is in the tree.
-    accounts: Table<Address, (u64, Option<Account>)>,
-    slots: Table<(Address, Hash), (u64, U256)>,
+    /// Each has the addresses that `part_of` gives it.
+    parts: Vec<Part>,
     mark: u64,
     /// The first mark that is free.
     marks: u64,
@@ -131,8 +167,7 @@ fn only_storage(genesis: &Genesis) -> Arc<BTreeSet<Address>> {
 impl World {
     pub fn empty() -> World {
         World {
-            accounts: Table::default(),
-            slots: Table::default(),
+            parts: vec![Part::default(); PARTS],
             mark: 0,
             marks: 1,
             codes: Codes::new(),
@@ -222,13 +257,12 @@ impl World {
 
     /// An account that doesn't exist is an empty one.
     pub fn account(&self, address: &Address) -> Account {
-        let set = self.accounts.get(address).map(|(_, account)| account.clone());
+        let set = self.parts[part_of(address)].accounts.get(address).map(|(_, account)| account.clone());
         set.unwrap_or_else(|| self.tree.get(&account_key(address)).and_then(|bytes| Account::decode(&bytes))).unwrap_or_else(no_account)
     }
 
-    /// EIP-161: this removes an account that is empty.
     pub fn set_account(&mut self, address: Address, account: Account) {
-        self.accounts.insert(address, (self.mark, (!account.is_empty()).then_some(account)));
+        self.parts[part_of(&address)].accounts.insert(address, (self.mark, kept(account)));
     }
 
     /// Whether a code only names the account whose code runs instead (EIP-7702).
@@ -237,12 +271,12 @@ impl World {
     }
 
     pub fn slot(&self, address: &Address, slot: &Hash) -> U256 {
-        let set = self.slots.get(&(*address, *slot)).map(|(_, value)| *value);
+        let set = self.parts[part_of(address)].slots.get(&(*address, *slot)).map(|(_, value)| *value);
         set.or_else(|| self.tree.get(&slot_key(address, slot)).and_then(|bytes| U256::from_bytes(&bytes))).unwrap_or(U256::from_u64(0))
     }
 
     pub fn set_slot(&mut self, address: Address, slot: Hash, value: U256) {
-        self.slots.insert((address, slot), (self.mark, value));
+        self.parts[part_of(&address)].slots.insert((address, slot), (self.mark, value));
     }
 
     /// The first of so many marks above all that were given before.
@@ -257,12 +291,40 @@ impl World {
     }
 
     /// The mark of whoever set an account, or one of its slots, last.
-    pub fn mark_of(&self, address: &Address, slot: &Option<Hash>) -> u64 {
-        let mark = match slot {
-            Some(slot) => self.slots.get(&(*address, *slot)).map(|(mark, _)| *mark),
-            None => self.accounts.get(address).map(|(mark, _)| *mark),
-        };
-        mark.unwrap_or(0)
+    pub fn mark_of(&self, place: &Place) -> u64 {
+        self.parts[part_of(&place.0)].mark(place)
+    }
+
+    /// Writes what all of these did, each with the next mark from `first` on, if all that they read is what they would read in their turn. If not,
+    /// nothing changes. New codes and the tips aren't written here.
+    pub(crate) fn apply_all(&mut self, first: u64, all: &[&Tried]) -> bool {
+        let parts: Vec<(usize, Mutex<&mut Part>)> = self.parts.iter_mut().map(Mutex::new).enumerate().collect();
+        let done = in_parts(&parts, 1, |(number, part)| {
+            let (mut part, mut accounts, mut slots) = (part.lock().unwrap(), Vec::new(), Vec::new());
+            let is_own = |address: &Address| part_of(address) == *number;
+            let is_good = all.iter().zip(first..).all(|(tried, mark)| {
+                let is_same = tried.read.iter().filter(|((address, _), _)| is_own(address)).all(|(place, by)| tried_on(part.mark(place), first, *by));
+                if is_same {
+                    let changes = &tried.done.changes;
+                    for (address, account) in changes.accounts.iter().filter(|(address, _)| is_own(address)) {
+                        accounts.push((*address, part.accounts.insert(*address, (mark, kept(from_evm(account.clone()))))));
+                    }
+                    for (address, slot, value) in changes.slots.iter().filter(|(address, _, _)| is_own(address)) {
+                        slots.push(((*address, *slot), part.slots.insert((*address, *slot), (mark, from_word(*value)))));
+                    }
+                }
+                is_same
+            });
+            (is_good, accounts, slots)
+        });
+        let is_good = done.iter().all(|(is_good, _, _)| *is_good);
+        if !is_good {
+            for (part, (_, accounts, slots)) in self.parts.iter_mut().zip(done) {
+                put_back(&mut part.accounts, accounts);
+                put_back(&mut part.slots, slots);
+            }
+        }
+        is_good
     }
 
     #[cfg(test)]
@@ -274,13 +336,13 @@ impl World {
     /// The first account or slot that isn't the same in both, of those that a block has set which is running.
     #[cfg(test)]
     pub fn difference(&self, other: &World) -> Option<String> {
-        for address in self.accounts.keys().chain(other.accounts.keys()) {
+        for address in self.parts.iter().chain(&other.parts).flat_map(|part| part.accounts.keys()) {
             let (one, two) = (World::account(self, address), World::account(other, address));
             if one != two {
                 return Some(format!("account {address:02x?}: {one:?} and {two:?}"));
             }
         }
-        for (address, slot) in self.slots.keys().chain(other.slots.keys()) {
+        for (address, slot) in self.parts.iter().chain(&other.parts).flat_map(|part| part.slots.keys()) {
             let (one, two) = (World::slot(self, address, slot), World::slot(other, address, slot));
             if one != two {
                 return Some(format!("slot {slot:02x?} of {address:02x?}: {one:?} and {two:?}"));
@@ -305,8 +367,7 @@ impl World {
             }
         }
         for (address, account) in changes.accounts {
-            let evm::Account { nonce, balance, code_hash } = account;
-            self.set_account(address, Account { nonce, balance: from_word(balance), code_hash });
+            self.set_account(address, from_evm(account));
         }
         for (address, slot, value) in changes.slots {
             self.set_slot(address, slot, from_word(value));
@@ -375,7 +436,7 @@ impl World {
         let mut changes = Vec::new();
         let mut written: BTreeMap<Address, ()> = BTreeMap::new();
         let keeps = self.before.is_some();
-        let slots: Vec<((Address, Hash), (u64, U256))> = std::mem::take(&mut self.slots).into_iter().collect();
+        let slots: Vec<((Address, Hash), (u64, U256))> = self.parts.iter_mut().flat_map(|part| std::mem::take(&mut part.slots)).collect();
         let tree = &self.tree;
         let compared = in_parts(&slots, 64, |((address, slot), (_, value))| {
             let change = Change::of(slot_name(address, slot), (!value.is_zero()).then(|| value.to_bytes().to_vec()));
@@ -387,7 +448,7 @@ impl World {
                 written.insert(*address, ());
             }
         }
-        let accounts: Vec<(Address, (u64, Option<Account>))> = std::mem::take(&mut self.accounts).into_iter().collect();
+        let accounts: Vec<(Address, (u64, Option<Account>))> = self.parts.iter_mut().flat_map(|part| std::mem::take(&mut part.accounts)).collect();
         let compared = in_parts(&accounts, 64, |(address, (_, account))| {
             let change = Change::of(address.to_vec(), account.as_ref().map(|account| account.encode()));
             let old = tree.get(&change.key);
@@ -415,8 +476,7 @@ impl World {
 
     /// Takes the block back, as if it had not begun.
     pub fn undo(&mut self) {
-        self.accounts.clear();
-        self.slots.clear();
+        self.parts.fill(Part::default());
         // The last change goes first, as a number can be there twice.
         while let Some((number, old)) = self.old_hashes.pop() {
             match old {
@@ -427,6 +487,21 @@ impl World {
         for hash in std::mem::take(&mut self.new_codes) {
             self.codes.remove(&hash);
         }
+    }
+}
+
+/// Whether the one that a try read from wrote last: another try of its batch, or nobody of the batch.
+pub(crate) fn tried_on(mark: u64, first: u64, by: Option<usize>) -> bool {
+    by.map_or(mark < first, |by| mark == first + by as u64)
+}
+
+/// The last change goes first, as a key can be there twice.
+fn put_back<K: Eq + std::hash::Hash, V>(table: &mut Table<K, V>, old: Vec<(K, Option<V>)>) {
+    for (key, value) in old.into_iter().rev() {
+        match value {
+            Some(value) => table.insert(key, value),
+            None => table.remove(&key),
+        };
     }
 }
 

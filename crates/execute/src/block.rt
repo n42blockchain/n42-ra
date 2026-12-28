@@ -17,7 +17,7 @@ use profile::{Address, Hash};
 use crate::gas;
 use crate::receipt::{bloom, receipts_root, requests_hash, Receipt};
 use crate::transaction::{Transaction, TransactionError};
-use crate::world::{from_word, no_account, to_word, Step, World};
+use crate::world::{from_word, no_account, to_word, tried_on, Step, World};
 
 /// What a block's execution depends on besides the state.
 pub struct Block<'a> {
@@ -198,11 +198,13 @@ pub(crate) fn run(threads: usize, world: &mut World, block: &Block<'_>, known: &
         let reads = if is_known { &known[number * BATCH..][..batch.len()] } else { &new[..] };
         // One that runs again gets another mark, so nothing counts that was built on what it did before its turn.
         let first = world.new_marks(2 * batch.len());
-        for (at, (transaction, tried)) in reads.iter().zip(try_all(world, block, &head, reads, &mut to_try)).enumerate() {
-            let is_same = |((address, slot), by): &(Place, Option<usize>)| {
-                let mark = world.mark_of(address, slot);
-                by.map_or(mark < first, |by| mark == first + by as u64)
-            };
+        let mut all = try_all(world, block, &head, reads, &mut to_try);
+        if settle_all(world, block, &mut gas, first, &mut all, &mut receipts) {
+            ahead += batch.len();
+            continue;
+        }
+        for (at, (transaction, tried)) in reads.iter().zip(all).enumerate() {
+            let is_same = |(place, by): &(Place, Option<usize>)| tried_on(world.mark_of(place), first, *by);
             let counts = tried.as_ref().is_some_and(|tried| has_room(block, &gas, tried.gas) && tried.read.iter().all(is_same));
             world.set_mark(first + (if counts { at } else { batch.len() + at }) as u64);
             let done = match tried {
@@ -295,7 +297,7 @@ pub fn read_all(transactions: &[Vec<u8>], chain: u64, has_falcon: bool) -> Vec<R
 }
 
 /// An account, or a slot of it.
-type Place = (Address, Option<Hash>);
+pub(crate) type Place = (Address, Option<Hash>);
 pub type Places = BTreeSet<Place>;
 
 /// The state after some transactions of one sender, and what the next one has read of it: from the state before the batch, or what the
@@ -345,9 +347,9 @@ impl Source for Watched<'_> {
 /// What a transaction does on the state before its batch, and after those of the same sender before it. It does the same in its turn if all that it
 /// read was written last by whom it says, who did the same too, or not in this batch.
 pub(crate) struct Tried {
-    done: evm::Done,
+    pub done: evm::Done,
     gas: u64,
-    read: BTreeSet<(Place, Option<usize>)>,
+    pub read: BTreeSet<(Place, Option<usize>)>,
 }
 
 /// The gas for tries of the whole block. A block that members vote for declares no more, and a bad one could take much longer without it.
@@ -402,7 +404,7 @@ pub(crate) fn try_all(world: &World, block: &Block<'_>, head: &evm::Block, reads
 }
 
 /// The gas of the block so far.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct BlockGas {
     /// What the senders paid for.
     pub paid: u64,
@@ -440,17 +442,45 @@ fn run_one<F: Fork>(
 
 /// Writes what a transaction did.
 fn settle(world: &mut World, block: &Block<'_>, gas: &mut BlockGas, mut done: evm::Done) -> Receipt {
+    let receipt = receipt(gas, &mut done);
+    world.apply(done.changes);
+    give_tip(world, block, from_word(done.reward));
+    receipt
+}
+
+fn receipt(gas: &mut BlockGas, done: &mut evm::Done) -> Receipt {
     gas.paid += done.paid;
     gas.regular += done.regular;
     gas.state += done.state;
-    let logs = std::mem::take(&mut done.changes.logs);
-    world.apply(done.changes);
-    if !done.reward.is_zero() {
+    Receipt { is_good: done.end == End::Good, gas_used: gas.paid, logs: std::mem::take(&mut done.changes.logs) }
+}
+
+fn give_tip(world: &mut World, block: &Block<'_>, tip: U256) {
+    if !tip.is_zero() {
         let mut maker = world.account(&block.maker);
-        maker.balance = maker.balance.add(from_word(done.reward)).unwrap_or(U256::MOST);
+        maker.balance = maker.balance.add(tip).unwrap_or(U256::MOST);
         world.set_account(block.maker, maker);
     }
-    Receipt { is_good: done.end == End::Good, gas_used: gas.paid, logs }
+}
+
+/// Writes a whole batch at once if each of its tries counts. If not, or if one has a new code or reads the maker, whose tips come one by one, this
+/// does nothing.
+pub(crate) fn settle_all(world: &mut World, block: &Block<'_>, gas: &mut BlockGas, first: u64, all: &mut [Option<Tried>], receipts: &mut Vec<Receipt>) -> bool {
+    let (mut after, mut tips) = (gas.clone(), U256::from_u64(0));
+    let good: Vec<&Tried> = all.iter().flatten().take_while(|tried| {
+        let is_simple = has_room(block, &after, tried.gas) && tried.done.changes.codes.is_empty() && tried.read.iter().all(|((address, _), _)| *address != block.maker);
+        after.regular += tried.done.regular;
+        after.state += tried.done.state;
+        tips = tips.add(from_word(tried.done.reward)).unwrap_or(U256::MOST);
+        is_simple
+    }).collect();
+    if good.len() < all.len() || !world.apply_all(first, &good) {
+        return false;
+    }
+    world.set_mark(first + all.len() as u64 - 1);
+    give_tip(world, block, tips);
+    receipts.extend(all.iter_mut().flatten().map(|tried| receipt(gas, &mut tried.done)));
+    true
 }
 
 /// Whether the rest of the block has room for a transaction with this much gas.
