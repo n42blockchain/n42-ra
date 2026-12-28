@@ -103,12 +103,7 @@ pub struct Transaction {
 impl Transaction {
     /// Reads the bytes as a block has them, and recovers the sender.
     pub fn read(bytes: &[u8], chain: u64) -> Result<Transaction, TransactionError> {
-        Transaction::read_some(&[bytes], chain).remove(0)
-    }
-
-    /// The same for many, which is faster than one by one.
-    pub fn read_some(all: &[impl AsRef<[u8]>], chain: u64) -> Vec<Result<Transaction, TransactionError>> {
-        Transaction::read_those(all, chain, &[1, 2, 4])
+        Transaction::read_own(&[bytes], chain, false).remove(0)
     }
 
     /// Those of Ethereum, where type 3 is valid too.
@@ -116,11 +111,26 @@ impl Transaction {
         Transaction::read_those(all, chain, &[1, 2, 3, 4])
     }
 
+    /// The same for many, which is faster than one by one. `has_falcon` says whether that block may have type 5.
+    pub fn read_own(all: &[impl AsRef<[u8]>], chain: u64, has_falcon: bool) -> Vec<Result<Transaction, TransactionError>> {
+        Transaction::read_those(all, chain, if has_falcon { &[1, 2, 4, 5] } else { &[1, 2, 4] })
+    }
+
+    /// Those of all types, to show them. This doesn't say that any chain allows them.
+    pub fn read_any(bytes: &[u8], chain: u64) -> Result<Transaction, TransactionError> {
+        Transaction::read_those(&[bytes], chain, &[1, 2, 3, 4, 5]).remove(0)
+    }
+
     fn read_those(all: &[impl AsRef<[u8]>], chain: u64, kinds: &[u8]) -> Vec<Result<Transaction, TransactionError>> {
         let mut signatures = Vec::with_capacity(all.len());
         let mut reads: Vec<Result<Transaction, TransactionError>> = Vec::with_capacity(all.len());
         for bytes in all {
-            reads.push(Transaction::read_signed(bytes.as_ref(), chain, kinds).map(|(transaction, signature)| {
+            let bytes = bytes.as_ref();
+            if bytes.first() == Some(&5) && kinds.contains(&5) {
+                reads.push(Transaction::read_falcon(bytes, chain));
+                continue;
+            }
+            reads.push(Transaction::read_signed(bytes, chain, kinds).map(|(transaction, signature)| {
                 signatures.push(signature);
                 transaction
             }));
@@ -128,6 +138,9 @@ impl Transaction {
         let mut keys = secp::recover_all(&signatures).into_iter();
         for read in &mut reads {
             if let Ok(transaction) = read {
+                if transaction.kind == 5 {
+                    continue;
+                }
                 match keys.next().flatten() {
                     Some(key) => transaction.sender = address_of(&key),
                     None => *read = Err(TransactionError::Signature),
@@ -135,6 +148,52 @@ impl Transaction {
             }
         }
         reads
+    }
+
+    /// Type 5 is a type 2 to an account, with the whole key and a padded signature of Falcon-512 at its end.
+    fn read_falcon(bytes: &[u8], chain: u64) -> Result<Transaction, TransactionError> {
+        let mut whole = Reader::new(&bytes[1..]);
+        let mut fields = whole.list()?;
+        whole.finish()?;
+        if fields.u256()? != U256::from_u64(chain) {
+            return Err(TransactionError::Chain);
+        }
+        let nonce = fields.u64()?;
+        let (tip, fee, gas) = (read_price(&mut fields)?, read_price(&mut fields)?, fields.u64()?);
+        let to = Some(read_recipient(&mut fields)?.ok_or(TransactionError::Recipient)?);
+        let (value, data) = (fields.u256()?, fields.string()?.to_vec());
+        let access = read_access(fields.list()?)?;
+        let (algorithm, mode, key, signature) = (fields.u64()?, fields.u64()?, fields.string()?, fields.string()?);
+        fields.finish()?;
+        if algorithm != 0 || mode != 0 || key.len() != 897 || signature.len() != 666 {
+            return Err(TransactionError::Rlp(RlpError::Size));
+        }
+        let mut sender = [0; 20];
+        sender.copy_from_slice(&keccak256(key)[12..]);
+        let transaction = Transaction {
+            kind: 5,
+            hash: keccak256(bytes),
+            sender,
+            nonce,
+            tip,
+            fee,
+            gas,
+            to,
+            value,
+            data,
+            access,
+            authorizations: Vec::new(),
+            names_chain: true,
+            blobs: Blobs::default(),
+        };
+        let mut signed = transaction.typed_fields(chain);
+        signed.u64(0);
+        signed.u64(0);
+        signed.string(key);
+        let mut list = Writer::new();
+        list.list(signed);
+        let hash = keccak256(&[&[5][..], &list.finish()].concat());
+        if crypto::falcon::verify(key, &hash, signature) { Ok(transaction) } else { Err(TransactionError::Signature) }
     }
 
     /// Leaves the sender open.
