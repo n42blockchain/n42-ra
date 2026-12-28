@@ -1254,7 +1254,7 @@ fn a_trace_of_a_block_pays_what_the_receipts_say() {
     let (worker, blocks) = worker();
     let worker = RefCell::new(worker);
     let options = "{\"tracer\":\"callTracer\"}";
-    let (mut count, mut log_count) = (0, 0);
+    let (mut count, mut log_count, mut step_count) = (0, 0, 0);
     for (number, block) in blocks[..FINAL].iter().enumerate() {
         let of = |name: &str| result(&worker, name, &format!("[{},{options}]", small(number as u64 + 1)));
         let text = of("debug_traceBlockByNumber");
@@ -1272,6 +1272,11 @@ fn a_trace_of_a_block_pays_what_the_receipts_say() {
             let Some(Json::Text(hash)) = member(one, "txHash") else { panic!() };
             let alone = result(&worker, "debug_traceTransaction", &format!("[\"{hash}\",{options}]"));
             assert_eq!(parse(&alone).as_ref(), Ok(calls));
+            // Without a tracer's name it is the log of its opcodes.
+            let steps = parse(&result(&worker, "debug_traceTransaction", &format!("[\"{hash}\"]"))).unwrap();
+            assert_eq!((member(&steps, "failed"), member(&steps, "gas").cloned()), (Some(&Json::Bool(!is_good)), member(receipt, "gasUsed").map(|gas| Json::Number(small_index(gas)))));
+            let Some(Json::List(steps)) = member(&steps, "structLogs") else { panic!() };
+            step_count += steps.len();
             // All calls together have the logs of the receipt, but not in its order.
             let with = result(&worker, "debug_traceTransaction", &format!("[\"{hash}\",{{\"tracer\":\"callTracer\",\"tracerConfig\":{{\"withLog\":true}}}}]"));
             let logs_of = |json: &Json| match member(json, "logs") {
@@ -1306,7 +1311,7 @@ fn a_trace_of_a_block_pays_what_the_receipts_say() {
         assert_eq!(whole.trim_matches(&['[', ']'][..]), flats.join(","));
         assert_eq!(parse(&result(&worker, "trace_replayBlockTransactions", &format!("[{},[\"trace\"]]", small(number as u64 + 1)))), Ok(Json::List(replays)));
     }
-    assert!(count > 10 && log_count > 10, "{count} {log_count}");
+    assert!(count > 10 && log_count > 10 && step_count > 100, "{count} {log_count} {step_count}");
     assert_eq!(result(&worker, "trace_transaction", &format!("[{}]", data(&[7; 32]))), "null");
     // The contract returns 42 as its code.
     let called = result(&worker, "trace_call", "[{\"data\":\"0x602a60005260206000f3\"},[\"trace\"],\"latest\"]");
@@ -1315,7 +1320,7 @@ fn a_trace_of_a_block_pays_what_the_receipts_say() {
     assert_eq!(result(&worker, "trace_call", "[{\"data\":\"0x\"},[\"trace\",\"stateDiff\"]]"), "-32602");
     let hash = data(&keccak256(blocks[..FINAL].iter().flat_map(|block| &block.transactions).next().unwrap()));
     let both = ",{\"tracer\":\"prestateTracer\",\"tracerConfig\":{\"diffMode\":true,\"includeEmpty\":true}}";
-    for options in ["", ",{}", ",{\"tracer\":\"noopTracer\"}", both] {
+    for options in [",{\"limit\":\"0x1\"}", ",{\"tracer\":\"noopTracer\"}", both] {
         assert_eq!(result(&worker, "debug_traceTransaction", &format!("[{hash}{options}]")), "-32602");
     }
 }
@@ -1400,6 +1405,44 @@ fn a_trace_shows_which_accounts_a_call_changed() {
     // The input of ten calls with 1 MiB each has no place in it.
     let large = format!("{}00", "60006000621000006000600060045af150".repeat(10));
     assert_eq!((ask("callTracer", "", &large).as_str(), ask("prestateTracer", "", &large).contains(&to)), ("-32000", true));
+}
+
+#[test]
+fn a_trace_without_a_name_has_the_opcodes() {
+    let (worker, _) = worker();
+    let worker = RefCell::new(worker);
+    let ask = |code: &str, options: &str| {
+        let to = data(&[0xaa; 20]);
+        result(&worker, "debug_traceCall", &format!("[{{\"to\":{to},\"gas\":\"0xf4240\"}},\"latest\",{{{options}\"stateOverrides\":{{{to}:{{\"code\":\"0x{code}\"}}}}}}]"))
+    };
+    let step = |at: u64, name: &str, gas: u64, cost: u64, more: &str| format!("{{\"pc\":{at},\"op\":\"{name}\",\"gas\":{gas},\"gasCost\":{cost},\"depth\":1{more}}}");
+    // Stores 42 in the memory and stops.
+    let code = "602a5f5200";
+    let whole = ask(code, "");
+    let first = parse(&whole).unwrap();
+    let Some(Json::List(steps)) = member(&first, "structLogs") else { panic!("{whole}") };
+    let Some(Json::Number(gas)) = member(&steps[0], "gas") else { panic!("{whole}") };
+    let gas = *gas;
+    let all = [
+        step(0, "PUSH1", gas, 3, ",\"stack\":[]"),
+        step(2, "PUSH0", gas - 3, 2, ",\"stack\":[\"0x2a\"]"),
+        step(3, "MSTORE", gas - 5, 6, ",\"stack\":[\"0x2a\",\"0x0\"]"),
+        step(4, "STOP", gas - 11, 0, ",\"stack\":[]"),
+    ];
+    assert!(whole.ends_with(&format!(",\"failed\":false,\"returnValue\":\"0x\",\"structLogs\":[{}]}}", all.join(","))), "{whole}");
+    assert_eq!(ask(code, "\"tracer\":\"\","), whole);
+    assert!(ask(code, "\"limit\":2,").ends_with(&format!("[{}]}}", all[..2].join(","))));
+    let bare = [step(0, "PUSH1", gas, 3, ""), step(2, "PUSH0", gas - 3, 2, ""), step(3, "MSTORE", gas - 5, 6, ""), step(4, "STOP", gas - 11, 0, &format!(",\"memory\":[\"0x{:064x}\"]", 42))];
+    assert!(ask(code, "\"disableStack\":true,\"enableMemory\":true,").ends_with(&format!("[{}]}}", bare.join(","))));
+    // Reads a slot, and a byte comes back from the contract at 4.
+    let code = "44505f54505f5f60015f5f600461fffff100";
+    let (slot, returned) = (format!("\"storage\":{{\"0x{0}\":\"0x{0}\"}}", "0".repeat(64)), "\"returnData\":\"0x00\"");
+    let (usual, other) = (ask(code, ""), ask(code, "\"disableStorage\":true,\"enableReturnData\":true,"));
+    assert!(usual.contains("\"op\":\"PREVRANDAO\"") && usual.contains(&slot) && !usual.contains(returned), "{usual}");
+    assert!(!other.contains(&slot) && other.contains(returned), "{other}");
+    // Without an end it takes more than there is room for.
+    assert_eq!(ask("5b5f56", ""), "-32000");
+    assert!(ask("5b5f56", "\"limit\":1,").contains("\"failed\":true"));
 }
 
 #[test]

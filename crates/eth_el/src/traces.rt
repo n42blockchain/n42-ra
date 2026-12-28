@@ -2,12 +2,10 @@
 
 use eth_block::engine::{Engine, Good};
 use eth_block::state::State;
-use evm::{End, Name, Steps, Trace, Word};
-use execute::world::from_word;
 use profile::json::Json;
 use profile::Hash;
-use rpc::shape::{data, list, number, object};
-use rpc::trace::{shown, wanted, Wanted};
+use rpc::shape::{data, list, object};
+use rpc::trace::{shown, wanted};
 use rpc::{member, Wrong};
 
 use crate::calls::Place;
@@ -19,62 +17,30 @@ fn failed(what: &str) -> Wrong {
     Wrong(-32000, what.to_string())
 }
 
-/// An empty trace, and how to show it if its calls or accounts are wanted.
-fn begin(options: Option<&Json>) -> Result<(Trace, Option<Wanted>), Wrong> {
-    let options = options.unwrap_or(&Json::Null);
-    let mut trace = Trace::new(ROOM);
-    if member(options, "tracer").is_some_and(|name| *name != Json::Null && *name != Json::Text(String::new())) {
-        let wanted = wanted(Some(options))?;
-        return Ok((wanted.trace(ROOM), Some(wanted)));
-    }
-    let is_set = |name: &str| member(options, name) == Some(&Json::Bool(true));
-    let most = match member(options, "limit") {
-        Some(Json::Number(limit)) => *limit as usize,
-        None | Some(Json::Null) => 0,
-        _ => return Err(Wrong(-32602, "the limit is no number".to_string())),
-    };
-    trace.wanted = Some(Steps {
-        has_stack: !is_set("disableStack"),
-        has_memory: is_set("enableMemory"),
-        has_returned: is_set("enableReturnData"),
-        has_storage: !is_set("disableStorage"),
-        most: if most == 0 { usize::MAX } else { most },
-    });
-    Ok((trace, None))
-}
-
 pub fn call(engine: &Engine, place: (Hash, &Good), params: &[Json]) -> Result<String, Wrong> {
-    let (trace, wanted) = begin(params.get(2))?;
+    let wanted = wanted(params.get(2))?;
     let from = |at: usize| params.get(at).cloned().unwrap_or(Json::Null);
     let of = |name: &str| params.get(2).and_then(|options| member(options, name)).cloned().unwrap_or(Json::Null);
     let params = [from(0), from(1), of("stateOverrides"), of("blockOverrides")];
     let place = Place::new(engine, place, &params)?;
-    let done = place.run(place.transaction.gas, place.transaction.access.clone(), Some(trace))?.0;
+    let done = place.run(place.transaction.gas, place.transaction.access.clone(), Some(wanted.trace(ROOM)))?.0;
     let trace = done.trace.ok_or(failed("there is no trace"))?;
-    match wanted {
-        Some(wanted) => shown(&trace, &done.changes.logs, 0, done.gas, done.paid, wanted),
-        None => opcodes(&trace, &done.output, done.paid, place.fork),
-    }
+    shown(&trace, &done.changes.logs, 0, done.gas, done.paid, place.fork, wanted)
 }
 
 /// All transactions of the block, or `only` that one.
 pub fn block(engine: &Engine, (_, good): (Hash, &Good), only: Option<usize>, options: Option<&Json>) -> Result<String, Wrong> {
-    let (trace, wanted) = begin(options)?;
+    let wanted = wanted(options)?;
     let (header, transactions) = (&good.block.header, &good.block.transactions);
     engine.chain(header.parent).next().ok_or(failed("nothing is before genesis"))?;
-    let traces = eth_block::run::trace(&mut State::clone(&engine.state(header.parent)), &good.block, &engine.rules, trace).map_err(|wrong| failed(&format!("it can't run again: {wrong:?}")))?;
+    let traces = eth_block::run::trace(&mut State::clone(&engine.state(header.parent)), &good.block, &engine.rules, wanted.trace(ROOM)).map_err(|wrong| failed(&format!("it can't run again: {wrong:?}")))?;
     let fork = engine.rules.blobs_at(header.number, header.time).fork;
     let (mut paid, mut logs, mut all) = (0, 0, Vec::new());
     for (at, ((trace, receipt), bytes)) in traces.iter().zip(&good.ran.receipts).zip(transactions).enumerate() {
         if only.map_or(true, |only| only == at) {
             let used = receipt.gas_used - paid;
-            let result = match wanted {
-                Some(wanted) => {
-                    let transaction = execute::transaction::Transaction::read_with_blobs(&[bytes], engine.rules.chain).remove(0).map_err(|_| failed("it can't be read"))?;
-                    shown(trace, &receipt.logs, logs, transaction.gas, used, wanted)?
-                }
-                None => opcodes(trace, trace.calls.first().map_or(&[], |call| &call.output), used, fork)?,
-            };
+            let transaction = execute::transaction::Transaction::read_with_blobs(&[bytes], engine.rules.chain).remove(0).map_err(|_| failed("it can't be read"))?;
+            let result = shown(trace, &receipt.logs, logs, transaction.gas, used, fork, wanted)?;
             if only.is_some() {
                 return Ok(result);
             }
@@ -84,80 +50,4 @@ pub fn block(engine: &Engine, (_, good): (Hash, &Good), only: Option<usize>, opt
         logs += receipt.logs.len();
     }
     Ok(list(all.into_iter()))
-}
-
-fn opcodes(trace: &Trace, output: &[u8], paid: u64, fork: Name) -> Result<String, Wrong> {
-    let first = trace.calls.first().filter(|_| !trace.is_cut).ok_or(failed("the trace takes too much memory"))?;
-    let wanted = trace.wanted.clone().unwrap_or_default();
-    let word = |word: &Word| data(&word.to_bytes());
-    let steps = trace.steps.iter().map(|step| {
-        let mut fields = vec![
-            ("pc", step.at.to_string()),
-            ("op", format!("\"{}\"", name(step.opcode, step.error == Some("invalid opcode"), fork))),
-            ("gas", step.gas.to_string()),
-            ("gasCost", step.cost.to_string()),
-            ("depth", step.depth.to_string()),
-        ];
-        fields.extend(step.error.map(|why| ("error", format!("\"{why}\""))));
-        if step.refund != 0 {
-            fields.push(("refund", step.refund.to_string()));
-        }
-        if wanted.has_stack {
-            fields.push(("stack", list(step.stack.iter().map(|word| number(from_word(*word))))));
-        }
-        if !step.memory.is_empty() {
-            fields.push(("memory", list(step.memory.chunks(32).map(|word| data(word)))));
-        }
-        if !step.returned.is_empty() {
-            fields.push(("returnData", data(&step.returned)));
-        }
-        if !step.storage.is_empty() {
-            let slots: Vec<String> = step.storage.iter().map(|(key, value)| format!("{}:{}", data(key), word(value))).collect();
-            fields.push(("storage", format!("{{{}}}", slots.join(","))));
-        }
-        object(&fields)
-    });
-    Ok(object(&[
-        ("gas", paid.to_string()),
-        ("failed", (first.end != End::Good).to_string()),
-        ("returnValue", data(output)),
-        ("structLogs", list(steps)),
-    ]))
-}
-
-/// The names from 0x00 on, with a number where the next ones begin.
-const NAMES: [(u8, &str); 9] = [
-    (0x00, "STOP ADD MUL SUB DIV SDIV MOD SMOD ADDMOD MULMOD EXP SIGNEXTEND"),
-    (0x10, "LT GT SLT SGT EQ ISZERO AND OR XOR NOT BYTE SHL SHR SAR CLZ"),
-    (0x20, "KECCAK256"),
-    (0x30, "ADDRESS BALANCE ORIGIN CALLER CALLVALUE CALLDATALOAD CALLDATASIZE CALLDATACOPY CODESIZE CODECOPY GASPRICE EXTCODESIZE EXTCODECOPY RETURNDATASIZE RETURNDATACOPY EXTCODEHASH"),
-    (0x40, "BLOCKHASH COINBASE TIMESTAMP NUMBER PREVRANDAO GASLIMIT CHAINID SELFBALANCE BASEFEE BLOBHASH BLOBBASEFEE SLOTNUM"),
-    (0x50, "POP MLOAD MSTORE MSTORE8 SLOAD SSTORE JUMP JUMPI PC MSIZE GAS JUMPDEST TLOAD TSTORE MCOPY PUSH0"),
-    (0xe6, "DUPN SWAPN EXCHANGE"),
-    (0xf0, "CREATE CALL CALLCODE RETURN DELEGATECALL CREATE2"),
-    (0xfa, "STATICCALL"),
-];
-
-/// `is_wrong` says that the EVM took it for none.
-fn name(opcode: u8, is_wrong: bool, fork: Name) -> String {
-    // These can be wrong because of the byte after them.
-    let is_new = fork >= Name::Amsterdam && (0xe6..=0xe8).contains(&opcode);
-    match opcode {
-        0xfe => return "INVALID".to_string(),
-        _ if is_wrong && !is_new => {}
-        0x44 if fork < Name::Paris => return "DIFFICULTY".to_string(),
-        0x60..=0x7f => return format!("PUSH{}", opcode - 0x5f),
-        0x80..=0x8f => return format!("DUP{}", opcode - 0x7f),
-        0x90..=0x9f => return format!("SWAP{}", opcode - 0x8f),
-        0xa0..=0xa4 => return format!("LOG{}", opcode - 0xa0),
-        0xfd => return "REVERT".to_string(),
-        0xff => return "SELFDESTRUCT".to_string(),
-        _ => {
-            let found = NAMES.iter().rev().find(|(first, _)| *first <= opcode);
-            if let Some(name) = found.and_then(|(first, names)| names.split(' ').nth((opcode - first) as usize)) {
-                return name.to_string();
-            }
-        }
-    }
-    format!("opcode {opcode:#x} not defined")
 }
