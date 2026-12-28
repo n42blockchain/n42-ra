@@ -1,0 +1,139 @@
+//! The handshake of RLPx, version 4: the initiator sends `auth`, and the recipient answers with `ack`. Written from the RLPx specification and EIP-8.
+//!
+//! The form from before EIP-8 is left out and refused, by choice: a client that knows nothing else can't talk to this one.
+//!
+//! Nothing here reads, waits or finds random numbers. The caller gives new ones for each connection.
+
+use crypto::keccak256;
+use profile::rlp::{Reader, RlpError, Writer};
+use secp::{PublicKey, SecretKey};
+
+use crate::ecies::{open, seal, MORE};
+use crate::frame::{Receiver, Sender};
+use crate::Refused;
+
+const VERSION: u64 = 4;
+
+/// What one side has for one connection. Only `key` is for more than one.
+pub struct Own {
+    pub key: SecretKey,
+    pub ephemeral: SecretKey,
+    pub nonce: [u8; 32],
+}
+
+/// Random numbers for the seal of one packet. EIP-8 wants at least 100 bytes of padding, and not always as many.
+pub struct Once {
+    pub key: SecretKey,
+    pub start: [u8; 16],
+    pub padding: Vec<u8>,
+}
+
+/// What the other side said of itself.
+pub struct Other {
+    pub key: PublicKey,
+    ephemeral: PublicKey,
+    nonce: [u8; 32],
+}
+
+/// How long a packet is, from its first two bytes.
+pub fn length(start: [u8; 2]) -> usize {
+    2 + u16::from_be_bytes(start) as usize
+}
+
+/// `None` if the padding is so long that the length doesn't fit.
+fn packet(to: &PublicKey, once: &Once, items: Writer) -> Option<Vec<u8>> {
+    let mut body = Writer::new();
+    body.list(items);
+    let body = [&body.finish()[..], &once.padding].concat();
+    let size = u16::try_from(body.len() + MORE).ok()?.to_be_bytes();
+    Some([&size[..], &seal(to, &once.key, once.start, &body, &size)].concat())
+}
+
+/// The body of a whole packet. With another length than it says, the tag is wrong.
+fn body(own: &Own, packet: &[u8]) -> Result<Vec<u8>, Refused> {
+    let (size, sealed) = packet.split_first_chunk::<2>().ok_or(Refused)?;
+    open(&own.key, sealed, size)
+}
+
+fn xor(mut one: [u8; 32], other: &[u8; 32]) -> [u8; 32] {
+    one.iter_mut().zip(other).for_each(|(one, other)| *one ^= other);
+    one
+}
+
+pub fn write_auth(own: &Own, to: &PublicKey, once: &Once) -> Option<Vec<u8>> {
+    // The initiator signs this with its ephemeral key, and so shows that it has both keys.
+    let hash = xor(own.key.shared(to), &own.nonce);
+    let mut signature = [&own.ephemeral.sign(&hash)[..], &[0]].concat();
+    if recovered(&hash, &signature) != Some(own.ephemeral.public()) {
+        signature[64] = 1;
+    }
+    let mut items = Writer::new();
+    items.string(&signature);
+    items.string(&own.key.public().to_x_y());
+    items.string(&own.nonce);
+    items.u64(VERSION);
+    packet(to, once, items)
+}
+
+/// The key that made the signature, whose last byte says which of two it was.
+fn recovered(hash: &[u8; 32], signature: &[u8]) -> Option<PublicKey> {
+    if signature.len() != 65 || signature[64] > 1 {
+        return None;
+    }
+    let found = secp::recover(hash, signature[..32].try_into().unwrap(), signature[32..64].try_into().unwrap(), signature[64] == 1)?;
+    PublicKey::from_x_y(&found)
+}
+
+pub fn read_auth(own: &Own, packet: &[u8]) -> Result<Other, Refused> {
+    let body = body(own, packet)?;
+    let (signature, key, nonce) = auth_items(&body).map_err(|_| Refused)?;
+    let key = PublicKey::from_x_y(&key).ok_or(Refused)?;
+    let ephemeral = recovered(&xor(own.key.shared(&key), &nonce), &signature).ok_or(Refused)?;
+    Ok(Other { key, ephemeral, nonce })
+}
+
+/// More items may follow, and anything after the list. The version may be any.
+fn auth_items(body: &[u8]) -> Result<([u8; 65], [u8; 64], [u8; 32]), RlpError> {
+    let mut items = Reader::new(body).list()?;
+    let all = (items.array()?, items.array()?, items.array()?);
+    items.u64()?;
+    Ok(all)
+}
+
+pub fn write_ack(own: &Own, to: &Other, once: &Once) -> Option<Vec<u8>> {
+    let mut items = Writer::new();
+    items.string(&own.ephemeral.public().to_x_y());
+    items.string(&own.nonce);
+    items.u64(VERSION);
+    packet(&to.key, once, items)
+}
+
+/// `key` is that to which `auth` went.
+pub fn read_ack(own: &Own, key: PublicKey, packet: &[u8]) -> Result<Other, Refused> {
+    let body = body(own, packet)?;
+    let (ephemeral, nonce) = ack_items(&body).map_err(|_| Refused)?;
+    Ok(Other { key, ephemeral: PublicKey::from_x_y(&ephemeral).ok_or(Refused)?, nonce })
+}
+
+/// As `auth_items`.
+fn ack_items(body: &[u8]) -> Result<([u8; 64], [u8; 32]), RlpError> {
+    let mut items = Reader::new(body).list()?;
+    let all = (items.array()?, items.array()?);
+    items.u64()?;
+    Ok(all)
+}
+
+/// The keys of the cipher and of the tags.
+pub(crate) fn secrets(own: &Own, other: &Other, is_initiator: bool) -> ([u8; 32], [u8; 32]) {
+    let (initiator, recipient) = if is_initiator { (&own.nonce, &other.nonce) } else { (&other.nonce, &own.nonce) };
+    let agreed = own.ephemeral.shared(&other.ephemeral);
+    let with = |more: [u8; 32]| keccak256(&[agreed, more].concat());
+    let cipher = with(with(keccak256(&[*recipient, *initiator].concat())));
+    (cipher, with(cipher))
+}
+
+/// Both directions of the connection, once both packets are known. The one from the other side has been read. `most` is as in `Receiver`.
+pub fn connect(own: &Own, other: &Other, is_initiator: bool, sent: &[u8], received: &[u8], most: usize) -> (Sender, Receiver) {
+    let (cipher, tags) = secrets(own, other, is_initiator);
+    (Sender::new(&cipher, &tags, &xor(tags, &other.nonce), sent), Receiver::new(&cipher, &tags, &xor(tags, &own.nonce), received, most))
+}

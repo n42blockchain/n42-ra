@@ -1,6 +1,14 @@
-//! The examples of FIPS 197 and of NIST SP 800-38A, and one that OpenSSL made.
+//! The examples of FIPS 197 and of NIST SP 800-38A, and one that OpenSSL made. For RLPx those of EIP-8, and connections with go-ethereum.
 
-use crate::{Aes, Ctr};
+use std::collections::BTreeMap;
+use std::fs::read_to_string;
+
+use secp::{PublicKey, SecretKey};
+
+use crate::ecies::{open, seal, MORE};
+use crate::frame::{Receiver, Sender};
+use crate::handshake::{connect, length, read_ack, read_auth, secrets, write_ack, write_auth, Once, Own};
+use crate::{Aes, Ctr, Refused};
 
 const KEY_128: &str = "2b7e151628aed2a6abf7158809cf4f3c";
 const KEY_256: &str = "603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4";
@@ -53,4 +61,218 @@ fn the_counter_begins_again() {
     let mut bytes = vec![0; 48];
     Ctr::new(Aes::new(&hex(KEY_128)).unwrap(), [0xff; 16]).apply(&mut bytes);
     assert_eq!(bytes, hex("8af2860142f786f409307c1a3f7eaaac 7df76b0c1ab899b33e42f047b91b546f 57127d4034b1bebfaef466b9c7726fc6"));
+}
+
+const LONGEST: usize = (1 << 24) - 1;
+
+fn key(byte: u8) -> SecretKey {
+    SecretKey::from_bytes(&[byte; 32]).unwrap()
+}
+
+fn own(byte: u8) -> Own {
+    Own { key: key(byte), ephemeral: key(byte + 1), nonce: [byte + 2; 32] }
+}
+
+fn once(padding: usize) -> Once {
+    Once { key: key(4), start: [5; 16], padding: vec![6; padding] }
+}
+
+fn lines(name: &str) -> Vec<Vec<String>> {
+    let text = read_to_string(name).unwrap();
+    text.lines().filter(|line| !line.starts_with('#')).map(|line| line.split(' ').map(|word| word.to_string()).collect()).collect()
+}
+
+#[test]
+fn the_handshake_of_eip_8() {
+    let all: BTreeMap<String, Vec<u8>> = lines("testdata/rlpx-eip8.txt").iter().map(|line| (line[0].clone(), hex(&line[1]))).collect();
+    let number = |name: &str| -> [u8; 32] { all[name].clone().try_into().unwrap() };
+    let side = |name: &str| Own {
+        key: SecretKey::from_bytes(&number(&format!("key-{name}"))).unwrap(),
+        ephemeral: SecretKey::from_bytes(&number(&format!("ephemeral-{name}"))).unwrap(),
+        nonce: number(&format!("nonce-{name}")),
+    };
+    let (a, b) = (side("a"), side("b"));
+    let expected = (number("cipher"), number("tags"));
+    for (auth, ack) in [("auth2", "ack2"), ("auth3", "ack3")] {
+        let initiator = read_auth(&b, &all[auth]).ok().unwrap();
+        assert!(initiator.key == a.key.public());
+        let recipient = read_ack(&a, b.key.public(), &all[ack]).ok().unwrap();
+        assert!(secrets(&b, &initiator, false) == expected && secrets(&a, &recipient, true) == expected);
+        if auth == "auth2" {
+            let (_, receiver) = connect(&b, &initiator, false, &all[ack], &all[auth], LONGEST);
+            assert_eq!(receiver.digest_with(b"foo"), number("foo"));
+        }
+    }
+    // The form from before EIP-8.
+    assert!(read_auth(&b, &all["auth1"]).is_err() && read_ack(&a, b.key.public(), &all["ack1"]).is_err());
+}
+
+/// Our side of each connection makes the same bytes again, which go-ethereum has read, and reads what go-ethereum sent.
+#[test]
+fn connections_with_go_ethereum() {
+    let all = lines("testdata/rlpx-frames.txt");
+    let mut frames = 0u32;
+    for role in ["initiator", "recipient", "long"] {
+        let of = |who: &str, what: &str| -> Vec<u8> { hex(&all.iter().find(|line| line[..3] == [role, who, what]).unwrap()[3]) };
+        let (sent, received) = (of("ours", "handshake"), of("theirs", "handshake"));
+        let is_initiator = role != "recipient";
+        let own = Own { nonce: [3; 32], ..own(1) };
+        let other = if is_initiator {
+            assert!(write_auth(&own, &key(7).public(), &once(120)).unwrap() == sent);
+            read_ack(&own, key(7).public(), &received)
+        } else {
+            read_auth(&own, &received)
+        };
+        let other = other.ok().unwrap();
+        assert!(other.key == key(7).public());
+        assert!(is_initiator || write_ack(&own, &other, &once(120)).unwrap() == sent);
+        let (mut sender, mut receiver) = connect(&own, &other, is_initiator, &sent, &received, LONGEST);
+        for line in all.iter().filter(|line| line[0] == role && line[2] != "handshake") {
+            let message = match line[2].strip_prefix("snappy:") {
+                Some(message) => hex(message),
+                None => {
+                    let length: usize = line[2].parse().unwrap();
+                    [&[0x10][..], &(0..length).map(|at| (at * 31 + length) as u8).collect::<Vec<u8>>()].concat()
+                }
+            };
+            let frame = hex(&line[3]);
+            if line[1] == "ours" {
+                assert!(sender.frame(&message).unwrap() == frame);
+            } else {
+                assert!(receiver.read(&mut &frame[..]) == Ok(Some(message)));
+            }
+            frames += 1;
+        }
+    }
+    assert_eq!(frames, 29);
+}
+
+/// Both ends of one direction.
+fn direction(most: usize) -> (Sender, Receiver) {
+    let (cipher, tags, start) = ([1; 32], [2; 32], [3; 32]);
+    (Sender::new(&cipher, &tags, &start, b"packet"), Receiver::new(&cipher, &tags, &start, b"packet", most))
+}
+
+#[test]
+fn frames_can_come_in_any_parts() {
+    let (mut sender, mut receiver) = direction(LONGEST);
+    let messages: Vec<Vec<u8>> = [0usize, 1, 16, 40].iter().map(|length| vec![*length as u8; *length]).collect();
+    let stream: Vec<u8> = messages.iter().flat_map(|message| sender.frame(message).unwrap()).collect();
+    let (mut kept, mut found) = (Vec::new(), Vec::new());
+    for byte in &stream {
+        kept.push(*byte);
+        let mut rest = &kept[..];
+        found.extend(receiver.read(&mut rest).unwrap());
+        kept = rest.to_vec();
+    }
+    assert!(found == messages && kept.is_empty());
+}
+
+#[test]
+fn the_length_of_a_message_has_limits() {
+    let (mut sender, mut receiver) = direction(100);
+    assert!(sender.frame(&vec![0; LONGEST + 1]).is_none());
+    assert!(receiver.read(&mut &sender.frame(&[7; 100]).unwrap()[..]) == Ok(Some(vec![7; 100])));
+    // Known from the header, before the rest has come.
+    assert!(receiver.read(&mut &sender.frame(&[7; 101]).unwrap()[..32]) == Err(Refused));
+    let (mut sender, mut receiver) = direction(LONGEST);
+    let long = vec![9; LONGEST];
+    assert!(receiver.read(&mut &sender.frame(&long).unwrap()[..]) == Ok(Some(long)));
+}
+
+/// Any changed bit of a frame is found, and what came before the end of a frame is no message.
+#[test]
+fn changed_frames_are_refused() {
+    let whole = direction(LONGEST).0.frame(&[1; 20]).unwrap();
+    assert_eq!(whole.len(), 32 + 32 + 16);
+    for at in 0..whole.len() {
+        let (_, mut receiver) = direction(LONGEST);
+        let mut changed = whole.clone();
+        changed[at] ^= 1 << (at % 8);
+        assert!(receiver.read(&mut &changed[..]) == Err(Refused), "{at}");
+        // The header is good for itself, so only the rest was refused, and there is no second try.
+        assert!(receiver.read(&mut &whole[if at < 32 { 0 } else { 32 }..]).is_err());
+    }
+    for end in 0..whole.len() {
+        let (_, mut receiver) = direction(LONGEST);
+        assert!(receiver.read(&mut &whole[..end]) == Ok(None));
+    }
+    // A frame can't come twice, or out of its turn.
+    let (mut sender, mut receiver) = direction(LONGEST);
+    let (first, second) = (sender.frame(&[1]).unwrap(), sender.frame(&[2]).unwrap());
+    assert!(receiver.read(&mut &first[..]).is_ok() && receiver.read(&mut &first[..]).is_err());
+    let (_, mut receiver) = direction(LONGEST);
+    assert!(receiver.read(&mut &second[..]).is_err());
+}
+
+/// Every start of a packet, every changed byte, and one byte more.
+#[test]
+fn changed_packets_are_refused() {
+    let (a, b) = (own(1), own(11));
+    let auth = write_auth(&a, &b.key.public(), &once(0)).unwrap();
+    let ack = write_ack(&b, &read_auth(&b, &auth).ok().unwrap(), &once(0)).unwrap();
+    for (packet, is_auth) in [(auth, true), (ack, false)] {
+        let read = |packet: &[u8]| if is_auth { read_auth(&b, packet).is_ok() } else { read_ack(&a, b.key.public(), packet).is_ok() };
+        assert!(read(&packet) && length([packet[0], packet[1]]) == packet.len());
+        assert!((0..packet.len()).all(|end| !read(&packet[..end])));
+        assert!(!read(&[&packet[..], &[0]].concat()));
+        for at in 0..packet.len() {
+            let mut changed = packet.clone();
+            changed[at] ^= 1 << (at % 8);
+            assert!(!read(&changed), "{at}");
+        }
+    }
+    // For somebody else, and with a padding that doesn't fit.
+    let auth = write_auth(&a, &b.key.public(), &once(100)).unwrap();
+    assert!(read_auth(&own(21), &auth).is_err());
+    assert!(write_auth(&a, &b.key.public(), &once(1 << 16)).is_none());
+}
+
+/// Packets with a good seal and bad contents.
+#[test]
+fn bad_items_are_refused() {
+    use profile::rlp::Writer;
+    let (a, b) = (own(1), own(11));
+    let sealed = |body: &[u8]| {
+        let size = ((body.len() + MORE) as u16).to_be_bytes();
+        [&size[..], &seal(&b.key.public(), &key(4), [5; 16], body, &size)].concat()
+    };
+    let list = |items: &[&[u8]]| {
+        let (mut all, mut body) = (Writer::new(), Writer::new());
+        items.iter().for_each(|item| all.string(item));
+        body.list(all);
+        body.finish()
+    };
+    let auth = write_auth(&a, &b.key.public(), &once(0)).unwrap();
+    let body = open(&b.key, &auth[2..], &auth[..2]).unwrap();
+    // The list has a head of 2 bytes, then come 2 + 65, 2 + 64, 1 + 32 and 1.
+    let (signature, public, nonce) = (&body[4..69], &body[71..135], &body[136..168]);
+    let read = |items: &[&[u8]]| read_auth(&b, &sealed(&list(items))).is_ok();
+    assert!(read(&[signature, public, nonce, &[4]]));
+    assert!(read(&[signature, public, nonce, &[77], &[1, 2, 3], b"more"]));
+    // One is missing, or has another length.
+    assert!(!read(&[signature, public, nonce]) && !read(&[signature, public, &nonce[1..], &[4]]) && !read(&[signature, &public[1..], nonce, &[4]]));
+    assert!(!read(&[&signature[1..], public, nonce, &[4]]));
+    // A point that isn't on the curve, a signature without a key, and one that says neither even nor odd.
+    let off = [&public[..63], &[public[63] ^ 1]].concat();
+    let third = [&signature[..64], &[2]].concat();
+    assert!(!read(&[signature, &off, nonce, &[4]]) && !read(&[&[0; 65], public, nonce, &[4]]) && !read(&[&third, public, nonce, &[4]]));
+    assert!(read_auth(&b, &sealed(b"")).is_err() && read_auth(&b, &sealed(&[0x80])).is_err());
+    let ack = |items: &[&[u8]]| read_ack(&b, a.key.public(), &sealed(&list(items))).is_ok();
+    assert!(ack(&[public, nonce, &[4]]) && ack(&[public, nonce, &[9], b"more"]));
+    assert!(!ack(&[&off, nonce, &[4]]) && !ack(&[public, nonce]) && !ack(&[public, &nonce[1..], &[4]]));
+}
+
+/// The tag holds, so only the first byte and the point can be wrong.
+#[test]
+fn a_seal_needs_a_good_point() {
+    let own = key(1);
+    let sealed = seal(&own.public(), &key(2), [3; 16], b"text", b"beside");
+    assert_eq!((sealed.len(), open(&own, &sealed, b"beside")), (MORE + 4, Ok(b"text".to_vec())));
+    assert_eq!(open(&own, &sealed, b"besides"), Err(Refused));
+    for form in 0..=255u8 {
+        assert_eq!(open(&own, &[&[form][..], &sealed[1..]].concat(), b"beside").is_ok(), form == 4);
+    }
+    assert!((0..=MORE).all(|length| open(&own, &vec![4; length], b"").is_err()));
+    assert!(PublicKey::from_x_y(&sealed[1..65].try_into().unwrap()).is_some());
 }

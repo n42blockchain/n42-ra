@@ -29,6 +29,8 @@ and `tools/make-bls-testdata.sh` the others, except those that name another sour
 | `chacha20poly1305.txt` | The vectors of golang.org/x/crypto 0.59.0 with nonces of 12 bytes, by the same tool | Go's BSD-3-Clause license, as above |
 | `secp256k1-der.txt` | `ecdsa_secp256k1_sha256_bitcoin_test.json` of Project Wycheproof, as libsecp256k1 has it, by the same tool. It refuses an s above half the order | Wycheproof's Apache-2.0 license |
 | `secp256k1-ecdh.txt` | `testvectors_v1/ecdh_secp256k1_test.json` of Project Wycheproof cb2308fa39a7, by `tools/make-secp-testdata.sh`. 495 of its 752 cases: the others test how a key in DER is read, which nothing here does | Wycheproof's Apache-2.0 license |
+| `rlpx-eip8.txt` | The vectors of the RLPx handshake in EIP-8 | CC0 |
+| `rlpx-frames.txt` | What go-ethereum v1.17.12 and `eth_wire` sent each other, as its head says | None: only output |
 | `secp256k1-sign.txt` | Keys and signatures of the crates libp2p-identity 0.3.1 and k256 0.14.0, whose nonces are RFC 6979's. A small Rust program made it, which isn't here | None |
 | `noise.txt` | The vectors of Noise_XX_25519_ChaChaPoly_SHA256 in `cacophony.txt` and `snow.txt` of the crate snow 0.10.0, by the same tool | snow's license, MIT or Apache-2.0 |
 | `peers.txt` | Random keys and the peer ids that the crate libp2p-identity 0.3.1 gives them. The same program made it as `secp256k1-sign.txt` | None |
