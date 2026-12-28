@@ -3,8 +3,11 @@
 use std::collections::BTreeMap;
 use std::fs::read_to_string;
 
+use eth_block::body::Block;
+use eth_block::header::Header;
 use secp::{PublicKey, SecretKey};
 
+use crate::blocks::{ask_headers, asked_headers, bodies, headers, read_bodies, read_headers, HeaderQuestion, Start, MOST_HEADERS};
 use crate::ecies::{open, seal, MORE};
 use crate::eth::{ask, asked, read_status, status, Range, MOST_HASHES};
 use crate::fork::{Chain, Fork, ForkId};
@@ -500,4 +503,122 @@ fn ranges_and_questions_have_one_form() {
     assert!(asked(&[&[0xe3, 7, 0xe1, 0xa0][..], &[1; 32]].concat()).is_ok());
     assert_eq!((asked(&short), asked(&[0xc3, 7, 0xc0, 0x80]), asked(&[0xc2, 7, 0x80])), (Err(Refused), Err(Refused), Err(Refused)));
     assert_eq!(asked(&[0xc2, 7, 0xc0]), Ok((7, vec![])));
+}
+
+/// The line of testdata/eth-blocks.txt with this word.
+fn packet_of(word: &str) -> Vec<u8> {
+    hex(&lines("testdata/eth-blocks.txt").iter().find(|line| line[0] == word).unwrap()[1])
+}
+
+fn known_blocks() -> (Vec<Header>, Vec<Block>) {
+    let headers = read_headers(&packet_of("headers"), 7).unwrap().1;
+    let blocks = read_bodies(&packet_of("bodies"), &headers).ok().unwrap().1;
+    (headers, blocks)
+}
+
+#[test]
+fn blocks_of_go_ethereum() {
+    let hashes: Vec<Vec<u8>> = lines("testdata/eth-blocks.txt").iter().filter(|line| line[0] == "hash").map(|line| hex(&line[1])).collect();
+    let (found, blocks) = known_blocks();
+    assert_eq!(found.iter().map(|header| header.hash().to_vec()).collect::<Vec<_>>(), hashes);
+    assert_eq!(found.iter().map(|header| header.fields).collect::<Vec<_>>(), [16, 16, 17, 17, 20, 21, 23]);
+    assert_eq!((found[6].slot, found[0].number), (12345, 1000));
+    assert_eq!(blocks.iter().map(|block| (block.transactions.len(), block.withdrawals.len())).collect::<Vec<_>>(), [(3, 0), (0, 0), (1, 2), (0, 0), (4, 1), (1, 0), (2, 1)]);
+    assert!(blocks.iter().all(|block| Block::read(&block.encode()).is_ok()));
+    assert!(headers(1 << 40, &found) == packet_of("headers") && bodies(7, &blocks) == packet_of("bodies"));
+}
+
+#[test]
+fn answers_with_headers() {
+    let (found, _) = known_blocks();
+    assert_eq!(read_headers(&packet_of("headers"), 6), Err(Refused));
+    assert_eq!(read_headers(&headers(3, &[]), 0), Ok((3, vec![])));
+    let good = headers(3, &found[..1]);
+    assert!(read_headers(&good, 1).is_ok() && (0..good.len()).all(|end| read_headers(&good[..end], 1) == Err(Refused)));
+    // An item behind the list.
+    assert_eq!(read_headers(&[0xc3, 3, 0xc0, 0x80], 1), Err(Refused));
+}
+
+#[test]
+fn answers_with_bodies() {
+    use profile::rlp::Writer;
+    let (found, blocks) = known_blocks();
+    let good = packet_of("bodies");
+    assert!((0..good.len()).step_by(7).all(|end| read_bodies(&good[..end], &found).is_err()));
+    // Some may be missing. An empty block of Shanghai isn't taken for one of Paris.
+    for chosen in [&[3usize][..], &[0, 6], &[1, 2, 5], &[]] {
+        let some: Vec<Block> = chosen.iter().map(|at| blocks[*at].clone()).collect();
+        let (id, read) = read_bodies(&bodies(9, &some), &found).ok().unwrap();
+        assert!(id == 9 && read.iter().map(|block| block.header.number).eq(chosen.iter().map(|at| 1000 + *at as u64)));
+    }
+    // In another order, twice, and one that nobody asked for.
+    let two = |first: usize, second: usize| bodies(9, &[blocks[first].clone(), blocks[second].clone()]);
+    assert!(read_bodies(&two(0, 2), &found).is_ok() && read_bodies(&two(2, 0), &found).is_err() && read_bodies(&two(2, 2), &found).is_err());
+    assert!(read_bodies(&two(0, 2), &found[1..]).is_err());
+
+    let is_good = |data: &[u8]| read_bodies(data, &found).is_ok();
+    // Empty ones of Paris and Shanghai, and then with an ommer, with a fourth list, and with an item behind them.
+    assert!(is_good(&[0xc5, 7, 0xc3, 0xc2, 0xc0, 0xc0]) && is_good(&[0xc6, 7, 0xc4, 0xc3, 0xc0, 0xc0, 0xc0]));
+    assert!(!is_good(&[0xc6, 7, 0xc4, 0xc3, 0xc0, 0xc1, 0xc0]) && !is_good(&[0xc7, 7, 0xc5, 0xc4, 0xc0, 0xc0, 0xc0, 0xc0]) && !is_good(&[0xc6, 7, 0xc3, 0xc2, 0xc0, 0xc0, 0x80]));
+    // The transaction without a type as a string, for which the root is the same.
+    let made = |is_string: bool| {
+        let (mut transactions, mut withdrawals, mut body, mut list, mut all, mut whole) = (Writer::new(), Writer::new(), Writer::new(), Writer::new(), Writer::new(), Writer::new());
+        let one = &blocks[2].transactions[0];
+        if is_string { transactions.string(one) } else { transactions.encoded(one) }
+        blocks[2].withdrawals.iter().for_each(|one| withdrawals.encoded(one));
+        body.list(transactions);
+        body.list(Writer::new());
+        body.list(withdrawals);
+        list.list(body);
+        all.u64(9);
+        all.list(list);
+        whole.list(all);
+        whole.finish()
+    };
+    assert!(is_good(&made(false)) && !is_good(&made(true)));
+}
+
+#[test]
+fn questions_for_headers() {
+    let question = |start, most, skip, falls| HeaderQuestion { start, most, skip, falls };
+    for (word, id, asked) in [
+        ("by-number", 5, question(Start::Number(25_000_000), 192, 63, true)),
+        ("by-hash", u64::MAX, question(Start::Hash([0x22; 32]), 1, 0, false)),
+        ("from-genesis", 0, question(Start::Number(0), 1024, 0, false)),
+    ] {
+        assert!(ask_headers(id, &asked) == packet_of(word));
+        assert_eq!(asked_headers(&packet_of(word)), Ok((id, asked)));
+        let packet = packet_of(word);
+        assert!((0..packet.len()).all(|end| asked_headers(&packet[..end]) == Err(Refused)));
+    }
+    let many = question(Start::Number(1), u64::MAX, u64::MAX, false);
+    assert_eq!(asked_headers(&ask_headers(1, &many)), Ok((1, HeaderQuestion { most: MOST_HEADERS, ..many })));
+    // From block 1, and then: a direction 2, a number with a zero in front, one too large, an item more inside and one behind.
+    assert!(asked_headers(&[0xc6, 7, 0xc4, 1, 1, 0x80, 1]).is_ok());
+    for bad in [
+        &[0xc6, 7, 0xc4, 1, 1, 0x80, 2][..],
+        &[0xc8, 7, 0xc6, 0x82, 0, 1, 1, 0x80, 1],
+        &[0xcf, 7, 0xcd, 0x89, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x80, 1],
+        &[0xc7, 7, 0xc5, 1, 1, 0x80, 1, 1],
+        &[0xc7, 7, 0xc4, 1, 1, 0x80, 1, 1],
+    ] {
+        assert_eq!(asked_headers(bad), Err(Refused), "{bad:?}");
+    }
+}
+
+#[test]
+fn a_body_has_a_most_number_of_items() {
+    let (headers, blocks) = known_blocks();
+    let read = |count: usize, is_paid: bool| {
+        let mut block = blocks[if is_paid { 3 } else { 1 }].clone();
+        let items = vec![vec![0xc1, 1]; count];
+        let root = profile::trie::list_root(&items);
+        if is_paid {
+            (block.withdrawals, block.header.withdrawals_root) = (items, root);
+        } else {
+            (block.transactions, block.header.transactions_root) = (items, root);
+        }
+        read_bodies(&bodies(1, std::slice::from_ref(&block)), &[headers[0].clone(), block.header]).is_ok()
+    };
+    assert!(read(1 << 16, false) && read(1 << 16, true) && !read((1 << 16) + 1, false) && !read((1 << 16) + 1, true));
 }
