@@ -21,6 +21,7 @@ use verify::chain::Chain;
 
 const SAMPLES: usize = 1000;
 
+/// Counts the receipts of each block after it has run the ordinary way, and compares each root with what the next header says.
 fn run() -> Result<String, String> {
     let words: Vec<String> = std::env::args().skip(1).collect();
     let [genesis, folder, first, last] = &words[..] else { return Err("usage: tally GENESIS FOLDER FIRST LAST".to_string()) };
@@ -28,19 +29,53 @@ fn run() -> Result<String, String> {
     let range = Range { first: number(first)?, last: number(last)? };
     let genesis = std::fs::read_to_string(genesis).map_err(|error| format!("{genesis}: {error}"))?;
     let part = |name: &str| Shadow::open(&format!("{folder}/{name}")).map_err(|error| format!("{folder}/{name}: {error:?}"));
-
-    let (log, found) = Log::open(part("history")?, Sizes::USUAL.segment).map_err(|error| format!("the index: {error:?}"))?;
-    let history = History::new(log)?;
-    // This runs the blocks after the last snapshot, and gives only those that are final.
-    let (archive, end, _) = Archive::open_proved(part("archive")?, part("state").ok(), Chain::new(&genesis)?, Sizes::USUAL)?;
-    let last = end.head().number;
-    drop(end);
-    let block = |number: u64| if number <= last { archive.block(number) } else { None };
+    use verify::archive::{FIRST, LAST, PROOF};
+    let (log, _) = Log::open(part("archive")?, Sizes::USUAL.segment).map_err(|error| format!("{error:?}"))?;
+    let (mut at, end) = (log.first(), log.last());
+    let mut next_block = || -> Result<Vec<u8>, String> {
+        let mut bytes = Vec::new();
+        while at <= end {
+            let record = log.read(at).map_err(|error| format!("{error:?}"))?;
+            at += 1;
+            let (kind, piece) = record.split_first().ok_or("an empty record")?;
+            if *kind == PROOF {
+                continue;
+            }
+            if kind & FIRST != 0 {
+                bytes.clear();
+            }
+            bytes.extend_from_slice(piece);
+            if kind & LAST != 0 {
+                return Ok(bytes);
+            }
+        }
+        Err("the archive ends".to_string())
+    };
+    let mut chain = Chain::new(&genesis)?;
     let scratch = std::env::temp_dir().join(format!("tally-{}", std::process::id())).to_str().ok_or("TMPDIR has another form")?.to_string();
     Folder::create(&scratch).map_err(|error| format!("{scratch}: {error:?}"))?;
-    let report = replay::check(Chain::new(&genesis)?, &scratch, &block, &history, &range, SAMPLES);
-    std::fs::remove_dir_all(&scratch).map_err(|error| format!("{scratch}: {error}"))?;
-    Ok(format!("{}, {last} blocks are final, {} bytes cut off", report?, found.cut))
+    let state = std::sync::Arc::new(Folder::open(&scratch).and_then(verify::state::State::open).map_err(|error| format!("{scratch}: {error:?}"))?);
+    chain.world().keep_in(state.clone());
+    let (mut good, mut all, mut good_in_all, mut in_all) = (0, 0, 0, 0);
+    for number in 1..=range.last {
+        let bytes = next_block()?;
+        let block = verify::body::header(&bytes).and_then(|header| chain.checks().read(&bytes, header)).map_err(|error| format!("block {number}: {error}"))?;
+        chain.add(&block).map_err(|problem| format!("block {number}: {}", problem.what))?;
+        state.write(&chain.world().take_fresh()).map_err(|error| format!("{scratch}: {error:?}"))?;
+        let receipts = chain.receipts_of_head();
+        let own = receipts.iter().filter(|receipt| receipt.is_good).count();
+        if receipts.len() != block.transactions.len() {
+            return Err(format!("block {number} has {} receipts for {} transactions", receipts.len(), block.transactions.len()));
+        }
+        (good_in_all, in_all) = (good_in_all + own, in_all + receipts.len());
+        if number >= range.first {
+            (good, all) = (good + own, all + receipts.len());
+        }
+        if number % 20 == 0 {
+            println!("to block {number}: {good_in_all} good of {in_all}");
+        }
+    }
+    Ok(format!("blocks {} to {}: {good} successful of {all} included; from block 1 on {good_in_all} of {in_all}", range.first, range.last))
 }
 
 fn main() -> u8 {
