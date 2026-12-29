@@ -14,17 +14,21 @@ use std::time::Duration;
 use execute::block::{read_all, Read};
 use host::line::Line;
 use prim::clock::timed;
-use prim::parts::{threads, use_threads};
+use prim::parts::{in_parts, threads, use_threads};
 
 const LONGEST: usize = 1 << 20;
 const HEAD: usize = 36;
 const SIGNATURE: usize = 65;
-/// So many are recovered at once, if they are there. It is the most that a step brings beside one frame. While a block runs, three of these can
-/// get ready at most, and the next block has no more.
+/// So many are recovered at once, if they are there. It is the most that a step brings beside one frame.
 const BATCH: usize = 131_072;
 /// For blocks to make room.
 const PAUSE: Duration = Duration::from_millis(5);
 
+/// Not more bytes are read for one batch, but for the last frame.
+const MOST_BYTES: usize = BATCH * 128;
+
+/// Each with how many transactions it should have.
+type Frames = Vec<(Vec<u8>, usize)>;
 type Batch = (Vec<usize>, Vec<(Vec<u8>, Arc<Read>)>);
 
 /// The transactions of a frame, if it has so many and nothing else.
@@ -60,25 +64,29 @@ fn take(stream: TcpStream, chain: u64, line: &Mutex<Line>) -> Result<(), String>
     let (to_pool, batches) = sync_channel::<Batch>(1);
     let most = threads();
     std::thread::scope(|scope| {
-        let reader = scope.spawn(move || {
+        let (to_recover, frames) = sync_channel::<Frames>(1);
+        let reader = scope.spawn(move || read(BufReader::with_capacity(1 << 20, stream), &to_recover));
+        let recoverer = scope.spawn(move || {
             use_threads(most);
-            recover(BufReader::with_capacity(1 << 20, stream), chain, &to_pool)
+            recover(&frames, chain, &to_pool)
         });
         let written = hand_over(&batches, output, line);
         drop(batches);
         // Else the reader would wait for a program that waits for answers.
         let _ = both.shutdown(Shutdown::Both);
+        let recovered = recoverer.join().map_err(|_| "the recovery failed".to_string())?;
         let read = reader.join().map_err(|_| "the reader failed".to_string())?;
-        written.and(read)
+        written.and(recovered).and(read)
     })
 }
 
-fn recover(mut input: BufReader<TcpStream>, chain: u64, to_pool: &SyncSender<Batch>) -> Result<(), String> {
+/// Reads what the next batch has, while the last one is recovered.
+fn read(mut input: BufReader<TcpStream>, to_recover: &SyncSender<Frames>) -> Result<(), String> {
     let text = |error: std::io::Error| error.to_string();
     loop {
-        let (mut counts, mut all) = (Vec::new(), Vec::new());
+        let (mut frames, mut sum, mut bytes) = (Frames::new(), 0, 0);
         // It waits for the first frame, and takes what else is there.
-        while counts.is_empty() || (all.len() < BATCH && !input.buffer().is_empty()) {
+        while frames.is_empty() || (sum < BATCH && bytes < MOST_BYTES && !input.buffer().is_empty()) {
             if input.buffer().is_empty() && std::io::BufRead::fill_buf(&mut input).map_err(text)?.is_empty() {
                 break;
             }
@@ -87,18 +95,28 @@ fn recover(mut input: BufReader<TcpStream>, chain: u64, to_pool: &SyncSender<Bat
                 return Err(format!("a frame of {length} bytes"));
             }
             let mut frame = vec![0u8; length];
-            input.read_exact(&mut frame).map_err(text)?;
-            all.extend(open(&frame, count).ok_or("a frame doesn't fit its count")?);
-            counts.push(count);
+            timed("feed: read", || input.read_exact(&mut frame)).map_err(text)?;
+            (sum, bytes) = (sum + count, bytes + length);
+            frames.push((frame, count));
         }
-        if counts.is_empty() {
-            return Ok(());
-        }
-        let reads = timed("recover", || read_all(&all, chain, false));
-        if to_pool.send((counts, all.into_iter().zip(reads.into_iter().map(Arc::new)).collect())).is_err() {
+        if frames.is_empty() || to_recover.send(frames).is_err() {
             return Ok(());
         }
     }
+}
+
+fn recover(batches: &Receiver<Frames>, chain: u64, to_pool: &SyncSender<Batch>) -> Result<(), String> {
+    while let Ok(frames) = batches.recv() {
+        let opened = timed("feed: open", || in_parts(&frames, 1, |(frame, count)| open(frame, *count)));
+        let all = opened.into_iter().collect::<Option<Vec<_>>>().ok_or("a frame doesn't fit its count")?;
+        let all: Vec<Vec<u8>> = all.into_iter().flatten().collect();
+        let reads = timed("recover", || read_all(&all, chain, false));
+        let counts = frames.iter().map(|(_, count)| *count).collect();
+        if to_pool.send((counts, all.into_iter().zip(reads.into_iter().map(Arc::new)).collect())).is_err() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn hand_over(batches: &Receiver<Batch>, output: TcpStream, line: &Mutex<Line>) -> Result<(), String> {
