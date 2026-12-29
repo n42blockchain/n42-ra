@@ -1,0 +1,197 @@
+//! The blobs of a transaction, which come beside it by EIP-4844 and aren't in a block.
+
+use bls::raw::{is_product_of_sums_one, is_value_proved};
+use crypto::sha256;
+use evm::Word;
+use execute::transaction::Transaction;
+use profile::json::Json;
+use profile::rlp::{Reader, RlpError, Writer};
+use profile::Hash;
+
+use crate::ceremony::{LAST, POWERS};
+use crate::engine::bytes;
+
+/// The numbers in a blob.
+const COUNT: usize = 4096;
+/// The cells of a blob with as many numbers again as it has, and the numbers in a cell.
+pub const CELLS: usize = 128;
+const SIDE: usize = 64;
+/// The order of the group, by which a blob's numbers count.
+const ORDER: Word = Word([0xffff_ffff_0000_0001, 0x53bd_a402_fffe_5bfe, 0x3339_d808_09a1_d805, 0x73ed_a753_299d_7d48]);
+/// One divided by the 4096th root of one that EIP-4844 takes.
+const ROOT: Word = Word([0x961a_252d_d854_3362, 0x5046_d178_6418_3203, 0x4ae2_5ffa_b9dc_5986, 0x391b_2856_c609_b478]);
+/// One divided by 4096.
+const SHARE: Word = Word([0x400f_ffff_0010_0001, 0xd368_6828_bfce_5c19, 0x5eb6_a46a_8921_3de7, 0x73e6_6878_b46a_e370]);
+
+#[derive(Clone)]
+pub struct Blob {
+    pub blob: Vec<u8>,
+    pub commitment: Vec<u8>,
+    /// Since Osaka one for each cell.
+    pub proof: Vec<u8>,
+}
+
+/// The transaction as a block has it, and its blobs by their hashes. Each has its proof, and they are those that the transaction names, at most so many.
+pub fn read(bytes: &[u8], chain: u64, has_cells: bool, most: u64) -> Result<(Vec<u8>, Vec<(Hash, Blob)>), String> {
+    let wrong = |_: RlpError| "a transaction of type 3 has its blobs, commitments and proofs beside it".to_string();
+    let mut whole = Reader::new(bytes.get(1..).unwrap_or(&[]));
+    let mut parts = whole.list().map_err(wrong)?;
+    whole.finish().map_err(wrong)?;
+    let inner = [&[3], parts.string_or_list().map_err(wrong)?].concat();
+    if has_cells && parts.u64().map_err(wrong)? != 1 {
+        return Err("another form of blobs".to_string());
+    }
+    let mut lists = Vec::new();
+    for _ in 0..3 {
+        let (mut list, mut items) = (parts.list().map_err(wrong)?, Vec::new());
+        while !list.is_at_end() {
+            items.push(list.string().map_err(wrong)?.to_vec());
+        }
+        lists.push(items);
+    }
+    parts.finish().map_err(wrong)?;
+    let hashes = Transaction::read_with_blobs(&[&inner], chain).remove(0).map_err(|error| format!("{error:?}"))?.blobs.hashes;
+    // Each proof takes some milliseconds, so this comes first.
+    if hashes.len() as u64 > most {
+        return Err("more blobs than a block has".to_string());
+    }
+    if lists[2].iter().any(|proof| proof.len() != 48) {
+        return Err("a proof doesn't have 48 bytes".to_string());
+    }
+    if has_cells {
+        if lists[2].len() != hashes.len() * CELLS {
+            return Err("not one proof for each cell".to_string());
+        }
+        lists[2] = lists[2].chunks(CELLS).map(|proofs| proofs.concat()).collect();
+    }
+    if lists.iter().any(|list| list.len() != hashes.len()) {
+        return Err("not as many blobs as hashes".to_string());
+    }
+    let (proofs, commitments) = (lists.remove(2), lists.remove(1));
+    let mut found = Vec::new();
+    for (((hash, blob), commitment), proof) in hashes.into_iter().zip(lists.remove(0)).zip(commitments).zip(proofs) {
+        let blob = Blob { blob, commitment, proof };
+        if !is_proved(&hash, &blob) {
+            return Err("a blob isn't the one of its hash".to_string());
+        }
+        found.push((hash, blob));
+    }
+    Ok((inner, found))
+}
+
+/// The transaction with its blobs beside it, as `read` takes it.
+pub fn write(inner: &[u8], blobs: &[&Blob]) -> Vec<u8> {
+    let (mut parts, mut all) = (Writer::new(), Writer::new());
+    parts.encoded(&inner[1..]);
+    if blobs.iter().any(|blob| blob.proof.len() > 48) {
+        parts.u64(1);
+    }
+    let (mut bodies, mut commitments, mut proofs) = (Writer::new(), Writer::new(), Writer::new());
+    for blob in blobs {
+        bodies.string(&blob.blob);
+        commitments.string(&blob.commitment);
+        blob.proof.chunks(48).for_each(|proof| proofs.string(proof));
+    }
+    [bodies, commitments, proofs].into_iter().for_each(|list| parts.list(list));
+    all.list(parts);
+    [&[3][..], &all.finish()].concat()
+}
+
+/// By the one proof of a blob, or since Osaka by those of its cells.
+pub fn is_proved(hash: &Hash, all: &Blob) -> bool {
+    if all.blob.len() != COUNT * 32 || all.commitment.len() != 48 || ![48, CELLS * 48].contains(&all.proof.len()) {
+        return false;
+    }
+    let values: Vec<Word> = all.blob.chunks_exact(32).map(Word::from_bytes).collect();
+    if values.iter().any(|value| !value.is_below(ORDER)) {
+        return false;
+    }
+    let polynomial = polynomial(values);
+    if all.proof.len() > 48 {
+        return versioned(&all.commitment) == *hash && are_cells_proved(&polynomial, all);
+    }
+    let mut start = b"FSBLOBVERIFY_V1_".to_vec();
+    start.extend((COUNT as u128).to_be_bytes());
+    let challenge = sha256(&[&start[..], &all.blob, &all.commitment].concat());
+    let point = Word::from_bytes(&challenge).divide(ORDER).1;
+    let value = polynomial.iter().rev().fold(Word::ZERO, |value, factor| value.multiply_modulo(point, ORDER).add_modulo(*factor, ORDER));
+    is_value_proved(&[&hash[..], &point.to_bytes(), &value.to_bytes(), &all.commitment, &all.proof].concat())
+}
+
+fn versioned(commitment: &[u8]) -> Hash {
+    let mut hash = sha256(commitment);
+    hash[0] = 1;
+    hash
+}
+
+/// The factors of the polynomial with these values at the roots, from the lowest power on.
+fn polynomial(mut values: Vec<Word>) -> Vec<Word> {
+    // Neighbours are the values at a root and at its negative. They give those of two polynomials of half the size at the
+    // square: of the even powers, and of the odd ones. Each step doubles the result.
+    let mut powers = vec![Word::ONE; COUNT / 2];
+    let (mut root, mut size) = (ROOT, COUNT / 2);
+    while size > 1 {
+        // The order of the bits is turned round, so the lowest power stands in the upper half.
+        size /= 2;
+        for at in (size..COUNT / 2).step_by(size * 2) {
+            for power in &mut powers[at..at + size] {
+                *power = power.multiply_modulo(root, ORDER);
+            }
+        }
+        root = root.multiply_modulo(root, ORDER);
+    }
+    let mut size = COUNT;
+    while size > 1 {
+        for part in values.chunks_exact_mut(size) {
+            let (even, odd): (Vec<Word>, Vec<Word>) = part
+                .chunks_exact(2)
+                .zip(&powers)
+                .map(|(pair, power)| {
+                    let difference = pair[0].add_modulo(ORDER.subtract(pair[1]), ORDER);
+                    (pair[0].add_modulo(pair[1], ORDER), difference.multiply_modulo(*power, ORDER))
+                })
+                .unzip();
+            part[..size / 2].copy_from_slice(&even);
+            part[size / 2..].copy_from_slice(&odd);
+        }
+        size /= 2;
+    }
+    (0..COUNT as u16).map(|at| values[(at.reverse_bits() >> 4) as usize].multiply_modulo(SHARE, ORDER)).collect()
+}
+
+/// EIP-7594. The values of a cell are those at the 64 roots of a number z. There the polynomial is the same as its rest after a division by
+/// x^64 - z, and the proof is for the quotient. All cells are checked at once, each times a power of a number that nobody could choose.
+fn are_cells_proved(polynomial: &[Word], all: &Blob) -> bool {
+    let challenge = Word::from_bytes(&sha256(&[&b"cells"[..], &all.blob, &all.commitment, &all.proof].concat())).divide(ORDER).1;
+    let mut inverse = ROOT;
+    (0..5).for_each(|_| inverse = inverse.multiply_modulo(inverse, ORDER));
+    // One divided by the root that has 128 different powers. The last power is 1 again.
+    let mut roots = vec![Word::ONE; CELLS];
+    (1..CELLS).for_each(|at| roots[CELLS - at] = roots[(CELLS - at + 1) % CELLS].multiply_modulo(inverse, ORDER));
+    // For each m below 64 the sum of what the cells count, times z^m.
+    let (mut sums, mut factor) = ([Word::ZERO; SIDE], Word::ONE);
+    let (mut proofs, mut others) = (Vec::new(), Vec::new());
+    for (cell, proof) in all.proof.chunks_exact(48).enumerate() {
+        let z = roots[((cell as u8).reverse_bits() >> 1) as usize];
+        let mut times = factor;
+        for (at, sum) in sums.iter_mut().enumerate() {
+            *sum = sum.add_modulo(times, ORDER);
+            times = times.multiply_modulo(z, ORDER);
+            if at == 0 {
+                proofs.push((proof, times.to_bytes()));
+            }
+        }
+        others.push((proof, ORDER.subtract(factor).to_bytes()));
+        factor = factor.multiply_modulo(challenge, ORDER);
+    }
+    proofs.push((&all.commitment, sums[0].to_bytes()));
+    let point = |text: &str| bytes(&Json::Text(format!("0x{text}"))).expect("it is hex");
+    let points = POWERS.map(point);
+    for (at, point) in points.iter().enumerate() {
+        let rest = polynomial[at..].iter().step_by(SIDE).zip(&sums).fold(Word::ZERO, |rest, (factor, sum)| rest.add_modulo(factor.multiply_modulo(*sum, ORDER), ORDER));
+        proofs.push((point, ORDER.subtract(rest).to_bytes()));
+    }
+    let mut last = [0; 96];
+    last.copy_from_slice(&point(LAST));
+    is_product_of_sums_one(&proofs, &others, &last)
+}

@@ -20,9 +20,10 @@ program also has the parts of libc that start it.
   test chains with seven members of all four kinds, ra proposes and votes, and all get the same blocks and states. The longest
   such run had 7,049 blocks and 101,133 transactions. All members were on one machine, with throwaway keys. A node
   that doesn't vote has followed a chain of seven ra members from a second one, over a local network.
-- **It is a normal node that answers questions.** With `--http` it has a part of Ethereum's JSON-RPC, with the state after each of the last 256
+- **It is a normal node that answers questions.** With `--http` it has a part of Ethereum's JSON-RPC, also over WebSocket, with the state after each of the last 256
   final blocks, and `n42_getProof` with proofs of the binary state tree, the same bytes as those of gov5 and n42-rs. A node without a
   member's key follows the chain and answers too.
+- **Transactions can have a post-quantum signature.** Where the genesis file allows it, those of type 5 carry one of Falcon-512. The members' own votes don't.
 - **A new node can take the state from its peers.** `--give-state` and `--take-state` are off by default. A member may start from
   it as after `--import`: with `--floor`, and silent until the others have a commit above that.
 - **`n42` is only for throwaway chains.** [PROFILE1.md](docs/PROFILE1.md) has the steps to more, and [NODE_DESIGN.md](docs/NODE_DESIGN.md) the design
@@ -52,20 +53,20 @@ With `KEEP=1` the folder stays, with the genesis file, the keys and a log for ea
 started by hand.
 
 With `--http PORT`, `n42` shows how it is at `/metrics`. Raise an alarm if `n42_report_time_seconds` is more than 60 seconds old, if `n42_final_block` doesn't
-move, if `n42_disk_free_bytes` is under 4 GiB, or if `n42_equivocations_total` grows: then a member signed two things in one view.
+move, if `n42_disk_free_bytes` is under 10 GiB (the node ends at 5), or if `n42_equivocations_total` grows: then a member signed two things in one view.
 
 ## What is here
 
 | Crate | Contents |
 |---|---|
 | `prim` | The canonical encoding |
-| `crypto` | SHA-2, Keccak-256, BLAKE3 and Ed25519 |
+| `crypto` | Hashes, ciphers, key exchange and signatures, but for those on the curves of the next two |
 | `bls` | BLS signatures on BLS12-381 |
 | `secp` | ECDSA for the EVM: keys recovered on secp256k1, signatures verified on P-256 |
 | `profile` | The genesis file, headers, consensus messages and state tree of Profile 1 |
 | `evidence` | The hash of the simulated committee's evidence, which each header of Profile 1 has for its parent |
 | `bn254` | Sums, multiples and pairings on BN254, for the EVM |
-| `evm` | Ethereum's virtual machine with the rules of Osaka and Amsterdam; the own chain has Amsterdam's alone |
+| `evm` | Ethereum's virtual machine with the rules of all of Ethereum's forks; the own chain has Amsterdam's, and Osaka's before the time that its genesis file gives |
 | `execute` | Transactions, receipts, requests, and whole blocks of Profile 1 |
 | `verify` | Reads, checks and runs the blocks of a Profile 1 chain in a row, and keeps them on the disk |
 | `pool` | Transactions of Profile 1 that wait for a block, without input or output |
@@ -80,9 +81,12 @@ move, if `n42_disk_free_bytes` is under 4 GiB, or if `n42_equivocations_total` g
 | `stream` | Connections as libp2p has them: Noise, yamux and identify over TCP |
 | `gossip` | GossipSub as the network of Profile 1 has it, as a state machine without input or output |
 | `peers` | A node among many peers: connections, gossip, and requests for blocks |
+| `rpc` | JSON-RPC over HTTP and WebSocket, for the own chain |
 | `ask` | Asks other members for reports of their views and for ways out of a view, and answers them, as state machines |
 | `eth_block` | Ethereum's blocks, the rules of its header, and running them, the beginning of another program ([docs/THREE_PARTS.md](docs/THREE_PARTS.md)); the crates of the own chain don't use it |
-| `eth_el` | An execution client for test chains with Ethereum's rules since Osaka, around `eth_block`: the Engine API and a part of `eth_*`, all in memory |
+| `eth_wire` | RLPx for the network of Ethereum's execution clients, without input or output: the handshake, the frames, AES for them, the messages that begin and end a connection, and those of `eth` that `eth_el` uses. The time of AES depends on the key, so it isn't hardened for a public network |
+| `eth_el` | An execution client for test chains with all of Ethereum's rules, around `eth_block`: the Engine API and a part of `eth_*`, all in memory. With a port for it, it exchanges blocks with other clients by `eth_wire` |
+| `stranger` | A program without a member's key that attacks a test chain, for `flood.sh` |
 | `trial`, `storm`, `bench` | The simulator of the engine, the crash test of the store, and the check of the optimized cryptography |
 
 ## How it is checked
@@ -98,10 +102,12 @@ move, if `n42_disk_free_bytes` is under 4 GiB, or if `n42_equivocations_total` g
 | `ethereum-tally.sh` | Compares how many of Ethereum's tests ran, and which rule refused what, with what has to come |
 | `take.sh` | Runs 4 members, and a node without a member's key that takes their state, follows them and starts again. Then a member comes back that way |
 | `rpc-compare.sh` | Asks two nodes the same and compares each field; `rpc-compare-check.sh` shows that it notices a changed answer |
+| `table.sh` | Checks the lines that HOTSTUFF2.md names |
+| `bazel-rules.sh` | Writes the Bazel files that are missing, for the proofs |
 
-They need `./build.sh release` first. `storm.sh` writes to `/data2/n42-build/ra` unless `STORM_FOLDER`
-names another folder, and the others to `TMPDIR`. All scripts stop while the folder that `SLOT_LOCK` names exists, since we share
-a machine with benchmarks.
+Those that start our programs need `./build.sh release` first. `storm.sh` writes to `/data2/n42-build/ra` unless `STORM_FOLDER`
+names another folder, and the others to `TMPDIR`. These, `build.sh` and `ci.sh` stop while the folder that `SLOT_LOCK` names exists,
+since we share a machine with benchmarks.
 
 ## Documents
 
@@ -110,6 +116,8 @@ a machine with benchmarks.
 - [PROFILE1.md](docs/PROFILE1.md): what joining the other clients takes
 - [HOTSTUFF2.md](docs/HOTSTUFF2.md): where each rule of the paper is in the code
 - [ENGINE_DESIGN.md](docs/ENGINE_DESIGN.md) and [NODE_DESIGN.md](docs/NODE_DESIGN.md): the consensus engine and the node
+- [EVM_DESIGN.md](docs/EVM_DESIGN.md) and [PROOFS.md](docs/PROOFS.md): the EVM, and what is proved
+- [THREE_PARTS.md](docs/THREE_PARTS.md) (in Chinese): the own chain, its speed, and Ethereum
 - [KNOWN_LIMITS.md](docs/KNOWN_LIMITS.md) and [RATTLE_ISSUES.md](docs/RATTLE_ISSUES.md)
 
 ## License

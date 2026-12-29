@@ -9,7 +9,9 @@ use profile::number::U256;
 use profile::rlp::Writer;
 use profile::{trie, Address, Hash};
 
-use execute::world::{no_account, World};
+use evm::{Name, Word, EXISTS};
+use execute::block::Places;
+use execute::world::{from_word, no_account, World};
 
 /// An account and all its slots that aren't zero.
 pub type Whole = (Account, BTreeMap<Hash, U256>);
@@ -22,13 +24,16 @@ pub struct State {
 }
 
 impl State {
-    /// `codes` are those of the accounts.
-    pub fn new(accounts: BTreeMap<Address, Whole>, codes: Vec<(Hash, Vec<u8>)>) -> State {
+    /// `codes` are those of the accounts, and `fork` is that of the first block.
+    pub fn new(mut accounts: BTreeMap<Address, Whole>, codes: Vec<(Hash, Vec<u8>)>, fork: Name) -> State {
         let mut world = World::empty();
         for (hash, code) in codes {
             world.add_code(hash, code);
         }
-        for (address, (account, slots)) in &accounts {
+        for (address, (account, slots)) in &mut accounts {
+            if fork < Name::Spurious && account.is_empty() {
+                account.code_hash = EXISTS;
+            }
             world.set_account(*address, account.clone());
             if account.nonce == 0 && account.code_hash == no_account().code_hash && !slots.is_empty() {
                 Arc::make_mut(&mut world.only_storage).insert(*address);
@@ -39,6 +44,76 @@ impl State {
         }
         world.finish();
         State { world, accounts }
+    }
+
+    /// Takes the marks away, before the first block with EIP-161. An empty account is then none for the machine, and it stays in the
+    /// tree until something changes it or `clear_empty` takes it out.
+    pub fn unmark(&mut self) {
+        for (address, (account, slots)) in self.accounts.iter_mut().filter(|(_, (account, _))| account.code_hash == EXISTS) {
+            account.code_hash = crypto::NO_CODE;
+            // A creation without a code left these, with a nonce of zero.
+            if account.nonce == 0 && !slots.is_empty() {
+                Arc::make_mut(&mut self.world.only_storage).insert(*address);
+            }
+            self.world.set_account(*address, account.clone());
+        }
+        self.world.finish();
+    }
+
+    /// Whether the tree has empty accounts from before EIP-161.
+    pub fn has_empty(&self) -> bool {
+        self.accounts.values().any(|(account, _)| account.is_empty())
+    }
+
+    /// EIP-161: takes those among `touched` out of the tree that were empty there and are so still.
+    pub fn clear_empty(&mut self, touched: impl Iterator<Item = Address>) {
+        for address in touched {
+            if self.accounts.get(&address).is_some_and(|(account, _)| account.is_empty()) && self.world.account(&address).is_empty() {
+                self.accounts.remove(&address);
+            }
+        }
+    }
+
+    /// Changes accounts between two blocks: nonce, balance and code where there is one, and slots, perhaps in the place of all others.
+    pub fn change(&mut self, all: impl Iterator<Item = (Address, Option<u64>, Option<U256>, Option<Vec<u8>>, bool, BTreeMap<Hash, Word>)>) {
+        for (address, nonce, balance, code, is_whole, slots) in all {
+            let mut account = self.world.account(&address);
+            account.nonce = nonce.unwrap_or(account.nonce);
+            account.balance = balance.unwrap_or(account.balance);
+            if let Some(code) = code {
+                account.code_hash = keccak256(&code);
+                self.world.add_code(account.code_hash, code);
+            }
+            self.world.set_account(address, account);
+            if is_whole {
+                let before: Vec<Hash> = self.accounts.get(&address).map_or(Vec::new(), |(_, slots)| slots.keys().copied().collect());
+                self.world.clear_slots(address, before.into_iter());
+            }
+            for (slot, value) in slots {
+                self.world.set_slot(address, slot, from_word(value));
+            }
+        }
+        self.finish();
+    }
+
+    /// Takes the slots of those accounts among `reached` that the last transaction destroyed. One that had only storage before is none of them.
+    pub fn clear_destroyed(&mut self, reached: &Places) {
+        for (address, _) in reached.iter().filter(|(_, slot)| slot.is_none()) {
+            let account = self.world.account(address);
+            if account.nonce == 0 && account.code_hash == no_account().code_hash && !self.world.only_storage.contains(address) {
+                let before: Vec<Hash> = self.accounts.get(address).map_or(Vec::new(), |(_, slots)| slots.keys().copied().collect());
+                self.world.clear_slots(*address, before.into_iter());
+            }
+        }
+    }
+
+    /// The proof for an account, the root of its slots, and for each slot its value and its proof. Without the account they prove that.
+    pub fn prove(&self, address: &Address, slots: &[Hash]) -> (Vec<Vec<u8>>, Hash, Vec<(U256, Vec<Vec<u8>>)>) {
+        let nothing = BTreeMap::new();
+        let own = self.accounts.get(address).map(|(_, slots)| slots);
+        let tree = values(own.unwrap_or(&nothing));
+        let of_slot = |slot: &Hash| (own.and_then(|own| own.get(slot)).copied().unwrap_or(U256::ZERO), proof(&tree, slot));
+        (proof(&all(&self.accounts), address), if own.is_some() { of(&tree) } else { [0; 32] }, slots.iter().map(of_slot).collect())
     }
 
     /// Ends the block that ran, and gives the root after it.
@@ -68,30 +143,38 @@ impl State {
 
 /// Of all accounts, each from the beginning.
 pub fn root(accounts: &BTreeMap<Address, Whole>) -> Hash {
-    let mut items = Vec::new();
+    of(&all(accounts))
+}
+
+/// What the tree has: the hashes of the addresses, and the encoded accounts.
+fn all(accounts: &BTreeMap<Address, Whole>) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let mut items = BTreeMap::new();
     for (address, (account, slots)) in accounts {
-        let mut values = Vec::new();
-        for (slot, value) in slots {
-            let mut bytes = Writer::new();
-            bytes.u256(*value);
-            values.push((keccak256(slot), bytes.finish()));
-        }
         let mut fields = Writer::new();
         fields.u64(account.nonce);
         fields.u256(account.balance);
-        fields.string(&of(&values));
-        fields.string(&account.code_hash);
+        fields.string(&of(&values(slots)));
+        fields.string(if account.code_hash == EXISTS { &crypto::NO_CODE } else { &account.code_hash });
         let mut whole = Writer::new();
         whole.list(fields);
-        items.push((keccak256(address), whole.finish()));
+        items.insert(keccak256(address).to_vec(), whole.finish());
     }
-    of(&items)
+    items
 }
 
-fn of(items: &[(Hash, Vec<u8>)]) -> Hash {
-    let mut sorted: BTreeMap<Vec<u8>, &[u8]> = BTreeMap::new();
-    for (key, item) in items {
-        sorted.insert(key.to_vec(), item.as_slice());
-    }
-    trie::root(&sorted)
+fn values(slots: &BTreeMap<Hash, U256>) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let encoded = slots.iter().map(|(slot, value)| {
+        let mut bytes = Writer::new();
+        bytes.u256(*value);
+        (keccak256(slot).to_vec(), bytes.finish())
+    });
+    encoded.collect()
+}
+
+fn of(items: &BTreeMap<Vec<u8>, Vec<u8>>) -> Hash {
+    trie::root(&items.iter().map(|(key, item)| (key.clone(), item.as_slice())).collect())
+}
+
+fn proof(items: &BTreeMap<Vec<u8>, Vec<u8>>, key: &[u8]) -> Vec<Vec<u8>> {
+    trie::proof(&items.iter().map(|(key, item)| (key.clone(), item.as_slice())).collect(), &keccak256(key))
 }

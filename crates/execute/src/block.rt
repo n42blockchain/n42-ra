@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crypto::keccak256;
-use evm::{run_system, End, Fork, NotSupported, Rules, Source, Trace, Word};
+use evm::{run_system, End, Fork, Name, NotSupported, Rules, Source, Trace, Word, EXISTS};
 use prim::clock::timed;
 use prim::parts::{both, by_parts, in_parts, threads};
 use profile::number::U256;
@@ -27,6 +27,8 @@ pub struct Block<'a> {
     pub chain: u64,
     /// Whether it may have transactions of type 5.
     pub has_falcon: bool,
+    /// Whether Amsterdam's rules hold for it, and else Osaka's.
+    pub has_amsterdam: bool,
     pub parent: Hash,
     pub number: u64,
     pub time: u64,
@@ -93,7 +95,7 @@ pub const HISTORY: Address = address(0x0000f908, 0x27f1c53a10cb7a02335b175320002
 pub const WITHDRAWALS: Address = address(0x00000961, 0xef480eb55e80d19ad83579a64c007002);
 pub const CONSOLIDATIONS: Address = address(0x0000bbdd, 0xc7ce488642fb579f8b00f3a590007251);
 /// Where Ethereum's deposits are logged (EIP-6110). It has a code only if the genesis file gives it one.
-const DEPOSITS: Address = address(0x00000000, 0x219ab540356cbb839cbe05303d7705fa);
+pub const DEPOSITS: Address = address(0x00000000, 0x219ab540356cbb839cbe05303d7705fa);
 
 /// The first 4 bytes and the other 16.
 pub const fn address(high: u32, low: u128) -> Address {
@@ -162,8 +164,13 @@ pub(crate) struct Ran {
 }
 
 /// What the EVM knows of a block.
-pub fn head_of(block: &Block<'_>) -> evm::Block {
-    head_in(evm::Amsterdam, block)
+pub fn head_of(block: &Block<'_>) -> evm::Block<&'static Rules> {
+    head_in(rules_of(block.has_amsterdam), block)
+}
+
+/// The own chain runs no others.
+pub fn rules_of(has_amsterdam: bool) -> &'static Rules {
+    if has_amsterdam { &evm::AMSTERDAM } else { &evm::OSAKA }
 }
 
 /// The same with the rules of any fork.
@@ -185,18 +192,22 @@ pub fn head_in<F: Fork>(fork: F, block: &Block<'_>) -> evm::Block<F> {
 
 /// With one thread nothing runs ahead of its turn, as much of that may be for nothing.
 pub(crate) fn run(threads: usize, world: &mut World, block: &Block<'_>, known: &[Arc<Read>], plan: Option<Plan>) -> Result<Ran, Refusal> {
+    // Constants are faster than any of the rules.
+    if block.has_amsterdam { run_by(&head_in(evm::Amsterdam, block), threads, world, block, known, plan) } else { run_by(&head_of(block), threads, world, block, known, plan) }
+}
+
+fn run_by<F: Fork + Sync>(head: &evm::Block<F>, threads: usize, world: &mut World, block: &Block<'_>, known: &[Arc<Read>], plan: Option<Plan>) -> Result<Ran, Refusal> {
     let before = block.number.checked_sub(1).ok_or(Refusal::NotSupported("genesis"))?;
     if block.transactions.iter().filter(|bytes| bytes.first() == Some(&5)).count() as u64 > block.gas_limit / gas::FALCON_ROOM {
         return Err(Refusal::TooManyFalcon);
     }
     world.follow(before, block.parent);
-    let head = head_of(block);
-    begin(world, block, &head, &mut Places::new())?;
+    begin(world, block, head, &mut Places::new())?;
     if let Some(plan) = plan {
         let tips = plan.tips;
         if let Some((receipts, regular)) = timed("run: plain", || plan.carry_out(world, known)) {
             give_tip(world, block, tips);
-            return end(world, block, &head, Ran { ahead: receipts.len(), receipts, requests: Vec::new(), gas_used: regular });
+            return end(world, block, head, Ran { ahead: receipts.len(), receipts, requests: Vec::new(), gas_used: regular });
         }
     }
 
@@ -211,7 +222,7 @@ pub(crate) fn run(threads: usize, world: &mut World, block: &Block<'_>, known: &
         let first = world.new_marks(2 * batch.len());
         // To give back the memory of a batch takes long, so it is done beside the next one.
         let old = std::mem::take(&mut settled);
-        let (mut all, ()) = both(!old.is_empty(), || timed("run: tries", || try_all(world, block, &head, reads, &mut to_try)), || drop(old));
+        let (mut all, ()) = both(!old.is_empty(), || timed("run: tries", || try_all(world, block, head, reads, &mut to_try)), || drop(old));
         if timed("run: write", || settle_all(world, block, &mut gas, first, &mut all, &mut receipts)) {
             ahead += batch.len();
             settled = all;
@@ -219,24 +230,24 @@ pub(crate) fn run(threads: usize, world: &mut World, block: &Block<'_>, known: &
         }
         for (at, (transaction, tried)) in reads.iter().zip(all).enumerate() {
             let is_same = |(place, by): &(Place, Option<usize>)| tried_on(world.mark_of(place), first, *by);
-            let counts = tried.as_ref().is_some_and(|tried| has_room(block, &gas, tried.gas) && tried.read.iter().all(is_same));
+            let counts = tried.as_ref().is_some_and(|tried| has_room(block, head.fork.rules(), &gas, tried.gas) && tried.read.iter().all(is_same));
             world.set_mark(first + (if counts { at } else { batch.len() + at }) as u64);
             let done = match tried {
                 Some(tried) if counts => {
                     ahead += 1;
                     tried.done
                 }
-                _ => run_one(world, block, &head, &gas, receipts.len(), Read::clone(transaction), &mut Places::new())?,
+                _ => run_one(world, block, head, &gas, receipts.len(), Read::clone(transaction), &mut Places::new(), None)?,
             };
             receipts.push(settle(world, block, &mut gas, done));
         }
     }
 
-    end(world, block, &head, Ran { receipts, requests: Vec::new(), gas_used: gas.regular.max(gas.state), ahead })
+    end(world, block, head, Ran { receipts, requests: Vec::new(), gas_used: gas.regular.max(gas.state), ahead })
 }
 
 /// What a block does after its transactions.
-fn end(world: &mut World, block: &Block<'_>, head: &evm::Block, mut ran: Ran) -> Result<Ran, Refusal> {
+fn end<F: Fork>(world: &mut World, block: &Block<'_>, head: &evm::Block<F>, mut ran: Ran) -> Result<Ran, Refusal> {
     // EIP-7002 and EIP-7251.
     ran.requests = deposits(&ran.receipts)?;
     ran.requests.extend(collect(world, head, &[(1, WITHDRAWALS), (2, CONSOLIDATIONS)], &mut Places::new())?);
@@ -251,7 +262,10 @@ fn end(world: &mut World, block: &Block<'_>, head: &evm::Block, mut ran: Ran) ->
 
 /// EIP-4788 and EIP-2935. On Ethereum too, it doesn't matter whether these two succeed. What they read is added to `read`, also in the next two.
 pub fn begin<F: Fork>(world: &mut World, block: &Block<'_>, head: &evm::Block<F>, read: &mut Places) -> Result<(), Refusal> {
-    for (address, value) in [(BEACON_ROOTS, block.evidence_root), (HISTORY, block.parent)] {
+    for (fork, address, value) in [(Name::Cancun, BEACON_ROOTS, block.evidence_root), (Name::Prague, HISTORY, block.parent)] {
+        if head.fork.rules().name < fork {
+            continue;
+        }
         let (_, _, changes) = watch(world, read, |world| run_system(world, head, address, value.to_vec()))?;
         world.apply(changes);
     }
@@ -390,7 +404,7 @@ pub(crate) fn to_try(block: &Block<'_>) -> (u64, u64) {
 
 /// Runs the transactions of a batch side by side, but those of one sender one after the other, and changes nothing. `None` says that one has to run in its turn, whatever the reason.
 /// `left` is as `to_try` gives it.
-pub(crate) fn try_all(world: &World, block: &Block<'_>, head: &evm::Block, reads: &[impl Borrow<Read>], left: &mut (u64, u64)) -> Vec<Option<Tried>> {
+pub(crate) fn try_all<F: Fork + Sync>(world: &World, block: &Block<'_>, head: &evm::Block<F>, reads: &[impl Borrow<Read>], left: &mut (u64, u64)) -> Vec<Option<Tried>> {
     if reads.len() <= FEW {
         return reads.iter().map(|_| None).collect();
     }
@@ -445,7 +459,7 @@ pub struct BlockGas {
     pub state: u64,
 }
 
-/// Runs the transaction at `at`.
+/// Runs the transaction at `at`, with a trace if there is one.
 pub fn transact<F: Fork>(
     world: &mut World,
     block: &Block<'_>,
@@ -454,8 +468,10 @@ pub fn transact<F: Fork>(
     at: usize,
     transaction: Read,
     read: &mut Places,
+    trace: &mut Option<Trace>,
 ) -> Result<Receipt, Refusal> {
-    let done = run_one(world, block, head, gas, at, transaction, read)?;
+    let mut done = run_one(world, block, head, gas, at, transaction, read, trace.take())?;
+    *trace = done.trace.take();
     Ok(settle(world, block, gas, done))
 }
 
@@ -467,13 +483,19 @@ fn run_one<F: Fork>(
     at: usize,
     transaction: Read,
     read: &mut Places,
+    trace: Option<Trace>,
 ) -> Result<evm::Done, Refusal> {
     let transaction = check(world, world, block, head.fork.rules(), gas, transaction).map_err(|reason| Refusal::Transaction(at, reason))?;
-    Ok(watch(world, read, |world| evm::run(world, head, &transaction, None))?)
+    Ok(watch(world, read, |world| evm::run(world, head, &transaction, trace))?)
+}
+
+/// The same as `call` on the state itself, and adds what it read.
+pub fn call_on<F: Fork>(world: &World, head: &evm::Block<F>, transaction: Transaction, read: &mut Places) -> Result<evm::Done, Refusal> {
+    watch(world, read, |world| call(world, head, transaction, None))
 }
 
 /// Writes what a transaction did.
-fn settle(world: &mut World, block: &Block<'_>, gas: &mut BlockGas, mut done: evm::Done) -> Receipt {
+pub fn settle(world: &mut World, block: &Block<'_>, gas: &mut BlockGas, mut done: evm::Done) -> Receipt {
     let receipt = receipt(gas, &mut done);
     world.apply(done.changes);
     give_tip(world, block, from_word(done.reward));
@@ -500,7 +522,7 @@ fn give_tip(world: &mut World, block: &Block<'_>, tip: U256) {
 pub(crate) fn settle_all(world: &mut World, block: &Block<'_>, gas: &mut BlockGas, first: u64, all: &mut [Option<Tried>], receipts: &mut Vec<Receipt>) -> bool {
     let (mut after, mut tips) = (gas.clone(), U256::from_u64(0));
     let good: Vec<&Tried> = all.iter().flatten().take_while(|tried| {
-        let is_simple = has_room(block, &after, tried.gas) && tried.done.changes.codes.is_empty() && tried.read.iter().all(|((address, _), _)| *address != block.maker);
+        let is_simple = has_room(block, rules_of(block.has_amsterdam), &after, tried.gas) && tried.done.changes.codes.is_empty() && tried.read.iter().all(|((address, _), _)| *address != block.maker);
         after.regular += tried.done.regular;
         after.state += tried.done.state;
         tips = tips.add(from_word(tried.done.reward)).unwrap_or(U256::MOST);
@@ -516,19 +538,19 @@ pub(crate) fn settle_all(world: &mut World, block: &Block<'_>, gas: &mut BlockGa
 }
 
 /// Whether the rest of the block has room for a transaction with this much gas.
-fn has_room(block: &Block<'_>, gas: &BlockGas, wanted: u64) -> bool {
-    wanted.min(gas::MOST_REGULAR) <= block.gas_limit.saturating_sub(gas.regular) && wanted <= block.gas_limit.saturating_sub(gas.state)
+fn has_room(block: &Block<'_>, rules: &Rules, gas: &BlockGas, wanted: u64) -> bool {
+    wanted.min(rules.most_regular) <= block.gas_limit.saturating_sub(gas.regular) && wanted <= block.gas_limit.saturating_sub(gas.state)
 }
 
 /// Checks all that must hold before it runs. `state` is `world`, or that after some other transactions.
 fn check(world: &World, state: &dyn Source, block: &Block<'_>, rules: &Rules, gas: &BlockGas, transaction: Read) -> Result<evm::Transaction, Invalid> {
     let transaction = transaction.map_err(Invalid::Alone)?;
     transaction.check_by(rules, block.base_fee, block.gas_limit).map_err(Invalid::Alone)?;
-    if !has_room(block, gas, transaction.gas) {
+    if !has_room(block, rules, gas, transaction.gas) {
         return Err(Invalid::BlockGas);
     }
     let sender = state.account(&transaction.sender);
-    if sender.code_hash != no_account().code_hash && !world.is_delegated(&sender.code_hash) {
+    if ![no_account().code_hash, EXISTS].contains(&sender.code_hash) && (rules.name < Name::Prague || !world.is_delegated(&sender.code_hash)) {
         return Err(Invalid::Contract);
     }
     if sender.nonce != transaction.nonce {
@@ -538,12 +560,12 @@ fn check(world: &World, state: &dyn Source, block: &Block<'_>, rules: &Rules, ga
 }
 
 /// Runs a transaction of which only the sender's name is known, and changes nothing. If it offers no fee, it pays none.
-pub fn call<S: Source>(state: &S, head: &evm::Block, transaction: Transaction, trace: Option<Trace>) -> Result<evm::Done, Refusal> {
+pub fn call<S: Source, F: Fork>(state: &S, head: &evm::Block<F>, transaction: Transaction, trace: Option<Trace>) -> Result<evm::Done, Refusal> {
     let base_fee = if transaction.fee.is_zero() { transaction.fee } else { from_word(head.base_fee) };
     let wrong = |reason| Refusal::Transaction(0, reason);
-    transaction.check(base_fee, head.gas_limit).map_err(|error| wrong(Invalid::Alone(error)))?;
+    transaction.check_by(head.fork.rules(), base_fee, head.gas_limit).map_err(|error| wrong(Invalid::Alone(error)))?;
     let balance = from_word(state.account(&transaction.sender).balance);
-    Ok(evm::run(state, head, &ready(&evm::AMSTERDAM, transaction, balance, base_fee).map_err(wrong)?, trace)?)
+    Ok(evm::run(state, head, &ready(head.fork.rules(), transaction, balance, base_fee).map_err(wrong)?, trace)?)
 }
 
 /// The transaction as the EVM takes it, if the sender can pay for it.
@@ -575,6 +597,7 @@ pub(crate) fn ready(rules: &Rules, transaction: Transaction, balance: U256, base
         gas: transaction.gas,
         price: to_word(price),
         tip: to_word(tip),
+        blob_fee: to_word(transaction.blobs.fee),
         blobs: transaction.blobs.hashes,
     })
 }

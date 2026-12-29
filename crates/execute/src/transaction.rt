@@ -6,7 +6,7 @@ use profile::rlp::{Reader, RlpError, Writer};
 use profile::{Address, Hash};
 use secp::Signature;
 
-use evm::{Rules, AMSTERDAM};
+use evm::{Name, Rules};
 
 use crate::gas;
 
@@ -99,6 +99,7 @@ pub struct Transaction {
     pub authorizations: Vec<Authorization>,
     /// Whether the signature covers the chain. Only a type 0 may leave it out.
     pub names_chain: bool,
+    pub has_high_s: bool,
     pub blobs: Blobs,
 }
 
@@ -108,22 +109,22 @@ impl Transaction {
         Transaction::read_own(&[bytes], chain, false).remove(0)
     }
 
-    /// Those of Ethereum, where type 3 is valid too.
+    /// Those of Ethereum, where type 3 is valid too. A type 0 may have a high s, which `check_by` refuses since EIP-2.
     pub fn read_with_blobs(all: &[impl AsRef<[u8]>], chain: u64) -> Vec<Result<Transaction, TransactionError>> {
-        Transaction::read_those(all, chain, &[1, 2, 3, 4])
+        Transaction::read_those(all, chain, &[1, 2, 3, 4], true)
     }
 
     /// The same for many, which is faster than one by one. `has_falcon` says whether that block may have type 5.
     pub fn read_own(all: &[impl AsRef<[u8]>], chain: u64, has_falcon: bool) -> Vec<Result<Transaction, TransactionError>> {
-        Transaction::read_those(all, chain, if has_falcon { &[1, 2, 4, 5] } else { &[1, 2, 4] })
+        Transaction::read_those(all, chain, if has_falcon { &[1, 2, 4, 5] } else { &[1, 2, 4] }, false)
     }
 
     /// Those of all types, to show them. This doesn't say that any chain allows them.
     pub fn read_any(bytes: &[u8], chain: u64) -> Result<Transaction, TransactionError> {
-        Transaction::read_those(&[bytes], chain, &[1, 2, 3, 4, 5]).remove(0)
+        Transaction::read_those(&[bytes], chain, &[1, 2, 3, 4, 5], true).remove(0)
     }
 
-    fn read_those(all: &[impl AsRef<[u8]>], chain: u64, kinds: &[u8]) -> Vec<Result<Transaction, TransactionError>> {
+    fn read_those(all: &[impl AsRef<[u8]>], chain: u64, kinds: &[u8], is_any_s: bool) -> Vec<Result<Transaction, TransactionError>> {
         let mut signatures = Vec::with_capacity(all.len());
         let mut reads: Vec<Result<Transaction, TransactionError>> = Vec::with_capacity(all.len());
         for bytes in all {
@@ -132,7 +133,7 @@ impl Transaction {
                 reads.push(Transaction::read_falcon(bytes, chain));
                 continue;
             }
-            reads.push(Transaction::read_signed(bytes, chain, kinds).map(|(transaction, signature)| {
+            reads.push(Transaction::read_signed(bytes, chain, kinds, is_any_s).map(|(transaction, signature)| {
                 signatures.push(signature);
                 transaction
             }));
@@ -186,6 +187,7 @@ impl Transaction {
             access,
             authorizations: Vec::new(),
             names_chain: true,
+            has_high_s: false,
             blobs: Blobs::default(),
         };
         let mut signed = transaction.typed_fields(chain);
@@ -199,10 +201,10 @@ impl Transaction {
     }
 
     /// Leaves the sender open.
-    fn read_signed(bytes: &[u8], chain: u64, kinds: &[u8]) -> Result<(Transaction, Signature), TransactionError> {
+    fn read_signed(bytes: &[u8], chain: u64, kinds: &[u8], is_any_s: bool) -> Result<(Transaction, Signature), TransactionError> {
         let first = *bytes.first().ok_or(TransactionError::Rlp(RlpError::Truncated))?;
         if first >= 0xc0 {
-            return Transaction::read_legacy(bytes, chain);
+            return Transaction::read_legacy(bytes, chain, is_any_s);
         }
         if !kinds.contains(&first) {
             return Err(TransactionError::Type);
@@ -248,6 +250,7 @@ impl Transaction {
             access,
             authorizations,
             names_chain: true,
+            has_high_s: false,
             blobs,
         };
         let mut signed = vec![first];
@@ -258,7 +261,7 @@ impl Transaction {
         Ok((transaction, signature))
     }
 
-    fn read_legacy(bytes: &[u8], chain: u64) -> Result<(Transaction, Signature), TransactionError> {
+    fn read_legacy(bytes: &[u8], chain: u64, is_any_s: bool) -> Result<(Transaction, Signature), TransactionError> {
         let mut whole = Reader::new(bytes);
         let mut fields = whole.list()?;
         whole.finish()?;
@@ -294,7 +297,9 @@ impl Transaction {
         };
         let mut signed = Writer::new();
         signed.list(list);
-        let signature = signature(&signed.finish(), r, s, is_odd)?;
+        let signed = signed.finish();
+        let has_high_s = is_any_s && !secp::is_low(&s.to_bytes());
+        let signature = if has_high_s { Signature { hash: keccak256(&signed), r: r.to_bytes(), s: s.to_bytes(), is_odd } } else { signature(&signed, r, s, is_odd)? };
         let transaction = Transaction {
             kind: 0,
             hash: keccak256(bytes),
@@ -309,6 +314,7 @@ impl Transaction {
             access: Vec::new(),
             authorizations: Vec::new(),
             names_chain,
+            has_high_s,
             blobs: Blobs::default(),
         };
         Ok((transaction, signature))
@@ -373,12 +379,18 @@ impl Transaction {
     }
 
     /// Checks what needs no state. `gas_limit` is the block's.
-    pub fn check(&self, base_fee: U256, gas_limit: u64) -> Result<(), TransactionError> {
-        self.check_by(&AMSTERDAM, base_fee, gas_limit)
-    }
-
-    /// The same by the rules of any fork.
     pub fn check_by(&self, rules: &Rules, base_fee: U256, gas_limit: u64) -> Result<(), TransactionError> {
+        // Type 5 is no matter of a fork of Ethereum. Whoever reads it says whether the block may have it.
+        if self.kind > rules.last_kind && self.kind != 5 {
+            return Err(TransactionError::Type);
+        }
+        if self.has_high_s && rules.name >= Name::Homestead {
+            return Err(TransactionError::Signature);
+        }
+        // EIP-155.
+        if self.names_chain && rules.name < Name::Spurious {
+            return Err(TransactionError::Chain);
+        }
         if self.kind == 4 && (self.to.is_none() || self.authorizations.is_empty()) {
             return Err(TransactionError::Authorizations);
         }

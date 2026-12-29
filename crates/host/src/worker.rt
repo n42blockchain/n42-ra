@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crypto::keccak256;
-use execute::block::{read_all, Outcome, Read, Refusal};
+use execute::block::{read_all, rules_of, Outcome, Read, Refusal};
 use execute::branches::{BranchError, Branches};
 use execute::include;
 use execute::plain::Plan;
@@ -139,7 +139,8 @@ impl<D: Disk> Worker<D> {
         let (checks, tip, known, world) = chain.into_parts();
         let hash = tip.head.hash();
         let settings = &checks.genesis.settings;
-        let pool = Pool::new(settings.chain, Limits::usual(settings.gas_limit));
+        let mut pool = Pool::new(settings.chain, Limits::usual(settings.gas_limit));
+        pool.has_amsterdam = settings.has_amsterdam(0);
         let mut worker = Worker {
             checks,
             branches: Branches::new(world, hash, tip.head.number),
@@ -449,7 +450,7 @@ impl<D: Disk> Worker<D> {
                 Err(error) => return self.failed(error),
             };
             reads = read_all(&block.transactions, self.checks.genesis.settings.chain, self.checks.genesis.settings.has_falcon(block.header.number)).into_iter().map(Arc::new).collect();
-            if let Err(problem) = include::check(world, &reads, block.header.base_fee, block.header.gas_limit) {
+            if let Err(problem) = include::check(world, &reads, rules_of(self.checks.genesis.settings.has_amsterdam(block.header.time)), block.header.base_fee, block.header.gas_limit) {
                 return self.refuse(hash, &no_vote(&problem));
             }
         }
@@ -680,8 +681,8 @@ impl<D: Disk> Worker<D> {
     /// Takes a transaction for blocks of its own, if it can come on the newest block that has run here.
     pub fn add_transaction(&mut self, bytes: &[u8]) -> Result<Hash, PoolError> {
         // Two at one height are rare, and what is wrong for one of them shows when a block gets made.
-        let newest = self.tips.iter().max_by_key(|(hash, tip)| (tip.head.number, **hash)).map(|(hash, tip)| (*hash, tip.head.number, tip.head.next_base_fee()));
-        let Some((newest, number, Some(base_fee))) = newest else { return Err(PoolError::Full) };
+        let newest = self.tips.iter().max_by_key(|(hash, tip)| (tip.head.number, **hash)).map(|(hash, tip)| (*hash, tip.head.number, tip.head.time, tip.head.next_base_fee()));
+        let Some((newest, number, time, Some(base_fee))) = newest else { return Err(PoolError::Full) };
         let world = match self.branches.world(&newest) {
             Ok(world) => world,
             Err(error) => {
@@ -689,7 +690,10 @@ impl<D: Disk> Worker<D> {
                 return Err(PoolError::Full);
             }
         };
-        self.pool.has_falcon = self.checks.genesis.settings.has_falcon(number + 1);
+        let settings = &self.checks.genesis.settings;
+        self.pool.has_falcon = settings.has_falcon(number + 1);
+        // The next block comes after this time, or later.
+        self.pool.follow(settings.has_amsterdam(time.saturating_add(settings.interval_ms / 1000)));
         self.pool.add(bytes, world, base_fee)
     }
 
@@ -748,7 +752,7 @@ impl<D: Disk> Worker<D> {
     /// `proof` is the certificate of the newest commit that the leader knows. The time is the start of the slot at `now`.
     pub fn build(&mut self, view: u64, parent: &Hash, proof: &Certificate, now: Time, seal: &Seal<'_>) -> Result<Link, String> {
         if self.line.is_some() {
-            let (transactions, reads) = timed("choose", || self.choose(parent))?;
+            let (transactions, reads) = timed("choose", || self.choose(parent, now))?;
             let block = self.unsealed(transactions, view, parent, proof, now)?;
             let tip = self.tips.get(parent).ok_or("the parent hasn't run")?;
             self.checks.check_unsealed(tip, &block.header).map_err(|problem| problem.what)?;
@@ -761,7 +765,7 @@ impl<D: Disk> Worker<D> {
             return made;
         }
         for _ in 0..TRIES {
-            let (transactions, reads) = self.choose(parent)?;
+            let (transactions, reads) = self.choose(parent, now)?;
             if transactions.is_empty() {
                 break;
             }
@@ -785,7 +789,14 @@ impl<D: Disk> Worker<D> {
         self.build_with(Vec::new(), view, parent, proof, now, seal)
     }
 
-    fn choose(&mut self, parent: &Hash) -> Result<(Vec<Vec<u8>>, Vec<Arc<Read>>), String> {
+    /// The time of a block that is made now: the start of the slot, in seconds.
+    fn time_at(&self, now: Time) -> Result<u64, String> {
+        let start = self.checks.genesis.header.time.saturating_mul(1000);
+        let since = now.checked_sub(start).ok_or("the clock is before genesis")?;
+        Ok((start + since - since % self.checks.genesis.settings.interval_ms.max(1)) / 1000)
+    }
+
+    fn choose(&mut self, parent: &Hash, now: Time) -> Result<(Vec<Vec<u8>>, Vec<Arc<Read>>), String> {
         if let Some(line) = &self.line {
             // All blocks here that aren't final are its own.
             let (mut after, mut at) = (0, parent);
@@ -794,6 +805,8 @@ impl<D: Disk> Worker<D> {
             }
             return Ok(line.choose(after, self.checks.genesis.settings.gas_limit));
         }
+        let has_amsterdam = self.checks.genesis.settings.has_amsterdam(self.time_at(now)?);
+        self.pool.follow(has_amsterdam);
         if self.pool.len() == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -840,9 +853,7 @@ impl<D: Disk> Worker<D> {
     fn unsealed(&self, transactions: Vec<Vec<u8>>, view: u64, parent: &Hash, proof: &Certificate, now: Time) -> Result<Recorded, String> {
         let tip = self.tips.get(parent).ok_or("the parent hasn't run")?;
         let settings = &self.checks.genesis.settings;
-        let start = self.checks.genesis.header.time.saturating_mul(1000);
-        let since = now.checked_sub(start).ok_or("the clock is before genesis")?;
-        let time = (start + since - since % settings.interval_ms.max(1)) / 1000;
+        let time = self.time_at(now)?;
         let maker = self.checks.leader(view);
         let rewards = settings.rewards(maker);
         let mut extra = [&b"N42H"[..], &view.to_le_bytes()].concat();
@@ -879,7 +890,7 @@ impl<D: Disk> Worker<D> {
     /// before the run, as they need the state after the parent, and to go back to it later takes long.
     fn build_beside(&mut self, mut block: Recorded, reads: Vec<Arc<Read>>, seal: &Seal<'_>) -> Result<Link, String> {
         let world = self.branches.world(&block.header.parent).map_err(|error| format!("the state after the parent: {error:?}"))?;
-        let plan = timed("plan", || include::plan(world, &reads, &block.header.maker, block.header.base_fee, block.header.gas_limit)).map_err(|problem| format!("the line has what a block can't have: {}", no_vote(&problem)))?;
+        let plan = timed("plan", || include::plan(world, &reads, rules_of(self.checks.genesis.settings.has_amsterdam(block.header.time)), &block.header.maker, block.header.base_fee, block.header.gas_limit)).map_err(|problem| format!("the line has what a block can't have: {}", no_vote(&problem)))?;
         let (ran, first) = timed("make", || self.make(&mut block, &reads, plan))?;
         timed("seal", || put_seal(&mut block, seal))?;
         // Its lists are those that the roots in the header were made of. What gets out is written from this too, header and all.

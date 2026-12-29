@@ -1,7 +1,7 @@
 //! With the faulty disk, and the blocks that the other clients made. What `follow` makes of these is right, so that is
 //! what is compared.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::read_to_string;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -494,10 +494,77 @@ fn transactions_with_falcon_come_from_their_block_on() {
         }
     }
     assert!(without.refusals.last().unwrap().contains("tx_type"), "{:?}", without.refusals);
+    // The pool takes them for the block after the newest one, but one on an older parent comes too early for them.
+    let mut early = start(&three(4), Some(2));
+    let before = early.last_final();
+    let mut count = |view| {
+        let now = (before.time + 8) * 1000;
+        let link = early.build(view, &before.hash, &Certificate::Start, now, &|_| [0; SEAL_BYTES]).unwrap();
+        assert_eq!(early.check(&link.hash, now), Verdict::Good, "{:?}", early.refusals);
+        let _ = early.add_transaction(&transfers[0]);
+        let bytes = early.bytes(&link.hash).unwrap();
+        (early.checks().read(&bytes, body::header(&bytes).unwrap()).unwrap().transactions.len(), early.pool().len())
+    };
+    assert_eq!((count(1), count(2)), ((0, 1), (0, 1)));
     // They also run again after a start.
     drop(worker);
     let mut worker = start(&disks, Some(3));
     assert_eq!((worker.last_final().hash, worker.world(&parent.hash).unwrap().account(&sender).nonce), (parent.hash, transfers.len() as u64));
+}
+
+/// Amsterdam begins with the second block. One that pays too little for its data by its rules is in the block before, and doesn't stop a later one.
+#[test]
+fn blocks_go_over_to_amsterdam_at_its_time() {
+    let mut accounts = [1u8, 2, 3].map(|seed| crate::transfer::Account::new(secp::SecretKey::from_bytes(&[seed; 32]).unwrap()).unwrap());
+    let chain = own().settings.chain;
+    let [much, again] = [0; 2].map(|_| accounts[0].send(chain, &[9; 20], 0, 61_000, &[1; 1000]).unwrap());
+    let little = accounts[1].send(chain, &accounts[0].address.clone(), 0, 15_000, &[]).unwrap();
+    let usual = accounts[2].send(chain, &[9; 20], 0, 50_000, &[]).unwrap();
+    let start = |seed: u64, osaka: u64| {
+        let mut genesis = own();
+        genesis.settings.osaka_from = genesis.header.time + osaka;
+        genesis.settings.amsterdam_from = genesis.header.time + 16;
+        genesis.header.extra = genesis.settings.digest().to_vec();
+        for account in &accounts {
+            let rich = Account { nonce: 0, balance: U256::from_u64(u64::MAX), code_hash: profile::account::NO_CODE };
+            genesis.accounts.insert(account.address, Funded { account: rich, code: Vec::new(), storage: BTreeMap::new() });
+        }
+        let disks = three(seed);
+        let mut worker = Worker::open(disks[0].clone(), disks[1].clone(), disks[2].clone(), trusting_chain(genesis, |_, _, root| Some(*root)), SIZES).unwrap().worker;
+        assert!(worker.add_transaction(&little).is_err());
+        worker.add_transaction(&much).unwrap();
+        worker.add_transaction(&usual).unwrap();
+        worker
+    };
+    let build = |worker: &mut Worker<FaultyDisk>, view: u64, parent: &Hash, proof: &Certificate, time: u64| {
+        let link = worker.build(view, parent, proof, time * 1000, &|_| [0; SEAL_BYTES]).unwrap();
+        assert_eq!(worker.check(&link.hash, time * 1000), Verdict::Good, "{:?}", worker.refusals);
+        let bytes = worker.bytes(&link.hash).unwrap();
+        (link.hash, worker.checks().read(&bytes, body::header(&bytes).unwrap()).unwrap().transactions, bytes)
+    };
+    // The last slot before it, and then the first with its rules.
+    let (mut worker, mut other) = (start(0, 8), start(1, 8));
+    let genesis = worker.last_final();
+    let (first, transactions, bytes_of_first) = build(&mut worker, 1, &genesis.hash, &Certificate::Start, genesis.time + 8);
+    assert_eq!(transactions.iter().collect::<BTreeSet<_>>(), BTreeSet::from([&much, &usual]));
+    assert_eq!(other.arrived(&bytes_of_first).unwrap().hash, first);
+    assert_eq!(other.check(&first, (genesis.time + 8) * 1000), Verdict::Good, "{:?}", other.refusals);
+    worker.commit(&[first], &proof(1, first)).unwrap();
+    assert!(worker.add_transaction(&again).is_err());
+    worker.add_transaction(&little).unwrap();
+    let (second, transactions, bytes) = build(&mut worker, 2, &first, &proof(1, first), genesis.time + 16);
+    assert_eq!(transactions, [little.clone()]);
+    assert_eq!(other.arrived(&bytes).unwrap().hash, second);
+    assert_eq!(other.check(&second, (genesis.time + 16) * 1000), Verdict::Good, "{:?}", other.refusals);
+    // No block has a time before Osaka, neither one of its own nor one that comes.
+    let mut early = start(3, 9);
+    let what = early.build(1, &early.last_final().hash, &Certificate::Start, (genesis.time + 8) * 1000, &|_| [0; SEAL_BYTES]).unwrap_err();
+    assert!(what.contains("when Osaka begins"), "{what}");
+    assert!(early.arrived(&bytes_of_first).is_err_and(|what| what.contains("when Osaka begins")));
+    // Without a block before that time, what waits is judged only when the first one is made.
+    let mut late = start(2, 8);
+    let (_, transactions, _) = build(&mut late, 2, &genesis.hash, &Certificate::Start, genesis.time + 16);
+    assert_eq!((transactions, late.waiting(), late.refusals.len()), (vec![usual], 1, 0));
 }
 
 /// With the real seals and the real committee: a leader that seals another root of the evidence gets no vote, and nobody
@@ -656,10 +723,15 @@ fn a_true_seal_brings_no_wrong_block_in() {
     let seal = sealer(4)(&first.header.seal_hash().unwrap());
     let length = first.header.extra.len();
     first.header.extra[length - SEAL_BYTES..].copy_from_slice(&seal);
+    // Nor one that another member made in this view and sealed itself.
+    let mut early = block.clone();
+    early.header.maker = other.checks().leader(5);
+    let seal = sealer(5)(&early.header.seal_hash().unwrap());
+    early.header.extra[length - SEAL_BYTES..].copy_from_slice(&seal);
     let more = Recorded { transactions: vec![vec![2; 9]], ..block.clone() };
     let mut generous = block.clone();
     generous.rewards[0].0[0] ^= 1;
-    for (wrong, why) in [(first, "genesis"), (more, "transactions have another root"), (generous, "rewards are")] {
+    for (wrong, why) in [(first, "genesis"), (early, "another member leads"), (more, "transactions have another root"), (generous, "rewards are")] {
         let what = other.arrived(&body::write(&wrong)).unwrap_err();
         assert!(what.contains(why), "{what}");
         assert_eq!(other.counts(), (0, 0));
@@ -956,6 +1028,7 @@ fn the_calls_of_the_load_write_their_slots() {
         let block = execute::block::Block {
             chain,
             has_falcon: false,
+            has_amsterdam: true,
             number,
             time: number,
             parent: [number as u8; 32],
@@ -1085,6 +1158,7 @@ fn a_block_that_runs_side_by_side_ends_the_same() {
             execute::block::execute(world, &execute::block::Block {
                 chain,
                 has_falcon: false,
+                has_amsterdam: true,
                 number,
                 time: number,
                 parent: [number as u8; 32],

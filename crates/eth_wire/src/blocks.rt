@@ -1,0 +1,158 @@
+//! Questions for headers and bodies of blocks, and their answers, as `eth` has them since version 66.
+//!
+//! Whether a header follows from the one before it, and whether it is the one that was wanted, is for the caller to check.
+
+use crypto::keccak256;
+use eth_block::body::{self, items, write_transactions, Block};
+use eth_block::header::Header;
+use profile::number::U256;
+use profile::rlp::{Reader, RlpError, Writer};
+use profile::trie::list_root;
+use profile::Hash;
+
+use crate::message::list;
+use crate::Refused;
+
+pub const GET_HEADERS: u8 = 3;
+pub const HEADERS: u8 = 4;
+/// `eth::ask` and `eth::asked` are for this one.
+pub const GET_BODIES: u8 = 5;
+pub const BODIES: u8 = 6;
+
+/// How many headers a question gets at most.
+pub const MOST_HEADERS: u64 = 1024;
+/// How many transactions one body may have, for else a message of empty ones would take many times its length in memory. A block with more needs
+/// over 1,000,000,000 gas.
+const MOST_ITEMS: usize = 1 << 16;
+const MOST_OMMERS: usize = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Start {
+    Number(u64),
+    Hash(Hash),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HeaderQuestion {
+    pub start: Start,
+    pub most: u64,
+    /// How many blocks lie between one header and the next.
+    pub skip: u64,
+    /// Whether the numbers fall.
+    pub falls: bool,
+}
+
+pub fn ask_headers(id: u64, question: &HeaderQuestion) -> Vec<u8> {
+    let (mut all, mut items) = (Writer::new(), Writer::new());
+    match question.start {
+        Start::Number(number) => items.u64(number),
+        Start::Hash(hash) => items.string(&hash),
+    }
+    items.u64(question.most);
+    items.u64(question.skip);
+    items.u64(question.falls as u64);
+    all.u64(id);
+    all.list(items);
+    list(all)
+}
+
+/// The id and the question, with `MOST_HEADERS` if it asks for more. An answer may be shorter than that anyway.
+pub fn asked_headers(data: &[u8]) -> Result<(u64, HeaderQuestion), Refused> {
+    question(data).map_err(|_| Refused)
+}
+
+fn question(data: &[u8]) -> Result<(u64, HeaderQuestion), RlpError> {
+    let mut all = Reader::new(data).list()?;
+    let (id, mut items) = (all.u64()?, all.list()?);
+    all.finish()?;
+    let start = items.string()?;
+    let start = match <Hash>::try_from(start) {
+        Ok(hash) => Start::Hash(hash),
+        Err(_) if start.first() == Some(&0) => return Err(RlpError::NotShortest),
+        Err(_) => Start::Number(U256::from_bytes(start).and_then(|number| number.to_u64()).ok_or(RlpError::Size)?),
+    };
+    let (most, skip, falls) = (items.u64()?.min(MOST_HEADERS), items.u64()?, items.u64()?);
+    items.finish()?;
+    if falls > 1 { Err(RlpError::Size) } else { Ok((id, HeaderQuestion { start, most, skip, falls: falls == 1 })) }
+}
+
+/// These headers in the order of the question, or fewer.
+pub fn headers(id: u64, headers: &[Header]) -> Vec<u8> {
+    let (mut all, mut items) = (Writer::new(), Writer::new());
+    headers.iter().for_each(|header| items.encoded(&header.encode()));
+    all.u64(id);
+    all.list(items);
+    list(all)
+}
+
+/// The id and the headers. `most` is how many were asked for.
+pub fn read_headers(data: &[u8], most: usize) -> Result<(u64, Vec<Header>), Refused> {
+    header_items(data, most).map_err(|_| Refused)
+}
+
+fn header_items(data: &[u8], most: usize) -> Result<(u64, Vec<Header>), RlpError> {
+    let mut all = Reader::new(data).list()?;
+    let (id, items) = (all.u64()?, all.list()?);
+    all.finish()?;
+    Ok((id, body::headers(items, most)?))
+}
+
+/// The bodies of these blocks, in the order of the question. Those that aren't here are left out.
+pub fn bodies(id: u64, blocks: &[Block]) -> Vec<u8> {
+    let (mut all, mut items) = (Writer::new(), Writer::new());
+    for block in blocks {
+        let mut body = Writer::new();
+        block.write_body(&mut body);
+        items.list(body);
+    }
+    all.u64(id);
+    all.list(items);
+    list(all)
+}
+
+/// These transactions as an answer, those with blobs in the form that has them.
+pub fn pooled(id: u64, transactions: &[Vec<u8>]) -> Vec<u8> {
+    let mut all = Writer::new();
+    all.u64(id);
+    all.list(write_transactions(transactions));
+    list(all)
+}
+
+/// `most` is how many were asked for.
+pub fn read_pooled(data: &[u8], most: usize) -> Result<Vec<Vec<u8>>, Refused> {
+    pooled_items(data, most).map_err(|_| Refused)
+}
+
+fn pooled_items(data: &[u8], most: usize) -> Result<Vec<Vec<u8>>, RlpError> {
+    let mut all = Reader::new(data).list()?;
+    all.u64()?;
+    let transactions = items(all.list()?, most)?;
+    all.finish()?;
+    Ok(transactions)
+}
+
+/// The id and the blocks. `headers` are those whose bodies were asked for, and each body belongs to one of them, in their order.
+pub fn read_bodies(data: &[u8], headers: &[Header]) -> Result<(u64, Vec<Block>), Refused> {
+    let (id, blocks) = body_items(data, headers).map_err(|_| Refused)?;
+    // Then nothing is left over, and no list stands there as a string, nor a string as a list.
+    if bodies(id, &blocks) != data { Err(Refused) } else { Ok((id, blocks)) }
+}
+
+fn body_items(data: &[u8], headers: &[Header]) -> Result<(u64, Vec<Block>), RlpError> {
+    let mut all = Reader::new(data).list()?;
+    let (id, mut rest, mut headers, mut blocks) = (all.u64()?, all.list()?, headers.iter(), Vec::new());
+    while !rest.is_at_end() {
+        let mut body = rest.list()?;
+        let transactions = items(body.list()?, MOST_ITEMS)?;
+        let ommers = body.string_or_list()?;
+        let its_ommers = keccak256(ommers);
+        let ommers = body::headers(Reader::new(ommers).list()?, MOST_OMMERS)?;
+        let withdrawals = if body.is_at_end() { None } else { Some(items(body.list()?, MOST_ITEMS)?) };
+        // The roots are worked out once for each body, however many headers there are.
+        let roots = (list_root(&transactions), its_ommers, withdrawals.as_ref().map(|all| list_root(all)));
+        let is_its = |header: &&Header| (header.transactions_root, header.ommers, (header.fields > 16).then_some(header.withdrawals_root)) == roots;
+        let header = headers.find(is_its).ok_or(RlpError::Size)?.clone();
+        blocks.push(Block { header, transactions, ommers, withdrawals: withdrawals.unwrap_or_default() });
+    }
+    Ok((id, blocks))
+}

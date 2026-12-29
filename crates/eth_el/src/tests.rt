@@ -1,18 +1,33 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use crypto::keccak256;
+use crypto::{keccak256, sha256};
+use eth_block::blobs::{write, Blob};
 use eth_block::body::Block;
-use eth_block::engine::Engine;
-use eth_block::run::{make, BUILDER_DEPOSITS, BUILDER_EXITS};
+use eth_block::engine::{field, list, Engine, Status};
+use eth_block::header::Header;
+use eth_block::run::{make, read_withdrawal, BUILDER_DEPOSITS, BUILDER_EXITS};
+use eth_block::state::State;
 use execute::block::{CONSOLIDATIONS, WITHDRAWALS};
 use execute::transaction::Transaction;
-use profile::rlp::Writer;
+use eth_wire::blocks::{ask_headers, bodies, pooled, HeaderQuestion, Start, BODIES, GET_BODIES, GET_HEADERS};
+use eth_wire::eth::{ask, asked, news, status, Range, GET_POOLED, NEWS, POOLED, STATUS};
+use eth_wire::message::{read, Message};
+use eth_wire::fork::{Chain, ForkId};
+use profile::Hash;
+use profile::json::{parse, parse_escaped, Json};
+use profile::number::U256;
+use profile::rlp::{Reader, Writer};
+use profile::trie::list_root;
 use rpc::http::Service;
 use rpc::shape::data;
+use secp::SecretKey;
 
 use crate::answer::Answers;
+use crate::peer::{blocks_for, chain, headers_for, meet, node, run, start, unknown, Peer, MOST_BLOCKS, MOST_CALLERS};
 use crate::{genesis, token};
 
 #[test]
@@ -31,16 +46,27 @@ fn a_token_needs_the_secret_and_the_time() {
 }
 
 #[test]
-fn a_genesis_needs_osaka_from_the_first_block() {
+fn a_genesis_gives_the_forks() {
     let blobs = r#"{"bpo2":{"target":14,"max":21,"baseFeeUpdateFraction":11684671},"bpo3":{"target":9,"max":14,"baseFeeUpdateFraction":7511574}}"#;
-    let with = |config: &str| genesis::read(&format!(r#"{{"config":{{"chainId":7{config}}},"timestamp":"0x05","gasLimit":"0x07270e00","alloc":{{"00000000000000000000000000000000000000aa":{{"balance":"0x00"}}}}}}"#));
+    let with = |config: &str| genesis::read(&format!(r#"{{"config":{{"chainId":7{config}}},"timestamp":"0x05","baseFeePerGas":null,"gasLimit":"0x07270e00","alloc":{{"00000000000000000000000000000000000000aa":{{"balance":"0x00"}}}}}}"#));
     let (rules, header, _) = with(&format!(r#","amsterdamTime":5,"bpo2Time":0,"bpo3Time":9,"blobSchedule":{blobs}"#)).unwrap();
-    assert_eq!((rules.chain, header.time, header.gas_limit, rules.blobs_at(8).most, rules.blobs_at(9).most), (7, 5, 120_000_000, 21, 14));
+    assert_eq!((rules.chain, header.time, header.gas_limit, rules.blobs_at(1, 8).most, rules.blobs_at(1, 9).most), (7, 5, 120_000_000, 21, 14));
     // Amsterdam comes later, and changes no numbers for blobs.
     let (rules, header, _) = with(&format!(r#","osakaTime":0,"amsterdamTime":7,"bpo2Time":0,"bpo3Time":9,"blobSchedule":{blobs}"#)).unwrap();
-    let at = |time: u64| (rules.blobs_at(time).fork, rules.blobs_at(time).most);
+    let at = |time: u64| (rules.blobs_at(1, time).fork, rules.blobs_at(1, time).most);
     assert_eq!((header.fields, at(6), at(7), at(9)), (21, (evm::Name::Osaka, 21), (evm::Name::Amsterdam, 21), (evm::Name::Amsterdam, 14)));
-    for wrong in ["", r#","amsterdamTime":6,"bpo2Time":0,"blobSchedule":BLOBS"#, r#","amsterdamTime":5,"bpo2Time":6,"blobSchedule":BLOBS"#, r#","amsterdamTime":5"#] {
+    // Neither Paris nor Shanghai has blobs.
+    let (rules, header, _) = with(r#","terminalTotalDifficulty":0,"shanghaiTime":7"#).unwrap();
+    assert_eq!((header.fields, rules.blobs_at(1, 6).fork, rules.blobs_at(1, 7).fork), (16, evm::Name::Paris, evm::Name::Shanghai));
+    let (_, header, _) = with("").unwrap();
+    assert_eq!((header.fields, header.base_fee), (15, U256::ZERO));
+    let (rules, header, _) = with(r#","homesteadBlock":0,"eip150Block":0,"eip158Block":0,"byzantiumBlock":0,"petersburgBlock":0,"istanbulBlock":0,"berlinBlock":0,"londonBlock":0"#).unwrap();
+    assert_eq!((header.fields, rules.blobs_at(1, 9).fork), (16, evm::Name::London));
+    // Forks by number, then by time.
+    let (rules, header, _) = with(r#","homesteadBlock":0,"byzantiumBlock":9,"terminalTotalDifficulty":77,"mergeNetsplitBlock":12,"shanghaiTime":70"#).unwrap();
+    let at = |number: u64, time: u64| rules.blobs_at(number, time).fork;
+    assert_eq!((header.fields, at(8, 6), at(9, 6), at(12, 6), at(13, 70)), (15, evm::Name::Homestead, evm::Name::Byzantium, evm::Name::Paris, evm::Name::Shanghai));
+    for wrong in [r#","homesteadBlock":9,"byzantiumBlock":3"#, r#","terminalTotalDifficulty":77"#, r#","shanghaiTime":70"#, r#","homesteadBlock":0,"daoForkSupport":true"#, r#","terminalTotalDifficulty":58750000000000000000000"#, r#","shanghaiTime":0,"cancunTime":0"#, r#","shanghaiTime":7,"amsterdamTime":5,"bpo2Time":0,"blobSchedule":BLOBS"#, r#","amsterdamTime":6,"bpo2Time":0,"blobSchedule":BLOBS"#, r#","amsterdamTime":5,"bpo2Time":6,"blobSchedule":BLOBS"#, r#","amsterdamTime":5"#] {
         assert!(with(&wrong.replace("BLOBS", blobs)).is_err(), "{wrong}");
     }
 }
@@ -52,7 +78,7 @@ fn the_engine_needs_a_token() {
     let (rules, header, state) = genesis::read(genesis).unwrap();
     let engine = Arc::new(Mutex::new(Engine::new(rules, header, state)));
     for (secret, right) in [(Some([1; 32]), "401 Unauthorized"), (None, "-32601")] {
-        let address = rpc::http::listen(0, Answers { engine: engine.clone(), secret }).unwrap();
+        let address = rpc::http::listen(0, Answers { engine: engine.clone(), secret, peers: None }).unwrap();
         let mut socket = TcpStream::connect(address).unwrap();
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"engine_getPayloadV6","params":["0x00"]}"#;
         write!(socket, "POST / HTTP/1.1\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
@@ -85,8 +111,9 @@ fn a_transaction_with_blobs_is_shown() {
         data(&sender)
     );
     let (rules, header, mut state) = genesis::read(&genesis).unwrap();
-    let block = Block { header: header.next(&rules, 12, 120_000_000).unwrap(), transactions: vec![bytes], withdrawals: Vec::new() };
+    let block = Block { header: header.next(&rules, 12, 120_000_000).unwrap(), transactions: vec![bytes], ommers: Vec::new(), withdrawals: Vec::new() };
     let mut engine = Engine::new(rules.clone(), header, state.clone());
+    engine.pool = vec![(Transaction::read_with_blobs(&block.transactions, 7).remove(0).unwrap(), block.transactions[0].clone())];
     let (block, _) = make(&mut state, block, &rules).unwrap();
     assert_eq!((block.transactions.len(), block.header.blob_gas_used), (1, 262_144));
     let (hash, name) = (keccak256(&block.transactions[0]), block.header.hash());
@@ -94,16 +121,896 @@ fn a_transaction_with_blobs_is_shown() {
     let (bytes, mut string) = (block.encode(), Writer::new());
     string.string(&bytes);
     crate::import(&mut engine, &string.finish());
-    assert!(engine.head != name);
+    let first = engine.head;
+    assert!(first != name);
     crate::import(&mut engine, &bytes);
     assert_eq!(engine.head, name);
-    let answers = Answers { engine: Arc::new(Mutex::new(engine)), secret: None };
+    engine.head = first;
+    let answers = Answers { engine: Arc::new(Mutex::new(engine)), secret: None, peers: None };
     let ask = |method: &str, parameters: String| answers.answer(&format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[{parameters}]}}"#), None);
     let shown = format!(r#""type":"0x3","nonce":"0x0","blockHash":{}"#, data(&name));
     let blobs = format!(r#""maxFeePerBlobGas":"0x9","blobVersionedHashes":[{0},{0}]"#, data(&[1; 32]));
+    // Before its block is the head it waits.
+    let waiting = ask("eth_getTransactionByHash", data(&hash));
+    assert!(waiting.contains(&blobs) && waiting.contains(r#""blockHash":null"#), "{waiting}");
+    answers.engine.lock().unwrap().head = name;
     for answer in [ask("eth_getBlockByNumber", r#""latest",true"#.to_string()), ask("eth_getTransactionByHash", data(&hash))] {
         assert!(answer.contains(&shown) && answer.contains(&blobs) && answer.contains(r#""r":"0x1","s":"0x5""#), "{answer}");
     }
     let receipt = ask("eth_getTransactionReceipt", data(&hash));
     assert!(receipt.contains(r#""status":"0x1""#) && receipt.ends_with(r#""type":"0x3","blobGasUsed":"0x40000","blobGasPrice":"0x1"}}"#), "{receipt}");
+    let trace = ask("debug_traceTransaction", format!(r#"{},{{"tracer":"callTracer"}}"#, data(&hash)));
+    assert!(trace.contains(r#""gas":"0x186a0""#), "{trace}");
+}
+
+/// Before Homestead a signature may have the larger of its two s.
+#[test]
+fn a_transaction_with_a_high_s_is_shown() {
+    let (mut parts, mut whole) = (Writer::new(), Writer::new());
+    [0, 50, 100_000].iter().for_each(|number| parts.u64(*number));
+    parts.string(&[0x11; 20]);
+    parts.u64(0);
+    parts.string(&[]);
+    [27, 1].iter().for_each(|number| parts.u64(*number));
+    let high = U256::from_hex("0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd036413c").unwrap();
+    parts.u256(high);
+    whole.list(parts);
+    let bytes = whole.finish();
+    let sender = Transaction::read_with_blobs(&[&bytes], 7).remove(0).unwrap().sender;
+    let genesis = format!(r#"{{"config":{{"chainId":7}},"gasLimit":"0x07270e00","difficulty":"0x20000","alloc":{{{}:{{"balance":"0xde0b6b3a7640000"}}}}}}"#, data(&sender));
+    let (rules, header, mut state) = genesis::read(&genesis).unwrap();
+    let mut engine = Engine::new(rules.clone(), header.clone(), state.clone());
+    let block = Block { header: Header { difficulty: U256::from_u64(0x20040), ..header.next(&rules, 12, 120_000_000).unwrap() }, transactions: vec![bytes.clone()], ommers: Vec::new(), withdrawals: Vec::new() };
+    let (block, _) = make(&mut state, block, &rules).unwrap();
+    crate::import(&mut engine, &block.encode());
+    let answers = Answers { engine: Arc::new(Mutex::new(engine)), secret: None, peers: None };
+    let ask = |method: &str, parameters: String| answers.answer(&format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[{parameters}]}}"#), None);
+    let hash = data(&keccak256(&bytes));
+    for (method, parameters) in [("eth_getBlockByNumber", r#""0x1",true"#), ("eth_getTransactionByHash", &hash), ("eth_getTransactionReceipt", &hash)] {
+        let answer = ask(method, parameters.to_string());
+        assert!(answer.contains(&format!(r#""from":{}"#, data(&sender))), "{method}: {answer}");
+    }
+}
+
+/// Its first block is the same whatever the balance is.
+fn engine_with(balance: u64) -> Engine {
+    let text = r#"{"config":{"chainId":7,"terminalTotalDifficulty":0,"shanghaiTime":0},"gasLimit":"0x07270e00","alloc":{"00000000000000000000000000000000000000aa":{"balance":"BALANCE"}}}"#;
+    let read = |balance: u64| genesis::read(&text.replace("BALANCE", &balance.to_string())).unwrap();
+    Engine::new(read(1).0, read(1).1, read(balance).2)
+}
+
+#[test]
+fn an_estimate_needs_no_more_than_the_gas_costs() {
+    for (balance, expected) in [(21_000 * 2_000_000_000, r#""result":"0x5208""#), (20_999 * 2_000_000_000, r#""error""#)] {
+        let answers = Answers { engine: Arc::new(Mutex::new(engine_with(balance))), secret: None, peers: None };
+        let answer = answers.answer(r#"{"jsonrpc":"2.0","id":1,"method":"eth_estimateGas","params":[{"from":"0x00000000000000000000000000000000000000aa","to":"0x00000000000000000000000000000000000000bb","maxFeePerGas":"0x77359400"}]}"#, None);
+        assert!(answer.contains(expected), "{answer}");
+    }
+}
+
+/// A transfer as a block has it. It pays so much per unit of gas, and may name blobs and what it pays for them.
+fn transfer(key: &SecretKey, nonce: u64, tip: u64, fee: u64, blobs: Option<(u64, Vec<Hash>)>) -> Vec<u8> {
+    let kind = if blobs.is_some() { 3 } else { 2 };
+    let write = |signature: Option<(u64, [u8; 64])>| {
+        let mut fields = Writer::new();
+        [7, nonce, tip, fee, 100_000].iter().for_each(|number| fields.u64(*number));
+        fields.string(&[0x11; 20]);
+        fields.u64(0);
+        fields.string(&[]);
+        fields.list(Writer::new());
+        if let Some((price, hashes)) = &blobs {
+            let mut list = Writer::new();
+            hashes.iter().for_each(|hash| list.string(hash));
+            fields.u64(*price);
+            fields.list(list);
+        }
+        if let Some((parity, signature)) = &signature {
+            fields.u64(*parity);
+            signature.chunks(32).for_each(|part| fields.u256(U256::from_bytes(part).unwrap()));
+        }
+        let mut all = Writer::new();
+        all.list(fields);
+        [vec![kind], all.finish()].concat()
+    };
+    let signature = key.sign(&keccak256(&write(None)));
+    let sender = &keccak256(&key.public().to_x_y())[12..];
+    let is_its = |bytes: &Vec<u8>| Transaction::read_with_blobs(&[bytes], 7).remove(0).is_ok_and(|one| one.sender == *sender);
+    [0, 1].map(|parity| write(Some((parity, signature)))).into_iter().find(is_its).unwrap()
+}
+
+fn send(engine: &mut Engine, transaction: &[u8]) -> Result<String, String> {
+    engine.call("eth_sendRawTransaction", &[Json::Text(data(transaction).trim_matches('"').to_string())]).map_err(|(_, what)| what)
+}
+
+/// Whoever sends two in a row asks for the nonce of the second one. One behind a gap doesn't count, and nor does another sender.
+#[test]
+fn a_pending_nonce_counts_the_pool() {
+    let mut engine = engine_with(1);
+    let (key, other) = (SecretKey::from_bytes(&[5; 32]).unwrap(), SecretKey::from_bytes(&[6; 32]).unwrap());
+    for one in [transfer(&key, 1, 10, 100, None), transfer(&key, 0, 10, 100, None), transfer(&key, 3, 10, 100, None), transfer(&other, 0, 10, 100, None)] {
+        send(&mut engine, &one).unwrap();
+    }
+    let answers = Answers { engine: Arc::new(Mutex::new(engine)), secret: None, peers: None };
+    let sender = data(&keccak256(&key.public().to_x_y())[12..]);
+    for (block, nonce) in [("pending", "0x2"), ("latest", "0x0")] {
+        let answer = answers.answer(&format!(r#"{{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionCount","params":[{sender},"{block}"]}}"#), None);
+        assert!(answer.contains(&format!(r#""result":"{nonce}""#)), "{block}: {answer}");
+    }
+}
+
+/// Both prices have to rise for that. One whose nonce is used isn't taken.
+#[test]
+fn a_waiting_transaction_gives_way_to_one_that_pays_more() {
+    let mut engine = engine_with(1);
+    let key = SecretKey::from_bytes(&[5; 32]).unwrap();
+    let first = transfer(&key, 0, 10, 100, None);
+    for one in [&first, &transfer(&key, 1, 10, 100, None), &first] {
+        send(&mut engine, one).unwrap();
+    }
+    for (tip, fee) in [(9, 101), (10, 101), (11, 100), (11, 99)] {
+        assert_eq!(send(&mut engine, &transfer(&key, 0, tip, fee, None)), Err("replacement transaction underpriced".to_string()));
+    }
+    assert_eq!(engine.pool.len(), 2);
+    let better = transfer(&key, 0, 11, 101, None);
+    send(&mut engine, &better).unwrap();
+    assert!(engine.pool.len() == 2 && engine.pool.iter().all(|(_, bytes)| *bytes != first) && engine.pool[1].1 == better);
+    // Another sender with that nonce is another matter.
+    send(&mut engine, &transfer(&SecretKey::from_bytes(&[6; 32]).unwrap(), 0, 1, 7, None)).unwrap();
+    assert_eq!(engine.pool.len(), 3);
+    let used = data(&keccak256(&key.public().to_x_y())[12..]);
+    let (rules, header, state) = genesis::read(&format!(r#"{{"config":{{"chainId":7,"shanghaiTime":0}},"gasLimit":"0x07270e00","alloc":{{{used}:{{"balance":"1","nonce":"1"}}}}}}"#)).unwrap();
+    let mut engine = Engine::new(rules, header, state);
+    assert_eq!(send(&mut engine, &better), Err("nonce too low".to_string()));
+    send(&mut engine, &transfer(&key, 1, 10, 100, None)).unwrap();
+    assert_eq!(engine.pool.len(), 1);
+}
+
+/// Runs and keeps a chain of so many blocks, each with so many withdrawals.
+fn grow(engine: &mut Engine, count: u64, withdrawals: u64) -> Vec<Block> {
+    // Numbers that can't be packed well.
+    let withdrawals: Vec<Vec<u8>> = (0..withdrawals).map(|at| {
+        let hash = keccak256(&at.to_be_bytes());
+        let number = |from: usize| u64::from_be_bytes(hash[from..from + 8].try_into().unwrap());
+        let mut withdrawal = Writer::new();
+        [number(0), number(8)].iter().for_each(|number| withdrawal.u64(*number));
+        withdrawal.string(&[0xbb; 20]);
+        withdrawal.u64(number(16));
+        let mut one = Writer::new();
+        one.list(withdrawal);
+        one.finish()
+    }).collect();
+    let root = list_root(&withdrawals);
+    (0..count).map(|_| {
+        let (_, parent) = engine.chain(engine.head).next().unwrap();
+        let header = parent.block.header.next(&engine.rules, parent.block.header.time + 1, 120_000_000).unwrap();
+        let block = Block { header: Header { withdrawals_root: root, ..header }, transactions: Vec::new(), ommers: Vec::new(), withdrawals: withdrawals.clone() };
+        let (block, _) = make(&mut State::clone(&engine.state(parent.block.header.hash())), block, &engine.rules).unwrap();
+        engine.head = block.header.hash();
+        assert!(matches!(engine.take(block.clone()), Ok(Status::Valid(_))));
+        block
+    }).collect()
+}
+
+/// The engine keeps the first state and the last 32. A block after an older one is good too.
+#[test]
+fn an_old_state_is_made_again() {
+    let mut engine = engine_with(1);
+    let blocks = grow(&mut engine, 40, 1);
+    let (_, _, address, amount) = read_withdrawal(&blocks[0].withdrawals[0]).unwrap();
+    let has = |engine: &Engine, last: &Block, times: u64| {
+        let wanted = U256::from_u64(amount).multiply(1_000_000_000 * times).unwrap();
+        assert_eq!(engine.state(last.header.hash()).world.account(&address).balance, wanted);
+    };
+    has(&engine, &blocks[39], 40);
+    has(&engine, &blocks[2], 3);
+    engine.head = blocks[2].header.hash();
+    let side = grow(&mut engine, 2, 1);
+    has(&engine, &side[1], 5);
+}
+
+/// What an engine says of a block in the end, or after so long.
+fn wait(engine: &Mutex<Engine>, block: &Block, most: Duration) -> Status {
+    let start = Instant::now();
+    loop {
+        let status = engine.lock().unwrap().take(block.clone()).unwrap();
+        if status != Status::Syncing || start.elapsed() > most {
+            return status;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn anywhere() -> std::net::SocketAddr {
+    "127.0.0.1:0".parse().unwrap()
+}
+
+/// The bodies are too large for one answer. Whoever was called fetches as well as who has called.
+#[test]
+fn missing_blocks_come_from_a_peer() {
+    let mut full = engine_with(1);
+    let blocks = grow(&mut full, 6, 20_000);
+    let hashes = [0, 1, 2, 3, 4, 5].map(|at| blocks[at].header.hash());
+    assert_eq!((blocks_for(&full, &hashes).len(), blocks_for(&full, &[[1; 32], hashes[5]]).len()), (3, 1));
+    let (full, caller, called) = (Arc::new(Mutex::new(full)), Arc::new(Mutex::new(engine_with(1))), Arc::new(Mutex::new(engine_with(1))));
+    let enode = start(called.clone(), anywhere(), Vec::new()).unwrap().enode.clone();
+    let enode = start(full, anywhere(), vec![node(&enode).unwrap()]).unwrap().enode.clone();
+    start(caller.clone(), anywhere(), vec![node(&format!("{enode}?discport=0")).unwrap()]).unwrap();
+    for engine in [caller, called] {
+        assert_eq!(wait(&engine, &blocks[5], Duration::from_secs(60)), Status::Valid(blocks[5].header.hash()));
+    }
+}
+
+/// Before Osaka a blob has one proof, and since then one for each cell. All numbers of this one are 0.
+#[test]
+fn transactions_go_on_to_peers() {
+    let nothing = [&[0xc0][..], &[0; 47]].concat();
+    let mut hash = sha256(&nothing);
+    hash[0] = 1;
+    let keys = [5, 6].map(|byte| SecretKey::from_bytes(&[byte; 32]).unwrap());
+    for (fork, proofs) in [(r#""cancunTime":0"#, 1), (r#""cancunTime":0,"pragueTime":0,"osakaTime":0"#, 128)] {
+        let engine = || {
+            let numbers = r#"{"target":3,"max":6,"baseFeeUpdateFraction":3338477}"#;
+            let (rules, header, state) = genesis::read(&format!(r#"{{"config":{{"chainId":7,"shanghaiTime":0,{fork},"blobSchedule":{{"cancun":{numbers},"prague":{numbers},"osaka":{numbers}}}}},"gasLimit":"0x07270e00","alloc":{{}}}}"#)).unwrap();
+            Arc::new(Mutex::new(Engine::new(rules, header, state)))
+        };
+        let blob = Blob { blob: vec![0; 131_072], commitment: nothing.clone(), proof: nothing.repeat(proofs) };
+        let inner = transfer(&keys[0], 0, 10, 100, Some((9, vec![hash])));
+        let sent = [write(&inner, &[&blob]), transfer(&keys[1], 0, 10, 100, None)];
+        let engines = [engine(), engine(), engine()];
+        // One came before the connection, and one comes later. The last engine has them only from the second.
+        send(&mut engines[0].lock().unwrap(), &sent[0]).unwrap();
+        let mut nodes = Vec::new();
+        for engine in &engines {
+            nodes = vec![node(&start(engine.clone(), anywhere(), nodes).unwrap().enode).unwrap()];
+        }
+        let has = |engine: &Mutex<Engine>, count: usize| {
+            let until = Instant::now() + Duration::from_secs(20);
+            while engine.lock().unwrap().arrived.len() < count && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let engine = engine.lock().unwrap();
+            assert_eq!(engine.arrived.iter().map(|hash| engine.pooled(hash).unwrap()).collect::<Vec<Vec<u8>>>(), sent[..count]);
+        };
+        engines.iter().for_each(|engine| has(engine, 1));
+        send(&mut engines[0].lock().unwrap(), &sent[1]).unwrap();
+        engines.iter().for_each(|engine| has(engine, 2));
+        // A block has at most 6.
+        for (count, answer) in [(7, Err("more blobs than a block has".to_string())), (6, Ok(()))] {
+            let inner = transfer(&keys[1], 1, 10, 100, Some((9, vec![hash; count])));
+            assert_eq!(send(&mut engine().lock().unwrap(), &write(&inner, &vec![&blob; count])).map(|_| ()), answer);
+        }
+    }
+}
+
+/// Blobs with the proofs of the fork are in the next block, and its payload is only good beside their hashes.
+#[test]
+fn a_payload_has_the_hashes_of_its_blobs() {
+    let nothing = [&[0xc0][..], &[0; 47]].concat();
+    let mut hash = sha256(&nothing);
+    hash[0] = 1;
+    let key = SecretKey::from_bytes(&[5; 32]).unwrap();
+    let (sender, zero) = (data(&keccak256(&key.public().to_x_y())[12..]), data(&[0; 32]));
+    for (fork, proofs, [get, new], more) in [("", 1, [3, 3], ""), (r#""pragueTime":0,"osakaTime":0,"#, 128, [5, 4], ",[]")] {
+        let numbers = r#"{"target":3,"max":6,"baseFeeUpdateFraction":3338477}"#;
+        let codes = [WITHDRAWALS, CONSOLIDATIONS].map(|address| format!(r#"{}:{{"balance":"0x0","code":"0x00"}}"#, data(&address))).join(",");
+        let genesis = format!(r#"{{"config":{{"chainId":7,"shanghaiTime":0,"cancunTime":0,{fork}"blobSchedule":{{"cancun":{numbers},"prague":{numbers},"osaka":{numbers}}}}},"gasLimit":"0x07270e00","baseFeePerGas":"0x7","alloc":{{{codes},{sender}:{{"balance":"0xde0b6b3a7640000"}}}}}}"#);
+        let (rules, header, state) = genesis::read(&genesis).unwrap();
+        let mut engine = Engine::new(rules, header, state);
+        let blob = Blob { blob: vec![0; 131_072], commitment: nothing.clone(), proof: nothing.repeat(proofs) };
+        send(&mut engine, &write(&transfer(&key, 0, 10, 100, Some((9, vec![hash]))), &[&blob])).unwrap();
+        let head = data(&engine.head);
+        let mut ask = |method: String, parameters: String| engine.call(&method, list(&parse(&format!("[{parameters}]")).unwrap()).unwrap()).unwrap();
+        let made = ask("engine_forkchoiceUpdatedV3".to_string(), format!(r#"{{"headBlockHash":{head},"safeBlockHash":{zero},"finalizedBlockHash":{zero}}},{{"timestamp":"0x1","prevRandao":{zero},"suggestedFeeRecipient":{},"withdrawals":[],"parentBeaconBlockRoot":{zero}}}"#, data(&[0; 20])));
+        let answer = ask(format!("engine_getPayloadV{get}"), made.split(r#""payloadId":"#).nth(1).unwrap().trim_end_matches('}').to_string());
+        let payload = answer.split(r#""executionPayload":"#).nth(1).unwrap().split(r#","blockValue""#).next().unwrap();
+        assert!(payload.contains(r#""blobGasUsed":"0x20000""#), "{payload}");
+        for (hashes, status) in [(zero.clone(), "INVALID"), (String::new(), "INVALID"), (data(&hash), "VALID")] {
+            let said = ask(format!("engine_newPayloadV{new}"), format!("{payload},[{hashes}],{zero}{more}"));
+            assert!(said.contains(&format!(r#""status":"{status}""#)), "{said}");
+        }
+    }
+}
+
+/// One that is only in a block of the head stays, as that may leave the chain.
+#[test]
+fn the_pool_loses_what_a_final_block_used() {
+    let nothing = [&[0xc0][..], &[0; 47]].concat();
+    let mut hash = sha256(&nothing);
+    hash[0] = 1;
+    let key = SecretKey::from_bytes(&[5; 32]).unwrap();
+    let (sender, zero) = (data(&keccak256(&key.public().to_x_y())[12..]), [0; 32]);
+    let numbers = r#"{"target":3,"max":6,"baseFeeUpdateFraction":3338477}"#;
+    let genesis = format!(r#"{{"config":{{"chainId":7,"shanghaiTime":0,"cancunTime":0,"blobSchedule":{{"cancun":{numbers}}}}},"gasLimit":"0x07270e00","baseFeePerGas":"0x7","alloc":{{{sender}:{{"balance":"0xde0b6b3a7640000"}}}}}}"#);
+    let (rules, header, state) = genesis::read(&genesis).unwrap();
+    let mut engine = Engine::new(rules, header, state);
+    let blob = Blob { blob: vec![0; 131_072], commitment: nothing.clone(), proof: nothing };
+    let inner = transfer(&key, 0, 10, 100, Some((9, vec![hash])));
+    let whole = write(&inner, &[&blob]);
+    send(&mut engine, &whole).unwrap();
+    send(&mut engine, &transfer(&key, 1, 10, 100, None)).unwrap();
+    let call = |engine: &mut Engine, method: &str, parameters: String| engine.call(method, list(&parse(&format!("[{parameters}]")).unwrap()).unwrap()).unwrap();
+    let block = |engine: &mut Engine, time: u64, transactions: &str| -> Hash {
+        let zero = data(&zero);
+        call(engine, "testing_commitBlockV1", format!(r#"{{"timestamp":"{time:#x}","prevRandao":{zero},"suggestedFeeRecipient":{},"withdrawals":[],"parentBeaconBlockRoot":{zero}}},[{transactions}]"#, data(&[0; 20])));
+        engine.head
+    };
+    let left = |engine: &mut Engine, head: &Hash, finalized: &Hash| {
+        let said = call(engine, "engine_forkchoiceUpdatedV3", format!(r#"{{"headBlockHash":{},"safeBlockHash":{},"finalizedBlockHash":{}}}"#, data(head), data(finalized), data(finalized)));
+        assert!(said.contains("\"VALID\""), "{said}");
+        engine.pool.len()
+    };
+    let first = engine.head;
+    let other = block(&mut engine, 1, &data(&inner));
+    assert_eq!(left(&mut engine, &other, &zero), 2);
+    // Another chain has it too, one block later.
+    engine.head = first;
+    let [a, b, c] = [(2, String::new()), (3, data(&inner)), (4, String::new())].map(|(time, transactions)| block(&mut engine, time, &transactions));
+    assert_eq!([(&b, &zero), (&b, &a), (&c, &a)].map(|(head, finalized)| left(&mut engine, head, finalized)), [2; 3]);
+    let one = engine.pool[0].clone();
+    assert!(engine.pooled(&one.0.hash).is_some());
+    assert_eq!(left(&mut engine, &c, &b), 1);
+    // Its blob is gone too.
+    engine.pool.push(one.clone());
+    assert_eq!((engine.pool[0].0.nonce, engine.pooled(&one.0.hash)), (1, None));
+    // It can't come back.
+    engine.pool.pop();
+    assert_eq!(send(&mut engine, &whole), Err("nonce too low".to_string()));
+    assert_eq!((engine.pool.len(), engine.arrived.len()), (1, 2));
+}
+
+/// Each transaction is named by itself, and one that wasn't asked for isn't taken.
+#[test]
+fn a_transaction_is_named_asked_for_and_given() {
+    let key = SecretKey::from_bytes(&[5; 32]).unwrap();
+    let all = [0, 1, 2].map(|nonce| transfer(&key, nonce, 10, 100, None));
+    let hashes = all.iter().map(|one| keccak256(one)).collect::<Vec<Hash>>();
+    let (mut first, engine) = (engine_with(1), Arc::new(Mutex::new(engine_with(1))));
+    let chain = chain(&first);
+    let range = Range { earliest: 0, latest: 0, hash: chain.genesis };
+    all[..2].iter().for_each(|one| drop(send(&mut engine.lock().unwrap(), one).unwrap()));
+    send(&mut first, &all[2]).unwrap();
+    let own = start(Arc::new(Mutex::new(first)), anywhere(), Vec::new()).unwrap();
+    let (key, at) = node(&start(engine.clone(), anywhere(), Vec::new()).unwrap().enode).unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    let mut peer = meet(&own, TcpStream::connect(at).unwrap(), Some(key), until).ok().unwrap();
+    peer.send_eth(STATUS, &status(69, &chain, &range, 0)).unwrap();
+    let mut next = |peer: &mut Peer<'_>, wanted: u8| match read(&peer.next(until).unwrap()).unwrap() {
+        Message::Eth(id, data) if id == wanted => data,
+        other => panic!("{other:?}"),
+    };
+    next(&mut peer, STATUS);
+    for at in 0..2 {
+        assert_eq!(next(&mut peer, NEWS), news(2, all[at].len(), &hashes[at]));
+    }
+    // The one that isn't there is left out.
+    peer.send_eth(GET_POOLED, &ask(5, &[hashes[1], hashes[2], hashes[0]])).unwrap();
+    assert_eq!(next(&mut peer, POOLED), pooled(5, &[all[1].clone(), all[0].clone()]));
+    peer.send_eth(POOLED, &pooled(2, &all[2..])).unwrap();
+    // It has the first one.
+    peer.send_eth(NEWS, &news(2, 1, &hashes[0])).unwrap();
+    peer.send_eth(NEWS, &news(2, 1, &hashes[2])).unwrap();
+    assert_eq!(asked(&next(&mut peer, GET_POOLED)).unwrap().1, [hashes[2]]);
+    assert_eq!(engine.lock().unwrap().arrived.len(), 2);
+    peer.send_eth(POOLED, &pooled(2, &all[2..])).unwrap();
+    assert_eq!(next(&mut peer, NEWS), news(2, all[2].len(), &hashes[2]));
+}
+
+/// The peer has another state after the same first block, so its blocks are bad here.
+#[test]
+fn a_bad_block_of_a_peer_is_remembered() {
+    let mut other = engine_with(2);
+    let blocks = grow(&mut other, 4, 1);
+    let engine = engine_with(1);
+    let (first, engine) = (engine.head, Arc::new(Mutex::new(engine)));
+    let enode = start(Arc::new(Mutex::new(other)), anywhere(), Vec::new()).unwrap().enode.clone();
+    start(engine.clone(), anywhere(), vec![node(&enode).unwrap()]).unwrap();
+    assert_eq!(wait(&engine, &blocks[3], Duration::from_secs(60)), Status::Invalid(Some(first), "a bad block before it".to_string()));
+    let first = engine.lock().unwrap().take(blocks[0].clone());
+    assert!(matches!(first, Ok(Status::Invalid(_, what)) if what == r#"Header("state root")"#));
+}
+
+#[test]
+fn a_fetch_has_a_most_number_of_blocks() {
+    let mut full = engine_with(1);
+    let blocks = grow(&mut full, MOST_BLOCKS as u64 + 2, 0);
+    let enode = start(Arc::new(Mutex::new(full)), anywhere(), Vec::new()).unwrap().enode.clone();
+    for (last, most, is_good) in [(MOST_BLOCKS + 1, 5, false), (MOST_BLOCKS, 100, true)] {
+        let engine = Arc::new(Mutex::new(engine_with(1)));
+        start(engine.clone(), anywhere(), vec![node(&enode).unwrap()]).unwrap();
+        assert_eq!(matches!(wait(&engine, &blocks[last], Duration::from_secs(most)), Status::Valid(_)), is_good);
+        assert_eq!(engine.lock().unwrap().knows(&blocks[0].header.hash()), is_good);
+    }
+}
+
+#[test]
+fn headers_are_given_as_asked() {
+    let mut engine = engine_with(1);
+    let blocks = grow(&mut engine, 9, 0);
+    let ask = |start: Start, most: u64, skip: u64, falls: bool| headers_for(&engine, &HeaderQuestion { start, most, skip, falls }).iter().map(|header| header.number).collect::<Vec<u64>>();
+    assert_eq!(ask(Start::Number(2), 3, 1, false), [2, 4, 6]);
+    assert_eq!(ask(Start::Hash(blocks[6].header.hash()), 9, 1, false), [7, 9]);
+    assert_eq!(ask(Start::Hash(blocks[6].header.hash()), 3, 2, true), [7, 4, 1]);
+    assert_eq!(ask(Start::Number(9), 1, u64::MAX, true), [9]);
+    assert_eq!(ask(Start::Number(9), 5, u64::MAX, false), [9]);
+    assert!(ask(Start::Number(10), 1, 0, false).is_empty() && ask(Start::Hash([1; 32]), 1, 0, true).is_empty() && ask(Start::Number(3), 0, 0, false).is_empty());
+    // This one isn't on the chain of the head any more, neither while that is shorter nor later.
+    engine.head = blocks[4].header.hash();
+    let after = |engine: &Engine| headers_for(&engine, &HeaderQuestion { start: Start::Hash(blocks[6].header.hash()), most: 3, skip: 0, falls: false }).len();
+    assert_eq!(after(&engine), 0);
+    grow(&mut engine, 4, 1);
+    assert_eq!(after(&engine), 0);
+}
+
+#[test]
+fn headers_of_a_fetch_lead_to_a_known_block() {
+    let mut full = engine_with(1);
+    let blocks = grow(&mut full, 4, 0);
+    let mut engine = engine_with(1);
+    engine.take(blocks[0].clone()).unwrap();
+    let headers = |places: &[usize]| places.iter().map(|at| blocks[*at].header.clone()).collect::<Vec<_>>();
+    let numbers = |places: &[usize]| unknown(&engine, blocks[3].header.hash(), headers(places)).map(|found| found.iter().map(|header| header.number).collect::<Vec<u64>>());
+    assert_eq!((numbers(&[3, 2, 1, 0]), numbers(&[3, 2, 1]), numbers(&[3, 2]), numbers(&[])), (Ok(vec![2, 3, 4]), Ok(vec![2, 3, 4]), Ok(Vec::new()), Ok(Vec::new())));
+    assert!(numbers(&[2, 1]).is_err() && numbers(&[3, 1]).is_err() && numbers(&[3, 2, 1, 1]).is_err());
+}
+
+/// A body without the one before it isn't run, and the engine still wants what it wanted.
+#[test]
+fn bodies_may_be_left_out() {
+    let blocks = grow(&mut engine_with(1), 4, 1);
+    let mut engine = engine_with(1);
+    engine.missing = Some([9; 32]);
+    [0, 3].iter().for_each(|at| assert!(run(&mut engine, blocks[*at].clone()).is_ok()));
+    assert!(engine.knows(&blocks[0].header.hash()) && !engine.knows(&blocks[3].header.hash()) && engine.wanted() == Some([9; 32]));
+}
+
+/// Nobody answers at the node, and one that calls could give the blocks.
+#[test]
+fn callers_do_not_come_before_nodes() {
+    let mut full = engine_with(1);
+    let blocks = grow(&mut full, 2, 1);
+    let engine = Arc::new(Mutex::new(engine_with(1)));
+    let gone = start(engine.clone(), anywhere(), Vec::new()).unwrap().enode.replace("127.0.0.1", "127.0.0.2");
+    let network = start(engine.clone(), anywhere(), vec![node(&gone).unwrap()]).unwrap();
+    start(Arc::new(Mutex::new(full)), anywhere(), vec![node(&network.enode).unwrap()]).unwrap();
+    assert_eq!(wait(&engine, &blocks[1], Duration::from_secs(4)), Status::Syncing);
+    assert_eq!(network.count.load(Ordering::SeqCst), 1);
+}
+
+/// What a peer does after Hello, against an engine that wants the block after those that the peer has. Says whether it was sent away within so long.
+fn is_refused(most: u64, withdrawals: u64, act: impl Fn(&mut Peer<'_>, &[Block], &dyn Fn(u64) -> Vec<u8>)) -> bool {
+    let mut full = engine_with(1);
+    let blocks = grow(&mut full, 6, withdrawals);
+    let engine = Arc::new(Mutex::new(engine_with(1)));
+    engine.lock().unwrap().take(blocks[0].clone()).unwrap();
+    engine.lock().unwrap().take(blocks[5].clone()).unwrap();
+    let chain = chain(&full);
+    let range = Range { earliest: 0, latest: 0, hash: chain.genesis };
+    let own = start(Arc::new(Mutex::new(full)), anywhere(), Vec::new()).unwrap();
+    let (key, at) = node(&start(engine, anywhere(), Vec::new()).unwrap().enode).unwrap();
+    let mut peer = meet(&own, TcpStream::connect(at).unwrap(), Some(key), Instant::now() + Duration::from_secs(5)).ok().unwrap();
+    act(&mut peer, &blocks, &|network| status(69, &Chain { network, genesis: chain.genesis, forks: Vec::new() }, &range, 0));
+    let until = Instant::now() + Duration::from_secs(most);
+    while peer.next(until).is_ok() {}
+    Instant::now() < until
+}
+
+#[test]
+fn a_peer_has_to_keep_the_order() {
+    assert!(!is_refused(3, 1, |peer, _, status| peer.send_eth(STATUS, &status(7)).ok().unwrap()));
+    assert!(is_refused(3, 1, |peer, _, status| peer.send_eth(STATUS, &status(8)).ok().unwrap()));
+    assert!(is_refused(3, 1, |peer, _, status| (0..2).for_each(|_| peer.send_eth(STATUS, &status(7)).ok().unwrap())));
+    // Bodies where headers are asked for.
+    assert!(is_refused(3, 1, |peer, _, status| {
+        peer.send_eth(STATUS, &status(7)).ok().unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while peer.next(until).ok().unwrap()[0] != 0x10 + GET_HEADERS {}
+        peer.send_eth(BODIES, &bodies(0, &[])).ok().unwrap();
+    }));
+}
+
+/// It asks something again and again, but doesn't answer.
+#[test]
+fn a_fetch_ends_in_time() {
+    assert!(is_refused(1, 1, |peer, _, status| {
+        peer.send_eth(STATUS, &status(7)).ok().unwrap();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(35) && peer.send_eth(GET_HEADERS, &ask_headers(1, &HeaderQuestion { start: Start::Number(0), most: 1, skip: 0, falls: false })).is_ok() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }));
+}
+
+/// It asks for much, and takes a little of it now and then.
+#[test]
+fn an_answer_has_to_be_taken_in_time() {
+    is_refused(0, 40_000, |peer, blocks, status| {
+        peer.send_eth(STATUS, &status(7)).ok().unwrap();
+        (0..20).for_each(|_| peer.send_eth(GET_BODIES, &ask(1, &[blocks[0].header.hash(); 3])).ok().unwrap());
+        // Slowly at first, but never so slowly that a single write takes none of it.
+        let start = Instant::now();
+        while !matches!(peer.socket.read(&mut [0; 1 << 14]), Ok(0)) {
+            assert!(start.elapsed() < Duration::from_secs(24));
+            if start.elapsed() < Duration::from_secs(14) {
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        }
+    });
+}
+
+/// Those that say nothing are sent away, and until then they don't keep more than their number of places.
+#[test]
+fn silent_callers_go() {
+    let enode = start(Arc::new(Mutex::new(engine_with(1))), anywhere(), Vec::new()).unwrap().enode.clone();
+    let at = node(&enode).unwrap().1;
+    let ends = |socket: &mut TcpStream, most: u64| {
+        socket.set_read_timeout(Some(Duration::from_secs(most))).unwrap();
+        matches!(socket.read(&mut [0]), Ok(0))
+    };
+    let mut silent: Vec<TcpStream> = (0..MOST_CALLERS).map(|_| TcpStream::connect(at).unwrap()).collect();
+    assert!(ends(&mut TcpStream::connect(at).unwrap(), 3) && !ends(&mut silent[0], 1));
+    assert!(silent.iter_mut().all(|socket| ends(socket, 20)));
+    assert!(!ends(&mut TcpStream::connect(at).unwrap(), 1));
+}
+
+/// What go-ethereum 1.17.12 says for the same file and these numbers and times.
+#[test]
+fn a_chain_has_the_fork_ids_of_go_ethereum() {
+    let (rules, header, state) = genesis::read(&std::fs::read_to_string("testdata/all-forks/genesis.json").unwrap()).unwrap();
+    let chain = chain(&Engine::new(rules, header, state));
+    for (number, time, hash, next) in [(0, 0, 0xa82ab029u32, 3), (5, 50, 0xdc074a09, 6), (30, 300, 0xd1d0f323, 33), (40, 400, 0x2bc551e0, 420), (60, 600, 0xf141e5fa, 0)] {
+        assert_eq!(chain.fork_id(number, time), ForkId { hash: hash.to_be_bytes(), next });
+    }
+}
+
+#[test]
+fn the_name_of_a_node_is_read() {
+    let good = "enode://79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8@127.0.0.1:30303";
+    assert!(node(good).is_some_and(|(_, at)| at == "127.0.0.1:30303".parse().unwrap()));
+    for bad in [&good[1..], &good.replace("79be", "79bf"), &good.replace("0.1:", "0.1"), &good.replace('@', "")] {
+        assert!(node(bad).is_none(), "{bad}");
+    }
+}
+
+/// As ethereum/sync of Hive does it: the last payload and then its hash come once.
+#[test]
+fn a_node_is_added_and_gives_the_head() {
+    let mut full = engine_with(1);
+    let blocks = grow(&mut full, 6, 1);
+    let enode = start(Arc::new(Mutex::new(full)), anywhere(), Vec::new()).unwrap().enode.clone();
+    let engine = Arc::new(Mutex::new(engine_with(1)));
+    let mut answers = Answers { engine: engine.clone(), secret: None, peers: None };
+    let ask = |answers: &Answers, method: &str, text: &str| answers.answer(&format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":["{text}"]}}"#), None);
+    assert!(["admin_nodeInfo", "admin_addPeer"].iter().all(|method| ask(&answers, method, &enode).contains("-32601")));
+    let network = start(engine.clone(), anywhere(), Vec::new()).unwrap();
+    answers.peers = Some(network.clone());
+    assert!(ask(&answers, "admin_nodeInfo", "").contains(&format!(r#""result":{{"enode":"{}"}}"#, network.enode)));
+    assert!(ask(&answers, "net_peerCount", "").contains(r#""result":"0x0""#) && ask(&answers, "admin_addPeer", "enode").contains("-32602"));
+    // It is called once.
+    assert!((0..2).all(|_| ask(&answers, "admin_addPeer", &enode).contains(r#""result":true"#)));
+
+    let ends = |block: &Block| {
+        let state = parse(&format!(r#"{{"headBlockHash":{0},"safeBlockHash":{0},"finalizedBlockHash":{0}}}"#, data(&block.header.hash()))).unwrap();
+        assert!(engine.lock().unwrap().call("engine_forkchoiceUpdatedV2", &[state]).unwrap().contains(r#""SYNCING""#));
+        let start = Instant::now();
+        while engine.lock().unwrap().head != block.header.hash() && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        engine.lock().unwrap().head == block.header.hash()
+    };
+    // Nobody has a block that was wanted before.
+    engine.lock().unwrap().missing = Some([9; 32]);
+    assert!(ends(&blocks[2]));
+    assert_eq!(engine.lock().unwrap().take(blocks[5].clone()), Ok(Status::Syncing));
+    assert!(ends(&blocks[5]));
+    assert!(ask(&answers, "net_peerCount", "").contains(r#""result":"0x1""#));
+
+    let others: Vec<bool> = (1..=MOST_CALLERS).map(|port| ask(&answers, "admin_addPeer", &format!("{}@127.0.0.1:{port}", enode.split('@').next().unwrap())).contains("true")).collect();
+    assert!(others[..MOST_CALLERS - 1].iter().all(|one| *one) && !others[MOST_CALLERS - 1]);
+}
+
+/// The chain with which Hive asks a client by JSON-RPC, from the `tests` of ethereum/execution-apis at 074c220. Its blocks have all forks one
+/// after the other, by number and then by time, and some have ommers.
+#[test]
+fn a_chain_goes_through_all_forks() {
+    let (rules, header, state) = genesis::read(&std::fs::read_to_string("testdata/all-forks/genesis.json").unwrap()).unwrap();
+    let mut engine = Engine::new(rules, header, state);
+    let chain = std::fs::read("testdata/all-forks/chain.rlp").unwrap();
+    let mut reader = Reader::new(&chain);
+    let mut blocks = Vec::new();
+    while !reader.is_at_end() {
+        blocks.push(Block::read(reader.string_or_list().unwrap()).unwrap());
+    }
+    crate::import(&mut engine, &chain);
+    assert_eq!((blocks.len(), engine.head), (60, blocks[59].header.hash()));
+
+    // Before London there is no base fee, and its first block has a fixed one.
+    for (at, block) in blocks.iter().enumerate().skip(1) {
+        let next = blocks[at - 1].header.next(&engine.rules, block.header.time, 0).unwrap();
+        assert_eq!((next.fields, next.base_fee), (block.header.fields, block.header.base_fee), "block {}", at + 1);
+    }
+
+    // Block 4 with other ommers. Each is refused for them, and with its own one it isn't.
+    let (own, third) = (blocks[3].ommers[0].clone(), blocks[2].ommers[0].clone());
+    let mut with = |ommers: Vec<Header>| {
+        let mut block = blocks[3].clone();
+        block.header.extra = b"another".to_vec();
+        block.header.ommers = keccak256(&Block { ommers: ommers.clone(), ..block.clone() }.encode_ommers());
+        match engine.take(Block { ommers, ..block }) {
+            Ok(Status::Invalid(last, what)) => {
+                assert_eq!(last, Some([0; 32]), "the block before it has proof of work");
+                what
+            }
+            other => format!("{other:?}"),
+        }
+    };
+    assert!(with(vec![own.clone()]).starts_with("Ok(Valid"));
+    assert_eq!(with(vec![third]), "a known ommer");
+    assert_eq!(with(vec![own.clone(), own.clone()]), "a known ommer");
+    assert_eq!(with(vec![blocks[2].header.clone()]), "a known ommer");
+    assert_eq!(with(vec![Header { parent: [1; 32], ..own.clone() }]), "the parent of an ommer");
+    // It stands beside this block, and not beside one before it.
+    assert_eq!(with(vec![Header { parent: blocks[2].header.hash(), number: 4, ..own.clone() }]), "the parent of an ommer");
+    assert_eq!(with(vec![Header { gas_limit: 1, ..own.clone() }]), "gas limit");
+    let others = |count: u8| (0..count).map(|at| Header { extra: vec![at], ..own.clone() }).collect::<Vec<Header>>();
+    assert_eq!(with(others(3)), "too many ommers");
+    assert!(with(others(2)).contains("state root"));
+}
+
+/// Random calls, creations and so on of go-ethereum 1.17.12 around empty accounts, from before EIP-161 or in the genesis. One chain goes
+/// from Frontier to London, and the other from Paris to Prague.
+#[test]
+fn empty_accounts_go_when_they_are_touched() {
+    for (name, last) in [("numbers", "7a13ee4bda39e31052b78a3297e73fbd0ba92e148c3048326bc3013933d02521"), ("times", "0257082de28872fd7c8e7c892e18d1ddc48e21f621a73a040bf38826d06671ec")] {
+        let (rules, header, state) = genesis::read(&std::fs::read_to_string(format!("testdata/empty-accounts/{name}.json")).unwrap()).unwrap();
+        let mut engine = Engine::new(rules, header, state);
+        crate::import(&mut engine, &std::fs::read(format!("testdata/empty-accounts/{name}.rlp")).unwrap());
+        assert_eq!(data(&engine.head), format!("\"0x{last}\""));
+    }
+}
+
+/// Before Shanghai there are no withdrawals, and since then the code that makes a contract has a longest size.
+#[test]
+fn shanghai_has_withdrawals_and_a_longest_code() {
+    let (rules, header, state) = genesis::read(&std::fs::read_to_string("testdata/all-forks/genesis.json").unwrap()).unwrap();
+    let mut engine = Engine::new(rules, header, state);
+    let chain = std::fs::read("testdata/all-forks/chain.rlp").unwrap();
+    crate::import(&mut engine, &chain);
+    let zero = "00".repeat(32);
+    // 49,153 bytes, one too many. Whoever sends it, the signature is one.
+    let signature = "a05620163c1c60b8e79c827610d50d89a9dbff17febe1e604c539f902de467f68da010bb198840c4c29c297d4b36b0c6d057cfa5df4d5b01ef8ab4e3ae12c1ccde59";
+    let long = |size: usize| {
+        let inner = format!("800a83ffffff8080b9{size:04x}{}1b{signature}", "00".repeat(size));
+        parse(&format!("[\"0xf9{:04x}{inner}\"]", inner.len() / 2)).unwrap()
+    };
+    let blocks: Vec<(Hash, u64)> = engine.chain(engine.head).map(|(hash, good)| (hash, good.block.header.time)).collect();
+    for (time, withdrawals, code, is_good) in [(389, "[]", 49_152, false), (389, "null", 49_153, true), (419, "[]", 49_152, true), (419, "[]", 49_153, false)] {
+        let (hash, last) = blocks.iter().find(|(_, one)| *one <= time).unwrap();
+        let hash = data(hash);
+        let wanted = format!(r#"[{{"headBlockHash":{hash},"safeBlockHash":"0x{zero}","finalizedBlockHash":"0x{zero}"}},{{"timestamp":"{:#x}","prevRandao":"0x{zero}","suggestedFeeRecipient":"0x{}","withdrawals":{withdrawals}}}]"#, last + 1, "00".repeat(20));
+        let made = engine.call("engine_forkchoiceUpdatedV2", list(&parse(&wanted).unwrap()).unwrap());
+        let sent = engine.call("eth_sendRawTransaction", list(&long(code)).unwrap());
+        if code == 49_152 {
+            assert_eq!((made.is_ok(), sent.is_ok()), (is_good, true));
+        } else {
+            assert_eq!((made.is_ok(), sent.map_err(|(_, what)| what).map(|_| ())), (true, if is_good { Ok(()) } else { Err("CodeTooLong".to_string()) }));
+        }
+        // Each fork has its versions of the methods, and 0x186 is the first second of Shanghai.
+        if time == 389 && is_good {
+            let answer = parse(&made.unwrap()).unwrap();
+            let Ok(Json::Text(id)) = field(&answer, "payloadId") else { panic!("no payload") };
+            let id = format!("\"{id}\"");
+            assert_eq!(engine.call("engine_getPayloadV3", list(&parse(&format!("[{id}]")).unwrap()).unwrap()).map_err(|(code, _)| code), Err(-38005));
+            let payload = engine.call("engine_getPayloadV1", list(&parse(&format!("[{id}]")).unwrap()).unwrap()).unwrap();
+            let time = format!(r#""timestamp":"{:#x}""#, last + 1);
+            assert!(payload.contains(&time));
+            let later = parse(&format!("[{}]", payload.replace(&time, r#""timestamp":"0x186""#))).unwrap();
+            assert_eq!(engine.call("engine_newPayloadV1", list(&later).unwrap()).map_err(|(code, _)| code), Err(-38005));
+        }
+    }
+}
+
+/// Whether the root belongs to the attributes is said before the fork of their time is looked at.
+#[test]
+fn attributes_have_the_form_of_their_method() {
+    let (rules, header, state) = genesis::read(&std::fs::read_to_string("testdata/all-forks/genesis.json").unwrap()).unwrap();
+    let mut engine = Engine::new(rules, header, state);
+    crate::import(&mut engine, &std::fs::read("testdata/all-forks/chain.rlp").unwrap());
+    let zero = "00".repeat(32);
+    let root = format!("\"0x{zero}\"");
+    let (last, shanghai, cancun) = (engine.head, 390, 420);
+    for (version, time, root, code) in [(3, shanghai, "null", -38003), (3, shanghai, &root, -38005), (2, shanghai, &root, -38003), (2, cancun, &root, -38003), (2, cancun, "null", -38005), (3, cancun, "null", -38003), (3, cancun, &root, 0)] {
+        let hash = data(&engine.chain(last).find(|(_, good)| good.block.header.time < time).unwrap().0);
+        let wanted = format!(r#"[{{"headBlockHash":{hash},"safeBlockHash":"0x{zero}","finalizedBlockHash":"0x{zero}"}},{{"timestamp":"{time:#x}","prevRandao":"0x{zero}","suggestedFeeRecipient":"0x{}","withdrawals":[],"parentBeaconBlockRoot":{root}}}]"#, "00".repeat(20));
+        let made = engine.call(&format!("engine_forkchoiceUpdatedV{version}"), list(&parse(&wanted).unwrap()).unwrap());
+        assert_eq!(made.err().map_or(0, |(code, _)| code), code, "{version} {time} {root}");
+    }
+}
+
+/// Questions of execution-apis about this chain, with its answers, and what go-ethereum says of the accounts of some transactions.
+#[test]
+fn a_chain_of_all_forks_answers() {
+    let (rules, header, state) = genesis::read(&std::fs::read_to_string("testdata/all-forks/genesis.json").unwrap()).unwrap();
+    let mut engine = Engine::new(rules, header, state);
+    crate::import(&mut engine, &std::fs::read("testdata/all-forks/chain.rlp").unwrap());
+    let answers = Answers { engine: Arc::new(Mutex::new(engine)), secret: None, peers: None };
+    // One question more than may come together, one slot more than it may want, and answers that get too long.
+    let ask = |method: &str, parameters: &str| format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[{parameters}]}}"#);
+    let many = |one: &str, count: usize| vec![one; count].join(",");
+    let (address, slot) = (data(&[0xaa; 20]), data(&[0; 32]));
+    let proof = |count: usize| ask("eth_getProof", &format!(r#"{address},[{}],"latest""#, many(&slot, count)));
+    let values = |count: usize| ask("eth_getStorageValues", &format!(r#"{{{address}:[{}]}},"latest""#, many(&slot, count)));
+    let together = |count: usize| format!("[{}]", many(&ask("eth_chainId", ""), count));
+    for (most, wrong) in [(proof(100), proof(101)), (values(1024), values(1025)), (together(1000), together(1001))] {
+        assert!(!answers.answer(&most, None).contains("error") && answers.answer(&wrong, None).contains("error"));
+    }
+    assert!(answers.answer(r#"{"id":"a\"b\\c\u0001","method":"eth_chainId"}"#, None).contains(r#""id":"a\"b\\c\u0001","result""#));
+    let fees = answers.answer(&ask("eth_feeHistory", r#""0x1","latest",[12.5]"#), None);
+    assert!(fees.contains(r#""reward":[["0x"#), "{fees}");
+    let trace = ask("debug_traceCall", &format!(r#"{{"to":{address},"gas":"0xf4240"}},"latest",{{"stateOverrides":{{{address}:{{"code":"0x5b600056"}}}}}}"#));
+    let traces = answers.answer(&format!("[{}]", many(&trace, 4)), None);
+    assert!(traces.contains(r#""structLogs""#) && traces.ends_with(r#""message":"the answers together are too long"}}]"#), "{}", traces.len());
+
+    // Before Osaka 0x100 is an address like any other, and the list names it.
+    let balance = format!("0x73{:040x}3100", 0x100);
+    for (block, is_named) in [("0x2d", true), ("latest", false)] {
+        let account = data(&[0xaa; 20]);
+        let list = answers.answer(&format!(r#"{{"jsonrpc":"2.0","id":1,"method":"eth_createAccessList","params":[{{"to":{account}}},"{block}",{{{account}:{{"code":"{balance}"}}}}]}}"#), None);
+        assert!(list.contains(r#""accessList":["#) && list.contains(&format!("{:040x}", 0x100)) == is_named, "{block}: {list}");
+    }
+    let text = ["questions", "prestate"].map(|name| std::fs::read_to_string(format!("testdata/all-forks/{name}.txt")).unwrap()).concat();
+    let (mut name, mut question, mut count) = ("", "", 0);
+    for line in text.lines() {
+        match line.split_at(3) {
+            ("// ", rest) => name = rest,
+            (">> ", rest) => question = rest,
+            (_, right) => {
+                let own = answers.answer(question, None);
+                // Everybody has other words for an error, so only its number counts.
+                let is_right = match right.split_once(r#""error":{"code":"#) {
+                    Some((_, error)) => own.contains(&format!(r#""error":{{"code":{},"#, error.split(',').next().unwrap())),
+                    None => sorted(parse_escaped(&own).unwrap()) == sorted(parse_escaped(right).unwrap()),
+                };
+                assert!(is_right, "{name}: {own}");
+                count += 1;
+            }
+        }
+    }
+    assert_eq!(count, 26 + 26);
+}
+
+/// Before Cancun every contract can go. go-ethereum then shows all that the transaction got to see of it, also what was zero.
+#[test]
+fn a_destroyed_account_is_shown_whole() {
+    let accounts = format!(r#"{}:{{"balance":"0x5","code":"0x60015450600054ff","storage":{{{}:{}}}}}"#, data(&[0xaa; 20]), data(&[0; 32]), data(&[&[0; 31][..], &[7]].concat()));
+    let genesis = format!(r#"{{"config":{{"chainId":7,"terminalTotalDifficulty":0,"shanghaiTime":0}},"gasLimit":"0x07270e00","baseFeePerGas":"0x7","alloc":{{{accounts}}}}}"#);
+    let (rules, header, state) = genesis::read(&genesis).unwrap();
+    let answers = Answers { engine: Arc::new(Mutex::new(Engine::new(rules, header, state))), secret: None, peers: None };
+    let call = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"debug_traceCall","params":[{{"to":{}}},"latest",{{"tracer":"prestateTracer","tracerConfig":{{"diffMode":true,"disableCode":true}}}}]}}"#, data(&[0xaa; 20]));
+    let (hash, first, rest) = (data(&keccak256(&[0x60, 1, 0x54, 0x50, 0x60, 0, 0x54, 0xff])), "00".repeat(19), "00".repeat(31));
+    let pre = format!(r#"{}:{{"balance":"0x5","codeHash":{hash},"storage":{{"0x{rest}00":"0x{rest}07","0x{rest}01":"0x{rest}00"}}}}"#, data(&[0xaa; 20]));
+    let post = format!(r#""0x{first}00":{{"nonce":1}},"0x{first}07":{{"balance":"0x5"}}"#);
+    assert_eq!(answers.answer(&call, None), format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"post":{{{post}}},"pre":{{{pre}}}}}}}"#));
+}
+
+/// Nothing limits the time and the slot of a block that a test or a consensus client gives.
+#[test]
+fn the_largest_time_and_slot_have_an_answer() {
+    let genesis = r#"{"config":{"chainId":7,"amsterdamTime":0,"bpo2Time":0,"blobSchedule":{"bpo2":{"target":14,"max":21,"baseFeeUpdateFraction":11684671}}},"gasLimit":"0x07270e00","baseFeePerGas":"0x7","alloc":{ACCOUNTS}}"#;
+    let accounts = [WITHDRAWALS, CONSOLIDATIONS, BUILDER_DEPOSITS, BUILDER_EXITS].map(|address| format!(r#"{}:{{"balance":"0x0","code":"0x00"}}"#, data(&address))).join(",");
+    let (rules, header, state) = genesis::read(&genesis.replace("ACCOUNTS", &accounts)).unwrap();
+    let answers = Answers { engine: Arc::new(Mutex::new(Engine::new(rules, header, state))), secret: None, peers: None };
+    let ask = |method: &str, parameters: &str| answers.answer(&format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[{parameters}]}}"#), None);
+    let (most, zero) = ("0xffffffffffffffff", data(&[0; 32]));
+    let commit = |time: &str| {
+        let attributes = format!(r#"{{"timestamp":"{time}","slotNumber":"{most}","targetGasLimit":"0x7270e00","prevRandao":{zero},"parentBeaconBlockRoot":{zero},"suggestedFeeRecipient":{},"withdrawals":[]}}"#, data(&[0; 20]));
+        ask("testing_commitBlockV1", &format!("{attributes},[]"))
+    };
+    let simulate = || ask("eth_simulateV1", r#"{"blockStateCalls":[{}]},"latest""#);
+    assert!(commit("0x1").contains(r#""result":"0x"#));
+    assert!(simulate().contains("there is no next slot"));
+    assert!(commit(most).contains(r#""result":"0x"#));
+    assert!(simulate().contains("there is no next time"));
+    for (method, parameters) in [("eth_baseFee", ""), ("eth_blobBaseFee", ""), ("eth_gasPrice", ""), ("eth_feeHistory", r#""0x1","latest",[]"#)] {
+        assert!(ask(method, parameters).contains(r#""result":"#), "{method}");
+    }
+    // No block comes after that time.
+    assert!(commit(most).contains(r#""error":"#));
+}
+
+/// What a consensus client asks of an engine: two chains with a fork that comes later, and answers that are wrong if one rule is.
+#[test]
+fn a_consensus_client_leads() {
+    let zero = data(&[0; 32]);
+    let ask = |answers: &Answers, method: &str, parameters: &str| answers.answer(&format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[{parameters}]}}"#), None);
+    let start = |config: &str, accounts: &str| {
+        let genesis = format!(r#"{{"config":{{"chainId":7,{config}}},"gasLimit":"0x07270e00","baseFeePerGas":"0x7","alloc":{{{accounts}}}}}"#);
+        let (rules, header, state) = genesis::read(&genesis).unwrap();
+        Answers { engine: Arc::new(Mutex::new(Engine::new(rules, header, state))), secret: Some([1; 32]), peers: None }
+    };
+    let attributes = |time: u64, more: &str| format!(r#"{{"timestamp":"{time:#x}","prevRandao":{zero},"suggestedFeeRecipient":{}{more}}}"#, data(&[0; 20]));
+    let result = |answer: &str| answer.split(r#""result":""#).nth(1).unwrap_or_else(|| panic!("{answer}"))[..66].to_string();
+    let id = |answer: &str| answer.split(r#""payloadId":"#).nth(1).unwrap_or_else(|| panic!("{answer}")).split('}').next().unwrap().to_string();
+    let payload = |answer: &str| answer.split(r#""executionPayload":"#).nth(1).unwrap().split(r#","blockValue""#).next().unwrap().to_string();
+    let choice = |[head, safe, finalized]: [&str; 3], attributes: &str| format!(r#"{{"headBlockHash":"{head}","safeBlockHash":"{safe}","finalizedBlockHash":"{finalized}"}},{attributes}"#);
+    let none = zero.trim_matches('"');
+
+    // Paris, and Shanghai from 5 on.
+    let old = start(r#""terminalTotalDifficulty":0,"shanghaiTime":5"#, "");
+    let first = result(&ask(&old, "testing_commitBlockV1", &format!("{},[]", attributes(1, ""))));
+    assert!(ask(&old, "engine_getPayloadBodiesByHashV1", &format!(r#"["{first}"]"#)).contains(r#""withdrawals":null"#));
+    let made = ask(&old, "engine_forkchoiceUpdatedV2", &choice([&first, none, none], &attributes(5, r#","withdrawals":[]"#)));
+    let own = payload(&ask(&old, "engine_getPayloadV2", &id(&made)));
+    assert!(!own.contains("lobGas") && own.contains(r#","withdrawals":[]"#), "{own}");
+    for wrong in [own.replace(r#","withdrawals":[]"#, ""), own.replace(r#""withdrawals""#, r#""blobGasUsed":"0x0","withdrawals""#)] {
+        assert!(ask(&old, "engine_newPayloadV2", &wrong).contains("-32602"), "{wrong}");
+    }
+    assert!(ask(&old, "engine_newPayloadV2", &own).contains(r#""VALID""#));
+
+    // Osaka, and Amsterdam from 100 on. Any signature has a sender.
+    let signed = |nonce: u64, tip: u64| {
+        let (mut parts, mut whole) = (Writer::new(), Writer::new());
+        [7, nonce, tip, 50, 21_000].iter().for_each(|number| parts.u64(*number));
+        parts.string(&[0x11; 20]);
+        parts.u64(0);
+        parts.string(&[]);
+        parts.list(Writer::new());
+        [1, 1, 5].iter().for_each(|number| parts.u64(*number));
+        whole.list(parts);
+        let bytes = [&[2][..], &whole.finish()].concat();
+        (data(&bytes), data(&Transaction::read_with_blobs(&[&bytes], 7).remove(0).unwrap().sender))
+    };
+    let (three, one, late) = (signed(0, 3), signed(0, 1), signed(3, 1));
+    let mut accounts = [WITHDRAWALS, CONSOLIDATIONS].map(|address| format!(r#"{}:{{"balance":"0x0","code":"0x00"}}"#, data(&address))).to_vec();
+    accounts.extend([&three, &one].map(|(_, sender)| format!(r#"{sender}:{{"balance":"0xde0b6b3a7640000"}}"#)));
+    let new = start(r#""osakaTime":0,"amsterdamTime":100,"bpo2Time":0,"blobSchedule":{"bpo2":{"target":14,"max":21,"baseFeeUpdateFraction":11684671}}"#, &accounts.join(","));
+    let genesis = data(&new.engine.lock().unwrap().head).trim_matches('"').to_string();
+    let next = |time: u64, more: &str| attributes(time, &format!(r#","parentBeaconBlockRoot":{zero},"withdrawals":[{{"index":"{time:#x}","validatorIndex":"0x0","address":{},"amount":"0x0"}}]{more}"#, data(&[2; 20])));
+    let [a, b, c] = [1, 2, 3].map(|time| result(&ask(&new, "testing_commitBlockV1", &format!("{},[]", next(time, "")))));
+    let choose = |blocks: [&str; 3], attributes: &str| ask(&new, "engine_forkchoiceUpdatedV3", &choice(blocks, attributes));
+
+    assert!(choose([&c, &b, &a], "null").contains(r#""VALID""#));
+    for (name, number) in [("safe", 2), ("finalized", 1)] {
+        assert!(ask(&new, "eth_getBlockByNumber", &format!(r#""{name}",false"#)).contains(&format!(r#""number":"{number:#x}""#)), "{name}");
+    }
+    let unknown = "0x".to_string() + &"09".repeat(32);
+    assert!(choose([&c, &unknown, &a], "null").contains("-38002") && choose([&c, &b, &unknown], "null").contains("-38002"));
+    // One before the finalized block is good, but doesn't become the head, and nothing is built on it.
+    let before = choose([&genesis, none, none], &next(4, ""));
+    assert!(before.contains(r#""VALID""#) && before.contains(r#""payloadId":null"#), "{before}");
+    assert!(ask(&new, "eth_blockNumber", "").contains(r#""0x3""#));
+    let bodies = ask(&new, "engine_getPayloadBodiesByRangeV1", r#""0x1","0x2""#);
+    let place = |index: u64| bodies.find(&format!(r#""index":"{index:#x}""#));
+    assert!(place(1).is_some() && place(1) < place(2) && place(3).is_none(), "{bodies}");
+
+    // The time has to rise, and says which version is right.
+    assert!(choose([&c, &b, &a], &next(3, "")).contains("-38003"));
+    assert!(choose([&c, &b, &a], &next(100, r#","slotNumber":"0x1","targetGasLimit":"0x7270e00""#)).contains("-38005"));
+
+    // Of these three, one comes twice, and one has nonces missing before it.
+    for (bytes, _) in [&three, &three, &one, &late] {
+        assert!(ask(&new, "eth_sendRawTransaction", bytes).contains("result"));
+    }
+    assert!(ask(&new, "txpool_status", "").contains(r#"{"pending":"0x2","queued":"0x1"}"#));
+    let built = ask(&new, "engine_getPayloadV5", &id(&choose([&c, &b, &a], &next(4, ""))));
+    let own = payload(&built);
+    assert!(built.contains(&format!(r#""blockValue":"{:#x}""#, 4 * 21_000)) && !own.contains("slotNumber"), "{built}");
+    let send = |payload: &str, requests: &str| ask(&new, "engine_newPayloadV4", &format!("{payload},[],{zero},[{requests}]"));
+    assert!(send(&own, r#""0x0001","0x0002""#).contains("-32602") && send(&own, r#""0x00""#).contains("-32602"));
+    let hash = own.split(r#""blockHash":""#).nth(1).unwrap()[..66].to_string();
+    assert!(send(&own.replace(&hash, &unknown), "").contains(r#""validationError":"block hash""#));
+    assert!(send(&own, "").contains(r#""VALID""#) && choose([&hash, &b, &a], "null").contains(r#""VALID""#));
+    // Half of the gas pays 1, and the other half 3.
+    assert!(ask(&new, "eth_feeHistory", r#""0x1","latest",[60]"#).contains(r#""reward":[["0x3"]]"#));
+}
+
+fn sorted(json: Json) -> Json {
+    match json {
+        Json::Object(all) => {
+            let mut all: Vec<(String, Json)> = all.into_iter().map(|(name, value)| (name, sorted(value))).collect();
+            all.sort_by(|one, other| one.0.cmp(&other.0));
+            Json::Object(all)
+        }
+        Json::List(all) => Json::List(all.into_iter().map(sorted).collect()),
+        other => other,
+    }
 }

@@ -15,13 +15,19 @@ const BLOB_BASE_COST: u64 = 1 << 13;
 #[derive(Clone, Debug)]
 pub struct Rules {
     pub chain: u64,
-    /// In the order of their times. The first ones are there from the start.
+    /// In their order. The first ones are there from the start.
     pub blobs: Vec<Blobs>,
+    /// Where forks begin after genesis, also those that change nothing here: by number, and then, with the number 0, by time. EIP-2124 needs them.
+    pub forks: Vec<(u64, u64)>,
+    /// Whether the chain has the contract for deposits of EIP-6110, at its known address.
+    pub has_deposits: bool,
 }
 
-/// The fork since some time, and how many blobs a block may have (EIP-7892).
+/// The fork since some block and time, and how many blobs a block may have (EIP-7892).
 #[derive(Clone, Copy, Debug)]
 pub struct Blobs {
+    /// The number of the first block that may have it. The forks since Shanghai go by time alone, and those before by this alone.
+    pub first: u64,
     pub since: u64,
     pub fork: Name,
     pub target: u64,
@@ -31,14 +37,18 @@ pub struct Blobs {
 }
 
 impl Rules {
-    pub fn blobs_at(&self, time: u64) -> &Blobs {
-        self.blobs.iter().rev().find(|blobs| blobs.since <= time).unwrap_or(&self.blobs[0])
+    pub fn blobs_at(&self, number: u64, time: u64) -> &Blobs {
+        self.blobs.iter().rev().find(|blobs| blobs.first <= number && blobs.since <= time).unwrap_or(&self.blobs[0])
     }
 }
 
 impl Blobs {
     /// The price of one unit of blob gas in a block with this excess: e to the power of excess / fraction, by the sum that EIP-4844 gives.
+    /// It is 1 before Cancun, where nobody asks for it.
     pub fn price(&self, excess: u64) -> Option<U256> {
+        if self.fork < Name::Cancun {
+            return Some(U256::from_u64(1));
+        }
         let (mut sum, mut term, mut at) = (U256::ZERO, U256::from_u64(self.fraction), 1);
         while !term.is_zero() {
             sum = sum.add(term)?;
@@ -48,10 +58,13 @@ impl Blobs {
         Some(sum.divide(self.fraction)?.0)
     }
 
-    /// EIP-4844 and EIP-7918: the excess in the block after this one, if these are the numbers for that.
+    /// EIP-4844, and EIP-7918 since Osaka: the excess in the block after this one, if these are the numbers for that.
     pub(crate) fn excess_after(&self, parent: &Header) -> Option<u64> {
         let all = parent.excess_blob_gas.checked_add(parent.blob_gas_used)?;
         let Some(over) = all.checked_sub(self.target * BLOB_GAS) else { return Some(0) };
+        if self.fork < Name::Osaka {
+            return Some(over);
+        }
         let least = parent.base_fee.multiply(BLOB_BASE_COST)?;
         // A price that is too large to be worked out is above it.
         match self.price(parent.excess_blob_gas).and_then(|price| price.multiply(BLOB_GAS)) {
@@ -64,7 +77,37 @@ impl Blobs {
 }
 
 pub fn fields_of(fork: Name) -> usize {
-    if fork < Name::Amsterdam { 21 } else { 23 }
+    match fork {
+        Name::London | Name::Paris => 16,
+        Name::Shanghai => 17,
+        Name::Cancun => 20,
+        Name::Prague | Name::Osaka => 21,
+        Name::Amsterdam => 23,
+        _ => 15,
+    }
+}
+
+/// The hash of an empty list.
+pub fn no_ommers() -> Hash {
+    keccak256(&[0xc0])
+}
+
+/// The least of proof of work, and by how much of itself it changes at once.
+const LEAST_DIFFICULTY: u64 = 1 << 17;
+
+/// What a block on this one has to have before Paris, but for what grows from block 200,000 on. That is far above any chain here, and where
+/// it is due the block is refused. Whether any work was done isn't checked, as the seal isn't known here.
+fn difficulty_after(fork: Name, parent: &Header, header: &Header) -> Option<U256> {
+    let time = header.time.checked_sub(parent.time)?;
+    let step = parent.difficulty.divide(2048)?.0;
+    let (more, less) = match fork {
+        Name::Frontier => if time < 13 { (1, 0) } else { (0, 1) },
+        Name::Homestead | Name::Tangerine | Name::Spurious => (1, (time / 10).min(100)),
+        _ => (if parent.ommers == no_ommers() { 1 } else { 2 }, (time / 9).min(100)),
+    };
+    let next = parent.difficulty.add(step.multiply(more)?)?.subtract(step.multiply(less)?)?;
+    let least = U256::from_u64(LEAST_DIFFICULTY);
+    Some(if next.subtract(least).is_none() { least } else { next })
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -104,7 +147,7 @@ impl Header {
     pub fn read(from: &mut Reader<'_>) -> Result<Header, RlpError> {
         let mut fields = from.list()?;
         let mut header = Header {
-            fields: 21,
+            fields: 15,
             parent: fields.array()?,
             ommers: fields.array()?,
             maker: fields.array()?,
@@ -120,15 +163,27 @@ impl Header {
             extra: fields.string()?.to_vec(),
             random: fields.array()?,
             nonce: fields.array()?,
-            base_fee: fields.u256()?,
-            withdrawals_root: fields.array()?,
-            blob_gas_used: fields.u64()?,
-            excess_blob_gas: fields.u64()?,
-            beacon_root: fields.array()?,
-            requests_hash: fields.array()?,
+            base_fee: U256::ZERO,
+            withdrawals_root: [0; 32],
+            blob_gas_used: 0,
+            excess_blob_gas: 0,
+            beacon_root: [0; 32],
+            requests_hash: [0; 32],
             access_list_hash: [0; 32],
             slot: 0,
         };
+        if !fields.is_at_end() {
+            (header.fields, header.base_fee) = (16, fields.u256()?);
+        }
+        if !fields.is_at_end() {
+            (header.fields, header.withdrawals_root) = (17, fields.array()?);
+        }
+        if !fields.is_at_end() {
+            (header.fields, header.blob_gas_used, header.excess_blob_gas, header.beacon_root) = (20, fields.u64()?, fields.u64()?, fields.array()?);
+        }
+        if !fields.is_at_end() {
+            (header.fields, header.requests_hash) = (21, fields.array()?);
+        }
         if !fields.is_at_end() {
             (header.fields, header.access_list_hash, header.slot) = (23, fields.array()?, fields.u64()?);
         }
@@ -153,12 +208,20 @@ impl Header {
         fields.string(&self.extra);
         fields.string(&self.random);
         fields.string(&self.nonce);
-        fields.u256(self.base_fee);
-        fields.string(&self.withdrawals_root);
-        fields.u64(self.blob_gas_used);
-        fields.u64(self.excess_blob_gas);
-        fields.string(&self.beacon_root);
-        fields.string(&self.requests_hash);
+        if self.fields > 15 {
+            fields.u256(self.base_fee);
+        }
+        if self.fields > 16 {
+            fields.string(&self.withdrawals_root);
+        }
+        if self.fields > 17 {
+            fields.u64(self.blob_gas_used);
+            fields.u64(self.excess_blob_gas);
+            fields.string(&self.beacon_root);
+        }
+        if self.fields > 20 {
+            fields.string(&self.requests_hash);
+        }
         if self.fields > 21 {
             fields.string(&self.access_list_hash);
             fields.u64(self.slot);
@@ -175,39 +238,55 @@ impl Header {
     /// The header of a block on this one, of which its maker and its run tell the rest. Its gas limit comes as near as it may to `gas_limit`.
     pub fn next(&self, rules: &Rules, time: u64, gas_limit: u64) -> Option<Header> {
         let step = (self.gas_limit / 1024).saturating_sub(1);
-        let blobs = rules.blobs_at(time);
+        let blobs = rules.blobs_at(self.number.checked_add(1)?, time);
         Some(Header {
             fields: fields_of(blobs.fork),
             parent: self.hash(),
-            ommers: keccak256(&[0xc0]),
+            ommers: no_ommers(),
             difficulty: U256::ZERO,
             number: self.number.checked_add(1)?,
             gas_limit: gas_limit.clamp(self.gas_limit - step, self.gas_limit.saturating_add(step)).max(5000),
             time,
             extra: Vec::new(),
             nonce: [0; 8],
-            base_fee: base_fee_after(self.base_fee, self.gas_limit, self.gas_used)?,
+            base_fee: self.base_fee_for(fields_of(blobs.fork))?,
             excess_blob_gas: blobs.excess_after(self)?,
             ..self.clone()
         })
     }
 
+    /// The base fee of a block on this one, whose header has so many fields. The first one that has any has a fixed one.
+    fn base_fee_for(&self, fields: usize) -> Option<U256> {
+        if fields < 16 {
+            Some(U256::ZERO)
+        } else if self.fields < 16 {
+            Some(U256::from_u64(1_000_000_000))
+        } else {
+            base_fee_after(self.base_fee, self.gas_limit, self.gas_used)
+        }
+    }
+
     /// Checks all that the header before it decides. What the block's transactions do isn't known here.
     pub fn check_after(&self, parent: &Header, rules: &Rules) -> Result<(), &'static str> {
-        let blobs = rules.blobs_at(self.time);
-        let change = self.gas_limit.max(parent.gas_limit) - self.gas_limit.min(parent.gas_limit);
+        let blobs = rules.blobs_at(self.number, self.time);
+        let is_mined = blobs.fork < Name::Paris;
+        // The first block with a base fee has room for twice as much gas as the one before.
+        let is_first = parent.fields < 16 && self.fields >= 16;
+        let limit = parent.gas_limit.saturating_mul(if is_first { 2 } else { 1 });
+        let (difficulty, is_free) = if is_mined { (difficulty_after(blobs.fork, parent, self), true) } else { (Some(U256::ZERO), self.nonce == [0; 8] && self.ommers == no_ommers()) };
+        let change = self.gas_limit.max(limit) - self.gas_limit.min(limit);
         let rules = [
             (self.fields == fields_of(blobs.fork), "fields"),
             (self.parent == parent.hash(), "parent"),
             (parent.number.checked_add(1) == Some(self.number), "number"),
             (self.time > parent.time, "time"),
-            (change < parent.gas_limit / 1024 && self.gas_limit >= 5000, "gas limit"),
+            (change < limit / 1024 && self.gas_limit >= 5000, "gas limit"),
             (self.gas_used <= self.gas_limit, "gas used"),
-            (base_fee_after(parent.base_fee, parent.gas_limit, parent.gas_used) == Some(self.base_fee), "base fee"),
+            (parent.base_fee_for(self.fields) == Some(self.base_fee), "base fee"),
             (self.blob_gas_used <= blobs.most * BLOB_GAS, "blob gas used"),
             (blobs.excess_after(parent) == Some(self.excess_blob_gas), "excess blob gas"),
             (self.extra.len() <= 32, "extra"),
-            (self.difficulty.is_zero() && self.nonce == [0; 8] && self.ommers == keccak256(&[0xc0]), "fields of proof of work"),
+            (difficulty == Some(self.difficulty) && is_free, "fields of proof of work"),
         ];
         rules.iter().find(|(holds, _)| !holds).map_or(Ok(()), |(_, rule)| Err(*rule))
     }

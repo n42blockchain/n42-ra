@@ -1,8 +1,12 @@
 //! What each call of a transaction was, for those who look into it later. Nothing here has an effect on what runs.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use crate::gas::{End, Gas};
+use crate::state::{Account, Code};
 use crate::word::Word;
-use crate::Address;
+use crate::{Address, Hash};
 
 pub struct Traced {
     /// How many calls it is in.
@@ -21,6 +25,44 @@ pub struct Traced {
     pub end: End,
 }
 
+/// One opcode, with what was there before it.
+pub struct Step {
+    /// How many calls it is in, with the transaction's own.
+    pub depth: usize,
+    pub at: usize,
+    pub opcode: u8,
+    pub gas: u64,
+    /// What it took, with the gas for a call but without that for a creation. Nothing if it ended its call as a failure.
+    pub cost: u64,
+    pub refund: i64,
+    pub error: Option<&'static str>,
+    pub stack: Vec<Word>,
+    pub memory: Vec<u8>,
+    pub returned: Vec<u8>,
+    /// After a good `SLOAD` or `SSTORE`, all slots of the account that such opcodes have reached.
+    pub storage: BTreeMap<Hash, Word>,
+}
+
+/// An account that the transaction got to see, with its code, as it was before.
+pub struct Reached {
+    pub address: Address,
+    pub first: (Account, Arc<Code>),
+    /// As it was after it, if it wasn't destroyed.
+    pub last: Option<(Account, Arc<Code>)>,
+    /// Those of its slots that the transaction got to see, with their values before and after it.
+    pub slots: Vec<(Hash, Word, Word)>,
+}
+
+/// The opcodes, and what is wanted of each.
+#[derive(Clone, Copy, Default)]
+pub struct Steps {
+    pub has_stack: bool,
+    pub has_memory: bool,
+    pub has_returned: bool,
+    pub has_storage: bool,
+    pub most: usize,
+}
+
 /// The calls in the order in which they began.
 pub struct Trace {
     pub calls: Vec<Traced>,
@@ -32,11 +74,50 @@ pub struct Trace {
     pub room: usize,
     /// It had no room for all of them, and none are here.
     pub is_cut: bool,
+    /// If the opcodes are wanted too.
+    pub wanted: Option<Steps>,
+    pub steps: Vec<Step>,
+    /// If the accounts are wanted, in their order. They are there at the end, and the calls then have no input and no output.
+    pub reached: Option<Vec<Reached>>,
+    /// What the authorizations gave back before the first opcode.
+    pub(crate) refund: i64,
+    slots: BTreeMap<Address, BTreeMap<Hash, Word>>,
 }
 
 impl Trace {
     pub fn new(room: usize) -> Trace {
-        Trace { calls: Vec::new(), logs: Vec::new(), open: Vec::new(), room, is_cut: false }
+        Trace { calls: Vec::new(), logs: Vec::new(), open: Vec::new(), room, is_cut: false, wanted: None, steps: Vec::new(), reached: None, refund: 0, slots: BTreeMap::new() }
+    }
+
+    /// For the next transaction, with the room that is left.
+    pub fn next(&self) -> Trace {
+        Trace { wanted: self.wanted.clone(), reached: self.reached.as_ref().map(|_| Vec::new()), is_cut: self.is_cut, ..Trace::new(self.room) }
+    }
+
+    /// Whether another opcode is wanted.
+    pub(crate) fn wants_step(&self) -> bool {
+        !self.is_cut && self.wanted.as_ref().is_some_and(|wanted| self.steps.len() < wanted.most)
+    }
+
+    /// An opcode with what was there before it, and the slot that it reached, with its value then.
+    pub(crate) fn add_step(&mut self, mut step: Step, account: Address, slot: Option<(Hash, Word)>) {
+        if let Some((key, value)) = slot {
+            let slots = self.slots.entry(account).or_default();
+            slots.insert(key, value);
+            step.storage = slots.clone();
+        }
+        self.take(256 + 32 * step.stack.len() + step.memory.len() + step.returned.len() + 64 * step.storage.len());
+        if !self.is_cut {
+            self.steps.push(step);
+        }
+    }
+
+    pub(crate) fn reach(&mut self, all: Vec<Reached>) {
+        let of = |one: &Reached| 256 + one.first.1.bytes.len() + one.last.as_ref().map_or(0, |(_, code)| code.bytes.len()) + 128 * one.slots.len();
+        self.take(all.iter().map(of).sum());
+        if !self.is_cut {
+            self.reached = Some(all);
+        }
     }
 
     fn take(&mut self, bytes: usize) {
@@ -45,6 +126,7 @@ impl Trace {
             _ => {
                 self.is_cut = true;
                 self.calls = Vec::new();
+                self.steps = Vec::new();
             }
         }
     }
@@ -57,6 +139,7 @@ impl Trace {
     }
 
     pub(crate) fn begin(&mut self, logs: usize, opcode: u8, from: Address, to: Address, value: Word, gas: u64, input: &[u8]) {
+        let input = if self.reached.is_some() { &[] } else { input };
         self.take(input.len() + 256);
         if !self.is_cut {
             self.count(logs);
@@ -70,6 +153,7 @@ impl Trace {
     }
 
     pub(crate) fn end(&mut self, logs: usize, end: End, gas: &Gas, output: &[u8]) {
+        let output = if self.reached.is_some() { &[] } else { output };
         self.take(output.len());
         self.count(logs);
         if let (false, Some((at, _))) = (self.is_cut, self.open.pop()) {

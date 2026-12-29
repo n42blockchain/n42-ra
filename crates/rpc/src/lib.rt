@@ -5,15 +5,16 @@
 //! "latest", "safe", "finalized" and "pending" all are the last final block. The state is there after that one and up to 256 before it.
 
 pub mod http;
-mod calls;
+pub mod calls;
 mod filters;
 mod logs;
-mod node;
+pub mod node;
+mod opcodes;
 pub mod shape;
-mod simulate;
+pub mod simulate;
 #[cfg(test)]
 mod tests;
-mod trace;
+pub mod trace;
 mod unpack;
 
 use std::sync::mpsc::channel;
@@ -31,6 +32,7 @@ use host::worker::Worker;
 use pool::PoolError;
 use profile::account::{account_key, slot_key};
 use profile::json::{parse_question, Json};
+pub use profile::json::quoted;
 use profile::number::U256;
 use profile::{Address, Hash};
 use store::disk::Disk;
@@ -42,15 +44,15 @@ pub use crate::filters::{Filters, Subscriptions};
 use crate::shape::{data, list, number, object, small};
 
 /// How many questions may come together.
-const MOST_TOGETHER: usize = 1000;
+pub const MOST_TOGETHER: usize = 1000;
 /// After how many bytes the questions that came together get no more answers.
-const LONGEST_ANSWER: usize = 16 << 20;
+pub const LONGEST_ANSWER: usize = 16 << 20;
 /// A node that lacks no more blocks than this isn't catching up. Peers tell their height only now and then.
 const BEHIND: u64 = 8;
 /// How many slots one question may want proved. Each may need the 2047 hashes of a full twig.
-const MOST_SLOTS: usize = 100;
+pub const MOST_SLOTS: usize = 100;
 /// How many slots one question may read, as in geth.
-const MOST_VALUES: usize = 1024;
+pub const MOST_VALUES: usize = 1024;
 /// What a maker gets at least by the pool's rule, in wei per gas.
 const TIP: u64 = 1_000_000_000;
 
@@ -71,7 +73,7 @@ pub trait Outside {
 pub const MOST_GAS: u64 = 30_000_000;
 
 /// Why there is no answer, with the number that JSON-RPC has for it.
-struct Wrong(i64, String);
+pub struct Wrong(pub i64, pub String);
 
 /// The number for a call that ended with `REVERT`. Its text is the reason, the end of the message, and the output in hex.
 const REVERTED: i64 = 3;
@@ -141,18 +143,17 @@ pub fn answer<D: Disk + 'static>(text: &str, hands: &Hands<'_, D>, mut subscript
     }
 }
 
-fn reply(id: &str, result: Result<String, Wrong>) -> String {
+pub fn reply(id: &str, result: Result<String, Wrong>) -> String {
     match result {
         Ok(result) => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}"),
         Err(Wrong(REVERTED, rest)) => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":3,\"message\":\"execution reverted{rest}}}}}"),
         // As in EIP-7966, with the hash.
         Err(Wrong(WAITS, hash)) => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":4,\"message\":\"the transaction waits, but was in no final block in time\",\"data\":{hash}}}}}"),
-        // Nothing in quotes may end the text.
-        Err(Wrong(code, what)) => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":{code},\"message\":\"{}\"}}}}", what.replace('\\', "/").replace('"', "'")),
+        Err(Wrong(code, what)) => format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":{code},\"message\":{}}}}}", quoted(&what)),
     }
 }
 
-fn member<'a>(object: &'a Json, name: &str) -> Option<&'a Json> {
+pub fn member<'a>(object: &'a Json, name: &str) -> Option<&'a Json> {
     let Json::Object(all) = object else { return None };
     all.iter().find(|(key, _)| key == name).map(|(_, value)| value)
 }
@@ -166,8 +167,7 @@ fn answer_one<D: Disk + 'static>(mut question: Json, hands: &Hands<'_, D>, subsc
     };
     let id = match take("id") {
         Some(Json::Number(id)) => id.to_string(),
-        // The parser lets nothing in that would need an escape.
-        Some(Json::Text(id)) => format!("\"{id}\""),
+        Some(Json::Text(id)) => quoted(&id),
         _ => "null".to_string(),
     };
     let params = match take("params") {
@@ -474,13 +474,17 @@ fn pool_content<D: Disk + 'static>(hands: &Hands<'_, D>, sender: Option<Address>
         }
         Ok(all)
     })?;
+    let read = |(bytes, is_ready): (Vec<u8>, bool)| Ok((Transaction::read_any(&bytes, chain).map_err(|_| failed("a transaction of the pool can't be read"))?, bytes, is_ready));
+    waiting(all.into_iter().map(read).collect::<Result<_, _>>()?, sender.is_some(), is_short)
+}
+
+/// Those that wait, each with its bytes and whether it could be in the next block. Those of one sender come one after the other, or all are of one.
+pub fn waiting(all: Vec<(Transaction, Vec<u8>, bool)>, is_of_one: bool, is_short: bool) -> Result<String, Wrong> {
     // Of the senders of one kind, each with its nonces.
     let mut kinds: [Vec<(Address, Vec<String>)>; 2] = [Vec::new(), Vec::new()];
-    for (bytes, is_ready) in &all {
-        let transaction = Transaction::read_any(bytes, chain).map_err(|_| failed("a transaction of the pool can't be read"))?;
-        let text = if is_short { shape::summary(&transaction) } else { shape::waiting(bytes, &transaction, transaction.fee, None).ok_or(failed("a transaction can't be read"))? };
+    for (transaction, bytes, is_ready) in &all {
+        let text = if is_short { shape::summary(transaction) } else { shape::waiting(bytes, transaction, transaction.fee, None).ok_or(failed("a transaction can't be read"))? };
         let kind = &mut kinds[!is_ready as usize];
-        // Those of one sender come one after the other.
         if kind.last().is_none_or(|(last, _)| *last != transaction.sender) {
             kind.push((transaction.sender, Vec::new()));
         }
@@ -490,17 +494,18 @@ fn pool_content<D: Disk + 'static>(hands: &Hands<'_, D>, sender: Option<Address>
     let [ready, queued] = kinds.map(|kind| {
         let own = kind.into_iter().map(|(address, all)| {
             let all = format!("{{{}}}", all.join(","));
-            if sender.is_some() { all } else { format!("{}:{all}", shape::checked(&address)) }
+            if is_of_one { all } else { format!("{}:{all}", shape::checked(&address)) }
         });
         let own = own.collect::<Vec<String>>().join(",");
-        if sender.is_some() && !own.is_empty() { own } else { format!("{{{own}}}") }
+        if is_of_one && !own.is_empty() { own } else { format!("{{{own}}}") }
     });
     Ok(object(&[("pending", ready), ("queued", queued)]))
 }
 
 const MOST_FEES: u64 = 1024;
 
-fn fees<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<String, Wrong> {
+/// The first and the third parameter of `eth_feeHistory`: how many blocks, and which shares of their gas.
+pub fn fees_wanted(params: &[Json]) -> Result<(u64, Vec<f64>), Wrong> {
     let count = match params.first() {
         Some(Json::Number(count)) => *count,
         other => small_number(other.ok_or(input("no number of blocks"))?)?,
@@ -520,14 +525,37 @@ fn fees<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<Stri
     if !shares.is_sorted() {
         return Err(input("percentiles that don't rise"));
     }
+    Ok((count.min(MOST_FEES), shares))
+}
+
+/// The tips once these shares of a block's gas are used. Each transaction has its tip and its gas.
+pub fn rewards(shares: &[f64], mut tips: Vec<(U256, u64)>) -> String {
+    let all: u64 = tips.iter().map(|(_, gas)| gas).sum();
+    tips.sort_by_key(|(tip, _)| tip.to_bytes());
+    let mut passed = 0u64;
+    let mut at = tips.iter();
+    let mut tip = U256::from_u64(0);
+    list(shares.iter().map(|share| {
+        // The tip of the one that is there once this share of the gas is used, rounded as execution-apis has it.
+        let least = (all as f64 * *share / 100.0) as u64;
+        while tips.len() > 0 && (passed == 0 || passed < least) {
+            let Some((next, gas)) = at.next() else { break };
+            (tip, passed) = (*next, passed + gas);
+        }
+        shape::number(tip)
+    }))
+}
+
+fn fees<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<String, Wrong> {
+    let (count, shares) = fees_wanted(params)?;
     let newest = params.get(1).cloned();
     let (last, oldest) = hands.on(move |worker| Ok((here(worker, newest.as_ref())?, worker.first_block())))?;
     // Genesis is always here, but no answer may have a gap.
-    let first = (last + 1).saturating_sub(count.min(MOST_FEES)).max(if oldest > 1 { oldest } else { 0 });
+    let first = (last + 1).saturating_sub(count).max(if oldest > 1 { oldest } else { 0 });
     if first > last && count > 0 {
         return Err(gone(oldest));
     }
-    let (mut prices, mut used, mut rewards) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut prices, mut used, mut all_rewards) = (Vec::new(), Vec::new(), Vec::new());
     for number in first..=last {
         let wants_tips = !shares.is_empty();
         let (chain, block, receipts) = hands.on(move |worker| {
@@ -547,19 +575,7 @@ fn fees<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<Stri
             tips.push((tip.ok_or(failed("a transaction can't be read"))?.1, receipt.gas_used - before));
             before = receipt.gas_used;
         }
-        tips.sort_by_key(|(tip, _)| tip.to_bytes());
-        let mut passed = 0u64;
-        let mut at = tips.iter();
-        let mut tip = U256::from_u64(0);
-        rewards.push(list(shares.iter().map(|share| {
-            // The tip of the one that is there once this share of the gas is used, rounded as execution-apis has it.
-            let least = (before as f64 * *share / 100.0) as u64;
-            while tips.len() > 0 && (passed == 0 || passed < least) {
-                let Some((next, gas)) = at.next() else { break };
-                (tip, passed) = (*next, passed + gas);
-            }
-            shape::number(tip)
-        })));
+        all_rewards.push(rewards(&shares, tips));
     }
     // No block has blobs, and their price stays at the least.
     let (blob_prices, blobs_used) = (prices.iter().map(|_| small(1)), used.iter().map(|_| "0".to_string()));
@@ -571,7 +587,7 @@ fn fees<D: Disk + 'static>(hands: &Hands<'_, D>, params: &[Json]) -> Result<Stri
         ("gasUsedRatio", list(used.into_iter())),
     ];
     if !shares.is_empty() {
-        fields.push(("reward", list(rewards.into_iter())));
+        fields.push(("reward", list(all_rewards.into_iter())));
     }
     Ok(shape::object(&fields))
 }
@@ -600,7 +616,7 @@ fn bytes(params: &[Json], at: usize) -> Result<Vec<u8>, Wrong> {
     digits(text).filter(|digits| digits.len() % 2 == 0).and_then(|digits| hex(digits).ok()).ok_or(input("a parameter isn't data in hex"))
 }
 
-fn address(params: &[Json], at: usize) -> Result<Address, Wrong> {
+pub fn address(params: &[Json], at: usize) -> Result<Address, Wrong> {
     bytes(params, at)?.try_into().map_err(|_| input("a parameter is no address"))
 }
 
@@ -609,13 +625,13 @@ fn hash(params: &[Json], at: usize) -> Result<Hash, Wrong> {
 }
 
 /// Some leave out zeros at the front.
-fn word(params: &[Json], at: usize) -> Result<Hash, Wrong> {
+pub fn word(params: &[Json], at: usize) -> Result<Hash, Wrong> {
     let Some(Json::Text(text)) = params.get(at) else { return Err(input("a parameter is missing, or is no text")) };
     let word = digits(text).and_then(|digits| U256::from_bytes(&hex(digits).ok()?));
     word.map(|number| number.to_bytes()).ok_or(input("a parameter is no word"))
 }
 
-fn small_number(value: &Json) -> Result<u64, Wrong> {
+pub fn small_number(value: &Json) -> Result<u64, Wrong> {
     let Json::Text(text) = value else { return Err(input("a number has to be text in hex")) };
     digits(text).and_then(|digits| u64::from_str_radix(digits, 16).ok()).ok_or(input("a parameter is no number"))
 }

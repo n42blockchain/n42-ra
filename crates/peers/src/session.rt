@@ -14,7 +14,7 @@ use stream::link::random;
 use stream::varint;
 use wire::gossip::Topic;
 
-use crate::hub::{Hub, Payer};
+use crate::hub::{place, Hub, Payer, Room};
 use crate::Event;
 use crate::line::{Command, Line};
 use crate::request::{Answer, Part, Request, BLOCK, BUSY, CERTIFICATE, MESSAGE, PUSH, RANGE, REPORT, STATE, STATUS};
@@ -80,7 +80,7 @@ enum Served {
     Reading { protocol: &'static str, bytes: Vec<u8>, until: Instant },
     Waiting { ticket: u64, is_state: bool },
     /// The other side has to take it at the least speed too.
-    Answering { bytes: Vec<u8>, sent: usize, until: Instant },
+    Answering { bytes: Vec<u8>, sent: usize, until: Instant, _room: Option<Room> },
 }
 
 /// What came on a stream for pings and hasn't gone back yet.
@@ -203,7 +203,7 @@ fn serve(
         next_status: now,
         reported: None,
         certified: None,
-        payers: [Payer::Address(address.ip()); 2],
+        payers: [Payer::Address(place(&address)); 2],
     };
     let why = match session.run(now) {
         Ok(()) => String::new(),
@@ -294,10 +294,17 @@ impl Session {
                 for served in self.served.values_mut() {
                     let Served::Waiting { ticket: other, is_state } = served else { continue };
                     if *other == ticket {
-                        if *is_state {
+                        // Short ones always have room, as there are only so many.
+                        let is_long = bytes.len() > PIECE;
+                        let room = if is_long { self.hub.room(self.peer, place(&self.address), bytes.len()) } else { None };
+                        let has_room = !is_long || room.is_some();
+                        // Without room, the question for the state costs what `owe` took it to cost.
+                        if *is_state && has_room {
                             self.hub.owed(self.payers, bytes.len(), Instant::now());
                         }
-                        *served = Served::Answering { bytes, sent: 0, until: now + ANSWER_TIME };
+                        let refusal = if *is_state { too_often(1000) } else { too_busy() };
+                        let bytes = if has_room { bytes } else { refusal.encode(&self.hub.genesis) };
+                        *served = Served::Answering { bytes, sent: 0, until: now + ANSWER_TIME, _room: room };
                         return;
                     }
                 }
@@ -476,7 +483,8 @@ impl Session {
                 self.read_request(stream, now);
                 false
             } else if self.pings.contains_key(&stream) {
-                self.read_ping(stream)
+                self.read_ping(stream);
+                false
             } else if self.push.as_ref().is_some_and(|(pushed, _, _)| *pushed == stream) {
                 self.read_push(stream, now);
                 false
@@ -624,16 +632,16 @@ impl Session {
             }
             // Its own status is of no use here, as this side asks for it.
             let bytes = Part::Status(self.hub.status()).encode(&self.hub.genesis);
-            Served::Answering { bytes, sent: 0, until: now + ANSWER_TIME }
+            Served::Answering { bytes, sent: 0, until: now + ANSWER_TIME, _room: None }
         } else if self.hub.inbox.is_full() {
             let refusal = match request {
                 Request::Message(_) => Part::Received { code: BUSY },
-                _ => Part::Refused { code: crate::request::UNAVAILABLE, reason: "too busy".to_string() },
+                _ => too_busy(),
             };
-            Served::Answering { bytes: refusal.encode(&self.hub.genesis), sent: 0, until: now + ANSWER_TIME }
+            Served::Answering { bytes: refusal.encode(&self.hub.genesis), sent: 0, until: now + ANSWER_TIME, _room: None }
         } else if let Some(wait) = if is_state { self.hub.owe(self.payers, now) } else { None } {
-            let refusal = Part::Refused { code: crate::request::TOO_OFTEN, reason: (wait.as_millis() + 1).to_string() };
-            Served::Answering { bytes: refusal.encode(&self.hub.genesis), sent: 0, until: now + ANSWER_TIME }
+            let refusal = too_often(wait.as_millis() + 1);
+            Served::Answering { bytes: refusal.encode(&self.hub.genesis), sent: 0, until: now + ANSWER_TIME, _room: None }
         } else {
             let ticket = self.hub.ticket();
             self.hub.inbox.push(Event::Asked { ticket, peer: self.peer, request });
@@ -661,16 +669,14 @@ impl Session {
         }
     }
 
-    /// Whether some is left, because the other side doesn't take the answers.
-    fn read_ping(&mut self, stream: u32) -> bool {
-        let Some(pongs) = self.pings.get_mut(&stream) else { return false };
-        let room = MOST_PONGS.saturating_sub(pongs.bytes.len());
-        if room == 0 {
-            return true;
+    /// Takes all, as what stays in the stream takes memory too. If more waits than may, only this stream ends.
+    fn read_ping(&mut self, stream: u32) {
+        let Some(pongs) = self.pings.get_mut(&stream) else { return };
+        pongs.bytes.extend(self.connection.read(stream, usize::MAX));
+        if pongs.bytes.len() > MOST_PONGS {
+            self.connection.reset(stream);
+            self.pings.remove(&stream);
         }
-        let bytes = self.connection.read(stream, room);
-        pongs.bytes.extend_from_slice(&bytes);
-        bytes.len() == room
     }
 
     /// Fills the output, in turns.
@@ -733,7 +739,7 @@ impl Session {
             }
             return count > 0;
         }
-        if let Some(Served::Answering { bytes, sent, until }) = self.served.get_mut(&stream) {
+        if let Some(Served::Answering { bytes, sent, until, .. }) = self.served.get_mut(&stream) {
             let end = bytes.len().min(*sent + TURN);
             let count = self.connection.write(stream, &bytes[*sent..end]);
             *sent += count;
@@ -809,6 +815,15 @@ impl Session {
         }
         self.hub.leave(self.peer, why);
     }
+}
+
+/// `wait` is in milliseconds.
+fn too_often(wait: u128) -> Part {
+    Part::Refused { code: crate::request::TOO_OFTEN, reason: wait.to_string() }
+}
+
+fn too_busy() -> Part {
+    Part::Refused { code: crate::request::UNAVAILABLE, reason: "too busy".to_string() }
 }
 
 /// Until when a transfer may take that had time until then, after so many more bytes.

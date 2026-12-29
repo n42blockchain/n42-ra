@@ -1,7 +1,7 @@
 //! On a chain that the other clients made.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::read_to_string;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -467,6 +467,19 @@ fn wrong_questions_get_the_number_of_their_error() {
     assert!(ask(&worker, &nobody, "[]").contains("-32600"));
     let both = ask(&worker, &nobody, "[{\"id\":1,\"method\":\"net_listening\"},{\"id\":2,\"method\":\"net_peerCount\"}]");
     assert_eq!(both, "[{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":true},{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":\"0x3\"}]");
+    for id in [r#""a\"b\\c""#, r#""\u0001é""#] {
+        let one = format!("{{\"id\":{id},\"method\":\"net_listening\"}}");
+        let right = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":true}}");
+        assert_eq!(ask(&worker, &nobody, &one), right);
+        assert_eq!(ask(&worker, &nobody, &format!("[{one}]")), format!("[{right}]"));
+    }
+    // Escapes nowhere else.
+    for text in [r#"{"id":1,"method":"net\u005flistening"}"#, r#"{"id":1,"method":"eth_call","params":[{"id":"\n"}]}"#] {
+        assert!(ask(&worker, &nobody, text).contains("-32700"), "{text}");
+    }
+    // What an error repeats of it can't break the answer.
+    let twice = ask(&worker, &nobody, r#"{"id":{"\n":1,"\n":2},"method":"eth_chainId"}"#);
+    assert_eq!(twice, r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"the key \u000a a second time at byte 18"}}"#);
     assert_eq!(result(&worker, "n42_equivocations", "[]"), Outside::equivocations(&nobody));
     // The worker has dropped it.
     assert!(answer("{\"id\":1,\"method\":\"eth_chainId\"}", &Hands::<FaultyDisk> { send: &|_| (), outside: &nobody, filters: &Filters::default(), turn: &Mutex::new(None) }, None).contains("too many questions wait"));
@@ -508,6 +521,10 @@ fn callers_speak_http() {
     let second = format!("lo{head}Content-Length: 2\r\nConnection: close\r\n\r\nyo");
     let text = talk(&[&first, "\nhel", &second]);
     assert!(text.contains("\r\n\r\n<hello>HTTP/1.1 200 OK\r\n") && text.ends_with("Connection: close\r\n\r\n<yo>"), "{text}");
+    // In chunks, which are cut anywhere, and another one after it.
+    let chunked = format!("{head}Transfer-Encoding: chunked\r\n");
+    let text = talk(&[&format!("{chunked}\r\n3\r\nhel\r"), "\n0", "2;a=b\r\nlo\r\n0\r\n\r", &format!("\n{chunked}Connection: close\r\n\r\nA\r\n0123456789\r\n0\r\n\r\n")]);
+    assert!(text.contains("\r\n\r\n<hello>HTTP/1.1 200 OK\r\n") && text.ends_with("\r\n\r\n<0123456789>"), "{text}");
     let text = talk(&["GET /metrics HTTP/1.1\r\nHost: localhost:1\r\n\r\n"]);
     assert!(text.starts_with("HTTP/1.1 200") && text.ends_with("Connection: close\r\n\r\nn42_view 7\n"), "{text}");
     for (question, code) in [
@@ -515,7 +532,16 @@ fn callers_speak_http() {
         ("GET /metrics HTTP/1.1\r\nHost: localhost:1\r\nOrigin: http://some.page\r\n\r\n".to_string(), "403"),
         ("GET / HTTP/1.1\r\n\r\n".to_string(), "405"),
         ("POST / HTTP/1.1\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n".to_string(), "415"),
-        (format!("{head}Transfer-Encoding: chunked\r\n\r\n"), "411"),
+        (format!("{head}Transfer-Encoding: gzip\r\n\r\n"), "411"),
+        (format!("{chunked}Content-Length: 5\r\n\r\n0\r\n\r\n"), "411"),
+        // All together may be as long as one body.
+        (format!("{chunked}\r\n1\r\na\r\n100000\r\n"), "413"),
+        (format!("{chunked}\r\nffffffffffffffff\r\n"), "413"),
+        (format!("{chunked}\r\nfffffffffffffffff\r\n"), "400"),
+        (format!("{chunked}\r\n+1\r\na\r\n0\r\n\r\n"), "400"),
+        (format!("{chunked}\r\n1\r\nabc0\r\n\r\n"), "400"),
+        (format!("{chunked}\r\n0\r\nA: b\r\n\r\n"), "400"),
+        (format!("{chunked}\r\n{}", "0".repeat(17 << 10)), "400"),
         (format!("{head}Content-Length: 99999999\r\n\r\n"), "413"),
         (format!("{head}Origin: http://some.page\r\nContent-Length: 0\r\n\r\n"), "403"),
     ] {
@@ -619,6 +645,52 @@ fn receipts_and_logs_are_those_that_the_chain_agreed_on() {
     for large in [format!("\"address\":[{many}]"), "\"topics\":[null,null,null,null,null]".to_string(), format!("\"toBlock\":\"0x{}\"", "0".repeat(70))] {
         assert_eq!(result(&worker, "eth_getLogs", &format!("[{{{large}}}]")), "-32602");
     }
+}
+
+/// Questions follow the rules of the block that they are about, also of one that they make up.
+#[test]
+fn questions_have_the_rules_of_their_time() {
+    let text = read_to_string("testdata/recorded/contracts-genesis.json").unwrap();
+    let old = profile::genesis::Genesis::read(&text).unwrap();
+    let from = old.header.time + 100;
+    let mut settings = old.settings.clone();
+    (settings.osaka_from, settings.amsterdam_from) = (from - 50, from);
+    let named = |settings: &profile::genesis::Settings| verify::read::text(&settings.digest());
+    let mut new = text.replacen("\"amsterdamTime\": 0", &format!("\"amsterdamTime\": {from}"), 1);
+    for name in ["shanghaiTime", "cancunTime", "pragueTime", "osakaTime"] {
+        new = new.replacen(&format!("\"{name}\": 0"), &format!("\"{name}\": {}", from - 50), 1);
+    }
+    let new = new.replacen(&named(&old.settings), &named(&settings), 1);
+    let worker = RefCell::new(at_genesis(&new, Sizes::USUAL));
+    let at = [from - 1, from].map(|time| format!("{{\"time\":{}}}", small(time)));
+    // Its code asks for the number of the slot, or gives the gas that is left.
+    let place = data(&[0x77; 20]);
+    let with = |code: &str| format!("{{{place}:{{\"code\":\"0x{code}\"}}}}");
+    let ask = |method: &str, more: &str, code: &str, time: &str| result(&worker, method, &format!("[{{\"to\":{place}{more}}},\"latest\",{},{time}]", with(code)));
+    let slot = [0, 1].map(|which| ask("eth_call", "", "4b5f5260205ff3", &at[which]));
+    assert!(slot[0].starts_with('-') && slot[1].len() == 68, "{slot:?}");
+    // Without a limit a call gets as much as a transaction may have then, and with more it can't run before Amsterdam.
+    let left = [0, 1].map(|which| ask("eth_call", "", "5a5f5260205ff3", &at[which])).map(|word| u64::from_str_radix(&word[word.len() - 17..word.len() - 1], 16).unwrap());
+    assert!(left[0] == (1 << 24) - 21_000 - 2 && left[1] < 1 << 24, "{left:?}");
+    let input = format!(",\"data\":\"0x{}\"", "01".repeat(1000));
+    assert_eq!([0, 1].map(|which| ask("eth_estimateGas", &input, "00", &at[which])), [small(61_000), small(15_000 + 64_000)]);
+    // The blocks that nobody made go over too, and so does what a trace says.
+    let blocks = at.each_ref().map(|time| format!("{{\"blockOverrides\":{time},\"stateOverrides\":{},\"calls\":[{{\"to\":{place},\"gas\":\"0xc350\"}}]}}", with("4b00"))).join(",");
+    let simulated = result(&worker, "eth_simulateV1", &format!("[{{\"blockStateCalls\":[{blocks}]}},\"latest\"]"));
+    assert_eq!((simulated.matches("\"status\":\"0x0\"").count(), simulated.matches("\"status\":\"0x1\"").count()), (1, 1), "{simulated}");
+    let traced = at.each_ref().map(|time| result(&worker, "debug_traceCall", &format!("[{{\"to\":{place}}},\"latest\",{{\"tracer\":\"callTracer\",\"blockOverrides\":{time},\"stateOverrides\":{}}}]", with("4b00"))));
+    assert_eq!(traced.each_ref().map(|one| one.contains("\"error\"")), [true, false], "{traced:?}");
+    let early = format!("{{\"time\":{}}}", small(from - 51));
+    assert_eq!(ask("eth_call", "", "00", &early), "-32000");
+    assert_eq!(result(&worker, "eth_simulateV1", &format!("[{{\"blockStateCalls\":[{{\"blockOverrides\":{early}}}]}},\"latest\"]")), "-32000");
+    // The names of the forks are by EIP-6122.
+    let genesis = worker.borrow().checks().genesis.header.hash();
+    let config = result(&worker, "eth_config", "[]");
+    let osaka = [&genesis[..], &(from - 50).to_be_bytes()].concat();
+    let names = [osaka.clone(), [&osaka[..], &from.to_be_bytes()].concat()].map(|bytes| format!("\"forkId\":\"0x{:08x}\"", node::crc32(&bytes)));
+    let start = |name: &str, time: u64| config.split_once(&format!("\"{name}\":{{\"activationTime\":{time},")).unwrap().1.to_string();
+    assert!(start("current", from - 50).split_once("\"next\":").unwrap().0.contains(&names[0]), "{config}");
+    assert!(start("next", from).contains(&names[1]) && start("last", from).contains(&names[1]), "{config}");
 }
 
 #[test]
@@ -832,7 +904,7 @@ fn simulated_blocks_are_as_in_the_standard() {
         is(&calls_in(block)[0], "returnData", &format!("{parent}{}{slot}", "0".repeat(62)));
     }
     // A revert, a halt, and a contract that is there for the next call.
-    let made = data(&shape::made(&Transaction { kind: 2, hash: [0; 32], sender: [0xc0; 20], nonce: 2, tip: U256::ZERO, fee: U256::ZERO, gas: 0, to: None, value: U256::ZERO, data: Vec::new(), access: Vec::new(), authorizations: Vec::new(), names_chain: true, blobs: Default::default() }));
+    let made = data(&shape::made(&Transaction { kind: 2, hash: [0; 32], sender: [0xc0; 20], nonce: 2, tip: U256::ZERO, fee: U256::ZERO, gas: 0, to: None, value: U256::ZERO, data: Vec::new(), access: Vec::new(), authorizations: Vec::new(), names_chain: true, has_high_s: false, blobs: Default::default() }));
     let create = |code: &str| format!("{{\"from\":{one},\"input\":\"0x{code}\",\"gas\":\"0xfffff\"}}");
     let text = ask(&format!("{{\"calls\":[{},{},{},{}]}}", create("5f5ffd"), create("fe"), create("67602a5f5260205ff35f5260086018f3"), send(&one, &made, "")), "");
     let calls = calls_in(&blocks_of(&text)[0]);
@@ -892,6 +964,12 @@ fn calls_run_on_the_latest_state_and_change_nothing() {
     // EIP-2780: to oneself it costs no more than this.
     assert_eq!(result(&worker, "eth_estimateGas", &format!("[{{\"from\":{rich},\"to\":{rich},\"value\":\"0x1\"}}]")), small(execute::gas::TRANSACTION));
     assert_eq!(result(&worker, "eth_estimateGas", &format!("[{{\"to\":{rich},\"value\":\"0x1\"}}]")), "-32000");
+    // Whoever names a price needs no more than what the gas costs, but not less.
+    for (gas, expected) in [(execute::gas::TRANSACTION + 7, small(execute::gas::TRANSACTION)), (execute::gas::TRANSACTION, small(execute::gas::TRANSACTION)), (execute::gas::TRANSACTION - 1, "-32000".to_string())] {
+        let call = format!("{{\"from\":{rich},\"to\":{rich},\"value\":\"0x1\",\"maxFeePerGas\":\"0x174876e800\"}}");
+        let funds = format!("{{{rich}:{{\"balance\":\"{:#x}\"}}}}", 1 + gas * 100_000_000_000);
+        assert_eq!(result(&worker, "eth_estimateGas", &format!("[{call},\"latest\",{funds}]")), expected);
+    }
     // `estimate-with-eip7702` of Ethereum's execution-apis: an authorization costs gas, and more where it is for this chain and makes an account.
     // Its r is the generator's, as not every number has a key.
     let estimate = |fields: &str| {
@@ -1225,7 +1303,7 @@ fn a_trace_of_a_block_pays_what_the_receipts_say() {
     let (worker, blocks) = worker();
     let worker = RefCell::new(worker);
     let options = "{\"tracer\":\"callTracer\"}";
-    let (mut count, mut log_count) = (0, 0);
+    let (mut count, mut log_count, mut step_count) = (0, 0, 0);
     for (number, block) in blocks[..FINAL].iter().enumerate() {
         let of = |name: &str| result(&worker, name, &format!("[{},{options}]", small(number as u64 + 1)));
         let text = of("debug_traceBlockByNumber");
@@ -1243,6 +1321,11 @@ fn a_trace_of_a_block_pays_what_the_receipts_say() {
             let Some(Json::Text(hash)) = member(one, "txHash") else { panic!() };
             let alone = result(&worker, "debug_traceTransaction", &format!("[\"{hash}\",{options}]"));
             assert_eq!(parse(&alone).as_ref(), Ok(calls));
+            // Without a tracer's name it is the log of its opcodes.
+            let steps = parse(&result(&worker, "debug_traceTransaction", &format!("[\"{hash}\"]"))).unwrap();
+            assert_eq!((member(&steps, "failed"), member(&steps, "gas").cloned()), (Some(&Json::Bool(!is_good)), member(receipt, "gasUsed").map(|gas| Json::Number(small_index(gas)))));
+            let Some(Json::List(steps)) = member(&steps, "structLogs") else { panic!() };
+            step_count += steps.len();
             // All calls together have the logs of the receipt, but not in its order.
             let with = result(&worker, "debug_traceTransaction", &format!("[\"{hash}\",{{\"tracer\":\"callTracer\",\"tracerConfig\":{{\"withLog\":true}}}}]"));
             let logs_of = |json: &Json| match member(json, "logs") {
@@ -1277,7 +1360,7 @@ fn a_trace_of_a_block_pays_what_the_receipts_say() {
         assert_eq!(whole.trim_matches(&['[', ']'][..]), flats.join(","));
         assert_eq!(parse(&result(&worker, "trace_replayBlockTransactions", &format!("[{},[\"trace\"]]", small(number as u64 + 1)))), Ok(Json::List(replays)));
     }
-    assert!(count > 10 && log_count > 10, "{count} {log_count}");
+    assert!(count > 10 && log_count > 10 && step_count > 100, "{count} {log_count} {step_count}");
     assert_eq!(result(&worker, "trace_transaction", &format!("[{}]", data(&[7; 32]))), "null");
     // The contract returns 42 as its code.
     let called = result(&worker, "trace_call", "[{\"data\":\"0x602a60005260206000f3\"},[\"trace\"],\"latest\"]");
@@ -1285,9 +1368,130 @@ fn a_trace_of_a_block_pays_what_the_receipts_say() {
     assert!(called.starts_with(&format!("{{\"output\":\"{output}\",\"stateDiff\":null,\"trace\":[{{\"type\":\"create\"")) && called.ends_with(",\"subtraces\":0,\"traceAddress\":[]}],\"vmTrace\":null}"), "{called}");
     assert_eq!(result(&worker, "trace_call", "[{\"data\":\"0x\"},[\"trace\",\"stateDiff\"]]"), "-32602");
     let hash = data(&keccak256(blocks[..FINAL].iter().flat_map(|block| &block.transactions).next().unwrap()));
-    for options in ["", ",{}", ",{\"tracer\":\"prestateTracer\"}"] {
+    let both = ",{\"tracer\":\"prestateTracer\",\"tracerConfig\":{\"diffMode\":true,\"includeEmpty\":true}}";
+    for options in [",{\"limit\":\"0x1\"}", ",{\"tracer\":\"noopTracer\"}", both] {
         assert_eq!(result(&worker, "debug_traceTransaction", &format!("[{hash}{options}]")), "-32602");
     }
+}
+
+/// What was before each transaction of a block, and what each changed, leads from one state to the next.
+#[test]
+fn the_accounts_of_a_trace_are_those_of_the_state() {
+    let (worker, blocks) = worker();
+    let worker = RefCell::new(worker);
+    let (mut count, mut slot_count) = (0, 0);
+    for (number, block) in (1u64..).zip(&blocks[..FINAL]) {
+        let trace = |config: &str| {
+            let text = result(&worker, "debug_traceBlockByNumber", &format!("[{},{{\"tracer\":\"prestateTracer\",\"tracerConfig\":{{{config}}}}}]", small(number)));
+            let Ok(Json::List(all)) = parse(&text) else { panic!("{text}") };
+            all.iter().map(|one| member(one, "result").unwrap().clone()).collect::<Vec<Json>>()
+        };
+        let state = |name: &str, more: &str, number: u64| parse(&result(&worker, name, &format!("[{more},{}]", small(number)))).unwrap();
+        let mut now: BTreeMap<String, Json> = BTreeMap::new();
+        let (plain, changed) = (trace(""), trace("\"diffMode\":true"));
+        assert_eq!((plain.len(), changed.len()), (block.transactions.len(), block.transactions.len()));
+        for (all, one) in plain.iter().zip(&changed) {
+            let (Json::Object(all), Some(Json::Object(pre)), Some(Json::Object(post))) = (all, member(one, "pre"), member(one, "post")) else { panic!() };
+            for (address, before) in all {
+                let balance = now.get(address).cloned().unwrap_or_else(|| state("eth_getBalance", &format!("\"{address}\""), number - 1));
+                assert_eq!(member(before, "balance"), Some(&balance), "{number} {address}");
+            }
+            // Each that was there is as it is among all.
+            assert!(pre.iter().all(|(address, before)| all.iter().any(|(other, all)| other == address && member(all, "balance") == member(before, "balance"))));
+            for (address, after) in post {
+                now.extend(member(after, "balance").map(|balance| (address.clone(), balance.clone())));
+                let last = changed.iter().rev().find_map(|one| member(member(one, "post")?, address)).unwrap();
+                if let (true, Some(Json::Object(slots))) = (last == after, member(after, "storage")) {
+                    for (key, value) in slots {
+                        assert_eq!(&state("eth_getStorageAt", &format!("\"{address}\",\"{key}\""), number), value);
+                        slot_count += 1;
+                    }
+                }
+            }
+            count += post.len();
+        }
+    }
+    assert!(count > 20 && slot_count > 5, "{count} {slot_count}");
+}
+
+#[test]
+fn a_trace_shows_which_accounts_a_call_changed() {
+    let (worker, _) = worker();
+    let worker = RefCell::new(worker);
+    let word = |byte: u8| format!("\"0x{byte:064x}\"");
+    let (sender, to) = (data(&[0x55; 20]), data(&[0xaa; 20]));
+    let ask = |tracer: &str, config: &str, code: &str| {
+        let slots = format!("\"state\":{{{}:{},{}:{}}}", word(1), word(7), word(2), word(8));
+        let changes = format!("{{{sender}:{{\"balance\":\"0x10\"}},{to}:{{\"balance\":\"0x1\",\"nonce\":\"0x1\",\"code\":\"0x{code}\",{slots}}}}}");
+        let call = format!("{{\"from\":{sender},\"to\":{to},\"value\":\"0x3\"}}");
+        result(&worker, "debug_traceCall", &format!("[{call},\"latest\",{{\"tracer\":\"{tracer}\",\"tracerConfig\":{{{config}}},\"stateOverrides\":{changes}}}]"))
+    };
+    // Reads slot 1, makes slot 2 zero and slot 3 nine, and stores in slot 4 what is there. Then it creates a contract without a code, with 2 of its ether.
+    let code = "60015450600060025560096003556000600455600060006002f000";
+    let of = |bytes: &[u8]| format!("\"code\":{},\"codeHash\":{}", data(bytes), data(&keccak256(bytes)));
+    let own = of(&(0..code.len() / 2).map(|at| u8::from_str_radix(&code[2 * at..][..2], 16).unwrap()).collect::<Vec<u8>>());
+    let new = data(&keccak256(&[&[0xd6, 0x94][..], &[0xaa; 20], &[1]].concat())[12..]);
+    let slots = |all: &[(u8, u8)]| all.iter().map(|(key, value)| format!("{}:{}", word(*key), word(*value))).collect::<Vec<String>>().join(",");
+    let made = format!("{new}:{{\"balance\":\"0x2\",\"nonce\":1}}");
+    let show = |post: [String; 3], pre: [String; 2]| {
+        let in_order = |mut all: Vec<String>| { all.sort(); all.join(",") };
+        format!("{{\"post\":{{{}}},\"pre\":{{{}}}}}", in_order(post.to_vec()), in_order(pre.to_vec()))
+    };
+    let paid = format!("{sender}:{{\"balance\":\"0xd\",\"nonce\":1}}");
+    let before = format!("{sender}:{{\"balance\":\"0x10\"}}");
+    let has = |more: &str| format!("{to}:{{\"balance\":\"0x1\"{more}}}");
+    let is = |more: &str| format!("{to}:{{\"balance\":\"0x2\",\"nonce\":2{more}}}");
+    let (after, first) = (format!(",\"storage\":{{{}}}", slots(&[(3, 9)])), format!(",{own},\"nonce\":1,\"storage\":{{{}}}", slots(&[(2, 8)])));
+    assert_eq!(ask("prestateTracer", "\"diffMode\":true", code), show([paid.clone(), is(&after), made.clone()], [before.clone(), has(&first)]));
+    let hash = &own[own.find(",").unwrap()..];
+    assert_eq!(ask("prestateTracer", "\"diffMode\":true,\"disableStorage\":true,\"disableCode\":true", code), show([paid, is(""), made], [before.clone(), has(&format!("{hash},\"nonce\":1"))]));
+    let all = ask("prestateTracer", "", code);
+    assert!(all.contains(&format!("\"storage\":{{{}}}", slots(&[(1, 7), (2, 8), (3, 0), (4, 0)]))) && all.contains(&own) && !all.contains(&new), "{all}");
+    assert!(ask("prestateTracer", "\"includeEmpty\":true", code).contains(&format!("{new}:{{\"balance\":\"0x0\"}}")));
+    // What was taken back isn't there, but the sender's nonce is.
+    let nothing = ask("prestateTracer", "\"diffMode\":true", &format!("{}fd", &code[..code.len() - 2]));
+    assert_eq!(nothing, format!("{{\"post\":{{{sender}:{{\"nonce\":1}}}},\"pre\":{{{before}}}}}"));
+    // The input of ten calls with 1 MiB each has no place in it.
+    let large = format!("{}00", "60006000621000006000600060045af150".repeat(10));
+    assert_eq!((ask("callTracer", "", &large).as_str(), ask("prestateTracer", "", &large).contains(&to)), ("-32000", true));
+}
+
+#[test]
+fn a_trace_without_a_name_has_the_opcodes() {
+    let (worker, _) = worker();
+    let worker = RefCell::new(worker);
+    let ask = |code: &str, options: &str| {
+        let to = data(&[0xaa; 20]);
+        result(&worker, "debug_traceCall", &format!("[{{\"to\":{to},\"gas\":\"0xf4240\"}},\"latest\",{{{options}\"stateOverrides\":{{{to}:{{\"code\":\"0x{code}\"}}}}}}]"))
+    };
+    let step = |at: u64, name: &str, gas: u64, cost: u64, more: &str| format!("{{\"pc\":{at},\"op\":\"{name}\",\"gas\":{gas},\"gasCost\":{cost},\"depth\":1{more}}}");
+    // Stores 42 in the memory and stops.
+    let code = "602a5f5200";
+    let whole = ask(code, "");
+    let first = parse(&whole).unwrap();
+    let Some(Json::List(steps)) = member(&first, "structLogs") else { panic!("{whole}") };
+    let Some(Json::Number(gas)) = member(&steps[0], "gas") else { panic!("{whole}") };
+    let gas = *gas;
+    let all = [
+        step(0, "PUSH1", gas, 3, ",\"stack\":[]"),
+        step(2, "PUSH0", gas - 3, 2, ",\"stack\":[\"0x2a\"]"),
+        step(3, "MSTORE", gas - 5, 6, ",\"stack\":[\"0x2a\",\"0x0\"]"),
+        step(4, "STOP", gas - 11, 0, ",\"stack\":[]"),
+    ];
+    assert!(whole.ends_with(&format!(",\"failed\":false,\"returnValue\":\"0x\",\"structLogs\":[{}]}}", all.join(","))), "{whole}");
+    assert_eq!(ask(code, "\"tracer\":\"\","), whole);
+    assert!(ask(code, "\"limit\":2,").ends_with(&format!("[{}]}}", all[..2].join(","))));
+    let bare = [step(0, "PUSH1", gas, 3, ""), step(2, "PUSH0", gas - 3, 2, ""), step(3, "MSTORE", gas - 5, 6, ""), step(4, "STOP", gas - 11, 0, &format!(",\"memory\":[\"0x{:064x}\"]", 42))];
+    assert!(ask(code, "\"disableStack\":true,\"enableMemory\":true,").ends_with(&format!("[{}]}}", bare.join(","))));
+    // Reads a slot, and a byte comes back from the contract at 4.
+    let code = "44505f54505f5f60015f5f600461fffff100";
+    let (slot, returned) = (format!("\"storage\":{{\"0x{0}\":\"0x{0}\"}}", "0".repeat(64)), "\"returnData\":\"0x00\"");
+    let (usual, other) = (ask(code, ""), ask(code, "\"disableStorage\":true,\"enableReturnData\":true,"));
+    assert!(usual.contains("\"op\":\"PREVRANDAO\"") && usual.contains(&slot) && !usual.contains(returned), "{usual}");
+    assert!(!other.contains(&slot) && other.contains(returned), "{other}");
+    // Without an end it takes more than there is room for.
+    assert_eq!(ask("5b5f56", ""), "-32000");
+    assert!(ask("5b5f56", "\"limit\":1,").contains("\"failed\":true"));
 }
 
 #[test]
@@ -1465,4 +1669,113 @@ fn every_method_knows_type_5() {
     }
     assert!(ask("eth_feeHistory", "[1,\"latest\",[50]]").contains("\"reward\":[[\"0x77359400\"]]"));
     assert!(ask("debug_traceTransaction", &hash.replace(']', ",{\"tracer\":\"callTracer\"}]")).contains("\"gasUsed\":\"0x5208\""));
+}
+
+struct Dice(u64);
+
+impl Dice {
+    fn below(&mut self, end: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 33) as usize % end
+    }
+
+    /// One of these, with up to four places turned around, taken out, doubled, or with one of `pieces` before them.
+    fn changed(&mut self, seeds: &[Vec<u8>], pieces: &[&str]) -> Vec<u8> {
+        let mut bytes = seeds[self.below(seeds.len())].clone();
+        for _ in 0..self.below(5) {
+            let start = self.below(bytes.len() + 1);
+            let part = start..bytes.len().min(start + 1 + self.below(12));
+            match self.below(4) {
+                0 => bytes[part].iter_mut().take(1).for_each(|byte| *byte ^= 1 << self.below(8)),
+                1 => drop(bytes.drain(part)),
+                2 => drop(bytes.splice(start..start, bytes[part].to_vec())),
+                _ => drop(bytes.splice(start..start, pieces[self.below(pieces.len())].bytes())),
+            }
+        }
+        bytes
+    }
+}
+
+/// The most memory that this process ever had, in KiB. Each test has a process of its own.
+fn peak() -> usize {
+    let text = read_to_string("/proc/self/status").unwrap();
+    text.lines().find_map(|line| line.strip_prefix("VmHWM:")).unwrap().trim().trim_end_matches(" kB").parse().unwrap()
+}
+
+/// Whatever callers send, each is through as soon as it has sent all. None keeps its place, and a length that is only claimed takes no memory.
+#[test]
+fn random_callers_end() {
+    const CALLERS: usize = 32;
+    let address = http::listen(0, Echo).unwrap();
+    let head = "POST / HTTP/1.1\r\nHost: localhost:1\r\nContent-Type: application/json\r\n";
+    let packed = (0..PACKED[1].len() / 2).map(|at| u8::from_str_radix(&PACKED[1][2 * at..2 * at + 2], 16).unwrap());
+    let seeds = [
+        format!("{head}Content-Length: 5\r\n\r\nhello{head}Connection: close\r\nContent-Length: 2\r\n\r\nyo").into_bytes(),
+        format!("{head}Transfer-Encoding: chunked\r\n\r\n3;a=b\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n").into_bytes(),
+        format!("{head}Content-Encoding: gzip\r\nContent-Length: {}\r\n\r\n", PACKED[1].len() / 2).into_bytes().into_iter().chain(packed).collect(),
+        b"GET / HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n\x01\x83\0\0\0\0hel\x89\x81\0\0\0\0p\x80\x82\0\0\0\0lo".to_vec(),
+        b"GET /metrics HTTP/1.1\r\nHost: localhost:1\r\n\r\n".to_vec(),
+    ];
+    let pieces = ["\r\n", "\r\n\r\n", "\r", ":", ";", "0\r\n\r\n", "fffff\r\n", "ffffffffffffffff\r\n", "-1", "Content-Length: 1048576\r\n", "Transfer-Encoding: chunked\r\n", "Expect: 100-continue\r\n", "\u{fffd}"];
+    let (mut dice, before) = (Dice(1), peak());
+    for _ in 0..2000 {
+        let bytes = dice.changed(&seeds, &pieces);
+        let mut socket = TcpStream::connect(address).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        // It may be sent away before it has said all.
+        let middle = dice.below(bytes.len() + 1);
+        let _ = socket.write_all(&bytes[..middle]).and_then(|_| socket.write_all(&bytes[middle..])).and_then(|_| socket.shutdown(std::net::Shutdown::Write));
+        let end = socket.read_to_end(&mut Vec::new());
+        assert!(!end.is_err_and(|error| matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)), "{:?}", String::from_utf8_lossy(&bytes));
+    }
+    assert!(peak() < before + (4 << 10), "{before} and then {} KiB", peak());
+    // A thread that had panicked would still count, so there would be room for fewer.
+    let all_answer = || {
+        let mut sockets: Vec<TcpStream> = (0..CALLERS).map(|_| TcpStream::connect(address).unwrap()).collect();
+        sockets.iter_mut().all(|socket| {
+            let mut start = [0; 12];
+            socket.write_all(format!("{head}Content-Length: 0\r\n\r\n").as_bytes()).is_ok() && socket.read_exact(&mut start).is_ok() && start == *b"HTTP/1.1 200"
+        })
+    };
+    // The last ones may need a moment to go.
+    assert!((0..50).any(|_| { std::thread::sleep(Duration::from_millis(100)); all_answer() }));
+}
+
+/// Whatever text a question is, the answer is JSON.
+#[test]
+fn random_questions_have_an_answer() {
+    let worker = RefCell::new(worker().0);
+    let nobody = Nobody(RefCell::new(Vec::new()), 100_000);
+    let seeds = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x3",true]}"#,
+        r#"[{"id":"a\u00e9\ud83d\ude00","method":"eth_getBalance","params":["0xbbe8de86315808f7d16c5ae2650a17bbb22355f7","latest"]},{"id":2,"method":"eth_blockNumber"}]"#,
+        r#"{"id":{"a":[1.5e3,null,{"b\n":false}]},"method":"eth_feeHistory","params":[4,"latest",[25.5,50]]}"#,
+        r#"{"id":{"b\n":1,"b\n":2},"method":"eth_chainId"}"#,
+        r#"{"id":3,"method":"eth_getLogs","params":[{"fromBlock":"0x1","toBlock":"0x9","topics":[null,["0x00"]]}]}"#,
+        r#"{"id":4,"method":"eth_call","params":[{"from":"0xbbe8de86315808f7d16c5ae2650a17bbb22355f7","to":"0x01","gas":"0x9000","input":"0x00"},"0x5"]}"#,
+        r#"{"id":5,"method":"eth_sendRawTransaction","params":["0x02f8ae82047801843b9aca00"]}"#,
+    ].map(|text| text.as_bytes().to_vec());
+    let pieces = ["\"", "\\", "\\u12", "\\ud800", "\\n", "[[[[[[[[[[[[[[[[[", "{\"id\":", "}", ",", ":", "1e999", "-1", "9007199254740992", "null", "\0", "\u{e9}", "0x", "\"id\":0,"];
+    let mut dice = Dice(1);
+    for _ in 0..4000 {
+        let bytes = dice.changed(&seeds, &pieces);
+        let text = String::from_utf8_lossy(&bytes);
+        let answer = ask(&worker, &nobody, &text);
+        // The numbers of errors are below zero, which these readers don't know. One takes all texts, and the other one fractions.
+        let shown = answer.replace("\"code\":-", "\"code\":");
+        let read = profile::json::parse_escaped(&shown).or_else(|_| parse_question(&shown));
+        assert!(read.is_ok(), "{read:?} for {text:?}: {answer}");
+    }
+}
+
+/// The longest question that is all numbers, lists or names, for which a value takes the most memory next to its text.
+#[test]
+fn a_long_question_has_a_most_of_memory() {
+    let longest = 1 << 20;
+    let names = (0..longest / 10 - 1).map(|at| format!("\"{at:05x}\":0")).collect::<Vec<String>>().join(",");
+    for (kind, text) in [("numbers", format!("[{}0]", "0,".repeat(longest / 2 - 2))), ("lists", format!("[{}0]", "[],".repeat(longest / 3 - 2))), ("names", format!("{{{names}}}"))] {
+        let before = peak();
+        assert!(text.len() <= longest && parse_question(&text).is_ok(), "{kind}");
+        assert!(peak() < before + (32 << 10), "{kind}: {before} and then {} KiB", peak());
+    }
 }

@@ -25,11 +25,12 @@ It runs only on throwaway chains with throwaway keys. Whether it ever joins a re
 
 - **One for the engine.** It alone has the `Member`. It takes events in their order, and never waits for a disk, a block or
   a peer.
-- **One for blocks.** It checks, runs, stores and builds, one after the other. The engine's own block comes first, then
-  the block of the current view, then all others.
+- **One for blocks.** It checks, runs, stores and builds, one after the other. The engine's jobs come first, then
+  what peers send, by turns and blocks before transactions.
 - **One for the record.** It writes only the newest one, as each has everything, and then answers all tickets up to it.
 - **Those of `peers`.** BLS signatures of gossip are checked in the engine, where most repeats end before that. If that
   takes too long with many members, the first votes of a view can be checked together.
+- **Others** answer the callers of the RPC, or share the work within a block.
 
 ## The disk
 
@@ -38,8 +39,8 @@ It runs only on throwaway chains with throwaway keys. Whether it ever joins a re
    had the two places take turns. That isn't safe: if the newer one is damaged later, nobody can tell it from a write that
    a crash cut off, and the member would go on from the older one, and might vote twice. This is `RecordFile` in
    `crates/keep`. It also refuses a record that takes back anything.
-2. **Blocks** go into a log when `Check` or `Run` finds them good, before the answer. A final one stays. Others go once
-   the engine says `Forget`.
+2. **Blocks** go into a log when `Check` or `Run` finds them good, before the answer. A final one goes once it is
+   durable in the archive, and others once the engine says `Forget`.
    Each is written under its own name at once, so a crash can leave a part of one, which counts as damaged. A start writes the whole ones
    again, as a sync may have failed before it.
    This is also a rule of safety, as a member that lost its record takes the views of these headers for views where it may
@@ -47,8 +48,8 @@ It runs only on throwaway chains with throwaway keys. Whether it ever joins a re
    road, such as a block that just arrived. The engine asks for `Check` and `Run` only if a certificate, or the views that
    others give up, led to the block's view. Its random search has a faulty maker with far views.
 3. **Results** of a block are its changes to the state, and what the next header needs. They can be made again.
-4. **The state** is written as a snapshot now and then, only from final blocks. A start takes the last one, and runs the
-   blocks after it again.
+4. **The state** is in files whose entries never change, and in a snapshot of the rest, written now and then, only from final
+   blocks. A start takes the last one, and runs the blocks after it again. Receipts have files of their own.
 5. **The key's name.** The record names the chain and the member's public key. Another key or another chain is refused.
 
 Two orders follow from the parts as they are:
@@ -84,7 +85,7 @@ vote. It never counts as zero (ruling 44 of the clients).
 The tree of the state depends on the order of all writes. To forget a block it needs the old places of the keys that
 the block wrote, and a copy of the twig that wasn't full, which has 131 KB.
 
-Measured with the 973 blocks of a test chain, with 11,200 writes: a block took 3.3 ms to run on average, 0.002 ms to take
+Measured on an older tree with the 973 blocks of a test chain, with 11,200 writes: a block took 3.3 ms to run on average, 0.002 ms to take
 back and 0.02 ms to put again. The largest one, with 164 writes, took 0.02 ms and 0.28 ms. By that, one with 100,000 writes
 would take about 0.2 s to put again, but none was measured. While nothing becomes final, each block stays in memory.
 
@@ -129,7 +130,7 @@ for 60 s, and `n42_seconds_without_final_block` has the same for programs that w
 ## Actions and their work
 
 - `Send`, `Broadcast`: gossip goes to all, also for `Send`, as in the other clients.
-- `Publish`: the topic of blocks. The node publishes nothing else that it didn't get from the engine.
+- `Publish`: the topic of blocks. Beside what the engine gives, the node publishes only transactions that came by the RPC.
 - `Fetch`, `FetchRange`: a request to one peer, and to another one after a failure.
 - `Undecided`, `Halt`: a line for the operator.
 - `Accuse`: a line for the operator, and one in `equivocations.jsonl`, at most 16 of each member. `n42_equivocations` answers them. The proof goes into no
@@ -138,8 +139,8 @@ for 60 s, and `n42_seconds_without_final_block` has the same for programs that w
 ## Limits
 
 Each peer has a budget of signatures to check, and a peer whose certificates are forged is sent away. The queue to the
-engine is bounded for each peer, and its own answers never wait behind messages of others. More than one block of a view
-by the same maker is evidence and not work: only the first one is checked before a proposal names another.
+engine is bounded for each peer, and its own answers never wait behind messages of others. Gossip may bring
+two blocks of a view at most. Whoever needs another one asks for it by its hash.
 
 ## Order
 
@@ -183,12 +184,7 @@ Each step ends with tests, broken rules that the tests must notice, and a review
    maker sends blocks of far views, and that each is durable before the vote.
    `Branches` has no limit of its own, and a member that may run nothing more is stuck for good. So the host calls
    `forget` for each block that the engine has forgotten, and can't just refuse new ones.
-5. **Building blocks**, with a small pool, so that the fleet makes its own blocks with real transactions. Until then the
-   fleet makes empty ones. The pool depends on nothing in step 4, and is written beside it.
-   Two things are missing in `execute` for it, found by reading. A transaction that ends with `NotSupported` may have changed
-   the state already, and there is no way to undo a single one. And the pool has to hear which accounts a final block
-   changed, but `Outcome` has only the hashes of their keys.
-6. **A mixed fleet** with throwaway keys, only once all of the above has been reviewed and on the word of those who run the
-   other clients.
+5. **Building blocks**, with a small pool, so that the fleet makes its own blocks with real transactions. *Written.*
+6. **A mixed fleet** with throwaway keys, on the word of those who run the other clients. *It has run.*
 
 Left for after that: blobs, the service for phones, and the proofs (M6 of [PLAN.md](PLAN.md)).

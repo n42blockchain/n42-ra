@@ -51,18 +51,18 @@
   in 237 blocks. A fault of their disk stops the member, as any other does.
   Questions run on the thread that runs the blocks: one of them can hold it for a call of a block's gas, and all together for a
   fifth of the time. Under a flood of such calls an answer took up to 15 s, and the member still led in time. There are at most 32 callers, and others are refused, 1 MiB in a question, which may come as gzip, without a name in its head, and counts unpacked, 100,000 blocks, 10,000 logs and about 16 MiB in an answer.
+  The 30 s of patience count from the last byte that came, so a slow caller can keep its place for as long as it likes.
   Pages in a browser get none. `pending` is the same as `latest`, except for a nonce, which counts the pool.
   `eth_syncing` relies on the heights that peers tell, which may be old. `n42_getProof` gives the proofs of the state's binary tree, as n42-rs does, not of a
   key that isn't there, and not after the latest final block, as no final header has that root yet. The hashes that it needs are kept only while `--http` is on, 64 KiB for
   2048 writes, so a member has to have it from its first start. `eth_getProof` isn't there, as Ethereum's form can't show this tree.
-  Traces are there with geth's `callTracer`, or as Parity's kind `trace`, and with nothing else. All of these run a block again whose state before is kept. That took at most 2 ms for blocks of 28 million
+  Traces are there with geth's `callTracer`, `prestateTracer` and log of opcodes, or as Parity's kind `trace`, and with nothing else. All of these run a block again whose state before is kept. That took at most 2 ms for blocks of 28 million
   gas that wrote many slots, with 9 to 13 calls; blocks of many small calls weren't measured. Calls that take more than 8 MiB together get an error.
   Estimates may differ between clients: some give the least gas that suffices, some allow 1.5 % more, some give at least 21000.
   Calls with blobs, a price for them, or a moved or replaced precompile get an error. Nothing here signs, and nothing will.
 - **JSON-RPC follows Ethereum's [execution-apis](https://github.com/ethereum/execution-apis),** and geth or reth where that says nothing. It differs on purpose in this:
   - A block shows its header's own fields, so that anybody can compute its hash: `sha3Uncles` is zero, `mobileRegistryRoot` is one more, and `withdrawals` are rewards, in gwei and with twice the block's number and the place as `index`, so that no two in the chain have the same. `withdrawalsRoot` is of the block's own bytes, which have the place alone and wei.
   - `eth_createAccessList` doesn't name the block's maker unless its slots are read, as every call reads that account to pay it.
-  - `debug_trace*` without a tracer is refused. Ethereum's default there is the log of all opcodes.
   - `eth_capabilities` counts a transaction as gone if its receipt is, as nobody finds it by its hash then. The state is there for 256 blocks, or for fewer if these changed much, as `oldestBlock` shows.
   - `eth_config` gives the genesis file's numbers for blobs, though no block may have any, and leaves out the contract for deposits, as only a genesis file could put one there.
   - `eth_sendRawTransactionSync` waits 20 s at most, and takes one of the 32 places for callers as long. A nonce with a gap before it waits too, and has no error of its own.
@@ -84,6 +84,7 @@
   After each question the thread is free of them for four times as long as it took. A trace runs a whole block again, so a member refuses one that may take more than 30 million gas. A node without a key doesn't.
 - **`peers` has one lock for its router.** RPCs are read and hashed, and long messages framed, outside of it. A vote
   still can't overtake a block that is already on its way on the same stream.
+- **Whatever counts by address takes the first 64 bits of an IPv6 address for one.** So at most 8 nodes of one such network get in by calling, as behind one IPv4 address, also if they have a name here.
 - **`n42` gives its state to others with `--give-state`.** It offers the last 256 final blocks at most, and only those that became final since its start. If it began with the state of others itself, it needs 256 blocks after that first, as whoever takes a state needs so many headers.
   An answer with the state has about 1 MiB, as it is made on the thread that checks proposals. A peer gets 32 MiB a second after the first 128 MiB, and all behind one address together get as much.
   All peers together get a fifth of that thread's time, and a refusal says after how long to ask again.
@@ -158,3 +159,11 @@
   the address of a member can take the 8 places for callers from there.
 - **`n42` works best in a full mesh.** It passes on blocks, transactions and messages of others that it has checked. But one that lost its record asks only
   those that it is connected with, and needs a quorum of them.
+- **`eth_el` is for test chains only.** It checks Ethereum's blocks from Frontier to Amsterdam, but not all that a public network needs:
+  - Everything is in memory and lost at the end. Blocks and receipts are never dropped, and a sent transaction only when a final block has used its nonce. The state is kept after the first block and after the last 32 that ran. An older one is made again by running
+    the blocks since the last kept one, each time that somebody asks, and the engine takes no block meanwhile. On a chain of 3,000 blocks that took 8 s.
+  - The seal of a proof of work isn't checked, total difficulty isn't added up, a difficulty that rises by the number of the block isn't known, and the fork of the DAO is refused.
+  - Before Byzantium the whole root is made again for each transaction, so long blocks of that time are slow.
+  - Since EIP-161 an empty account from before goes when something touches it. RIPEMD-160's address goes only if the call isn't taken back, while mainnet has a case where it went all the same.
+  - Its peers are the ones that it is told of. It gives them blocks and names new transactions to them, and takes both. A peer that sends a blob with a wrong proof isn't dropped for it. AES runs in a time that depends on the key, so its connections aren't hardened for a public network.
+  - `testing_*` is there on the port without a secret, so whoever reaches that port can change the chain.

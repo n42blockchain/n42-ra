@@ -36,6 +36,9 @@ every block that A can do.
 
 ## One fork only
 
+*Since 2026-12-29 the genesis file may give Amsterdam a later time than 0, and before it blocks follow Osaka. The rules of both are
+those of Ethereum's blocks in `crates/evm/src/rules.rt`.*
+
 Profile 1 has all forks up to Amsterdam from block 0, so the EVM has no switch between forks, no old gas tables, no block
 access lists (EIP-7928), no builder requests (EIP-8282) and no blob transactions. The hard parts of Amsterdam are:
 

@@ -7,7 +7,7 @@
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
-use evm::{Log, AMSTERDAM};
+use evm::{Log, Name, Rules};
 use prim::clock::timed;
 use prim::parts::{by_parts, in_parts, threads};
 use profile::account::Account;
@@ -20,7 +20,7 @@ use crate::receipt::Receipt;
 use crate::transaction::Transaction;
 use crate::world::{no_account, part_of, to_word, SetAccount, Table, World, PARTS};
 
-/// What a transfer uses, whatever it declares.
+/// What a transfer uses, whatever it declares, by the rules of Osaka and of Amsterdam.
 const GAS: u64 = gas::TRANSACTION + 9_000;
 
 /// It takes some threads, which fewer transfers aren't worth.
@@ -29,16 +29,18 @@ pub(crate) const WORTH: usize = 256;
 pub struct Plan {
     accounts: Vec<Table<Address, SetAccount>>,
     pub tips: U256,
+    /// EIP-7708 has a log for each transfer.
+    has_logs: bool,
 }
 
 /// `world` is the state before the block, and one that `maker` is in has no plan. If there is a plan, the block also passes `include::check`.
-pub(crate) fn plan(world: &World, maker: &Address, base_fee: U256, gas_limit: u64, reads: &[Arc<Read>]) -> Option<Plan> {
+pub(crate) fn plan(world: &World, rules: &Rules, maker: &Address, base_fee: U256, gas_limit: u64, reads: &[Arc<Read>]) -> Option<Plan> {
     if reads.len() < WORTH || threads() == 1 {
         return None;
     }
     // By the part of whoever sends or gets.
     let batches: Vec<&[Arc<Read>]> = reads.chunks(1024).collect();
-    let sorted = timed("plan: sort", || in_parts(&batches, 1, |reads| sort(reads, base_fee, gas_limit))).into_iter().collect::<Option<Vec<_>>>()?;
+    let sorted = timed("plan: sort", || in_parts(&batches, 1, |reads| sort(reads, rules, base_fee, gas_limit))).into_iter().collect::<Option<Vec<_>>>()?;
     let declared = sorted.iter().try_fold(0u64, |sum, (_, declared)| sum.checked_add(*declared))?;
     if declared > gas_limit {
         return None;
@@ -65,17 +67,17 @@ pub(crate) fn plan(world: &World, maker: &Address, base_fee: U256, gas_limit: u6
         Some((accounts, tips))
     })).into_iter().collect::<Option<Vec<_>>>()?;
     let tips = done.iter().try_fold(U256::ZERO, |sum, (_, tips)| sum.add(*tips))?;
-    Some(Plan { accounts: done.into_iter().map(|(accounts, _)| accounts).collect(), tips })
+    Some(Plan { accounts: done.into_iter().map(|(accounts, _)| accounts).collect(), tips, has_logs: rules.name >= Name::Amsterdam })
 }
 
 /// For each part of the accounts the transactions whose sender is in it, and those whose recipient is.
 type Sorted<'a> = Vec<(Vec<&'a Transaction>, Vec<&'a Transaction>)>;
 
 /// The second is all gas that they declare.
-fn sort(reads: &[Arc<Read>], base_fee: U256, gas_limit: u64) -> Option<(Sorted<'_>, u64)> {
+fn sort<'a>(reads: &'a [Arc<Read>], rules: &Rules, base_fee: U256, gas_limit: u64) -> Option<(Sorted<'a>, u64)> {
     let (mut parts, mut declared) = (vec![(Vec::new(), Vec::new()); PARTS], 0u64);
     for read in reads {
-        let transaction = read.as_ref().as_ref().ok().filter(|transaction| is_plain(transaction, base_fee, gas_limit))?;
+        let transaction = read.as_ref().as_ref().ok().filter(|transaction| is_plain(transaction, rules, base_fee, gas_limit))?;
         declared = declared.checked_add(transaction.gas)?;
         parts[part_of(&transaction.sender)].0.push(transaction);
         parts[part_of(transaction.to.as_ref()?)].1.push(transaction);
@@ -98,14 +100,14 @@ fn own<'a>(world: &World, maker: &Address, accounts: &'a mut Table<Address, SetA
     account.as_mut()
 }
 
-fn is_plain(transaction: &Transaction, base_fee: U256, gas_limit: u64) -> bool {
+fn is_plain(transaction: &Transaction, rules: &Rules, base_fee: U256, gas_limit: u64) -> bool {
     transaction.names_chain
         && transaction.data.is_empty()
         && transaction.access.is_empty()
         && transaction.authorizations.is_empty()
         && !transaction.value.is_zero()
         && transaction.to.is_some_and(|to| to != transaction.sender && evm::precompile(&to).is_none())
-        && transaction.check_by(&AMSTERDAM, base_fee, gas_limit).is_ok()
+        && transaction.check_by(rules, base_fee, gas_limit).is_ok()
 }
 
 impl Plan {
@@ -117,8 +119,8 @@ impl Plan {
         let numbered: Vec<(usize, &Read)> = reads.iter().map(|read| read.as_ref()).enumerate().collect();
         let receipts = by_parts(&numbered, 256, |part| part.iter().filter_map(|(at, read)| {
             let transaction = read.as_ref().ok()?;
-            let log = Log::of_transfer(&transaction.sender, &transaction.to?, to_word(transaction.value));
-            Some(Receipt { is_good: true, gas_used: (*at as u64 + 1) * GAS, logs: vec![log] })
+            let logs = if self.has_logs { vec![Log::of_transfer(&transaction.sender, &transaction.to?, to_word(transaction.value))] } else { Vec::new() };
+            Some(Receipt { is_good: true, gas_used: (*at as u64 + 1) * GAS, logs })
         }).collect());
         Some((receipts, reads.len() as u64 * GAS))
     }
