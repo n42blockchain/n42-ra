@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use crypto::keccak256;
 use execute::block::{read_all, rules_of, Outcome, Read, Refusal};
-use execute::branches::{BranchError, Branches};
+use execute::branches::{BranchError, Branches, Spent};
 use execute::include;
 use execute::plain::Plan;
 use execute::receipt::rewards_root;
@@ -107,6 +107,7 @@ struct Late {
     old: Vec<Tip>,
     /// What left the line, for the same reason.
     gone: Vec<(Vec<u8>, Arc<Read>)>,
+    spent: Spent,
 }
 
 /// What `Worker::make` has of a block that ran before it was sealed: what came of it, and the first bytes of its draft, up to the end of the header.
@@ -129,18 +130,29 @@ fn beside_late<D: Disk, T>(late: Option<Late>, archive: &mut Archive<D>, history
 }
 
 impl Late {
-    /// All that this has goes with it, in the thread that writes.
+    /// All that this has goes with it, in the threads that write.
     fn write<D: Disk>(mut self, archive: &mut Archive<D>, history: &mut Option<History<D>>, here: &BTreeMap<Hash, Recorded>) -> Result<(), String> {
-        if let Some(history) = history {
-            for (number, before) in &self.before {
-                timed("late: history", || history.add(*number, before))?;
-            }
-            timed("late: history sync", || history.commit())?;
-        }
+        let spent = (std::mem::take(&mut self.old), std::mem::take(&mut self.gone), std::mem::take(&mut self.spent));
+        both(true, || self.write_all(archive, history, here), || timed("late: free", || drop(spent))).0
+    }
+
+    fn write_all<D: Disk>(mut self, archive: &mut Archive<D>, history: &mut Option<History<D>>, here: &BTreeMap<Hash, Recorded>) -> Result<(), String> {
         let blocks = self.blocks.iter().map(|hash| here.get(hash).ok_or("a final block is missing")).collect::<Result<Vec<&Recorded>, &str>>()?;
-        archive.commit_with(&blocks, &self.proof, &self.fresh, &mut || self.state.take().ok_or("a snapshot is due too early".to_string()))?;
+        let before = std::mem::take(&mut self.before);
+        let (records, added) = both(true, || timed("late: records", || blocks.iter().map(|block| archive.records(block)).collect::<Vec<_>>()), || {
+            if let Some(history) = history {
+                for (number, before) in &before {
+                    timed("late: history", || history.add(*number, before))?;
+                }
+                timed("late: history sync", || history.commit())?;
+            }
+            Ok::<(), String>(())
+        });
+        // Nothing gets into the archive before the history has it.
+        added?;
+        archive.commit_records(&blocks, &records, &self.proof, &self.fresh, &mut || self.state.take().ok_or("a snapshot is due too early".to_string()))?;
         archive.hold(Fresh::default());
-        timed("late: free", || drop(self));
+        timed("late: free the rest", || drop((self, records, before)));
         Ok(())
     }
 }
@@ -612,7 +624,7 @@ impl<D: Disk> Worker<D> {
         // One at most waits.
         if let Some(late) = self.late.take() {
             let blocks = late.blocks.clone();
-            late.write(&mut self.archive, &mut self.history, &self.here)?;
+            timed("commit: late", || late.write(&mut self.archive, &mut self.history, &self.here))?;
             for hash in &blocks {
                 self.drop_block(hash)?;
             }
@@ -620,7 +632,7 @@ impl<D: Disk> Worker<D> {
         let new: Vec<&Recorded> = blocks.iter().filter_map(|hash| self.here.get(hash)).collect();
         let encoded = self.before_ahead.take_if(|(hash, _)| hash == last).map(|(_, encoded)| encoded);
         let mut late = (self.line.is_some() && (encoded.is_some() || !self.archive.may_be_due(&new)))
-            .then(|| Late { state: encoded, blocks: blocks.to_vec(), before: Vec::new(), proof: proof.clone(), fresh: Arc::default(), old: Vec::new(), gone: Vec::new() });
+            .then(|| Late { state: encoded, blocks: blocks.to_vec(), before: Vec::new(), proof: proof.clone(), fresh: Arc::default(), old: Vec::new(), gone: Vec::new(), spent: Spent::default() });
         if let (Some(late), true) = (&mut late, self.history.is_some()) {
             for (hash, block) in blocks.iter().zip(&new) {
                 late.before.push((block.header.number, self.branches.take_before(hash).ok_or("a final block ran without its history")?));
@@ -632,7 +644,7 @@ impl<D: Disk> Worker<D> {
             }
             history.commit()?;
         }
-        let (path, dropped) = self.branches.finalize(last).map_err(|error| format!("a final block: {error:?}"))?;
+        let (path, dropped) = timed("commit: finalize", || self.branches.finalize(last)).map_err(|error| format!("a final block: {error:?}"))?;
         self.seen = self.seen.take().filter(|(of, _)| *of >= self.branches.oldest());
         if path != blocks {
             return Err(format!("the blocks up to {} aren't those that are final", text(last)));
@@ -678,11 +690,11 @@ impl<D: Disk> Worker<D> {
         }
         let last = *last;
         self.settle_pool(&last)?;
-        let gone = self.line.as_ref().map_or(Vec::new(), |line| line.lock().unwrap().leave(blocks.iter().filter_map(|hash| self.here.get(hash)).map(|block| block.transactions.len()).sum()));
+        let gone = timed("commit: line", || self.line.as_ref().map_or(Vec::new(), |line| line.lock().unwrap().leave(blocks.iter().filter_map(|hash| self.here.get(hash)).map(|block| block.transactions.len()).sum())));
         let old: Vec<Hash> = self.tips.keys().filter(|hash| **hash != last && self.known.contains_key(*hash)).copied().collect();
         let old = old.iter().filter_map(|hash| self.tips.remove(hash)).collect();
         if let Some(late) = late {
-            self.late = Some(Late { old, gone, ..late });
+            self.late = Some(Late { old, gone, spent: self.branches.take_spent(), ..late });
             return Ok(());
         }
         for hash in blocks {
