@@ -31,6 +31,7 @@ use verify::body;
 use verify::chain::{encode, Chain, Known};
 use verify::checks::{shown, view_of, Checks, Form, Tip, VOID};
 use verify::read::{text, Recorded};
+use verify::state::encode_runs;
 
 use crate::history::History;
 use crate::receipts::Receipts;
@@ -139,7 +140,8 @@ impl Late {
     fn write_all<D: Disk>(mut self, archive: &mut Archive<D>, history: &mut Option<History<D>>, here: &BTreeMap<Hash, Recorded>) -> Result<(), String> {
         let blocks = self.blocks.iter().map(|hash| here.get(hash).ok_or("a final block is missing")).collect::<Result<Vec<&Recorded>, &str>>()?;
         let before = std::mem::take(&mut self.before);
-        let (records, added) = both(true, || timed("late: records", || blocks.iter().map(|block| archive.records(block)).collect::<Vec<_>>()), || {
+        let make_records = || timed("late: records", || blocks.iter().map(|block| archive.records(block)).collect::<Vec<_>>());
+        let ((records, runs), added) = both(true, || both(true, make_records, || timed("late: entries", || encode_runs(&self.fresh))), || {
             if let Some(history) = history {
                 for (number, before) in &before {
                     timed("late: history", || history.add(*number, before))?;
@@ -150,9 +152,9 @@ impl Late {
         });
         // Nothing gets into the archive before the history has it.
         added?;
-        archive.commit_records(&blocks, &records, &self.proof, &self.fresh, &mut || self.state.take().ok_or("a snapshot is due too early".to_string()))?;
+        archive.commit_records(&blocks, &records, &self.proof, &self.fresh, &runs, &mut || self.state.take().ok_or("a snapshot is due too early".to_string()))?;
         archive.hold(Fresh::default());
-        timed("late: free the rest", || drop((self, records, before)));
+        timed("late: free the rest", || drop((self, records, runs, before)));
         Ok(())
     }
 }
@@ -799,7 +801,7 @@ impl<D: Disk> Worker<D> {
             let made = timed("build", || self.build_beside(view, parent, proof, now, seal));
             if clock::is_on() {
                 let waiting = self.line.as_ref().map_or(0, |line| line.lock().unwrap().len());
-                let taken = made.as_ref().map_or(0, |link| self.taken(&link.hash));
+                let taken = made.as_ref().map_or(0, |link| taken(&self.here, &self.known, &link.hash));
                 clock::report(format!("view {view}, {waiting} wait, {} in no block", waiting.saturating_sub(taken)));
             }
             // Nothing else could be in this block.
@@ -840,19 +842,7 @@ impl<D: Disk> Worker<D> {
         Ok((start + since - since % self.checks.genesis.settings.interval_ms.max(1)) / 1000)
     }
 
-    /// How many at the front of the line are in this block and those before it. All blocks here that aren't final are its own.
-    fn taken(&self, block: &Hash) -> usize {
-        let (mut count, mut at) = (0, block);
-        while let Some(block) = self.here.get(at).filter(|_| !self.known.contains_key(at)) {
-            (count, at) = (count + block.transactions.len(), &block.header.parent);
-        }
-        count
-    }
-
     fn choose(&mut self, parent: &Hash, now: Time) -> Result<(Vec<Vec<u8>>, Vec<Arc<Read>>), String> {
-        if let Some(line) = &self.line {
-            return Ok(line.lock().unwrap().choose(self.taken(parent), self.checks.genesis.settings.gas_limit));
-        }
         let has_amsterdam = self.checks.genesis.settings.has_amsterdam(self.time_at(now)?);
         self.pool.follow(has_amsterdam);
         if self.pool.len() == 0 {
@@ -959,7 +949,7 @@ impl<D: Disk> Worker<D> {
     /// seals it, which may be never.
     pub fn build_ahead(&mut self, parent: &Hash, now: Time) {
         let Some((_, view, proof)) = self.newest.clone().filter(|(newest, _, _)| newest == parent) else { return };
-        if self.problem.is_some() || self.ahead.is_some() || !self.line.as_ref().is_some_and(|line| line.lock().unwrap().has_a_block(self.taken(parent))) {
+        if self.problem.is_some() || self.ahead.is_some() || !self.line.as_ref().is_some_and(|line| line.lock().unwrap().has_a_block(taken(&self.here, &self.known, parent))) {
             return;
         }
         // Perhaps it is too soon for the next one.
@@ -1005,14 +995,36 @@ impl<D: Disk> Worker<D> {
         Ok(Some(ahead))
     }
 
-    /// Runs the next block, and makes its draft durable. The rules for a vote come before the run, as they need the state after the parent, and to
-    /// go back to it later takes long.
+    /// Runs the next block of a line, which has neither its root of the transactions nor a seal, and makes that root and a draft of its file
+    /// meanwhile. No header says what comes of its own block, so nothing here waits for another. It may be sealed after this, when it is known to
+    /// be good. The rules for a vote come before the run, as they need the state after the parent, and to go back to it later takes long. All
+    /// that is late is written beside this.
     fn prepare(&mut self, view: u64, parent: &Hash, proof: &Certificate, now: Time) -> Result<Ahead, String> {
-        let (transactions, reads) = timed("choose", || self.choose(parent, now))?;
-        let mut block = self.unsealed(transactions, view, parent, proof, now)?;
-        let world = self.branches.world(parent).map_err(|error| format!("the state after the parent: {error:?}"))?;
-        let plan = timed("plan", || include::plan(world, &reads, rules_of(self.checks.genesis.settings.has_amsterdam(block.header.time)), &block.header.maker, block.header.base_fee, block.header.gas_limit)).map_err(|problem| format!("the line has what a block can't have: {}", no_vote(&problem)))?;
-        let ran = timed("make", || self.make(&mut block, &reads, plan))?;
+        let mut block = self.unsealed(Vec::new(), view, parent, proof, now)?;
+        let line = self.line.as_ref().ok_or("there is no line")?;
+        let (log, branches, checks, here, known) = (&mut self.log, &mut self.branches, &self.checks, &self.here, &self.known);
+        let settings = &checks.genesis.settings;
+        let (made, written) = beside_late(self.late.take(), &mut self.archive, &mut self.history, here, || {
+            let (transactions, reads) = timed("choose", || line.lock().unwrap().choose(taken(here, known, parent), settings.gas_limit));
+            block.transactions = transactions;
+            let world = branches.world(parent).map_err(|error| format!("the state after the parent: {error:?}"))?;
+            let plan = timed("plan", || include::plan(world, &reads, rules_of(settings.has_amsterdam(block.header.time)), &block.header.maker, block.header.base_fee, block.header.gas_limit)).map_err(|problem| format!("the line has what a block can't have: {}", no_vote(&problem)))?;
+            let (ran, drafted) = timed("make", || both(true, || timed("make: run", || branches.run_planned(&checks.to_run(&block), &reads, plan)), || {
+                let bytes = timed("draft: bytes", || body::write(&block));
+                let first = body::start(&bytes, &block.header);
+                timed("draft: disk", || log.draft(&bytes, first.len())).map_err(|error| format!("the log of blocks: {error:?}"))?;
+                Ok::<_, String>((timed("draft: root", || settings.transactions_root(&block.transactions)), first))
+            }));
+            let (root, first) = drafted?;
+            let ran = ran.map_err(|error| format!("the line has what a block can't have: {error:?}"))?;
+            block.header.transactions_root = root;
+            Ok::<_, String>((reads, (ran, first)))
+        });
+        // If the disk of the drafts failed, this says how, and the next step wouldn't.
+        let (reads, ran) = made?;
+        for hash in &written? {
+            self.drop_block(hash)?;
+        }
         Ok(Ahead { name: block.header.hash(), block, reads, ran })
     }
 
@@ -1025,28 +1037,15 @@ impl<D: Disk> Worker<D> {
         let tip = self.tips.get(&header.parent).ok_or("the parent hasn't run")?;
         self.checks.check_unsealed(tip, header).map_err(|problem| problem.what)
     }
+}
 
-    /// Runs a block that has neither its root of the transactions nor a seal, and makes that root and a draft of its file meanwhile. No header says
-    /// what comes of its own block, so nothing here waits for another. It may be sealed after this, when it is known to be good.
-    fn make(&mut self, block: &mut Recorded, reads: &[Arc<Read>], plan: Option<Plan>) -> Result<Draft, String> {
-        let (log, branches, to_run, settings) = (&mut self.log, &mut self.branches, self.checks.to_run(block), &self.checks.genesis.settings);
-        let ((ran, drafted), written) = beside_late(self.late.take(), &mut self.archive, &mut self.history, &self.here, || {
-            both(true, || timed("make: run", || branches.run_planned(&to_run, reads, plan)), || {
-                let bytes = timed("draft: bytes", || body::write(block));
-                let first = body::start(&bytes, &block.header);
-                timed("draft: disk", || log.draft(&bytes, first.len())).map_err(|error| format!("the log of blocks: {error:?}"))?;
-                Ok::<_, String>((timed("draft: root", || settings.transactions_root(&block.transactions)), first))
-            })
-        });
-        // If the disk failed, this says how, and the next step wouldn't.
-        let (root, first) = drafted?;
-        for hash in &written? {
-            self.drop_block(hash)?;
-        }
-        let ran = ran.map_err(|error| format!("the line has what a block can't have: {error:?}"))?;
-        block.header.transactions_root = root;
-        Ok((ran, first))
+/// How many at the front of the line are in this block and those before it. All blocks here that aren't final are its own.
+fn taken(here: &BTreeMap<Hash, Recorded>, known: &Known, block: &Hash) -> usize {
+    let (mut count, mut at) = (0, block);
+    while let Some(block) = here.get(at).filter(|_| !known.contains_key(at)) {
+        (count, at) = (count + block.transactions.len(), &block.header.parent);
     }
+    count
 }
 
 fn no_vote(problem: &include::Problem) -> String {
