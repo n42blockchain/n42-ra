@@ -17,7 +17,7 @@ reference. ra is written from the standard and the vectors, and takes no code fr
 | Results of a block | In the block itself | In the next block: state, receipts, gas used, requests |
 | State | Merkle tree over accounts | QMDB: a forest of twigs, BLAKE3, in the order of writing |
 | Accounts | Ed25519, 64 bits | Ethereum's: secp256k1, 256 bits, with code and storage |
-| Transactions | Transfers | Ethereum's types 0, 1, 2 and 4, on the EVM of Amsterdam |
+| Transactions | Transfers | Ethereum's types 0, 1, 2 and 4, on the EVM of Amsterdam from `amsterdamTime` on. Before it Osaka's, from `osakaTime` on, and no block before that |
 | Fees | None | EIP-1559, with a base fee that moves by up to 1/8 |
 | New coins | None | `devBlockReward` for the maker, and as much for a faucet. The genesis file sets it |
 | Time | None | A grid from genesis on: 8 s in the standard's test genesis |
