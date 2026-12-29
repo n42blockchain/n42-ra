@@ -369,7 +369,7 @@ fn a_bad_deposit_stays_out_of_blocks() {
         let all = [good[0].clone(), good[1].clone(), last];
         let mut reads = read_all(&all, chain, false);
         reads[2].as_mut().unwrap().names_chain = names_chain;
-        worker.line().unwrap().add(all.into_iter().zip(reads.into_iter().map(Arc::new)).collect()).unwrap();
+        worker.line().unwrap().lock().unwrap().add(all.into_iter().zip(reads.into_iter().map(Arc::new)).collect()).unwrap();
         assert!(worker.build(2, &link.hash, &Certificate::Start, start + 16000, &seal).is_err());
         assert!(worker.problem().unwrap().contains(why) && sealed.get() == 0, "{:?}", worker.problem());
         drop(worker);
@@ -399,7 +399,7 @@ fn a_node_can_take_the_word_of_the_one_that_runs_the_blocks() {
         let some = &blocks[number as usize - 1].transactions;
         let all: Vec<_> = some.iter().cloned().zip(read_all(some, genesis.settings.chain, false).into_iter().map(Arc::new)).collect();
         sent += all.len();
-        assert_eq!(leader.line().unwrap().add(all).unwrap(), vec![true; some.len()]);
+        assert_eq!(leader.line().unwrap().lock().unwrap().add(all).unwrap(), vec![true; some.len()]);
         let now = genesis.header.time * 1000 + number * genesis.settings.interval_ms;
         let link = leader.build(number, &last, &proved, now, &|_| [0; SEAL_BYTES]).unwrap();
         let (whole, given) = (leader.bytes(&link.hash).unwrap(), leader.to_publish(&link.hash).unwrap());
@@ -429,17 +429,83 @@ fn a_node_can_take_the_word_of_the_one_that_runs_the_blocks() {
     }
     let (hash, proof) = waits.unwrap();
     leader.commit(&[hash], &proof).unwrap();
-    let left = leader.line().unwrap().len();
+    let left = leader.line().unwrap().lock().unwrap().len();
     assert!(most == 2 && left > 0 && left < sent, "{most} {left} {sent}");
     // The same again can't be in a block, and nobody is there to leave it out.
     let some = &blocks.iter().find(|block| !block.transactions.is_empty()).unwrap().transactions[..1];
     leader.wait_in(Line::new(1, 2, 1 << 20));
     let all = || vec![(some[0].clone(), Arc::new(read_all(some, genesis.settings.chain, false).remove(0)))];
-    assert_eq!(leader.line().unwrap().add(all()).unwrap(), [true]);
-    assert!(leader.line().unwrap().add(all()).is_err());
+    assert_eq!(leader.line().unwrap().lock().unwrap().add(all()).unwrap(), [true]);
+    assert!(leader.line().unwrap().lock().unwrap().add(all()).is_err());
     let next = blocks.len() as u64 + 1;
     assert!(leader.build(next, &last, &proved, genesis.header.time * 1000 + next * genesis.settings.interval_ms, &|_| [0; SEAL_BYTES]).is_err());
     assert!(leader.problem().unwrap().contains("the line"));
+}
+
+/// A leader that runs each block before its view makes the same blocks as one that waits, whatever comes between: a commit, a question about
+/// another state, a view without a certificate, or a view that the block wasn't made for.
+#[test]
+fn a_block_made_ahead_is_the_one_made_in_its_turn() {
+    let (text, blocks) = recorded("contracts");
+    let genesis = Genesis::read(&text).unwrap();
+    let start = |seed: u64| {
+        let disks = three(seed);
+        let mut worker = Worker::open(disks[0].clone(), disks[1].clone(), disks[2].clone(), trusting(&text).in_form(Form::Leads), SIZES).unwrap().worker;
+        worker.wait_in(Line::new(1000, 2, 1 << 20));
+        let all: Vec<Vec<u8>> = blocks.iter().flat_map(|block| block.transactions.clone()).collect();
+        let reads = read_all(&all, genesis.settings.chain, false).into_iter().map(Arc::new);
+        worker.line().unwrap().lock().unwrap().add(all.into_iter().zip(reads).collect()).unwrap();
+        (worker, disks)
+    };
+    let ((mut ahead, disks), (mut usual, _)) = (start(1), start(5));
+    let mut parents = vec![(genesis.header.hash(), Certificate::Start)];
+    let (mut full, mut used, mut view) = (0, 0, 0);
+    for round in 1..=60u64 {
+        view += if round % 7 == 0 { 3 } else { 1 };
+        let now = genesis.header.time * 1000 + view * genesis.settings.interval_ms;
+        let (parent, _) = parents[parents.len() - 1].clone();
+        // What the last one knew of commits when it was made, or more.
+        let proved = parents[parents.len().saturating_sub(2)].1.clone();
+        ahead.build_ahead(&parent, now);
+        let is_ahead = ahead.ahead.is_some();
+        match round % 5 {
+            _ if parents.len() < 3 => {}
+            1 | 2 | 3 => {
+                let new: Vec<Hash> = parents[1..parents.len() - 1].iter().map(|(hash, _)| *hash).filter(|hash| !ahead.is_in_archive(hash)).collect();
+                if !new.is_empty() {
+                    for worker in [&mut ahead, &mut usual] {
+                        worker.commit(&new, &parents[parents.len() - 2].1).unwrap();
+                    }
+                }
+            }
+            4 => assert!(ahead.world(&parent).is_some()),
+            _ => {}
+        }
+        if round % 11 == 0 && !ahead.is_in_archive(&parent) && parents.len() > 1 {
+            // Nobody voted for the last one, so the next is on that before it.
+            parents.pop();
+            for worker in [&mut ahead, &mut usual] {
+                worker.forget(&[parent]).unwrap();
+            }
+        }
+        let parent = parents[parents.len() - 1].0;
+        let links = [&mut ahead, &mut usual].map(|worker| worker.build(view, &parent, &proved, now, &|_| [0; SEAL_BYTES]).unwrap());
+        assert_eq!(links[0], links[1], "{round}");
+        let hash = links[0].hash;
+        let whole = usual.bytes(&hash).unwrap();
+        // The next one has the root of the state after this one.
+        assert!(ahead.bytes(&hash).as_ref() == Some(&whole) && ahead.ahead.is_none(), "{round}");
+        full += (usual.checks().read(&whole, body::header(&whole).unwrap()).unwrap().transactions.len() == 2) as usize;
+        used += is_ahead as usize;
+        parents.push((hash, proof(view, hash)));
+    }
+    println!("{full} full, {used} of them ahead");
+    assert!(full > 20 && used > 10, "{full} {used}");
+    // The one that has no seal yet is no block for a start.
+    let last = parents[parents.len() - 1].0;
+    drop(ahead);
+    let again = Worker::open(disks[0].clone(), disks[1].clone(), disks[2].clone(), trusting(&text).in_form(Form::Leads), SIZES).unwrap();
+    assert!(again.blocks.iter().any(|found| found.hash == last && found.bytes.is_some()));
 }
 
 /// On a chain that has type 5 from block 3 on, the pool and the blocks go without it before that. A node without the setting, or with a later one,

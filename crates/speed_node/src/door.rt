@@ -8,12 +8,13 @@
 use std::io::{BufReader, BufWriter, Read as _, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use execute::block::{read_all, Read};
-
-use crate::settings::Give;
+use host::line::Line;
+use prim::clock::timed;
+use prim::parts::{threads, use_threads};
 
 const LONGEST: usize = 1 << 20;
 const HEAD: usize = 36;
@@ -44,22 +45,26 @@ fn number(input: &mut BufReader<TcpStream>) -> std::io::Result<usize> {
     Ok(u32::from_le_bytes(bytes) as usize)
 }
 
-/// Serves one program after the other. `give` is the way to the worker.
-pub fn serve(listener: TcpListener, chain: u64, give: Give) {
+/// Serves one program after the other.
+pub fn serve(listener: TcpListener, chain: u64, line: &Mutex<Line>) {
     for stream in listener.incoming() {
-        let result = stream.map_err(|error| error.to_string()).and_then(|stream| take(stream, chain, &give));
+        let result = stream.map_err(|error| error.to_string()).and_then(|stream| take(stream, chain, line));
         println!("speed: the transactions end: {}", result.err().unwrap_or("all were answered".to_string()));
     }
 }
 
 /// Recovery goes on beside the blocks, whose thread has at most one batch before it.
-fn take(stream: TcpStream, chain: u64, give: &Give) -> Result<(), String> {
+fn take(stream: TcpStream, chain: u64, line: &Mutex<Line>) -> Result<(), String> {
     let output = stream.try_clone().map_err(|error| error.to_string())?;
     let both = stream.try_clone().map_err(|error| error.to_string())?;
     let (to_pool, batches) = sync_channel::<Batch>(1);
+    let most = threads();
     std::thread::scope(|scope| {
-        let reader = scope.spawn(move || recover(BufReader::with_capacity(1 << 20, stream), chain, &to_pool));
-        let written = hand_over(&batches, output, give);
+        let reader = scope.spawn(move || {
+            use_threads(most);
+            recover(BufReader::with_capacity(1 << 20, stream), chain, &to_pool)
+        });
+        let written = hand_over(&batches, output, line);
         drop(batches);
         // Else the reader would wait for a program that waits for answers.
         let _ = both.shutdown(Shutdown::Both);
@@ -89,20 +94,19 @@ fn recover(mut input: BufReader<TcpStream>, chain: u64, to_pool: &SyncSender<Bat
         if counts.is_empty() {
             return Ok(());
         }
-        let reads = read_all(&all, chain, false);
+        let reads = timed("recover", || read_all(&all, chain, false));
         if to_pool.send((counts, all.into_iter().zip(reads.into_iter().map(Arc::new)).collect())).is_err() {
             return Ok(());
         }
     }
 }
 
-fn hand_over(batches: &Receiver<Batch>, output: TcpStream, give: &Give) -> Result<(), String> {
+fn hand_over(batches: &Receiver<Batch>, output: TcpStream, line: &Mutex<Line>) -> Result<(), String> {
     let mut output = BufWriter::new(output);
     while let Ok((counts, mut all)) = batches.recv() {
         let taken = loop {
-            let (answer, answered) = sync_channel(1);
-            give(Box::new(move |worker| drop(answer.send(worker.line().expect("it begins with a line").add(all)))));
-            match answered.recv().map_err(|_| "the node takes no more errands")? {
+            let added = timed("line", || line.lock().unwrap().add(all));
+            match added {
                 Ok(taken) => break taken,
                 Err(back) => all = back,
             }
