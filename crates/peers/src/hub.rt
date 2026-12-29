@@ -27,6 +27,10 @@ const BAN: Duration = Duration::from_secs(60);
 const MOST_BANS: usize = 1024;
 /// How much of long messages that aren't whole yet is kept for all peers together.
 const MOST_PARTIAL: usize = 1 << 30;
+/// How much of long answers may wait for all peers together to take them.
+const MOST_ANSWERS: usize = 256 << 20;
+/// How much of it one address may have, if it is more than one answer.
+const EACH_ANSWERS: usize = 64 << 20;
 /// Nobody has to give way before it had so much time.
 const PARTIAL_TIME: Duration = Duration::from_secs(10);
 
@@ -65,6 +69,31 @@ struct Partial {
     line: Arc<Line>,
 }
 
+/// What counts as one address, wherever each has only so much: of IPv6 the first 64 bits, as one caller has all those behind them.
+pub fn place(address: &SocketAddr) -> IpAddr {
+    match address.ip().to_canonical() {
+        IpAddr::V6(whole) => IpAddr::V6((u128::from(whole) >> 64 << 64).into()),
+        short => short,
+    }
+}
+
+/// The room that an answer takes while it waits.
+pub struct Room {
+    all: Arc<Mutex<BTreeMap<IpAddr, usize>>>,
+    address: IpAddr,
+    bytes: usize,
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        let mut all = self.all.lock().unwrap();
+        let own = all.remove(&self.address).unwrap_or(0) - self.bytes;
+        if own > 0 {
+            all.insert(self.address, own);
+        }
+    }
+}
+
 struct State {
     router: Router,
     peers: BTreeMap<Peer, Entry>,
@@ -98,6 +127,8 @@ pub struct Hub {
     pub state_due: Mutex<BTreeMap<Payer, Instant>>,
     state: Mutex<State>,
     partials: Mutex<BTreeMap<Peer, Partial>>,
+    /// The bytes of the long answers that wait, for each address.
+    pub answers: Arc<Mutex<BTreeMap<IpAddr, usize>>>,
 }
 
 impl Hub {
@@ -160,6 +191,7 @@ impl Hub {
             most_callers_per_address,
             state_speed,
             state_due: Mutex::new(BTreeMap::new()),
+            answers: Arc::default(),
             state: Mutex::new(state),
             partials: Mutex::new(BTreeMap::new()),
         }
@@ -186,7 +218,7 @@ impl Hub {
         let (all, same) = (state.callers.values().sum::<usize>(), state.callers.get(&address).copied().unwrap_or(0));
         // From where the named peers are, a caller gets in however many others there are. They could keep all places otherwise, as a
         // place is taken before anybody says who it is.
-        let is_near_one = state.calls.iter().any(|call| call.target.id.is_some() && call.target.address.ip() == address);
+        let is_near_one = state.calls.iter().any(|call| call.target.id.is_some() && place(&call.target.address) == address);
         if (all >= self.most_callers && !is_near_one) || same >= self.most_callers_per_address {
             return None;
         }
@@ -432,6 +464,19 @@ impl Hub {
             oldest.line.stop("its long message took too long");
         }
         false
+    }
+
+    /// Room for a long answer, if there is any. A named peer always gets it, however much the others take.
+    pub fn room(&self, peer: Peer, address: IpAddr, bytes: usize) -> Option<Room> {
+        let is_named = self.is_named(peer);
+        let mut all = self.answers.lock().unwrap();
+        let own = all.get(&address).copied().unwrap_or(0);
+        let has_room = all.values().sum::<usize>() + bytes <= MOST_ANSWERS && (own == 0 || own + bytes <= EACH_ANSWERS);
+        if !has_room && !is_named {
+            return None;
+        }
+        all.insert(address, own + bytes);
+        Some(Room { all: self.answers.clone(), address, bytes })
     }
 
     pub fn keeps_nothing(&self, peer: Peer) {

@@ -18,6 +18,7 @@ use wire::gossip::Topic;
 use super::Random;
 use crate::request::{Answer, Part, Request, Status, BLOCK, CERTIFICATE, MESSAGE, PUSH, RANGE, REPORT, STATE_CODES, STATUS, TOO_OFTEN, UNAVAILABLE};
 use crate::hub::{Hub, Payer};
+use crate::line::Command;
 use crate::session::PING;
 use crate::{Event, Node, PeerInfo, Settings, Target};
 
@@ -637,6 +638,95 @@ fn an_answer_that_nobody_takes_is_given_up() {
     }
     assert!(since.elapsed() > Duration::from_secs(10));
     // The connection itself is good.
+    assert_eq!(node.peers().len(), 1);
+}
+
+/// Whoever has a whole network of IPv6 is one caller, and an IPv4 address is the same however it is written.
+#[test]
+fn a_place_is_an_address_or_a_network() {
+    let place = |address: &str| crate::hub::place(&address.parse().unwrap()).to_string();
+    let all = ["[2001:db8:1:2:3:4:5:6]:7", "[2001:db8:1:2::9]:8", "[2001:db8:1:3::9]:8", "[::ffff:10.0.0.1]:7", "10.0.0.1:9", "10.0.0.2:9"];
+    assert_eq!(all.map(place), ["2001:db8:1:2::", "2001:db8:1:2::", "2001:db8:1:3::", "10.0.0.1", "10.0.0.1", "10.0.0.2"]);
+}
+
+/// An address gets its share of the room for answers that wait, or one answer, and all together no more than there is.
+#[test]
+fn an_address_has_only_so_much_room() {
+    let hub = Hub::new(local(96), Settings::new(key(96), GENESIS), 1);
+    let room = |address: u8, bytes: usize| hub.room(1, [127, 0, 0, address].into(), bytes);
+    let mut rooms: Vec<_> = (0..3).map(|_| room(1, 20 << 20).unwrap()).collect();
+    assert!(room(1, (4 << 20) + 1).is_none());
+    rooms.push(room(1, 4 << 20).unwrap());
+    rooms.push(room(2, 100 << 20).unwrap());
+    assert!(room(2, 1).is_none() && room(3, (92 << 20) + 1).is_none());
+    rooms.push(room(3, 92 << 20).unwrap());
+    assert!(room(4, 1).is_none());
+    rooms.remove(0);
+    assert!(room(4, 20 << 20).is_some() && room(1, 20 << 20).is_some());
+    rooms.clear();
+    assert!(hub.answers.lock().unwrap().is_empty());
+}
+
+/// Whoever gets no room is told so, but a named peer always has it.
+#[test]
+fn an_answer_without_room_is_refused() {
+    let named = Target { address: at(27129), id: Some(local(137).identity.peer()) };
+    let node = Node::start(Settings { serves: &[RANGE, STATE_CODES], targets: vec![named], ..settings(27127, &[]) }).unwrap();
+    let mut links = [135, 136, 137].map(|number| {
+        let link = stranger(number, 27127);
+        (link, came(&node))
+    });
+    let question = Request::Range { start: 1, count: 1 };
+    // Asks, and gets this answer from the program.
+    let give = |(link, peer): &mut (Link, Peer), protocol: &str, question: &Request, bytes: usize| {
+        let stream = link.open(&[protocol]).unwrap();
+        while !matches!(link.next(soon()).unwrap(), Some(Happened::Opened { stream: other, .. }) if other == stream) {}
+        link.write_all(stream, &question.encode(), soon()).unwrap();
+        link.close(stream);
+        let Event::Asked { ticket, .. } = next(&node) else { panic!("no question") };
+        node.hub.command(*peer, Command::Answer { ticket, bytes: vec![0; bytes] });
+        stream
+    };
+    let waiting = |bytes: usize| until("so much waits", || node.hub.answers.lock().unwrap().values().sum::<usize>() == bytes);
+    give(&mut links[0], RANGE, &question, 200 << 20);
+    waiting(200 << 20);
+    let state = Request::State { protocol: STATE_CODES, body: vec![7; 34] };
+    for (protocol, question, code, reason) in [(RANGE, &question, UNAVAILABLE, "too busy"), (STATE_CODES, &state, TOO_OFTEN, "1000")] {
+        let stream = give(&mut links[1], protocol, question, 100 << 20);
+        let (mut answer, mut parts) = (Vec::new(), Vec::new());
+        loop {
+            match links[1].0.next(soon()).unwrap().unwrap() {
+                Happened::Readable(other) if other == stream => answer.extend(links[1].0.read(stream, usize::MAX)),
+                Happened::Ended(other) if other == stream => break,
+                _ => {}
+            }
+        }
+        Answer::new(&Request::Block([0; 32]), GENESIS).read(&answer, &mut parts).unwrap();
+        assert_eq!(parts, [Part::Refused { code, reason: reason.to_string() }]);
+    }
+    waiting(200 << 20);
+    give(&mut links[2], RANGE, &question, 100 << 20);
+    waiting(300 << 20);
+    drop(links);
+    waiting(0);
+}
+
+/// More than may wait ends the stream for pings, and nothing else.
+#[test]
+fn a_stream_for_pings_holds_only_so_much() {
+    let node = Node::start(settings(27128, &[])).unwrap();
+    let mut link = stranger(138, 27128);
+    came(&node);
+    let stream = link.open(&[PING]).unwrap();
+    loop {
+        match link.next(soon()).unwrap().unwrap() {
+            Happened::Opened { stream: other, .. } if other == stream => link.write_all(stream, &[1; 1025], soon()).unwrap(),
+            Happened::Reset(other) if other == stream => break,
+            Happened::Readable(other) if other == stream => panic!("it comes back"),
+            _ => {}
+        }
+    }
+    assert_eq!(ask(&mut link, PING, &[2; 1024], 1024), [2; 1024]);
     assert_eq!(node.peers().len(), 1);
 }
 

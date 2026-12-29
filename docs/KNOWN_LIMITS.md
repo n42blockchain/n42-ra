@@ -84,6 +84,7 @@
   After each question the thread is free of them for four times as long as it took. A trace runs a whole block again, so a member refuses one that may take more than 30 million gas. A node without a key doesn't.
 - **`peers` has one lock for its router.** RPCs are read and hashed, and long messages framed, outside of it. A vote
   still can't overtake a block that is already on its way on the same stream.
+- **Whatever counts by address takes the first 64 bits of an IPv6 address for one.** So at most 8 nodes of one such network get in by calling, as behind one IPv4 address, also if they have a name here.
 - **`n42` gives its state to others with `--give-state`.** It offers the last 256 final blocks at most, and only those that became final since its start. If it began with the state of others itself, it needs 256 blocks after that first, as whoever takes a state needs so many headers.
   An answer with the state has about 1 MiB, as it is made on the thread that checks proposals. A peer gets 32 MiB a second after the first 128 MiB, and all behind one address together get as much.
   All peers together get a fifth of that thread's time, and a refusal says after how long to ask again.
