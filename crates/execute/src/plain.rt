@@ -1,0 +1,125 @@
+//! Blocks of plain transfers alone, all accounts side by side: ether that moves between accounts without code, and nothing else.
+//!
+//! Each account is looked at once, with all that it sends and gets. That gives the same as one transaction after the other, as each sender has
+//! enough before the block for all that it sends (rule AM19), so what it gets in the block matters to nobody before the end. No account is new, so
+//! all transfers use the same gas. Where any of this may not hold, there is no plan, and the block runs the ordinary way.
+
+use std::collections::hash_map::Entry;
+use std::sync::Arc;
+
+use evm::{Log, AMSTERDAM};
+use prim::clock::timed;
+use prim::parts::{by_parts, in_parts, threads};
+use profile::account::Account;
+use profile::number::U256;
+use profile::Address;
+
+use crate::block::Read;
+use crate::gas;
+use crate::receipt::Receipt;
+use crate::transaction::Transaction;
+use crate::world::{no_account, part_of, to_word, SetAccount, Table, World, PARTS};
+
+/// What a transfer uses, whatever it declares.
+const GAS: u64 = gas::TRANSACTION + 9_000;
+
+/// It takes some threads, which fewer transfers aren't worth.
+pub(crate) const WORTH: usize = 256;
+
+pub struct Plan {
+    accounts: Vec<Table<Address, SetAccount>>,
+    pub tips: U256,
+}
+
+/// `world` is the state before the block, and one that `maker` is in has no plan. If there is a plan, the block also passes `include::check`.
+pub(crate) fn plan(world: &World, maker: &Address, base_fee: U256, gas_limit: u64, reads: &[Arc<Read>]) -> Option<Plan> {
+    if reads.len() < WORTH || threads() == 1 {
+        return None;
+    }
+    // By the part of whoever sends or gets.
+    let batches: Vec<&[Arc<Read>]> = reads.chunks(1024).collect();
+    let sorted = timed("plan: sort", || in_parts(&batches, 1, |reads| sort(reads, base_fee, gas_limit))).into_iter().collect::<Option<Vec<_>>>()?;
+    let declared = sorted.iter().try_fold(0u64, |sum, (_, declared)| sum.checked_add(*declared))?;
+    if declared > gas_limit {
+        return None;
+    }
+    let parts: Vec<usize> = (0..PARTS).collect();
+    let done = timed("plan: accounts", || in_parts(&parts, 1, |part| {
+        let count = sorted.iter().map(|(parts, _)| parts[*part].1.len()).sum();
+        let (mut accounts, mut tips): (Table<Address, SetAccount>, U256) = (Table::with_capacity_and_hasher(count, Default::default()), U256::ZERO);
+        // All that they get comes later, as it must not count for what they send.
+        for transaction in sorted.iter().flat_map(|(parts, _)| &parts[*part].0) {
+            let (account, (price, tip)) = (own(world, maker, &mut accounts, &transaction.sender)?, transaction.price(base_fee)?);
+            let most = transaction.fee.multiply(transaction.gas)?.add(transaction.value)?;
+            if account.nonce != transaction.nonce || account.balance.subtract(most).is_none() {
+                return None;
+            }
+            account.nonce += 1;
+            account.balance = account.balance.subtract(price.multiply(GAS)?)?.subtract(transaction.value)?;
+            tips = tips.add(tip.multiply(GAS)?)?;
+        }
+        for transaction in sorted.iter().flat_map(|(parts, _)| &parts[*part].1) {
+            let account = own(world, maker, &mut accounts, transaction.to.as_ref()?)?;
+            account.balance = account.balance.add(transaction.value)?;
+        }
+        Some((accounts, tips))
+    })).into_iter().collect::<Option<Vec<_>>>()?;
+    let tips = done.iter().try_fold(U256::ZERO, |sum, (_, tips)| sum.add(*tips))?;
+    Some(Plan { accounts: done.into_iter().map(|(accounts, _)| accounts).collect(), tips })
+}
+
+/// For each part of the accounts the transactions whose sender is in it, and those whose recipient is.
+type Sorted<'a> = Vec<(Vec<&'a Transaction>, Vec<&'a Transaction>)>;
+
+/// The second is all gas that they declare.
+fn sort(reads: &[Arc<Read>], base_fee: U256, gas_limit: u64) -> Option<(Sorted<'_>, u64)> {
+    let (mut parts, mut declared) = (vec![(Vec::new(), Vec::new()); PARTS], 0u64);
+    for read in reads {
+        let transaction = read.as_ref().as_ref().ok().filter(|transaction| is_plain(transaction, base_fee, gas_limit))?;
+        declared = declared.checked_add(transaction.gas)?;
+        parts[part_of(&transaction.sender)].0.push(transaction);
+        parts[part_of(transaction.to.as_ref()?)].1.push(transaction);
+    }
+    Some((parts, declared))
+}
+
+/// An account as the block has left it so far. Nothing if the ordinary way has to deal with it.
+fn own<'a>(world: &World, maker: &Address, accounts: &'a mut Table<Address, SetAccount>, address: &Address) -> Option<&'a mut Account> {
+    let (_, account, _) = match accounts.entry(*address) {
+        Entry::Occupied(known) => known.into_mut(),
+        Entry::Vacant(place) => {
+            let before = world.account(address);
+            if before.is_empty() || before.code_hash != no_account().code_hash || address == maker {
+                return None;
+            }
+            place.insert((world.mark(), Some(before.clone()), Some(before)))
+        }
+    };
+    account.as_mut()
+}
+
+fn is_plain(transaction: &Transaction, base_fee: U256, gas_limit: u64) -> bool {
+    transaction.names_chain
+        && transaction.data.is_empty()
+        && transaction.access.is_empty()
+        && transaction.authorizations.is_empty()
+        && !transaction.value.is_zero()
+        && transaction.to.is_some_and(|to| to != transaction.sender && evm::precompile(&to).is_none())
+        && transaction.check_by(&AMSTERDAM, base_fee, gas_limit).is_ok()
+}
+
+impl Plan {
+    /// Writes it, and gives the receipts and the gas. Nothing if the block has changed an account already.
+    pub fn carry_out(self, world: &mut World, reads: &[Arc<Read>]) -> Option<(Vec<Receipt>, u64)> {
+        if !world.set_all(self.accounts) {
+            return None;
+        }
+        let numbered: Vec<(usize, &Read)> = reads.iter().map(|read| read.as_ref()).enumerate().collect();
+        let receipts = by_parts(&numbered, 256, |part| part.iter().filter_map(|(at, read)| {
+            let transaction = read.as_ref().ok()?;
+            let log = Log::of_transfer(&transaction.sender, &transaction.to?, to_word(transaction.value));
+            Some(Receipt { is_good: true, gas_used: (*at as u64 + 1) * GAS, logs: vec![log] })
+        }).collect());
+        Some((receipts, reads.len() as u64 * GAS))
+    }
+}
