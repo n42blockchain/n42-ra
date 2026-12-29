@@ -64,7 +64,7 @@ move, if `n42_disk_free_bytes` is under 10 GiB (the node ends at 5), or if `n42_
 | `profile` | The genesis file, headers, consensus messages and state tree of Profile 1 |
 | `evidence` | The hash of the simulated committee's evidence, which each header of Profile 1 has for its parent |
 | `bn254` | Sums, multiples and pairings on BN254, for the EVM |
-| `evm` | Ethereum's virtual machine with the rules of all of Ethereum's forks; the own chain has Amsterdam's alone |
+| `evm` | Ethereum's virtual machine with the rules of all of Ethereum's forks; the own chain has Amsterdam's, and Osaka's before the time that its genesis file gives |
 | `execute` | Transactions, receipts, requests, and whole blocks of Profile 1 |
 | `verify` | Reads, checks and runs the blocks of a Profile 1 chain in a row, and keeps them on the disk |
 | `pool` | Transactions of Profile 1 that wait for a block, without input or output |

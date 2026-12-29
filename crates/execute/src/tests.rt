@@ -103,6 +103,7 @@ fn run(world: &mut World, case: &Case, genesis: &Genesis) -> Result<Outcome, Ref
     execute(world, &Block {
         chain: settings.chain,
         has_falcon: false,
+        has_amsterdam: true,
         number: case.head[0].parse().unwrap(),
         time: case.head[1].parse().unwrap(),
         parent: array(&case.head[2]),
@@ -217,7 +218,7 @@ fn transactions_have_the_verdicts_of_gov5() {
     let (mut valid, mut invalid) = (0, 0);
     for line in &lines("testdata/execute-validity.txt") {
         let verdict = Transaction::read(&hex(&line[2]), CHAIN).and_then(|transaction| {
-            transaction.check(number(1_000_000_000), genesis.settings.gas_limit)?;
+            transaction.check_by(&evm::AMSTERDAM, number(1_000_000_000), genesis.settings.gas_limit)?;
             Ok(transaction)
         });
         match &verdict {
@@ -495,6 +496,7 @@ fn random_blocks_end_as_in_gov5() {
                 let result = execute(&mut world, &Block {
                     chain: CHAIN,
                     has_falcon: false,
+                    has_amsterdam: true,
                     number: line[2].parse().unwrap(),
                     time: line[3].parse().unwrap(),
                     parent: array(&line[4]),
@@ -558,6 +560,7 @@ fn run_with_requests(
     execute(world, &Block {
         chain: CHAIN,
         has_falcon: false,
+        has_amsterdam: true,
         number,
         time: number,
         parent,
@@ -756,7 +759,7 @@ fn a_transaction_cannot_owe_more_than_all_regular_gas() {
     let longest = ((1usize << 24) - 21_000) / 64;
     for (length, expected) in [(longest, Ok(())), (longest + 1, Err(TransactionError::TooLittleGas))] {
         transfer.data = vec![1; length];
-        assert_eq!(transfer.check(number(7), 480_000_000), expected, "{length}");
+        assert_eq!(transfer.check_by(&evm::AMSTERDAM, number(7), 480_000_000), expected, "{length}");
     }
 }
 
@@ -817,6 +820,7 @@ fn long_blocks_run_batch_by_batch() {
         let block = Block {
             chain,
             has_falcon: false,
+            has_amsterdam: true,
             parent: genesis.header.hash(),
             number: 1,
             time: genesis.header.time + 8,
@@ -879,6 +883,7 @@ fn block_on<'a>(number: u64, time: u64, parent: Hash, rewards: &'a [(Address, U2
     Block {
         chain: CHAIN,
         has_falcon: false,
+        has_amsterdam: true,
         number,
         time,
         parent,
@@ -1416,7 +1421,7 @@ fn a_transaction_with_falcon_has_one_form() {
     }
     assert_eq!(read(&with(&[(13, Vec::new())]), true), Err(TransactionError::Rlp(RlpError::Trailing)));
     // It owes as much gas as any other transfer, and pays at least the base fee.
-    let lower = |gas, fee| Transaction { gas, fee, ..transaction.clone() }.check(transaction.fee, 30_000_000);
+    let lower = |gas, fee| Transaction { gas, fee, ..transaction.clone() }.check_by(&evm::AMSTERDAM, transaction.fee, 30_000_000);
     let below = transaction.fee.subtract(number(1)).unwrap();
     assert_eq!((lower(21_000, transaction.fee), lower(20_999, transaction.fee), lower(21_000, below)), (Ok(()), Err(TransactionError::TooLittleGas), Err(TransactionError::Fee)));
     // The signature covers all before it, also the key.
@@ -1456,4 +1461,58 @@ fn random_transactions_are_read_or_refused() {
         good += own.is_ok() as u32;
     }
     assert!(good > 0 && good < 20_000 && peak() < before + (4 << 10), "{good} good, {before} and then {} KiB", peak());
+}
+
+/// Before Amsterdam a block has Osaka's rules.
+/// The vote refuses what can't run, and nothing else.
+#[test]
+fn a_block_has_the_rules_of_its_time() {
+    let sender: Address = [1; 20];
+    let mut start = world_with_requests("00");
+    start.set_account(sender, Account { nonce: 0, balance: number(1 << 60), code_hash: crypto::NO_CODE });
+    // One stores 1, one asks for the slot number, and one goes on until less than a million gas is left.
+    let [stores, asks, burns]: [Address; 3] = [[2; 20], [3; 20], [4; 20]];
+    for (at, code) in [(stores, "60015f5500"), (asks, "4b00"), (burns, "5b620f42405a115f5700")] {
+        start.add(at, Account { nonce: 1, balance: number(0), code_hash: crypto::keccak256(&hex(code)) }, hex(code));
+    }
+    start.finish();
+    let one = |to: Option<Address>, value: u64, gas: u64, length: usize, nonce: u64| Transaction {
+        kind: 2, hash: [0; 32], sender, nonce, tip: number(0), fee: number(7), gas, to, value: number(value), data: vec![if to.is_some() { 1 } else { 0 }; length],
+        access: Vec::new(), authorizations: Vec::new(), names_chain: true, has_high_s: false, blobs: Blobs::default(),
+    };
+    // Whether it is good, its gas and its logs, or the rule that keeps it out.
+    let result = |has_amsterdam: bool, to: Option<Address>, value: u64, gas: u64, length: usize| {
+        let read: Read = Ok(one(to, value, gas, length, 0));
+        let (mut world, bytes) = (start.clone(), [vec![2]]);
+        let block = Block { has_amsterdam, gas_limit: 30_000_000, transactions: &bytes, ..block_on(1, 1, [9; 32], &[]) };
+        let reads = [read];
+        let vote = crate::include::check(&world, &reads, crate::block::rules_of(has_amsterdam), block.base_fee, block.gas_limit);
+        let ran = execute_for_now(&mut world, &block, &reads);
+        assert_eq!(vote.is_ok(), ran.is_ok(), "{vote:?}");
+        ran.map(|(outcome, _)| (outcome.receipts[0].is_good, outcome.receipts[0].gas_used, outcome.receipts[0].logs.len())).map_err(|_| vote.unwrap_err().rule)
+    };
+    let both = |to, value, gas, length| [false, true].map(|has_amsterdam| result(has_amsterdam, to, value, gas, length));
+    let good = |gas_used, logs| Ok((true, gas_used, logs));
+    let refused = |rule| Err(rule);
+    for (name, is, wanted) in [
+        ("a transfer", both(Some([5; 20]), 1, 21_000, 0), [good(21_000, 0), Ok((false, 21_000, 0))]),
+        ("a transfer with more", both(Some([5; 20]), 1, 1_000_000, 0), [good(21_000, 0), good(204_600, 1)]),
+        ("a new slot", both(Some(stores), 0, 1 << 24, 0), [good(43_105, 0), good(125_025, 0)]),
+        ("the slot number", both(Some(asks), 0, 50_000, 0), [Ok((false, 50_000, 0)), good(15_002, 0)]),
+        ("much gas", both(Some(burns), 0, 29_000_000, 0), [refused("block_gas"), good(15_777_243, 0)]),
+        ("more than the block has", both(Some(stores), 0, 30_000_001, 0), [refused("block_gas"); 2]),
+        ("too little for the data", both(Some([5; 20]), 0, 60_999, 1000), [refused("floor_gas"); 2]),
+        ("enough for the data", both(Some([5; 20]), 0, 61_000, 1000), [good(61_000, 0), refused("floor_gas")]),
+        ("code", both(None, 0, 10_000_000, 49_152), [good(512_520, 0), good(3_169_728, 0)]),
+        ("longer code", both(None, 0, 10_000_000, 49_153), [refused("initcode_size"), good(3_169_792, 0)]),
+    ] {
+        assert_eq!(is, wanted, "{name}");
+    }
+    // A fork without a cap for a transaction finds no room for all that it declares. With Amsterdam's only 2^24 count.
+    let block = Block { gas_limit: 30_000_000, ..block_on(1, 1, [9; 32], &[]) };
+    static WITHOUT_CAP: evm::Rules = evm::Rules { most: u64::MAX, most_regular: u64::MAX, ..evm::OSAKA };
+    for (rules, is_good) in [(&WITHOUT_CAP, false), (&evm::AMSTERDAM, true)] {
+        let read = Ok(one(Some(stores), 0, 17_000_001, 0, 0));
+        assert_eq!(transact(&mut start.clone(), &block, &crate::block::head_in(rules, &block), &mut BlockGas { regular: 13_000_000, ..BlockGas::default() }, 0, read, &mut Places::new(), &mut None).is_ok(), is_good);
+    }
 }

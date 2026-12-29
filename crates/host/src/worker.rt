@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crypto::keccak256;
-use execute::block::{read_all, Read, Refusal};
+use execute::block::{rules_of, read_all, Read, Refusal};
 use execute::branches::{BranchError, Branches};
 use execute::include;
 use execute::receipt::rewards_root;
@@ -90,7 +90,8 @@ impl<D: Disk> Worker<D> {
         let (checks, tip, known, world) = chain.into_parts();
         let hash = tip.head.hash();
         let settings = &checks.genesis.settings;
-        let pool = Pool::new(settings.chain, Limits::usual(settings.gas_limit));
+        let mut pool = Pool::new(settings.chain, Limits::usual(settings.gas_limit));
+        pool.has_amsterdam = settings.has_amsterdam(0);
         let mut worker = Worker {
             checks,
             branches: Branches::new(world, hash, tip.head.number),
@@ -383,7 +384,7 @@ impl<D: Disk> Worker<D> {
                 Err(error) => return self.failed(error),
             };
             reads = read_all(&block.transactions, self.checks.genesis.settings.chain, self.checks.genesis.settings.has_falcon(block.header.number));
-            if let Err(include::Problem { rule, at }) = include::check(world, &reads, block.header.base_fee, block.header.gas_limit) {
+            if let Err(include::Problem { rule, at }) = include::check(world, &reads, rules_of(self.checks.genesis.settings.has_amsterdam(block.header.time)), block.header.base_fee, block.header.gas_limit) {
                 let at = at.map_or(String::new(), |at| format!(" of transaction {at}"));
                 return self.refuse(hash, &format!("no vote by the rule {rule}{at}"));
             }
@@ -563,8 +564,8 @@ impl<D: Disk> Worker<D> {
     /// Takes a transaction for blocks of its own, if it can come on the newest block that has run here.
     pub fn add_transaction(&mut self, bytes: &[u8]) -> Result<Hash, PoolError> {
         // Two at one height are rare, and what is wrong for one of them shows when a block gets made.
-        let newest = self.tips.iter().max_by_key(|(hash, tip)| (tip.head.number, **hash)).map(|(hash, tip)| (*hash, tip.head.number, tip.head.next_base_fee()));
-        let Some((newest, number, Some(base_fee))) = newest else { return Err(PoolError::Full) };
+        let newest = self.tips.iter().max_by_key(|(hash, tip)| (tip.head.number, **hash)).map(|(hash, tip)| (*hash, tip.head.number, tip.head.time, tip.head.next_base_fee()));
+        let Some((newest, number, time, Some(base_fee))) = newest else { return Err(PoolError::Full) };
         let world = match self.branches.world(&newest) {
             Ok(world) => world,
             Err(error) => {
@@ -572,7 +573,10 @@ impl<D: Disk> Worker<D> {
                 return Err(PoolError::Full);
             }
         };
-        self.pool.has_falcon = self.checks.genesis.settings.has_falcon(number + 1);
+        let settings = &self.checks.genesis.settings;
+        self.pool.has_falcon = settings.has_falcon(number + 1);
+        // The next block comes after this time, or later.
+        self.pool.follow(settings.has_amsterdam(time.saturating_add(settings.interval_ms / 1000)));
         self.pool.add(bytes, world, base_fee)
     }
 
@@ -618,7 +622,7 @@ impl<D: Disk> Worker<D> {
     /// `proof` is the certificate of the newest commit that the leader knows. The time is the start of the slot at `now`.
     pub fn build(&mut self, view: u64, parent: &Hash, proof: &Certificate, now: Time, seal: &Seal<'_>) -> Result<Link, String> {
         for _ in 0..TRIES {
-            let (transactions, reads) = self.choose(parent)?;
+            let (transactions, reads) = self.choose(parent, now)?;
             if transactions.is_empty() {
                 break;
             }
@@ -642,7 +646,16 @@ impl<D: Disk> Worker<D> {
         self.build_with(Vec::new(), view, parent, proof, now, seal)
     }
 
-    fn choose(&mut self, parent: &Hash) -> Result<(Vec<Vec<u8>>, Vec<Read>), String> {
+    /// The time of a block that is made now: the start of the slot, in seconds.
+    fn time_at(&self, now: Time) -> Result<u64, String> {
+        let start = self.checks.genesis.header.time.saturating_mul(1000);
+        let since = now.checked_sub(start).ok_or("the clock is before genesis")?;
+        Ok((start + since - since % self.checks.genesis.settings.interval_ms.max(1)) / 1000)
+    }
+
+    fn choose(&mut self, parent: &Hash, now: Time) -> Result<(Vec<Vec<u8>>, Vec<Read>), String> {
+        let has_amsterdam = self.checks.genesis.settings.has_amsterdam(self.time_at(now)?);
+        self.pool.follow(has_amsterdam);
         if self.pool.len() == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -680,9 +693,7 @@ impl<D: Disk> Worker<D> {
     ) -> Result<Link, String> {
         let tip = self.tips.get(parent).ok_or("the parent hasn't run")?;
         let settings = &self.checks.genesis.settings;
-        let start = self.checks.genesis.header.time.saturating_mul(1000);
-        let since = now.checked_sub(start).ok_or("the clock is before genesis")?;
-        let time = (start + since - since % settings.interval_ms.max(1)) / 1000;
+        let time = self.time_at(now)?;
         let maker = self.checks.leader(view);
         let rewards = settings.rewards(maker);
         let mut extra = [&b"N42H"[..], &view.to_le_bytes()].concat();

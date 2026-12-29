@@ -24,6 +24,8 @@ pub struct Block<'a> {
     pub chain: u64,
     /// Whether it may have transactions of type 5.
     pub has_falcon: bool,
+    /// Whether Amsterdam's rules hold for it, and else Osaka's.
+    pub has_amsterdam: bool,
     pub parent: Hash,
     pub number: u64,
     pub time: u64,
@@ -158,8 +160,13 @@ pub(crate) struct Ran {
 }
 
 /// What the EVM knows of a block.
-pub fn head_of(block: &Block<'_>) -> evm::Block {
-    head_in(evm::Amsterdam, block)
+pub fn head_of(block: &Block<'_>) -> evm::Block<&'static Rules> {
+    head_in(rules_of(block.has_amsterdam), block)
+}
+
+/// The own chain runs no others.
+pub fn rules_of(has_amsterdam: bool) -> &'static Rules {
+    if has_amsterdam { &evm::AMSTERDAM } else { &evm::OSAKA }
 }
 
 /// The same with the rules of any fork.
@@ -181,13 +188,17 @@ pub fn head_in<F: Fork>(fork: F, block: &Block<'_>) -> evm::Block<F> {
 
 /// With one thread nothing runs ahead of its turn, as much of that may be for nothing.
 pub(crate) fn run(threads: usize, world: &mut World, block: &Block<'_>, known: &[Read]) -> Result<Ran, Refusal> {
+    // Constants are faster than any of the rules.
+    if block.has_amsterdam { run_by(&head_in(evm::Amsterdam, block), threads, world, block, known) } else { run_by(&head_of(block), threads, world, block, known) }
+}
+
+fn run_by<F: Fork + Sync>(head: &evm::Block<F>, threads: usize, world: &mut World, block: &Block<'_>, known: &[Read]) -> Result<Ran, Refusal> {
     let before = block.number.checked_sub(1).ok_or(Refusal::NotSupported("genesis"))?;
     if block.transactions.iter().filter(|bytes| bytes.first() == Some(&5)).count() as u64 > block.gas_limit / gas::FALCON_ROOM {
         return Err(Refusal::TooManyFalcon);
     }
     world.follow(before, block.parent);
-    let head = head_of(block);
-    begin(world, block, &head, &mut Places::new())?;
+    begin(world, block, head, &mut Places::new())?;
 
     let (mut receipts, mut ahead) = (Vec::new(), 0);
     let (mut gas, mut to_try) = (BlockGas::default(), if threads == 1 { 0 } else { block.gas_limit });
@@ -197,13 +208,13 @@ pub(crate) fn run(threads: usize, world: &mut World, block: &Block<'_>, known: &
         let new = if is_known { Vec::new() } else { read_all(batch, block.chain, block.has_falcon) };
         let reads = if is_known { &known[number * BATCH..][..batch.len()] } else { &new[..] };
         world.begin_batch();
-        for (transaction, tried) in reads.iter().zip(try_all(world, block, &head, reads, &mut to_try)) {
+        for (transaction, tried) in reads.iter().zip(try_all(world, block, head, reads, &mut to_try)) {
             let done = match tried {
-                Some(tried) if has_room(block, &gas, tried.gas) && !tried.read.iter().any(|(address, slot)| world.is_new(address, slot)) => {
+                Some(tried) if has_room(block, head.fork.rules(), &gas, tried.gas) && !tried.read.iter().any(|(address, slot)| world.is_new(address, slot)) => {
                     ahead += 1;
                     tried.done
                 }
-                _ => run_one(world, block, &head, &gas, receipts.len(), transaction.clone(), &mut Places::new(), None)?,
+                _ => run_one(world, block, head, &gas, receipts.len(), transaction.clone(), &mut Places::new(), None)?,
             };
             receipts.push(settle(world, block, &mut gas, done));
         }
@@ -211,7 +222,7 @@ pub(crate) fn run(threads: usize, world: &mut World, block: &Block<'_>, known: &
 
     // EIP-7002 and EIP-7251.
     let mut requests = deposits(&receipts)?;
-    requests.extend(collect(world, &head, &[(1, WITHDRAWALS), (2, CONSOLIDATIONS)], &mut Places::new())?);
+    requests.extend(collect(world, head, &[(1, WITHDRAWALS), (2, CONSOLIDATIONS)], &mut Places::new())?);
     // No balance goes above the largest number: the rest is gone, and the block is good. The same goes for all ether that moves.
     for (address, amount) in block.rewards {
         let mut account = world.account(address);
@@ -341,7 +352,7 @@ pub(crate) struct Tried {
 
 /// Runs the transactions of a batch side by side, and changes nothing. `None` says that one has to run in its turn, whatever the reason.
 /// `left` is the gas for this of the whole block. A block that members vote for declares no more, and a bad one could take much longer without it.
-pub(crate) fn try_all(world: &World, block: &Block<'_>, head: &evm::Block, reads: &[Read], left: &mut u64) -> Vec<Option<Tried>> {
+pub(crate) fn try_all<F: Fork + Sync>(world: &World, block: &Block<'_>, head: &evm::Block<F>, reads: &[Read], left: &mut u64) -> Vec<Option<Tried>> {
     if reads.len() <= FEW {
         return reads.iter().map(|_| None).collect();
     }
@@ -426,15 +437,15 @@ pub fn settle(world: &mut World, block: &Block<'_>, gas: &mut BlockGas, mut done
 }
 
 /// Whether the rest of the block has room for a transaction with this much gas.
-fn has_room(block: &Block<'_>, gas: &BlockGas, wanted: u64) -> bool {
-    wanted.min(gas::MOST_REGULAR) <= block.gas_limit.saturating_sub(gas.regular) && wanted <= block.gas_limit.saturating_sub(gas.state)
+fn has_room(block: &Block<'_>, rules: &Rules, gas: &BlockGas, wanted: u64) -> bool {
+    wanted.min(rules.most_regular) <= block.gas_limit.saturating_sub(gas.regular) && wanted <= block.gas_limit.saturating_sub(gas.state)
 }
 
 /// Checks all that must hold before it runs.
 fn check(world: &World, block: &Block<'_>, rules: &Rules, gas: &BlockGas, transaction: Read) -> Result<evm::Transaction, Invalid> {
     let transaction = transaction.map_err(Invalid::Alone)?;
     transaction.check_by(rules, block.base_fee, block.gas_limit).map_err(Invalid::Alone)?;
-    if !has_room(block, gas, transaction.gas) {
+    if !has_room(block, rules, gas, transaction.gas) {
         return Err(Invalid::BlockGas);
     }
     let sender = world.account(&transaction.sender);
