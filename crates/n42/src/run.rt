@@ -453,6 +453,9 @@ pub fn run(mut settings: Settings) -> Result<(), String> {
         clock: Clock::new(),
         to_worker,
         to_record,
+        ready: None,
+        sent: None,
+        round: (0, Instant::now(), String::new()),
         sources: VecDeque::new(),
         names,
         here: HashSet::new(),
@@ -785,6 +788,11 @@ struct Engine {
     clock: Clock,
     to_worker: Arc<Queue<Task>>,
     to_record: Sender<(u64, Record)>,
+    /// A block of its own that isn't out yet, as others get it, and what went out last. Only in a program for speed.
+    ready: Option<([u8; 32], Vec<u8>)>,
+    sent: Option<Vec<u8>>,
+    /// For the clocks: since when the last block of its own is asked for, in which view, and what came when.
+    round: (u64, Instant, String),
     /// One for each job that isn't done, in their order.
     sources: VecDeque<Source>,
     /// The names of the peers in the command line. They are never sent away for false messages, only heard later. For a wrong
@@ -868,6 +876,7 @@ impl Engine {
                     Input::Written { ticket } => {
                         let (was_silent, was_over) = (self.core.durable().abstains, is_over);
                         let heard = self.core.durable().marks.floor;
+                        self.mark("record synced");
                         self.step(Event::Recorded { ticket })?;
                         let durable = self.core.durable();
                         if !was_over && durable.halted.is_some() {
@@ -1047,6 +1056,12 @@ impl Engine {
         self.clock.read(now()).unwrap_or_else(|back| again(&format!("the clock of this computer went back by {back} ms")))
     }
 
+    fn mark(&mut self, what: &str) {
+        if prim::clock::is_on() {
+            self.round.2.push_str(&format!(" {what} {:.1}", self.round.1.elapsed().as_secs_f64() * 1000.0));
+        }
+    }
+
     fn step(&mut self, event: Event) -> Result<(), String> {
         if let Event::Received { message: Message::Proposal { block, .. } } | Event::Passed { message: Message::Proposal { block, .. } } = &event {
             if self.proposed.as_ref().is_none_or(|(last, _, _)| last != block) {
@@ -1061,7 +1076,22 @@ impl Engine {
     fn obey(&mut self, orders: Vec<Order>) -> Result<(), String> {
         for order in orders {
             match order {
-                Order::Work(job) => self.give(job, Source::Nobody)?,
+                Order::Work(job) => {
+                    // The worker may be busy with the block before.
+                    if let Job::Publish { block } = &job {
+                        if let Some((_, bytes)) = self.ready.take_if(|(hash, _)| hash == block) {
+                            self.publish_block(&bytes);
+                            self.sent = Some(bytes);
+                        }
+                    }
+                    if let Job::Build { view, .. } = &job {
+                        let (before, began, marks) = std::mem::replace(&mut self.round, (*view, Instant::now(), String::new()));
+                        if prim::clock::is_on() {
+                            println!("clock round {before}:{marks} | next {:.1}", began.elapsed().as_secs_f64() * 1000.0);
+                        }
+                    }
+                    self.give(job, Source::Nobody)?;
+                }
                 Order::Write { ticket, record } => {
                     self.to_record.send((ticket, record)).map_err(|_| "the thread of the record has ended")?;
                 }
@@ -1076,6 +1106,13 @@ impl Engine {
                         self.has_signed = true;
                         println!("proposes or votes for the first time since its start, in view {}", self.core.member().view());
                     }
+                    self.mark(match &message {
+                        Message::Proposal { .. } => "proposal out",
+                        Message::Vote(_) => "vote out",
+                        Message::Commit(_) => "commit vote out",
+                        Message::Decide { .. } => "decided",
+                        _ => "another message out",
+                    });
                     if let Message::Vote(vote) = &message {
                         self.votes += 1;
                         // 0 stands for a block that was checked before its proposal came.
@@ -1142,14 +1179,23 @@ impl Engine {
         Ok(())
     }
 
-    fn finish(&mut self, source: Source, mut done: Done) -> Result<(), String> {
-        if let Some(block) = done.publish.take() {
-            match Topic::Block.pack(&block) {
-                Some(data) => {
-                    self.node.publish(Topic::Block, data);
-                }
-                None => println!("odd: a block is too long to send"),
+    fn publish_block(&self, block: &[u8]) {
+        match Topic::Block.pack(block) {
+            Some(data) => {
+                self.node.publish(Topic::Block, data);
             }
+            None => println!("odd: a block is too long to send"),
+        }
+    }
+
+    fn finish(&mut self, source: Source, mut done: Done) -> Result<(), String> {
+        // Else it went out already.
+        if let Some(block) = done.publish.take().filter(|block| self.sent.as_ref() != Some(block)) {
+            self.publish_block(&block);
+        }
+        if let (Some(ready), Some(Event::Built { block, .. })) = (done.ready.take(), &done.event) {
+            self.mark("built");
+            self.ready = Some((block.hash, ready));
         }
         let wrong = done.wrong.take();
         for hash in &done.arrived {
@@ -1378,6 +1424,9 @@ mod tests {
                 clock: Clock::new(),
                 to_worker: Arc::new(Queue::new(8)),
                 to_record: channel().0,
+                ready: None,
+                sent: None,
+                round: (0, Instant::now(), String::new()),
                 sources: VecDeque::new(),
                 names: Vec::new(),
                 here: HashSet::new(),

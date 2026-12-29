@@ -182,6 +182,142 @@ fn what_is_written_late_is_found_after_a_crash() {
     assert!(missing > 10 && stops > 20, "{missing} {stops}");
 }
 
+/// The same with a state that is there again after a start.
+fn late_on(disks: &Three, history: &FaultyDisk, genesis: &str) -> Worker<FaultyDisk> {
+    let mut worker = Worker::open(disks[0].clone(), disks[1].clone(), disks[2].clone(), trusting(genesis), SIZES).unwrap().worker;
+    worker.keep_history(history.clone(), 2).unwrap();
+    worker.wait_in(Line::new(1000, 2, 1 << 20));
+    worker
+}
+
+/// All records of a log, whose bytes begin with a random number, and its snapshots.
+fn records(disk: &FaultyDisk) -> (Vec<Vec<u8>>, Vec<(String, Vec<u8>)>) {
+    let (log, _) = Log::open(disk.clone(), 2000).unwrap();
+    let snapshots = disk.list().unwrap().into_iter().filter(|name| name.starts_with("snapshot"));
+    let snapshots = snapshots.map(|name| (name.clone(), disk.read_at(&name, 0, disk.length(&name).unwrap() as usize).unwrap()));
+    ((log.first()..=log.last()).map(|at| log.read(at).unwrap()).collect(), snapshots.collect::<BTreeMap<_, _>>().into_iter().collect())
+}
+
+/// Puts the transactions of these blocks in the line.
+fn give_all(worker: &Worker<FaultyDisk>, genesis: &Genesis, blocks: &[Recorded]) {
+    let some: Vec<Vec<u8>> = blocks.iter().flat_map(|block| block.transactions.clone()).collect();
+    let reads = read_all(&some, genesis.settings.chain, false);
+    worker.line().unwrap().lock().unwrap().add(some.into_iter().zip(reads.into_iter().map(Arc::new)).collect()).unwrap();
+}
+
+/// The block after n ran before its view. Then the view of n fails, or another block of its height becomes final. Nothing of the work ahead
+/// is left after that: not in the state, not in the history, not in the archive, and not among the blocks.
+#[test]
+fn work_ahead_that_nobody_needs_leaves_nothing() {
+    let (text, blocks) = recorded("contracts");
+    let genesis = Genesis::read(&text).unwrap();
+    for other_wins in [false, true] {
+        let disks = [three(1), three(2)];
+        let histories = [FaultyDisk::new(15), FaultyDisk::new(16)];
+        let (mut worker, mut usual) = (late_on(&disks[0], &histories[0], &text), late_on(&disks[1], &histories[1], &text));
+        [&worker, &usual].map(|worker| give_all(worker, &genesis, &blocks));
+        let (mut last, mut proved, mut dropped) = (genesis.header.hash(), Certificate::Start, 0);
+        let at = |view: u64| genesis.header.time * 1000 + view * genesis.settings.interval_ms;
+        for round in 0..20u64 {
+            let view = 2 * round + 1;
+            // This one gets no votes.
+            let lost = worker.build(view, &last, &proved, at(view), &|_| [0; SEAL_BYTES]).unwrap();
+            worker.build_ahead(&lost.hash, at(view + 1));
+            let name = worker.ahead.as_ref().map(|ahead| ahead.name);
+            dropped += name.is_some() as u64;
+            assert!(name.is_none_or(|name| worker.branches.has(&name)));
+            let next = usual.build(view + 1, &last, &proved, at(view + 1), &|_| [0; SEAL_BYTES]).unwrap();
+            if other_wins {
+                worker.arrived(&usual.bytes(&next.hash).unwrap()).unwrap();
+                assert_eq!(worker.run(&next.hash), Verdict::Good, "{:?}", worker.refusals);
+            } else {
+                worker.forget(&[lost.hash]).unwrap();
+                assert_eq!(worker.build(view + 1, &last, &proved, at(view + 1), &|_| [0; SEAL_BYTES]).unwrap(), next);
+            }
+            (last, proved) = (next.hash, proof(view + 1, next.hash));
+            for worker in [&mut worker, &mut usual] {
+                worker.commit(&[last], &proved).unwrap();
+            }
+            worker.forget(&[lost.hash]).unwrap();
+            assert!(name.is_none_or(|name| !worker.branches.has(&name)) && worker.tip(&lost.hash).is_none(), "{other_wins} {round}");
+            assert!(worker.problem().is_none() && worker.bytes(&lost.hash).is_none());
+        }
+        assert!(dropped > 10, "{dropped}");
+        // What is late gets written with one more, which has the root of the state.
+        let [one, other] = [&mut worker, &mut usual].map(|worker| worker.build(41, &last, &proved, at(41), &|_| [0; SEAL_BYTES]).unwrap());
+        assert_eq!(one, other);
+        drop((worker, usual));
+        // The archive with its snapshots, and the history. The files of the state may have more, which the next blocks write over.
+        assert!(records(&disks[0][0]) == records(&disks[1][0]) && records(&histories[0]) == records(&histories[1]), "{other_wins}");
+        assert!(all(&histories[0]).len() == 20 && records(&disks[0][0]).1.len() == 2);
+        let mut opened = disks.each_ref().map(|disks| Worker::open(disks[0].clone(), disks[1].clone(), disks[2].clone(), trusting(&text), SIZES).unwrap().worker);
+        let [worker, usual] = &mut opened;
+        assert_eq!((worker.last_final(), worker.links()), (usual.last_final(), usual.links()));
+        assert!((1..=20).all(|number| worker.final_bytes(number).is_some() && worker.final_bytes(number) == usual.final_bytes(number)));
+        // The state came from the disk now.
+        [&mut *worker, &mut *usual].map(|worker| worker.wait_in(Line::new(1000, 2, 1 << 20)));
+        let [one, other] = [worker, usual].map(|worker| worker.build(42, &last, &proved, at(42), &|_| [0; SEAL_BYTES]).unwrap());
+        assert_eq!(one, other);
+    }
+}
+
+/// Wherever a disk stops while blocks are made ahead, a start finds only blocks that were sealed, all that were final, and can go on.
+#[test]
+fn a_block_made_ahead_is_none_after_a_crash() {
+    let (text, blocks) = recorded("contracts");
+    let genesis = Genesis::read(&text).unwrap();
+    let at = |view: u64| genesis.header.time * 1000 + view * genesis.settings.interval_ms;
+    // Nobody checks the signatures here.
+    let Certificate::Of { joined, .. } = proof(1, genesis.header.hash()) else { unreachable!() };
+    let (mut stops, mut while_ahead) = (0, 0);
+    for (part, is_kill) in [(0, true), (0, false), (1, true), (1, false), (2, true), (2, false), (3, true), (3, false)] {
+        for crash in 0..400 {
+            let (disks, history) = (three(crash), FaultyDisk::new(crash + 2000));
+            let mut worker = late_on(&disks, &history, &text);
+            give_all(&worker, &genesis, &blocks);
+            let (mut last, mut proved, mut finals, mut is_ahead) = (genesis.header.hash(), Certificate::Start, 0, false);
+            let mut sealed = Vec::new();
+            [&disks[0], &disks[1], &disks[2], &history][part].crash_after(crash);
+            for view in 1..=6 {
+                let keep = std::cell::RefCell::new(&mut sealed);
+                let Ok(link) = worker.build(view, &last, &proved, at(view), &|hash| { keep.borrow_mut().push(*hash); [0; SEAL_BYTES] }) else { break };
+                worker.build_ahead(&link.hash, at(view + 1));
+                is_ahead = worker.problem().is_some();
+                if is_ahead {
+                    break;
+                }
+                let certificate = Certificate::Of { view, block: link.hash, joined: joined.clone() };
+                if worker.commit(&[link.hash], &certificate).is_err() {
+                    break;
+                }
+                (last, proved, finals) = (link.hash, certificate, view);
+            }
+            let is_over = worker.problem().is_none();
+            drop(worker);
+            for disk in disks.iter().chain([&history]) {
+                if is_kill { disk.restart_after_kill() } else { disk.restart_after_power_loss() }
+            }
+            let mut worker = late_on(&disks, &history, &text);
+            let links = worker.links();
+            let first = worker.last_final().number;
+            assert!(links.len() as u64 <= sealed.len() as u64 - first.min(sealed.len() as u64), "{part} {is_kill} {crash}");
+            assert!((first + 1..=finals).all(|number| links.iter().any(|link| link.number == number)), "{part} {is_kill} {crash}");
+            for link in &links {
+                assert_eq!(worker.run(&link.hash), Verdict::Good, "{:?}", worker.refusals);
+            }
+            // On the newest one here.
+            let parent = links.iter().max_by_key(|link| link.number).cloned().unwrap_or(worker.last_final());
+            worker.build(20, &parent.hash, &Certificate::Start, at(20), &|_| [0; SEAL_BYTES]).unwrap();
+            if is_over {
+                break;
+            }
+            (stops, while_ahead) = (stops + 1, while_ahead + is_ahead as u32);
+        }
+    }
+    println!("{stops} stops, {while_ahead} while a block ran ahead");
+    assert!(stops > 100 && while_ahead > 20, "{stops} {while_ahead}");
+}
+
 /// A leader with a line seals a block only when it ran and its draft is durable. Wherever the disk stops on the way, a start has the block only
 /// if it was sealed, and runs it again before anybody votes for it. If a transaction can't run, there is no seal, and the view gets another block.
 #[test]

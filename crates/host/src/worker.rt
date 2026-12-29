@@ -54,7 +54,7 @@ fn wrong_setting(void: &Void, view: u64) -> String {
 
 pub struct Worker<D> {
     checks: Checks,
-    branches: Branches,
+    pub(crate) branches: Branches,
     /// What came of the last block of the archive, and of each after it that ran. They are the same blocks as in `branches`.
     tips: BTreeMap<Hash, Tip>,
     /// All blocks of the archive. None may ever be left out, or `Job::Compare` would stop a sound member for good. Only a chain that `began_late` lacks some.
@@ -71,6 +71,8 @@ pub struct Worker<D> {
     pub(crate) ahead: Option<Ahead>,
     /// The view and the proof that its own newest block was built with.
     newest: Option<(Hash, u64, Certificate)>,
+    /// The state after this block, if the next one ran since and a snapshot may be due. To go back for it would take as long as the block.
+    before_ahead: Option<(Hash, Encoded)>,
     /// Final blocks that the archive and the history lack, only with a line.
     late: Option<Late>,
     log: Blocks<D>,
@@ -90,12 +92,17 @@ pub struct Worker<D> {
     pub committed: Option<Hash>,
 }
 
+/// The state after a block as `chain::encode` writes it, and what `World::dead` says of it.
+type Encoded = (Vec<u8>, Vec<u64>);
+
 /// What is written while the next block runs. Until then the blocks stay in `here` and in the log, where a start finds them after a crash.
 struct Late {
     blocks: Vec<Hash>,
     before: Vec<(u64, Vec<Before>)>,
     proof: Certificate,
     fresh: Arc<Fresh>,
+    /// What a snapshot after them has to have, if one may be due.
+    state: Option<Encoded>,
     /// What came of blocks before the last final one. Nobody needs it, but to give back so much memory takes time.
     old: Vec<Tip>,
     /// What left the line, for the same reason.
@@ -108,7 +115,7 @@ type Draft = (Outcome, Vec<u8>);
 /// A block that ran and whose draft is durable, but that has no seal yet.
 pub(crate) struct Ahead {
     /// What `Branches` calls it until it has its hash.
-    name: Hash,
+    pub(crate) name: Hash,
     block: Recorded,
     reads: Vec<Arc<Read>>,
     ran: Draft,
@@ -123,7 +130,7 @@ fn beside_late<D: Disk, T>(late: Option<Late>, archive: &mut Archive<D>, history
 
 impl Late {
     /// All that this has goes with it, in the thread that writes.
-    fn write<D: Disk>(self, archive: &mut Archive<D>, history: &mut Option<History<D>>, here: &BTreeMap<Hash, Recorded>) -> Result<(), String> {
+    fn write<D: Disk>(mut self, archive: &mut Archive<D>, history: &mut Option<History<D>>, here: &BTreeMap<Hash, Recorded>) -> Result<(), String> {
         if let Some(history) = history {
             for (number, before) in &self.before {
                 timed("late: history", || history.add(*number, before))?;
@@ -131,7 +138,7 @@ impl Late {
             timed("late: history sync", || history.commit())?;
         }
         let blocks = self.blocks.iter().map(|hash| here.get(hash).ok_or("a final block is missing")).collect::<Result<Vec<&Recorded>, &str>>()?;
-        archive.commit_with(&blocks, &self.proof, &self.fresh, &mut || Err("a snapshot is due too early".to_string()))?;
+        archive.commit_with(&blocks, &self.proof, &self.fresh, &mut || self.state.take().ok_or("a snapshot is due too early".to_string()))?;
         archive.hold(Fresh::default());
         timed("late: free", || drop(self));
         Ok(())
@@ -166,6 +173,7 @@ impl<D: Disk> Worker<D> {
             line: None,
             ahead: None,
             newest: None,
+            before_ahead: None,
             late: None,
             log,
             archive,
@@ -610,8 +618,9 @@ impl<D: Disk> Worker<D> {
             }
         }
         let new: Vec<&Recorded> = blocks.iter().filter_map(|hash| self.here.get(hash)).collect();
-        let mut late = (self.line.is_some() && !self.archive.may_be_due(&new))
-            .then(|| Late { blocks: blocks.to_vec(), before: Vec::new(), proof: proof.clone(), fresh: Arc::default(), old: Vec::new(), gone: Vec::new() });
+        let encoded = self.before_ahead.take_if(|(hash, _)| hash == last).map(|(_, encoded)| encoded);
+        let mut late = (self.line.is_some() && (encoded.is_some() || !self.archive.may_be_due(&new)))
+            .then(|| Late { state: encoded, blocks: blocks.to_vec(), before: Vec::new(), proof: proof.clone(), fresh: Arc::default(), old: Vec::new(), gone: Vec::new() });
         if let (Some(late), true) = (&mut late, self.history.is_some()) {
             for (hash, block) in blocks.iter().zip(&new) {
                 late.before.push((block.header.number, self.branches.take_before(hash).ok_or("a final block ran without its history")?));
@@ -680,6 +689,11 @@ impl<D: Disk> Worker<D> {
             self.drop_block(hash)?;
         }
         Ok(())
+    }
+
+    fn encoded(&mut self, block: &Hash) -> Result<Encoded, String> {
+        let world = self.branches.world(block).map_err(|error| format!("the state for a snapshot: {error:?}"))?;
+        Ok((encode(&self.checks, &self.tips[block], world), world.dead()))
     }
 
     /// Tells the pool what its senders have now. Only a sender's own transactions and permissions can take something from
@@ -935,6 +949,18 @@ impl<D: Disk> Worker<D> {
         // Perhaps it is too soon for the next one.
         if self.may_come(view + 1, parent, &proof, now).is_err() {
             return;
+        }
+        // Those that are late come before this one, and count as if they were in the archive.
+        let late = self.late.iter().flat_map(|late| &late.blocks).chain([parent]).filter_map(|hash| self.here.get(hash)).collect::<Vec<&Recorded>>();
+        if self.archive.may_be_due(&late) {
+            let encoded = timed("state for a snapshot", || self.encoded(parent));
+            match encoded {
+                Ok(encoded) => self.before_ahead = Some((*parent, encoded)),
+                Err(what) => {
+                    self.problem = Some(what);
+                    return;
+                }
+            }
         }
         let made = timed("ahead", || self.prepare(view + 1, parent, &proof, now)).and_then(|ahead| {
             if self.branches.keep(ahead.name) { Ok(ahead) } else { Err("the next block is here already".to_string()) }
