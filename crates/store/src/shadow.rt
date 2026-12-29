@@ -7,10 +7,39 @@ use std::os::unix::fs::FileExt;
 
 use crate::disk::{Disk, DiskError};
 
+/// What is written stays in memory in pieces of so many bytes.
+const PIECE: u64 = 4096;
+
 pub struct Shadow {
     path: String,
     /// The files that changed here, and those that are gone here.
-    changed: BTreeMap<String, Option<Vec<u8>>>,
+    changed: BTreeMap<String, Option<Changed>>,
+}
+
+struct Changed {
+    /// The file in the folder, and how long it was when it first changed here. Nothing if it was made here.
+    file: Option<(File, u64)>,
+    length: u64,
+    /// The pieces with something written in them, by their number.
+    pieces: BTreeMap<u64, Vec<u8>>,
+}
+
+impl Changed {
+    /// Zeros where nothing was written.
+    fn read(&self, offset: u64, count: usize) -> Result<Vec<u8>, DiskError> {
+        let mut bytes = vec![0u8; count];
+        if let Some((file, length)) = &self.file {
+            let there = length.saturating_sub(offset).min(count as u64) as usize;
+            file.read_exact_at(&mut bytes[..there], offset).map_err(failed)?;
+        }
+        let end = offset + count as u64;
+        for (number, piece) in self.pieces.range(offset / PIECE..end.div_ceil(PIECE)) {
+            let start = number * PIECE;
+            let (from, to) = (start.max(offset), (start + PIECE).min(end));
+            bytes[(from - offset) as usize..(to - offset) as usize].copy_from_slice(&piece[(from - start) as usize..(to - start) as usize]);
+        }
+        Ok(bytes)
+    }
 }
 
 fn failed(error: std::io::Error) -> DiskError {
@@ -31,15 +60,14 @@ impl Shadow {
         File::open(&format!("{}/{name}", self.path)).map_err(failed)
     }
 
-    /// A copy of the file in memory.
-    fn copy(&mut self, name: &str) -> Result<&mut Vec<u8>, DiskError> {
+    fn change(&mut self, name: &str) -> Result<&mut Changed, DiskError> {
         if !self.changed.contains_key(&name.to_string()) {
-            let length = self.length(name)?;
-            let bytes = self.read_at(name, 0, length as usize)?;
-            self.changed.insert(name.to_string(), Some(bytes));
+            let file = self.file(name)?;
+            let length = file.metadata().map_err(failed)?.len();
+            self.changed.insert(name.to_string(), Some(Changed { file: Some((file, length)), length, pieces: BTreeMap::new() }));
         }
         match self.changed.get_mut(&name.to_string()) {
-            Some(Some(bytes)) => Ok(bytes),
+            Some(Some(changed)) => Ok(changed),
             _ => Err(DiskError::Missing),
         }
     }
@@ -57,8 +85,8 @@ impl Disk for Shadow {
                 names.push(name);
             }
         }
-        for (name, bytes) in &self.changed {
-            if bytes.is_some() {
+        for (name, changed) in &self.changed {
+            if changed.is_some() {
                 names.push(name.clone());
             }
         }
@@ -68,7 +96,7 @@ impl Disk for Shadow {
 
     fn length(&self, name: &str) -> Result<u64, DiskError> {
         match self.changed.get(&name.to_string()) {
-            Some(Some(bytes)) => Ok(bytes.len() as u64),
+            Some(Some(changed)) => Ok(changed.length),
             Some(None) => Err(DiskError::Missing),
             None => Ok(self.file(name)?.metadata().map_err(failed)?.len()),
         }
@@ -76,11 +104,8 @@ impl Disk for Shadow {
 
     fn read_at(&self, name: &str, offset: u64, count: usize) -> Result<Vec<u8>, DiskError> {
         match self.changed.get(&name.to_string()) {
-            Some(Some(bytes)) => {
-                let start = offset as usize;
-                let part = start.checked_add(count).and_then(|end| bytes.get(start..end));
-                part.map(|part| part.to_vec()).ok_or(DiskError::Failed("the file ends before that".to_string()))
-            }
+            Some(Some(changed)) if offset.checked_add(count as u64).is_some_and(|end| end <= changed.length) => changed.read(offset, count),
+            Some(Some(_)) => Err(DiskError::Failed("the file ends before that".to_string())),
             Some(None) => Err(DiskError::Missing),
             None => {
                 let mut bytes = vec![0u8; count];
@@ -94,18 +119,21 @@ impl Disk for Shadow {
         if self.list()?.contains(&name.to_string()) {
             return Err(DiskError::Exists);
         }
-        self.changed.insert(name.to_string(), Some(Vec::new()));
+        self.changed.insert(name.to_string(), Some(Changed { file: None, length: 0, pieces: BTreeMap::new() }));
         Ok(())
     }
 
     fn write_at(&mut self, name: &str, offset: u64, bytes: &[u8]) -> Result<(), DiskError> {
-        let file = self.copy(name)?;
-        let start = offset as usize;
-        let end = start.checked_add(bytes.len()).ok_or(DiskError::Failed("too long".to_string()))?;
-        if file.len() < end {
-            file.resize(end, 0);
+        let file = self.change(name)?;
+        let end = offset.checked_add(bytes.len() as u64).ok_or(DiskError::Failed("too long".to_string()))?;
+        for number in offset / PIECE..end.div_ceil(PIECE) {
+            let start = number * PIECE;
+            let mut piece = file.read(start, PIECE as usize)?;
+            let (from, to) = (start.max(offset), (start + PIECE).min(end));
+            piece[(from - start) as usize..(to - start) as usize].copy_from_slice(&bytes[(from - offset) as usize..(to - offset) as usize]);
+            file.pieces.insert(number, piece);
         }
-        file[start..end].copy_from_slice(bytes);
+        file.length = file.length.max(end);
         Ok(())
     }
 
@@ -114,9 +142,9 @@ impl Disk for Shadow {
     }
 
     fn rename(&mut self, from: &str, to: &str) -> Result<(), DiskError> {
-        let bytes = std::mem::take(self.copy(from)?);
-        self.changed.insert(from.to_string(), None);
-        self.changed.insert(to.to_string(), Some(bytes));
+        self.change(from)?;
+        let changed = self.changed.insert(from.to_string(), None).flatten();
+        self.changed.insert(to.to_string(), changed);
         Ok(())
     }
 
