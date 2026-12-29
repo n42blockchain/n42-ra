@@ -1,16 +1,24 @@
 #![dialect(Rust)]
 
-//! stages GENESIS TRANSACTIONS BLOCKS: runs blocks of plain transfers in memory, and says for each how long its parts take. Nearly every
+//! stages GENESIS TRANSACTIONS BLOCKS: runs blocks of plain transfers in memory as a leader does, and says for each how long its parts take. Nearly every
 //! transfer has a recipient of its own. For the performance branches alone: no node has it, and it needs no disk, network or key.
 
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crypto::keccak256;
-use execute::block::{execute, read_all, Block};
+use execute::block::{read_all, Block};
+use execute::branches::Branches;
+use execute::include;
 use execute::world::{no_account, World};
+use host::line::Line;
 use host::transfer::Account;
+use prim::clock::{self, timed};
+use prim::parts::{both, in_parts, threads};
 use profile::genesis::{Funded, Genesis};
 use profile::number::U256;
+use profile::trie::list_root;
+use profile::twigs::Fresh;
 use profile::Address;
 
 const SENDERS: usize = 7968;
@@ -39,34 +47,39 @@ fn main() {
         fund(&mut genesis, address, 1);
         to.push(address);
     }
-    let (chain, mut world, mut tree) = (genesis.settings.chain, World::new(&genesis), genesis.state());
-    println!("block  recover  run  root  (ns for each of {count} transfers)");
+    let (chain, mut world) = (genesis.settings.chain, World::new(&genesis));
+    // What the disk would have.
+    world.hold_all();
+    world.keep_in(Arc::new(Mutex::new(Fresh::default())));
+    let (mut branches, mut parent) = (Branches::new(world, [0; 32], 0), [0u8; 32]);
+    branches.keep_before();
+    let mut line = Line::new(2 * count, count, 60 << 20);
+    clock::begin();
+    println!("{count} transfers in a block, {} threads; all in ms", threads());
     for number in 1..=blocks {
-        let transactions: Vec<Vec<u8>> = (0..count).map(|at| senders[at % SENDERS].transfer(chain, &to[at]).unwrap()).collect();
+        // Each signs its own ones in their order.
+        let own: Vec<(usize, Mutex<&mut Account>)> = senders.iter_mut().map(Mutex::new).enumerate().collect();
+        let signed = in_parts(&own, 1, |(first, sender)| {
+            let mut sender = sender.lock().unwrap();
+            (*first..count).step_by(own.len()).map(|at| sender.transfer(chain, &to[at]).unwrap()).collect::<Vec<Vec<u8>>>()
+        });
+        let transactions: Vec<Vec<u8>> = (0..count).map(|at| signed[at % signed.len()][at / signed.len()].clone()).collect();
+        drop(signed);
+        let reads = timed("recover", || read_all(&transactions, chain, false));
+        timed("line", || line.add(transactions.into_iter().zip(reads.into_iter().map(Arc::new)).collect())).ok().unwrap();
         let start = Instant::now();
-        assert!(read_all(&transactions, chain, false).iter().all(|read| read.is_ok()));
-        let recover = start.elapsed();
-        let start = Instant::now();
-        let outcome = execute(&mut world, &Block { has_falcon: false,
-            chain,
-            parent: [number as u8; 32],
-            number,
-            time: number,
-            maker: [1; 20],
-            gas_limit: count as u64 * GAS,
-            base_fee: U256::from_u64(GWEI),
-            evidence_root: [0; 32],
-            random: [0; 32],
-            transactions: &transactions,
-            rewards: &[],
-        }).unwrap();
-        let whole = start.elapsed();
-        assert!(outcome.receipts.iter().all(|receipt| receipt.is_good));
-        // The same changes on a second tree, as `execute` doesn't say how long its own took.
-        let start = Instant::now();
-        assert!(tree.apply_for_now(&outcome.changes).0 == outcome.state_root);
-        let root = start.elapsed();
-        let each = |time: Duration| time.as_nanos() / count as u128;
-        println!("{number}  {}  {}  {}", each(recover), each(whole.saturating_sub(recover + root)), each(root));
+        let gas_limit = count as u64 * GAS;
+        let (transactions, reads) = timed("choose", || line.choose(0, gas_limit));
+        let base_fee = U256::from_u64(GWEI);
+        let plan = timed("plan", || include::plan(branches.world(&parent).unwrap(), &reads, &[1; 20], base_fee, gas_limit)).unwrap();
+        let hash = [number as u8; 32];
+        let block = Block { chain, has_falcon: false, parent, number, time: number, maker: [1; 20], gas_limit, base_fee, evidence_root: [0; 32], random: [0; 32], transactions: &transactions, rewards: &[] };
+        let (outcome, _) = both(true, || branches.run_planned(&block, &reads, plan).unwrap(), || timed("list root", || list_root(&transactions)));
+        assert!(outcome.receipts.iter().all(|receipt| receipt.is_good) && branches.keep(hash));
+        let path = start.elapsed();
+        timed("final", || branches.finalize(&hash)).unwrap();
+        timed("free", || drop((outcome, transactions, reads, line.leave(count))));
+        parent = hash;
+        println!("block {number}: from the choice to the end of the run {:.1}\n  {}", path.as_secs_f64() * 1000.0, clock::take());
     }
 }

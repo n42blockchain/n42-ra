@@ -11,6 +11,7 @@ use crypto::keccak256;
 use execute::block::{read_all, Outcome, Read, Refusal};
 use execute::branches::{BranchError, Branches};
 use execute::include;
+use execute::plain::Plan;
 use execute::receipt::rewards_root;
 use execute::world::{Before, Then, World};
 use keep::blocks::{Blocks, Found, Origin};
@@ -18,6 +19,7 @@ use member::member::{Link, Time, Verdict};
 use member::record::Record;
 use crate::line::Line;
 use pool::{Limits, Pool, PoolError, State};
+use prim::clock::{self, timed};
 use prim::parts::both;
 use profile::certificate::{Certificate, Void};
 use profile::header::{Header, SEAL_BYTES};
@@ -103,7 +105,7 @@ type Draft = (Outcome, Vec<u8>);
 /// Does the work, and writes meanwhile what is late. Gives the blocks that are in the archive now.
 fn beside_late<D: Disk, T>(late: Option<Late>, archive: &mut Archive<D>, history: &mut Option<History<D>>, here: &BTreeMap<Hash, Recorded>, work: impl FnOnce() -> T) -> (T, Result<Vec<Hash>, String>) {
     let blocks = late.as_ref().map_or(Vec::new(), |late| late.blocks.clone());
-    let (done, written) = both(late.is_some(), work, || late.map_or(Ok(()), |late| late.write(archive, history, here)));
+    let (done, written) = both(late.is_some(), work, || late.map_or(Ok(()), |late| timed("late", || late.write(archive, history, here))));
     (done, written.map(|_| blocks))
 }
 
@@ -576,7 +578,7 @@ impl<D: Disk> Worker<D> {
     /// durable. They have run.
     pub fn commit(&mut self, blocks: &[Hash], proof: &Certificate) -> Result<(), String> {
         if self.problem.is_none() {
-            self.problem = self.try_commit(blocks, proof).err();
+            self.problem = timed("commit", || self.try_commit(blocks, proof)).err();
         }
         self.problem.clone().map_or(Ok(()), Err)
     }
@@ -692,8 +694,9 @@ impl<D: Disk> Worker<D> {
         self.pool.add(bytes, world, base_fee)
     }
 
-    /// Takes what goes into its own blocks from such a line from now on, and not from the pool.
+    /// Takes what goes into its own blocks from such a line from now on, and not from the pool, and has all of the state's entries in memory.
     pub fn wait_in(&mut self, line: Line) {
+        self.branches.hold_all();
         self.line = Some(line);
     }
 
@@ -746,11 +749,12 @@ impl<D: Disk> Worker<D> {
     /// `proof` is the certificate of the newest commit that the leader knows. The time is the start of the slot at `now`.
     pub fn build(&mut self, view: u64, parent: &Hash, proof: &Certificate, now: Time, seal: &Seal<'_>) -> Result<Link, String> {
         if self.line.is_some() {
-            let (transactions, reads) = self.choose(parent)?;
+            let (transactions, reads) = timed("choose", || self.choose(parent))?;
             let block = self.unsealed(transactions, view, parent, proof, now)?;
             let tip = self.tips.get(parent).ok_or("the parent hasn't run")?;
             self.checks.check_unsealed(tip, &block.header).map_err(|problem| problem.what)?;
-            let made = self.build_beside(block, reads, seal);
+            let made = timed("build", || self.build_beside(block, reads, seal));
+            clock::report(format!("view {view}"));
             // Nothing else could be in this block.
             if let Err(what) = &made {
                 self.problem.get_or_insert(what.clone());
@@ -876,9 +880,9 @@ impl<D: Disk> Worker<D> {
     /// before the run, as they need the state after the parent, and to go back to it later takes long.
     fn build_beside(&mut self, mut block: Recorded, reads: Vec<Arc<Read>>, seal: &Seal<'_>) -> Result<Link, String> {
         let world = self.branches.world(&block.header.parent).map_err(|error| format!("the state after the parent: {error:?}"))?;
-        include::check(world, &reads, block.header.base_fee, block.header.gas_limit).map_err(|problem| format!("the line has what a block can't have: {}", no_vote(&problem)))?;
-        let (ran, first) = self.make(&mut block, &reads)?;
-        put_seal(&mut block, seal)?;
+        let plan = timed("plan", || include::plan(world, &reads, &block.header.maker, block.header.base_fee, block.header.gas_limit)).map_err(|problem| format!("the line has what a block can't have: {}", no_vote(&problem)))?;
+        let (ran, first) = timed("make", || self.make(&mut block, &reads, plan))?;
+        timed("seal", || put_seal(&mut block, seal))?;
         // Its lists are those that the roots in the header were made of. What gets out is written from this too, header and all.
         let (link, first) = (link(&block.hash, &block.header), body::start(&first, &block.header));
         self.check_beside(&block.header, &block.hash)?;
@@ -887,21 +891,21 @@ impl<D: Disk> Worker<D> {
         if self.execute(&link.hash, true, &reads, Some(ran)) != Verdict::Good {
             return Err(format!("a block of its own is wrong: {:?}", self.refusals));
         }
-        self.log.name_draft(link.hash, link.view, &first).map_err(|error| format!("the log of blocks: {error:?}"))?;
+        timed("name draft", || self.log.name_draft(link.hash, link.view, &first)).map_err(|error| format!("the log of blocks: {error:?}"))?;
         self.may_get_vote.insert(link.hash);
         Ok(link)
     }
 
     /// Runs a block that has neither its root of the transactions nor a seal, and makes that root and a draft of its file meanwhile. No header says
     /// what comes of its own block, so nothing here waits for another. It may be sealed after this, when it is known to be good.
-    fn make(&mut self, block: &mut Recorded, reads: &[Arc<Read>]) -> Result<Draft, String> {
+    fn make(&mut self, block: &mut Recorded, reads: &[Arc<Read>], plan: Option<Plan>) -> Result<Draft, String> {
         let (log, branches, to_run) = (&mut self.log, &mut self.branches, self.checks.to_run(block));
         let ((ran, drafted), written) = beside_late(self.late.take(), &mut self.archive, &mut self.history, &self.here, || {
-            both(true, || branches.run(&to_run, reads), || {
-                let bytes = body::write(block);
+            both(true, || timed("make: run", || branches.run_planned(&to_run, reads, plan)), || {
+                let bytes = timed("draft: bytes", || body::write(block));
                 let first = body::start(&bytes, &block.header);
-                log.draft(&bytes, first.len()).map_err(|error| format!("the log of blocks: {error:?}"))?;
-                Ok::<_, String>((list_root(&block.transactions), first))
+                timed("draft: disk", || log.draft(&bytes, first.len())).map_err(|error| format!("the log of blocks: {error:?}"))?;
+                Ok::<_, String>((timed("draft: root", || list_root(&block.transactions)), first))
             })
         });
         // If the disk failed, this says how, and the next step wouldn't.
