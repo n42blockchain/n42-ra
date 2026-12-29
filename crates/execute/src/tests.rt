@@ -1209,7 +1209,7 @@ fn as_one_by_one(world: &mut World, reads: &[Read]) -> usize {
     let ran = crate::block::run(2, world, &block, reads).unwrap();
     assert!(ran.receipts == one_by_one, "{}", reads.len());
     assert_eq!(world.difference(&other), None);
-    assert!(world.finish() == other.finish());
+    assert!(world.finish() == other.finish() && world.before == other.before);
     ran.ahead
 }
 
@@ -1423,6 +1423,104 @@ fn a_batch_is_written_at_once_or_not_at_all() {
     assert!(!at_once(transfer(30, 0, 5), 0), "it pays one who has sent before it");
     assert!(!at_once(transfer(30, 0, 99), 0), "the balance of the maker");
     assert!(!at_once(Transaction { to: None, data: vec![0x60, 1, 0x5f, 0xf3], ..transfer(30, 0, 0) }, 0), "a new code");
+}
+
+/// What a block of two batches has changed is told from the state before the block, also if one of them has to run one by one.
+#[test]
+fn a_block_of_two_batches_changes_the_state_before_it() {
+    const FIRST: usize = 8192;
+    let name = |at: usize| -> Address { [&(at as u64 + 1).to_be_bytes()[..], &[7; 12]].concat().try_into().unwrap() };
+    let purse = name(5000);
+    for (conflict, least, most) in [(None, FIRST + 20, FIRST + 20), (Some(10), 20, FIRST + 19), (Some(FIRST + 10), FIRST, FIRST + 19)] {
+        let mut world = world_with_requests("00");
+        for at in (0..700).chain((1000..1700).step_by(2)) {
+            world.set_account(name(at), Account { nonce: 0, balance: number(1 << 60), code_hash: crypto::NO_CODE });
+        }
+        // It takes what comes without data, and with data it gives 5 to 0x…ee.
+        let code = hex("36600557005b5f5f5f5f600560ee5af100");
+        world.add(purse, Account { nonce: 1, balance: number(7), code_hash: crypto::keccak256(&code) }, code);
+        world.finish();
+        world.before = Some(Vec::new());
+        // Each sender has a receiver of its own, and every second one of these is new.
+        let reads: Vec<Read> = (0..FIRST + 20).map(|at| Ok(Transaction {
+            kind: 2, hash: [0; 32], sender: name(at % 700), nonce: at as u64 / 700, tip: number(1), fee: number(50),
+            gas: if at < 700 || at == FIRST + 3 { 1_000_000 } else { 21_000 },
+            to: Some(if at == 3 || at == FIRST + 3 { purse } else if Some(at) == conflict { name((at - 1) % 700) } else { name(1000 + at % 700) }),
+            value: number(if at == FIRST + 3 { 0 } else { 5 }), data: if at == FIRST + 3 { vec![1] } else { Vec::new() },
+            access: Vec::new(), authorizations: Vec::new(), names_chain: true, blobs: Blobs::default(),
+        })).collect();
+        let (old, mut once) = (world.clone(), world.clone());
+        let ahead = as_one_by_one(&mut world, &reads);
+        assert!((least..=most).contains(&ahead), "{ahead} of {conflict:?}");
+
+        // Another state gets what there is at the end, each account once.
+        crate::block::run(1, &mut once, &block_on(1, 1, [9; 32], &[]), &[]).unwrap();
+        let mut heir = [0; 20];
+        heir[19] = 0xee;
+        let mut before = Vec::new();
+        for address in (0..5001).map(name).chain([heir, [0xaa; 20]]) {
+            let (was, is) = (World::account(&old, &address), World::account(&world, &address));
+            if was != is {
+                before.push((address, was.nonce, was.balance));
+                once.set_account(address, is);
+            }
+        }
+        before.sort_by_key(|(address, _, _)| *address);
+        assert!(before.iter().all(|(address, _, _)| *address != purse) && before.len() > 1400);
+        assert!(world.before == Some(before), "{conflict:?}");
+        once.finish();
+        assert!(state_of(&once) == state_of(&world), "{conflict:?}");
+    }
+}
+
+/// An account that comes and goes, one that goes and comes, and those that stay so: no transaction can do all of that to an account without a code, so
+/// it is put into what was tried. A batch that is put back between the two leaves nothing.
+#[test]
+fn an_account_that_two_batches_change_has_its_first_value() {
+    let name = |at: u8| -> Address { [[7; 19].as_slice(), &[at]].concat().try_into().unwrap() };
+    let plain = |balance: u64| Account { nonce: 0, balance: number(balance), code_hash: crypto::NO_CODE };
+    let mut start = world_with_requests("00");
+    (0..20).for_each(|at| start.set_account(name(at), plain(1 << 60)));
+    (100..104).for_each(|at| start.set_account(name(at), plain(at as u64)));
+    start.finish();
+    start.before = Some(Vec::new());
+    let block = block_on(1, 1, [9; 32], &[]);
+    // Senders 0 to 9 pay 10 to 19, and the last one a sender if the batch must not count. The fourth one also sets these balances.
+    let batch = |world: &mut World, nonce: u64, set: &[(u8, u64)], counts: bool| {
+        let reads: Vec<Read> = (0..10).map(|at| Ok(Transaction {
+            kind: 2, hash: [0; 32], sender: name(at), nonce, tip: number(0), fee: number(50), gas: 21_000, to: Some(name(if at < 9 || counts { 10 + at } else { 0 })),
+            value: number(5), data: Vec::new(), access: Vec::new(), authorizations: Vec::new(), names_chain: true, blobs: Blobs::default(),
+        })).collect();
+        let first = world.new_marks(2 * reads.len());
+        let mut all = try_all(world, &block, &head_of(&block), &reads, &mut to_try(&block));
+        let set = set.iter().map(|(at, balance)| (name(*at), evm::Account { nonce: 0, balance: to_word(number(*balance)), code_hash: crypto::NO_CODE }));
+        all[3].as_mut().unwrap().done.changes.accounts.extend(set);
+        assert_eq!(settle_all(world, &block, &mut BlockGas::default(), first, &mut all, &mut Vec::new()), counts);
+    };
+    // 100 to 103 were there, and 110 to 112 weren't.
+    let one = [(100, 1), (101, 0), (102, 0), (103, 1), (110, 1), (111, 1), (112, 0)];
+    let two = [(100, 2), (101, 101), (102, 0), (103, 0), (110, 2), (111, 0), (112, 0)];
+    let other: Vec<(u8, u64)> = one.iter().map(|(at, _)| (*at, 9)).collect();
+    for has_bad in [false, true] {
+        let mut world = start.clone();
+        if has_bad {
+            batch(&mut world, 0, &other, false);
+            let mut none = world.clone();
+            assert!(none.finish().1.is_empty() && none.before == Some(Vec::new()));
+        }
+        batch(&mut world, 0, &one, true);
+        if has_bad {
+            batch(&mut world, 1, &other, false);
+        }
+        batch(&mut world, 1, &two, true);
+        let (_, changes) = world.finish();
+        let mut expected: Vec<Change> = (0..20).map(|at| (at, world.account(&name(at)))).chain([(100, plain(2)), (102, plain(0)), (103, plain(0)), (110, plain(2))])
+            .map(|(at, account)| Change::of(name(at).to_vec(), (!account.is_empty()).then(|| account.encode()))).collect();
+        expected.sort_by_key(|change| change.key);
+        assert!(changes == expected, "{has_bad}");
+        let before = (0..20).map(|at| (name(at), 0, number(1 << 60))).chain([100, 102, 103].map(|at| (name(at), 0, number(at as u64)))).chain([(name(110), 0, number(0))]);
+        assert!(world.before == Some(before.collect()), "{has_bad}");
+    }
 }
 
 /// The maker spends the tip that it got earlier in the block, also when the block runs again to be seen.
