@@ -1,0 +1,112 @@
+//! Questions of one node to another, each on a stream of its own, and the answers, which are none, one or more chunks.
+//! A question is a length and then frames of Snappy. A chunk has a code before that, and some have the digest of a fork behind the code.
+
+use stream::varint;
+use wire::snappy::{frame, Frames};
+
+pub const STATUS: &str = "/eth2/beacon_chain/req/status/2/ssz_snappy";
+pub const GOODBYE: &str = "/eth2/beacon_chain/req/goodbye/1/ssz_snappy";
+pub const PING: &str = "/eth2/beacon_chain/req/ping/1/ssz_snappy";
+/// This one alone has no question.
+pub const METADATA: &str = "/eth2/beacon_chain/req/metadata/3/ssz_snappy";
+/// The chunks of these have a digest.
+pub const BLOCKS_BY_RANGE: &str = "/eth2/beacon_chain/req/beacon_blocks_by_range/2/ssz_snappy";
+pub const BLOCKS_BY_ROOT: &str = "/eth2/beacon_chain/req/beacon_blocks_by_root/2/ssz_snappy";
+pub const COLUMNS_BY_RANGE: &str = "/eth2/beacon_chain/req/data_column_sidecars_by_range/1/ssz_snappy";
+pub const COLUMNS_BY_ROOT: &str = "/eth2/beacon_chain/req/data_column_sidecars_by_root/1/ssz_snappy";
+pub const PAYLOADS_BY_RANGE: &str = "/eth2/beacon_chain/req/execution_payload_envelopes_by_range/1/ssz_snappy";
+pub const PAYLOADS_BY_ROOT: &str = "/eth2/beacon_chain/req/execution_payload_envelopes_by_root/1/ssz_snappy";
+
+/// The codes of a chunk. After any but the first nothing follows, and what is in it is a text.
+pub const SUCCESS: u8 = 0;
+pub const INVALID_REQUEST: u8 = 1;
+pub const SERVER_ERROR: u8 = 2;
+pub const UNAVAILABLE: u8 = 3;
+
+const LONGEST_TEXT: usize = 256;
+
+/// A question.
+pub fn question(content: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    varint::put(content.len() as u64, &mut out);
+    out.extend(frame(content));
+    out
+}
+
+pub fn chunk(digest: Option<[u8; 4]>, content: &[u8]) -> Vec<u8> {
+    [&[SUCCESS][..], digest.as_ref().map_or(&[], |digest| &digest[..]), &question(content)].concat()
+}
+
+/// The last chunk, which says why there is no more.
+pub fn refusal(code: u8, text: &str) -> Vec<u8> {
+    [&[code][..], &question(&text.as_bytes()[..text.len().min(LONGEST_TEXT)])].concat()
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Chunk {
+    pub code: u8,
+    pub digest: [u8; 4],
+    pub content: Vec<u8>,
+}
+
+/// Reads a question or the chunks of an answer as they come in. An error is the fault of the other side.
+pub struct Chunks {
+    is_question: bool,
+    has_digest: bool,
+    longest: usize,
+    left: usize,
+    bytes: Vec<u8>,
+    /// The code and the digest of the chunk whose frames come now.
+    open: Option<(u8, [u8; 4], Frames)>,
+}
+
+impl Chunks {
+    pub fn question(longest: usize) -> Chunks {
+        Chunks { is_question: true, has_digest: false, longest, left: 1, bytes: Vec::new(), open: None }
+    }
+
+    /// At most so many chunks, and each of at most so many bytes.
+    pub fn answer(has_digest: bool, longest: usize, most: usize) -> Chunks {
+        Chunks { is_question: false, has_digest, longest, left: most, bytes: Vec::new(), open: None }
+    }
+
+    pub fn read(&mut self, bytes: &[u8]) -> Result<Vec<Chunk>, &'static str> {
+        self.bytes.extend_from_slice(bytes);
+        let (mut done, mut at) = (Vec::new(), 0);
+        loop {
+            if self.open.is_none() {
+                let rest = &self.bytes[at..];
+                if rest.is_empty() {
+                    break;
+                }
+                if self.left == 0 {
+                    return Err("it sent more than was asked for");
+                }
+                let code = if self.is_question { SUCCESS } else { rest[0] };
+                let start = !self.is_question as usize + if self.has_digest && code == SUCCESS { 4 } else { 0 };
+                let Some((length, size)) = varint::read(rest.get(start..).unwrap_or(&[])).map_err(|_| "its length has a wrong form")? else { break };
+                if length > if code == SUCCESS { self.longest } else { LONGEST_TEXT } as u64 {
+                    return Err("it sent something too long");
+                }
+                let digest = if start == 5 { std::array::from_fn(|at| rest[1 + at]) } else { [0; 4] };
+                self.open = Some((code, digest, Frames::new(length as usize)));
+                self.left = if code == SUCCESS { self.left - 1 } else { 0 };
+                at += start + size;
+            }
+            let Some((code, digest, mut frames)) = self.open.take() else { break };
+            at += frames.read(&self.bytes[at..]).map_err(|_| "its frames are wrong")?;
+            if !frames.is_done() {
+                self.open = Some((code, digest, frames));
+                break;
+            }
+            done.push(Chunk { code, digest, content: frames.finish() });
+        }
+        self.bytes.drain(..at);
+        Ok(done)
+    }
+
+    /// Whether the other side may end here.
+    pub fn is_whole(&self) -> bool {
+        self.open.is_none() && self.bytes.is_empty() && !(self.is_question && self.left == 1)
+    }
+}
