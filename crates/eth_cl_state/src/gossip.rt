@@ -62,9 +62,10 @@ pub struct Gossip {
     pub(crate) moved: Vec<((u64, Root), BeaconState)>,
     /// The committees of a slot, by the block before its epoch.
     committees: Vec<((u64, Root), Vec<Vec<u64>>)>,
-    seen: BTreeSet<Key>,
+    /// Each with the slot in which it came, so that it can go later.
+    seen: BTreeMap<Key, u64>,
     /// Which votes were joined.
-    joined: BTreeMap<Key, Vec<Vec<bool>>>,
+    joined: BTreeMap<Key, (u64, Vec<Vec<bool>>)>,
     guilty: BTreeSet<u64>,
     preferences: BTreeMap<(u64, Root), ProposerPreferences>,
     /// The highest bid for a slot and what it builds on, and how many each builder made.
@@ -204,13 +205,31 @@ fn execution_hash(envelope: &ExecutionPayloadEnvelope, rules: &Rules) -> Option<
 }
 
 impl Gossip {
+    /// Lets go of what is older than the final epoch, for whenever the store lets go of its blocks. The rules ignore such messages by their slots.
+    pub fn prune(&mut self, store: &Store) {
+        let first = store.rules.start(store.finalized.epoch);
+        self.seen.retain(|_, slot| *slot >= first);
+        self.joined.retain(|_, (slot, _)| *slot >= first);
+        self.stateless.retain(|_, slot| *slot >= first);
+        self.headers.retain(|_, header| header.signed_block_header.message.slot >= first);
+        self.payloads.retain(|root, _| store.blocks.contains_key(root));
+        self.preferences.retain(|(slot, _), _| *slot >= first);
+        self.bids.retain(|(slot, _, _), _| *slot >= first);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        let Gossip { stateless, headers, seen, joined, preferences, bids, .. } = self;
+        stateless.is_empty() && headers.is_empty() && seen.is_empty() && joined.is_empty() && preferences.is_empty() && bids.is_empty()
+    }
+
     fn is_first(&self, key: &Key) -> Verdict {
-        ignore_unless(!self.seen.contains(key))
+        ignore_unless(!self.seen.contains_key(key))
     }
 
     /// Whether nobody has joined these votes or more yet.
     fn has_more(&self, key: &Key, bits: &[bool]) -> Verdict {
-        ignore_unless(!self.joined.get(key).is_some_and(|all| all.iter().any(|old| has_all(old, bits))))
+        ignore_unless(!self.joined.get(key).is_some_and(|(_, all)| all.iter().any(|old| has_all(old, bits))))
     }
 
     fn known<'a>(&self, store: &'a Store, root: &Root) -> Result<&'a Known, Refusal> {
@@ -254,7 +273,7 @@ impl Gossip {
             reject_unless(body.execution_payload.timestamp == start_ms(store, slot) / 1000)?;
             reject_unless(body.blob_kzg_commitments.len() <= rules.most_blobs(epoch))?;
         }
-        self.seen.insert(key);
+        self.seen.insert(key, store.slot());
         Ok(())
     }
 
@@ -303,8 +322,8 @@ impl Gossip {
         reject_unless(is_chosen(selection_proof, committee.len()) && committee.contains(aggregator_index))?;
         let voters = attesters(committees, aggregate).ok_or(Reject)?;
         reject_unless(all_signed(state, &voters, data, domain_at(state, ATTESTER, epoch, &rules), &aggregate.signature, &rules))?;
-        self.seen.insert(key);
-        self.joined.entry(votes).or_default().push(bits.clone());
+        self.seen.insert(key, store.slot());
+        self.joined.entry(votes).or_insert((store.slot(), Vec::new())).1.push(bits.clone());
         Ok(())
     }
 
@@ -320,7 +339,7 @@ impl Gossip {
         let committee = committees.get(*committee_index as usize).ok_or(Reject)?;
         let before = committees.len() as u64 * (data.slot % rules.slots_per_epoch as u64);
         reject_unless((before + committee_index) % SUBNETS == subnet && committee.contains(attester_index))?;
-        self.seen.insert(key);
+        self.seen.insert(key, store.slot());
         Ok(())
     }
 
@@ -346,8 +365,8 @@ impl Gossip {
         let voters = voters.collect::<Option<Vec<PublicKey>>>().ok_or(Reject)?;
         let root = signing_root(&beacon_block_root, domain_at(state, SYNC_COMMITTEE, epoch, &rules), &rules);
         reject_unless(bls::verify_joined(&voters.iter().collect::<Vec<_>>(), &root, signature))?;
-        self.seen.insert(key);
-        self.joined.entry(votes).or_default().push(bits.clone());
+        self.seen.insert(key, store.slot());
+        self.joined.entry(votes).or_insert((store.slot(), Vec::new())).1.push(bits.clone());
         Ok(())
     }
 
@@ -361,7 +380,7 @@ impl Gossip {
         let signer = &state.validators.get(validator_index as usize).ok_or(Reject)?.pubkey;
         reject_unless(sync_members(state, slot, subnet as usize, &rules).is_some_and(|members| members.contains(signer)))?;
         reject_unless(is_signed(signer, beacon_block_root, domain_at(state, SYNC_COMMITTEE, epoch, &rules), signature, &rules))?;
-        self.seen.insert(key);
+        self.seen.insert(key, store.slot());
         Ok(())
     }
 
@@ -370,7 +389,7 @@ impl Gossip {
         self.is_first(&key)?;
         let state = head(store)?;
         guilty_proposer(state, slashing, &store.rules.at(state.epoch(&store.rules))).ok_or(Reject)?;
-        self.seen.insert(key);
+        self.seen.insert(key, store.slot());
         Ok(())
     }
 
@@ -398,7 +417,7 @@ impl Gossip {
         reject_unless(validator.may_leave(epoch, &store.rules))?;
         let domain = domain(VOLUNTARY_EXIT, store.rules.capella_fork_version, state.genesis_validators_root, &store.rules);
         reject_unless(is_signed(&validator.pubkey, &signed.message, domain, &signed.signature, &store.rules))?;
-        self.seen.insert(key);
+        self.seen.insert(key, store.slot());
         Ok(())
     }
 
@@ -406,7 +425,7 @@ impl Gossip {
         let key = ("address", [change.message.validator_index, 0, 0], [0; 32]);
         self.is_first(&key)?;
         may_change_address(head(store)?, change, &store.rules).ok_or(Reject)?;
-        self.seen.insert(key);
+        self.seen.insert(key, store.slot());
         Ok(())
     }
 
@@ -427,7 +446,7 @@ impl Gossip {
             self.proposal(store, &sidecar.signed_block_header, now)?;
             reject_unless(is_of_block(sidecar, &header.root(&[], &rules), &rules))?;
         }
-        self.seen.insert(key);
+        self.seen.insert(key, store.slot());
         Ok(())
     }
 
@@ -473,7 +492,7 @@ impl Gossip {
         reject_unless(payload.transactions.len() as u64 <= most && payload.transactions.iter().all(|transaction| !transaction.is_empty()))?;
         reject_unless(is_valid_envelope(&known.state, signed, &store.rules.at(store.rules.epoch(known.block.slot))))?;
         reject_unless(execution_hash(&signed.message, &store.rules.at(store.rules.epoch(known.block.slot))) == Some(payload.block_hash))?;
-        self.seen.insert(key);
+        self.seen.insert(key, store.slot());
         Ok(())
     }
 
@@ -486,7 +505,7 @@ impl Gossip {
         let known = self.known(store, &message.data.beacon_block_root)?;
         ignore_unless(known.block.slot == slot)?;
         is_payload_vote(&known.state, message, &rules).ok_or(Reject)?;
-        self.seen.insert(key);
+        self.seen.insert(key, store.slot());
         Ok(())
     }
 
