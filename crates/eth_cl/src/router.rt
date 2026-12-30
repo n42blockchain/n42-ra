@@ -1,0 +1,264 @@
+//! GossipSub for a local network, over the messages of `gossip::rpc`. Every peer that wants a topic is in its mesh, so each message goes to all of
+//! them at once, and nobody is scored. A public network has too many peers for that. It has no clock and no sockets: `out` is for the caller to send.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use eth_cl_state::gossip::{Refusal, Verdict};
+use eth_cl_state::topics::{open, LONGEST};
+use gossip::rpc::{Id, Publication, Rpc};
+use wire::snappy::longest;
+
+pub type Peer = u64;
+
+const MOST_PEERS: usize = 64;
+/// How many topics a peer may name. A fork has about 210, and for a while there are those of two.
+const MOST_TOPICS: usize = 1024;
+/// How long a message is known by its name, in ms, and how many are at most.
+const SEEN: u64 = 2 * 32 * 12_000;
+const MOST_SEEN: usize = 1 << 17;
+/// How many messages may wait for a verdict, and of how many bytes in all.
+const MOST_WAITING: usize = 4096;
+const MOST_WAITING_BYTES: usize = 128 << 20;
+/// For so many beats a good message is kept for those that ask, and is offered for the first of them.
+const KEPT_BEATS: u64 = 6;
+const OFFERED_BEATS: u64 = 3;
+const MOST_KEPT_BYTES: usize = 128 << 20;
+/// What a peer gets by asking in one beat, and how many messages it is asked for.
+const MOST_ANSWERS: usize = 1024;
+const MOST_ANSWER_BYTES: usize = 16 << 20;
+const MOST_ASKED: usize = 1024;
+/// In beats of 700 ms: a peer that left the mesh isn't taken in again before.
+const BACKOFF: u64 = 90;
+
+/// A message that nobody has judged yet.
+#[derive(Debug, PartialEq)]
+pub struct Arrived {
+    pub peer: Peer,
+    pub id: Id,
+    pub topic: String,
+    /// Expanded.
+    pub message: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Known {
+    topics: BTreeSet<String>,
+    /// The topics whose mesh it left, each with the beat since which it may be asked back.
+    pruned: BTreeMap<String, u64>,
+    answers: usize,
+    answer_bytes: usize,
+    asked: usize,
+}
+
+struct Kept {
+    topic: String,
+    data: Vec<u8>,
+    beat: u64,
+}
+
+#[derive(Default)]
+pub struct Router {
+    topics: BTreeSet<String>,
+    peers: BTreeMap<Peer, Known>,
+    seen: BTreeSet<Id>,
+    seen_order: VecDeque<(u64, Id)>,
+    waiting: BTreeMap<Id, (Peer, String, Vec<u8>)>,
+    waiting_bytes: usize,
+    kept: BTreeMap<Id, Kept>,
+    kept_order: VecDeque<Id>,
+    kept_bytes: usize,
+    beat: u64,
+    /// RPCs for the peers, each without its length before it.
+    pub out: Vec<(Peer, Vec<u8>)>,
+}
+
+impl Router {
+    fn send(&mut self, peer: Peer, rpc: Rpc) {
+        self.out.extend(rpc.split().iter().map(|rpc| (peer, rpc.encode())));
+    }
+
+    /// The topics that are wanted from now on, by their whole names. The peers hear what is new and what isn't wanted any more.
+    pub fn set_topics(&mut self, topics: BTreeSet<String>) {
+        let gone = self.topics.difference(&topics).map(|topic| (false, topic.clone()));
+        let subscriptions: Vec<(bool, String)> = gone.chain(topics.difference(&self.topics).map(|topic| (true, topic.clone()))).collect();
+        self.topics = topics;
+        let peers: Vec<Peer> = self.peers.keys().copied().collect();
+        for peer in peers {
+            self.send(peer, Rpc { subscriptions: subscriptions.clone(), ..Rpc::default() });
+            self.graft(peer, subscriptions.iter().filter(|(wants, _)| *wants).map(|(_, topic)| topic.clone()).collect());
+        }
+    }
+
+    /// False if there is no room for another one.
+    pub fn add_peer(&mut self, peer: Peer) -> bool {
+        if self.peers.len() >= MOST_PEERS || self.peers.contains_key(&peer) {
+            return false;
+        }
+        self.peers.insert(peer, Known::default());
+        self.send(peer, Rpc { subscriptions: self.topics.iter().map(|topic| (true, topic.clone())).collect(), ..Rpc::default() });
+        true
+    }
+
+    pub fn remove_peer(&mut self, peer: Peer) {
+        self.peers.remove(&peer);
+    }
+
+    /// Asks a peer into the meshes of those of these topics that both want.
+    fn graft(&mut self, peer: Peer, topics: Vec<String>) {
+        let Some(known) = self.peers.get(&peer) else { return };
+        let is_shared = |topic: &String| self.topics.contains(topic) && known.topics.contains(topic) && !known.pruned.contains_key(topic);
+        let graft: Vec<String> = topics.into_iter().filter(is_shared).collect();
+        self.send(peer, Rpc { graft, ..Rpc::default() });
+    }
+
+    /// Takes an RPC. What is new in it comes out for a verdict. An error is the fault of the peer, which has to go then.
+    pub fn receive(&mut self, now: u64, peer: Peer, bytes: &[u8]) -> Result<Vec<Arrived>, &'static str> {
+        let rpc = Rpc::decode(bytes).map_err(|_| "it sent something else than an RPC")?;
+        let Some(known) = self.peers.get_mut(&peer) else { return Ok(Vec::new()) };
+        let mut new = Vec::new();
+        for (wants, topic) in rpc.subscriptions {
+            if !wants {
+                known.topics.remove(&topic);
+                known.pruned.remove(&topic);
+            } else if known.topics.insert(topic.clone()) {
+                new.push(topic);
+            }
+        }
+        if known.topics.len() > MOST_TOPICS {
+            return Err("it named too many topics");
+        }
+        for (topic, _) in rpc.prune {
+            if known.topics.contains(&topic) {
+                known.pruned.insert(topic, self.beat + BACKOFF);
+            }
+        }
+        for topic in rpc.graft {
+            known.pruned.remove(&topic);
+            if !self.topics.contains(&topic) {
+                self.out.push((peer, Rpc { prune: vec![(topic, Some(60))], ..Rpc::default() }.encode()));
+            }
+        }
+        let mut answers = Vec::new();
+        for id in rpc.want {
+            let Some(kept) = self.kept.get(&id) else { continue };
+            if known.answers == MOST_ANSWERS || known.answer_bytes + kept.data.len() > MOST_ANSWER_BYTES {
+                break;
+            }
+            known.answers += 1;
+            known.answer_bytes += kept.data.len();
+            answers.push(Publication { topic: kept.topic.clone(), data: kept.data.clone(), is_signed: false });
+        }
+        let mut want = BTreeSet::new();
+        for (_, ids) in rpc.have.into_iter().filter(|(topic, _)| self.topics.contains(topic)) {
+            for id in ids.into_iter().filter(|id| !self.seen.contains(id)) {
+                if known.asked < MOST_ASKED && want.insert(id) {
+                    known.asked += 1;
+                }
+            }
+        }
+        self.send(peer, Rpc { messages: answers, want: want.into_iter().collect(), ..Rpc::default() });
+        self.graft(peer, new);
+
+        let mut arrived = Vec::new();
+        for Publication { topic, data, is_signed } in rpc.messages {
+            if !self.topics.contains(&topic) {
+                continue;
+            }
+            if is_signed || data.len() > longest(LONGEST) {
+                return Err("it sent a message that is signed or too long");
+            }
+            let (id, message) = open(&topic, &data);
+            let Some(message) = message else { return Err("it sent a message that can't be expanded") };
+            // One without room isn't marked, so that it can come again.
+            let has_room = self.waiting.len() < MOST_WAITING && self.waiting_bytes + data.len() <= MOST_WAITING_BYTES;
+            if has_room && self.see(now, id) {
+                self.waiting_bytes += data.len();
+                self.waiting.insert(id, (peer, topic.clone(), data));
+                arrived.push(Arrived { peer, id, topic, message });
+            }
+        }
+        Ok(arrived)
+    }
+
+    /// Whether it is new.
+    fn see(&mut self, now: u64, id: Id) -> bool {
+        let is_new = self.seen.insert(id);
+        if is_new {
+            self.seen_order.push_back((now, id));
+        }
+        while self.seen_order.front().is_some_and(|(then, _)| *then + SEEN < now || self.seen_order.len() > MOST_SEEN) {
+            if let Some((_, old)) = self.seen_order.pop_front() {
+                self.seen.remove(&old);
+            }
+        }
+        is_new
+    }
+
+    /// Passes a good message on. Gives the peer that has to go, as it sent one that every node has to refuse.
+    pub fn judge(&mut self, id: &Id, verdict: Verdict) -> Option<Peer> {
+        let (peer, topic, data) = self.waiting.remove(id)?;
+        self.waiting_bytes -= data.len();
+        match verdict {
+            Ok(()) => self.pass_on(*id, topic, data, Some(peer)),
+            Err(Refusal::Ignore) => {}
+            Err(Refusal::Reject) => return Some(peer),
+        }
+        None
+    }
+
+    /// A message of this node, compressed. False if it is out already.
+    pub fn publish(&mut self, now: u64, topic: String, data: Vec<u8>) -> bool {
+        let id = open(&topic, &data).0;
+        let is_new = self.see(now, id);
+        if is_new {
+            self.pass_on(id, topic, data, None);
+        }
+        is_new
+    }
+
+    fn pass_on(&mut self, id: Id, topic: String, data: Vec<u8>, from: Option<Peer>) {
+        let is_next = |(peer, known): &(&Peer, &Known)| Some(**peer) != from && known.topics.contains(&topic) && !known.pruned.contains_key(&topic);
+        let next: Vec<Peer> = self.peers.iter().filter(is_next).map(|(peer, _)| *peer).collect();
+        let rpc = Rpc { messages: vec![Publication { topic: topic.clone(), data: data.clone(), is_signed: false }], ..Rpc::default() }.encode();
+        self.out.extend(next.into_iter().map(|peer| (peer, rpc.clone())));
+        self.kept_bytes += data.len();
+        self.kept.insert(id, Kept { topic, data, beat: self.beat });
+        self.kept_order.push_back(id);
+        while self.kept_bytes > MOST_KEPT_BYTES {
+            self.forget_first();
+        }
+    }
+
+    fn forget_first(&mut self) {
+        if let Some(old) = self.kept_order.pop_front().and_then(|id| self.kept.remove(&id)) {
+            self.kept_bytes -= old.data.len();
+        }
+    }
+
+    /// To be called every 700 ms. Peers that left a mesh hear the names of what is new in it, and are asked back after a while.
+    pub fn tick(&mut self) {
+        self.beat += 1;
+        while self.kept_order.front().and_then(|id| self.kept.get(id)).is_some_and(|kept| kept.beat + KEPT_BEATS < self.beat) {
+            self.forget_first();
+        }
+        let mut offered: BTreeMap<&String, Vec<Id>> = BTreeMap::new();
+        for (id, kept) in self.kept.iter().filter(|(_, kept)| kept.beat + OFFERED_BEATS >= self.beat) {
+            offered.entry(&kept.topic).or_default().push(*id);
+        }
+        let (mut offers, mut back) = (Vec::new(), Vec::new());
+        for (peer, known) in &mut self.peers {
+            (known.answers, known.answer_bytes, known.asked) = (0, 0, 0);
+            let have: Vec<(String, Vec<Id>)> = known.pruned.keys().filter_map(|topic| Some((topic.clone(), offered.get(topic)?.clone()))).collect();
+            offers.push((*peer, Rpc { have, ..Rpc::default() }));
+            let over: Vec<String> = known.pruned.iter().filter(|(_, until)| **until <= self.beat).map(|(topic, _)| topic.clone()).collect();
+            known.pruned.retain(|_, until| *until > self.beat);
+            back.push((*peer, over));
+        }
+        for (peer, rpc) in offers {
+            self.send(peer, rpc);
+        }
+        for (peer, topics) in back {
+            self.graft(peer, topics);
+        }
+    }
+}

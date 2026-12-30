@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
@@ -8,16 +8,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use eth_block::engine::{field, Engine as Execution};
 use eth_block::header::{Blobs, Header};
 use eth_block::state::State;
-use eth_cl_state::gossip::request_bytes;
+use eth_cl_state::gossip::{request_bytes, Refusal};
 use eth_cl_state::rules::{Rules, MINIMAL};
 use eth_cl_state::ssz::Ssz;
 use eth_cl_state::types::{ExecutionPayload, ExecutionPayloadEnvelope, ExecutionRequests, SignedBeaconBlock, SignedExecutionPayloadEnvelope};
+use eth_cl_state::topics::{topic, LONGEST};
 use evm::Name;
+use gossip::rpc::{Publication, Rpc};
 use profile::json::{parse, Json};
 use profile::number::U256;
-use wire::snappy::expand;
+use wire::snappy::{compress, expand, longest};
 
 use crate::engine::*;
+use crate::router::Router;
 
 const TOKEN: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpYXQiOjE3MDAwMDAwMDB9.q7vdxvYJozZ6UoScEnMgFSivYb-nzMGBXN-k-GD5t_8";
 
@@ -144,4 +147,120 @@ fn the_answers_of_an_execution_client_are_read() {
     let refused = Engine::new(listen(1, secret), [8; 32]).update(&first, &first, &first, &MINIMAL).unwrap_err();
     assert!(refused.contains("401"), "{refused}");
     assert!(Engine::new("127.0.0.1:1".parse().unwrap(), secret).update(&first, &first, &first, &MINIMAL).is_err());
+}
+
+fn names(topics: &[&str]) -> BTreeSet<String> {
+    topics.iter().map(|name| topic([1, 2, 3, 4], name)).collect()
+}
+
+fn said(name: &str, message: &[u8]) -> Vec<u8> {
+    let data = compress(message);
+    Rpc { messages: vec![Publication { topic: topic([1, 2, 3, 4], name), data, is_signed: false }], ..Rpc::default() }.encode()
+}
+
+/// What is to be sent, without what is empty.
+fn sent(router: &mut Router) -> Vec<(u64, Rpc)> {
+    std::mem::take(&mut router.out).into_iter().map(|(peer, bytes)| (peer, Rpc::decode(&bytes).unwrap())).collect()
+}
+
+fn wants(topics: &[&str]) -> Vec<u8> {
+    Rpc { subscriptions: names(topics).into_iter().map(|name| (true, name)).collect(), ..Rpc::default() }.encode()
+}
+
+/// A router with peers 1 to 3, of which the last one wants something else.
+fn router() -> Router {
+    let mut router = Router::default();
+    router.set_topics(names(&["blocks", "votes"]));
+    for (peer, topics) in [(1, &["blocks", "votes"][..]), (2, &["blocks"]), (3, &["others"])] {
+        assert!(router.add_peer(peer));
+        assert_eq!(router.receive(0, peer, &wants(topics)), Ok(Vec::new()));
+    }
+    let grafts: Vec<(u64, usize)> = sent(&mut router).into_iter().filter(|(_, rpc)| !rpc.graft.is_empty()).map(|(peer, rpc)| (peer, rpc.graft.len())).collect();
+    assert_eq!(grafts, [(1, 2), (2, 1)]);
+    router
+}
+
+#[test]
+fn a_good_message_goes_to_all_others_once() {
+    let mut router = router();
+    let arrived = router.receive(0, 1, &said("blocks", b"one")).unwrap();
+    assert_eq!((arrived.len(), arrived[0].peer, &arrived[0].message[..]), (1, 1, &b"one"[..]));
+    // Nothing goes out before the verdict, and the same doesn't come twice.
+    assert!(router.out.is_empty() && router.receive(0, 2, &said("blocks", b"one")).unwrap().is_empty());
+    assert_eq!(router.judge(&arrived[0].id, Ok(())), None);
+    assert_eq!(router.out, [(2, said("blocks", b"one"))]);
+    router.out.clear();
+    assert_eq!(router.judge(&arrived[0].id, Ok(())), None);
+    assert!(router.out.is_empty());
+    // One of its own goes to all, and only once.
+    let data = compress(b"mine");
+    assert!(router.publish(0, topic([1, 2, 3, 4], "blocks"), data.clone()) && !router.publish(0, topic([1, 2, 3, 4], "blocks"), data));
+    assert_eq!(router.out.iter().map(|(peer, _)| *peer).collect::<Vec<_>>(), [1, 2]);
+    // Nor does a topic that isn't wanted come out.
+    assert!(router.receive(0, 3, &said("others", b"one")).unwrap().is_empty());
+}
+
+#[test]
+fn only_what_all_have_to_refuse_is_a_fault() {
+    let mut router = router();
+    let [bad, late] = [&b"bad"[..], b"late"].map(|message| router.receive(0, 1, &said("blocks", message)).unwrap().remove(0).id);
+    assert_eq!((router.judge(&bad, Err(Refusal::Reject)), router.judge(&late, Err(Refusal::Ignore))), (Some(1), None));
+    assert!(router.out.is_empty());
+    let one = Publication { topic: topic([1, 2, 3, 4], "blocks"), data: vec![200, 1], is_signed: false };
+    assert!(router.receive(0, 1, &Rpc { messages: vec![one.clone()], ..Rpc::default() }.encode()).is_err());
+    assert!(router.receive(0, 1, &Rpc { messages: vec![Publication { data: vec![0; longest(LONGEST) + 1], ..one }], ..Rpc::default() }.encode()).is_err());
+    assert!(router.receive(0, 1, &[0xff]).is_err());
+    let many = (0..1025).map(|at| (true, at.to_string())).collect();
+    assert!(router.receive(0, 1, &Rpc { subscriptions: many, ..Rpc::default() }.encode()).is_err());
+    let peers = (10..100).filter(|peer| router.add_peer(*peer)).count();
+    assert_eq!(peers, 61);
+}
+
+#[test]
+fn a_peer_outside_the_mesh_hears_names_and_may_ask() {
+    let mut router = router();
+    let blocks = topic([1, 2, 3, 4], "blocks");
+    router.receive(0, 2, &Rpc { prune: vec![(blocks.clone(), Some(60))], ..Rpc::default() }.encode()).unwrap();
+    assert!(router.publish(0, blocks.clone(), compress(&[7; 100])));
+    assert_eq!(router.out.iter().map(|(peer, _)| *peer).collect::<Vec<_>>(), [1]);
+    router.out.clear();
+    router.tick();
+    let offers = sent(&mut router);
+    let id = offers[0].1.have[0].1[0];
+    assert_eq!(offers, [(2, Rpc { have: vec![(blocks.clone(), vec![id])], ..Rpc::default() })]);
+    // It gets so many answers in a beat, and no more.
+    let ask = Rpc { want: vec![id; 1000], ..Rpc::default() }.encode();
+    let mut answers = |router: &mut Router| {
+        router.receive(0, 2, &ask).unwrap();
+        sent(router).into_iter().map(|(_, rpc)| rpc.messages.len()).sum::<usize>()
+    };
+    assert_eq!([answers(&mut router), answers(&mut router), answers(&mut router)], [1000, 24, 0]);
+    router.tick();
+    router.out.clear();
+    assert_eq!(answers(&mut router), 1000);
+    // After six beats it is gone, and after ninety the peer is asked back.
+    for _ in 2..7 {
+        router.tick();
+    }
+    router.out.clear();
+    assert_eq!(answers(&mut router), 0);
+    for _ in 7..90 {
+        router.tick();
+    }
+    assert_eq!(sent(&mut router).pop(), Some((2, Rpc { graft: vec![blocks], ..Rpc::default() })));
+}
+
+#[test]
+fn what_is_offered_is_asked_for_once_and_within_bounds() {
+    let mut router = router();
+    let offer = |first: u32| Rpc { have: vec![(topic([1, 2, 3, 4], "votes"), (first..first + 1000).map(|at| {
+        let mut id = [0; 20];
+        id[..4].copy_from_slice(&at.to_be_bytes());
+        id
+    }).collect())], ..Rpc::default() }.encode();
+    let mut asked = |first: u32| {
+        router.receive(0, 1, &offer(first)).unwrap();
+        sent(&mut router).into_iter().map(|(_, rpc)| rpc.want.len()).sum::<usize>()
+    };
+    assert_eq!([asked(0), asked(1000), asked(2000)], [1000, 24, 0]);
 }
