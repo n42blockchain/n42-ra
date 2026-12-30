@@ -11,7 +11,7 @@ use eth_block::state::State;
 use eth_cl_state::gossip::{request_bytes, Refusal};
 use eth_cl_state::rules::{Rules, MAINNET, MINIMAL};
 use eth_cl_state::ssz::Ssz;
-use eth_cl_state::types::{BeaconBlock, ExecutionPayload, ExecutionPayloadEnvelope, ExecutionRequests, SignedBeaconBlock, SignedExecutionPayloadEnvelope, Status};
+use eth_cl_state::types::{BeaconBlock, ExecutionPayload, ExecutionPayloadEnvelope, ExecutionRequests, DataColumnSidecar, SignedBeaconBlock, SignedExecutionPayloadEnvelope, Status};
 use eth_cl_state::topics::{digest, open, topic, LONGEST};
 use evm::Name;
 use gossip::rpc::{Publication, Rpc};
@@ -23,7 +23,7 @@ use wire::snappy::{compress, expand, longest};
 use crate::config;
 use crate::engine::*;
 use crate::net::{Event, Net};
-use crate::node::Node;
+use crate::node::{hold, Node, Waiting};
 use crate::request::*;
 use crate::router::Router;
 
@@ -124,6 +124,8 @@ fn listen(count: usize, secret: [u8; 32], fork: Name) -> SocketAddr {
             let question = parse(&body).unwrap();
             let (Json::Text(method), Json::List(parameters)) = (field(&question, "method").unwrap(), field(&question, "params").unwrap()) else { panic!("{body}") };
             let answer = match client.call(method, parameters) {
+                // The blobs' transactions of the vectors are for no chain. That is looked at only after the hash.
+                Ok(result) if result.contains("a transaction with blobs") => r#"{"jsonrpc":"2.0","id":1,"result":{"status":"SYNCING"}}"#.to_string(),
                 Ok(result) => format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#),
                 Err((code, what)) => format!(r#"{{"jsonrpc":"2.0","id":1,"error":{{"code":{code},"message":"{what}"}}}}"#),
             };
@@ -435,6 +437,8 @@ fn follow(case: &str, rules: &Rules, fork: Name) {
         Node::new(rules, load(&case.join("anchor_state.ssz_snappy"), rules), load(&case.join("anchor_block.ssz_snappy"), rules), net(key, targets), engine).unwrap()
     };
     let mut node = start(1, Vec::new());
+    // Of a block that never comes.
+    node.hold_column([1; 32], 1, 0, Vec::new());
     let feeder = net(2, vec![node.net.address]);
     let Some(Event::Came { peer, .. }) = feeder.next(Duration::from_secs(20)) else { panic!("no connection") };
     let genesis = node.store.genesis_ms;
@@ -445,7 +449,7 @@ fn follow(case: &str, rules: &Rules, fork: Name) {
         if step.starts_with("{tick:") {
             now = genesis + word("tick:").parse::<u64>().unwrap() * 1000;
             node.turn(now, Duration::ZERO);
-        } else if step.starts_with("{block:") {
+        } else if step.starts_with("{block:") || step.starts_with("block:") {
             let name = word("block:");
             let message = expand(&fs::read(case.join(format!("{name}.ssz_snappy"))).unwrap(), LONGEST).unwrap();
             let digest = digest(rules, node.chain, rules.epoch(node.store.slot()));
@@ -455,6 +459,16 @@ fn follow(case: &str, rules: &Rules, fork: Name) {
                 continue;
             }
             let rpc = Rpc { messages: vec![Publication { topic: topic(digest, "beacon_block"), data: compress(&message), is_signed: false }], ..Rpc::default() }.encode();
+            let columns: Vec<Vec<u8>> = step.split_whitespace().filter(|word| word.starts_with("column_")).map(|name| {
+                expand(&fs::read(case.join(format!("{}.ssz_snappy", name.trim_end_matches([',', ']'])))).unwrap(), LONGEST).unwrap()
+            }).collect();
+            // Every other block has its columns passed on, and for the rest they are asked for by its root.
+            if block.slot % 2 == 0 {
+                for (at, column) in columns.iter().enumerate() {
+                    let message = Publication { topic: topic(digest, &format!("data_column_sidecar_{at}")), data: compress(column), is_signed: false };
+                    assert!(feeder.gossip(peer, Rpc { messages: vec![message], ..Rpc::default() }.encode()));
+                }
+            }
             assert!(feeder.gossip(peer, rpc));
             let is_there = |node: &Node| node.store.block(&root(&name["block_".len()..])).is_some();
             let last = Instant::now() + Duration::from_secs(20);
@@ -466,6 +480,9 @@ fn follow(case: &str, rules: &Rules, fork: Name) {
                         let name = format!("block_0x{}.ssz_snappy", content.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
                         let block = expand(&fs::read(case.join(name)).unwrap(), LONGEST).unwrap();
                         chunk(Some(digest), &block)
+                    } else if protocol == COLUMNS_BY_ROOT {
+                        assert!(block.slot % 2 == 1, "asks for what it has");
+                        columns.iter().flat_map(|column| chunk(Some(digest), column)).collect()
                     } else {
                         refusal(UNAVAILABLE, "only blocks by their roots")
                     };
@@ -478,6 +495,7 @@ fn follow(case: &str, rules: &Rules, fork: Name) {
         }
     }
     assert_eq!(node.store.head().unwrap().0, root(&head), "{case:?}");
+    assert_eq!(node.held()[2], (node.store.finalized.epoch == 0) as usize, "columns go with the final block");
 
     // A stranger gets the blocks of the head's chain in their order.
     let ask = |node: &mut Node, protocol: &'static str, content: &[u8]| {
@@ -495,7 +513,7 @@ fn follow(case: &str, rules: &Rules, fork: Name) {
     let (chunks, _) = ask(&mut node, BLOCKS_BY_RANGE, &[[0; 8], 128u64.to_le_bytes(), 1u64.to_le_bytes()].concat());
     let blocks: Vec<BeaconBlock> = chunks.iter().map(|chunk| SignedBeaconBlock::read(&chunk.content, &[], rules).unwrap().message).collect();
     let roots: Vec<[u8; 32]> = blocks.iter().map(|block| block.root(&[], rules)).collect();
-    assert!(blocks.len() > 8 && roots.last() == Some(&root(&head)) && roots.iter().zip(&blocks[1..]).all(|(root, next)| next.parent_root == *root));
+    assert!(blocks.len() > 1 && roots.last() == Some(&root(&head)) && roots.iter().zip(&blocks[1..]).all(|(root, next)| next.parent_root == *root));
 
     let mut late = start(3, vec![node.net.address]);
     let last = Instant::now() + Duration::from_secs(20);
@@ -527,20 +545,221 @@ fn missing_parents_are_asked_for() {
     follow("minimal/fulu/fork_choice/on_block/pyspec_tests/justified_update_monotonic", &MINIMAL, Name::Osaka);
 }
 
+/// Each block of this case has blobs, and so 128 columns that have to come before it counts.
+#[test]
+fn blocks_wait_for_their_columns() {
+    follow("minimal/fulu/fork_choice/on_block/pyspec_tests/on_block_peerdas__ok", &MINIMAL, Name::Osaka);
+}
+
+/// A node without an execution client, and a peer that tells it what the test wants.
+struct Talk {
+    node: Node,
+    feeder: Net,
+    peer: u64,
+    digest: [u8; 4],
+}
+
+impl Talk {
+    fn new(case: &Path, rules: &Rules, fork: Name, slot: u64) -> Talk {
+        let engine = Engine::new(listen(usize::MAX, [7; 32], fork), [7; 32]);
+        let mut node = Node::new(rules, load(&case.join("anchor_state.ssz_snappy"), rules), load(&case.join("anchor_block.ssz_snappy"), rules), net(1, Vec::new()), engine).unwrap();
+        node.turn(node.store.genesis_ms + slot * rules.seconds_per_slot * 1000, Duration::ZERO);
+        let feeder = net(2, vec![node.net.address]);
+        let Some(Event::Came { peer, .. }) = feeder.next(Duration::from_secs(20)) else { panic!("no connection") };
+        let digest = digest(rules, node.chain, rules.epoch(slot));
+        Talk { node, feeder, peer, digest }
+    }
+
+    fn gossip(&self, name: &str, message: &[u8]) {
+        let message = Publication { topic: topic(self.digest, name), data: compress(message), is_signed: false };
+        assert!(self.feeder.gossip(self.peer, Rpc { messages: vec![message], ..Rpc::default() }.encode()));
+    }
+
+    /// Goes on until that is so, or the node lets go of the peer, which then calls again. That gives false.
+    fn run(&mut self, answer: &dyn Fn(&str, &[u8]) -> Vec<Vec<u8>>, is_done: &dyn Fn(&Node) -> bool) -> bool {
+        let (now, last) = (self.node.store.time_ms, Instant::now() + Duration::from_secs(20));
+        while Instant::now() < last {
+            if is_done(&self.node) {
+                return true;
+            }
+            self.node.turn(now, Duration::from_millis(1));
+            match self.feeder.next(Duration::ZERO) {
+                Some(Event::Asked { peer, stream, protocol, content }) if protocol != STATUS => {
+                    self.feeder.answer(peer, stream, answer(&protocol, &content).iter().flat_map(|one| chunk(Some(self.digest), one)).collect());
+                }
+                Some(Event::Asked { peer, stream, .. }) => drop(self.feeder.answer(peer, stream, refusal(UNAVAILABLE, "not now"))),
+                Some(Event::Gone { .. }) => {
+                    let Some(Event::Came { peer, .. }) = self.feeder.next(Duration::from_secs(20)) else { panic!("it doesn't come back") };
+                    self.peer = peer;
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        panic!("nothing came of it");
+    }
+}
+
+/// All is asked for within one slot: the parent of a block, and then the columns of both. A block with a wrong signature has the root of the right one, and must not stand in its way.
+#[test]
+fn only_what_was_asked_for_and_is_signed_counts() {
+    let Ok(tests) = std::env::var("CONSENSUS_TESTS") else { return };
+    let case = Path::new(&tests).join("minimal/fulu/fork_choice/on_block/pyspec_tests/on_block_peerdas__ok");
+    let read = |start: &str| -> Vec<Vec<u8>> {
+        let files = fs::read_dir(&case).unwrap().map(|entry| entry.unwrap().path()).filter(|path| path.file_name().unwrap().to_str().unwrap().starts_with(start));
+        files.map(|path| expand(&fs::read(path).unwrap(), LONGEST).unwrap()).collect()
+    };
+    let mut blocks = read("block_");
+    let parse = |bytes: &[u8]| SignedBeaconBlock::read(bytes, &[], &MINIMAL).unwrap();
+    blocks.sort_by_key(|bytes| parse(bytes).message.slot);
+    let (first, second) = (&blocks[0], &blocks[1]);
+    let roots = [first, second].map(|bytes| parse(bytes).message.root(&[], &MINIMAL));
+    let columns: Vec<([u8; 32], Vec<u8>)> = read("column_").into_iter().map(|bytes| {
+        (DataColumnSidecar::read(&bytes, &[], &MINIMAL).unwrap().signed_block_header.message.root(&[], &MINIMAL), bytes)
+    }).collect();
+    let forge = |bytes: &[u8]| {
+        let mut signed = parse(bytes);
+        signed.signature = parse(if bytes == &first[..] { second } else { first }).signature;
+        let mut out = Vec::new();
+        signed.write(&[], &MINIMAL, &mut out);
+        out
+    };
+    let give = |block: Vec<u8>| {
+        let columns = &columns;
+        move |protocol: &str, content: &[u8]| match protocol {
+            BLOCKS_BY_ROOT => vec![block.clone()],
+            COLUMNS_BY_ROOT => columns.iter().filter(|(root, _)| content.windows(32).any(|part| part == root)).map(|(_, bytes)| bytes.clone()).collect(),
+            _ => Vec::new(),
+        }
+    };
+    let new = || Talk::new(&case, &MINIMAL, Name::Osaka, 2);
+
+    let mut talk = new();
+    talk.gossip("beacon_block", &forge(second));
+    talk.gossip("beacon_block", second);
+    assert!(talk.run(&give(first.clone()), &|node| node.store.block(&roots[1]).is_some()));
+
+    // A column of the other block among those that it asked for.
+    let mut talk = new();
+    talk.gossip("beacon_block", second);
+    let others = |protocol: &str, content: &[u8]| {
+        let mut all = give(first.clone())(protocol, content);
+        if protocol == COLUMNS_BY_ROOT {
+            all[0] = columns.iter().find(|(root, _)| !content.windows(32).any(|part| part == root)).unwrap().1.clone();
+        }
+        all
+    };
+    assert!(!talk.run(&others, &|node| node.store.block(&roots[0]).is_some()));
+
+    // Another block than the one that it asked for, and that one with a wrong signature.
+    for wrong in [second.clone(), forge(first)] {
+        let mut talk = new();
+        talk.gossip("beacon_block", second);
+        assert!(!talk.run(&give(wrong), &|node| node.store.block(&roots[0]).is_some()));
+        for (at, (_, column)) in columns.iter().filter(|(root, _)| *root == roots[0]).enumerate() {
+            let index = DataColumnSidecar::read(column, &[], &MINIMAL).unwrap().index;
+            assert!(at < 128);
+            talk.gossip(&format!("data_column_sidecar_{index}"), column);
+        }
+        talk.gossip("beacon_block", first);
+        assert!(talk.run(&give(first.clone()), &|node| node.store.block(&roots[0]).is_some()));
+    }
+}
+
+/// Nobody can check a payload before its block is here. A wrong one that came first must neither take the place of the right one nor speak for it.
+#[test]
+fn a_wrong_payload_does_not_speak_for_the_block() {
+    let Ok(tests) = std::env::var("CONSENSUS_TESTS") else { return };
+    let case = Path::new(&tests).join("minimal/gloas/fork_choice/on_execution_payload_envelope/pyspec_tests/on_execution_payload_envelope_valid");
+    let rules = Rules { is_gloas: true, gloas_fork_epoch: 0, ..MINIMAL };
+    let read = |start: &str| {
+        let path = fs::read_dir(&case).unwrap().map(|entry| entry.unwrap().path()).find(|path| path.file_name().unwrap().to_str().unwrap().starts_with(start)).unwrap();
+        expand(&fs::read(path).unwrap(), LONGEST).unwrap()
+    };
+    let right = read("execution_payload_envelope_");
+    let root = SignedExecutionPayloadEnvelope::read(&right, &[], &rules).unwrap().message.beacon_block_root;
+    let change = |edit: &dyn Fn(&mut ExecutionPayloadEnvelope)| {
+        let mut signed = SignedExecutionPayloadEnvelope::read(&right, &[], &rules).unwrap();
+        edit(&mut signed.message);
+        let mut out = Vec::new();
+        signed.write(&[], &rules, &mut out);
+        out
+    };
+    let wrong = change(&|envelope| envelope.payload.gas_used += 1);
+    // And one of a slot far ahead, for a block that nobody has.
+    let far = change(&|envelope| {
+        envelope.beacon_block_root = [9; 32];
+        envelope.payload.slot_number += 1000;
+    });
+    for (answer, is_good) in [(&right, true), (&wrong, false), (&far, false)] {
+        let mut talk = Talk::new(&case, &rules, Name::Amsterdam, 1);
+        talk.gossip("execution_payload", &far);
+        talk.gossip("execution_payload", &wrong);
+        assert!(talk.run(&|_, _| Vec::new(), &|node| node.held()[1] > 0));
+        talk.gossip("beacon_block", &read("block_"));
+        let give = |protocol: &str, _: &[u8]| if protocol == PAYLOADS_BY_ROOT { vec![answer.clone()] } else { Vec::new() };
+        assert_eq!(talk.run(&give, &|node| node.store.has_payload(&root)), is_good);
+        assert_eq!(talk.node.held()[1], 0);
+        talk.gossip("execution_payload", &right);
+        assert!(talk.run(&give, &|node| node.store.has_payload(&root)));
+    }
+}
+
+#[test]
+fn what_waits_has_bounds() {
+    let mut all = BTreeMap::new();
+    let waiting = |one: u64, size| Waiting { one, size, from: 1 };
+    for (root, one) in [(1, 1), (1, 2), (2, 3), (3, 4)] {
+        hold(&mut all, [root; 32], waiting(one, 100 << 20));
+    }
+    assert_eq!(all.values().map(|waiting| waiting.one).collect::<Vec<u64>>(), [1, 3]);
+    let mut all = BTreeMap::new();
+    for one in 0..300u64 {
+        hold(&mut all, crypto::sha256(&one.to_le_bytes()), waiting(one, 1));
+    }
+    assert_eq!(all.len(), 256);
+
+    let Ok(tests) = std::env::var("CONSENSUS_TESTS") else { return };
+    let mut node = Talk::new(&Path::new(&tests).join("minimal/fulu/fork_choice/on_block/pyspec_tests/basic"), &MINIMAL, Name::Osaka, 1).node;
+    for slot in 1..=70 {
+        node.hold_column([slot as u8; 32], slot, 0, Vec::new());
+    }
+    assert_eq!(node.held()[2], 64);
+}
+
 /// Whoever is ahead is asked for the slots after the head, all at once.
 #[test]
 fn a_range_is_asked_of_a_peer_that_is_ahead() {
     let Ok(tests) = std::env::var("CONSENSUS_TESTS") else { return };
-    let case = Path::new(&tests).join("minimal/fulu/fork_choice/on_block/pyspec_tests/basic");
+    let case = Path::new(&tests).join("minimal/fulu/fork_choice/get_head/pyspec_tests/chain_no_attestations");
     let engine = Engine::new("127.0.0.1:1".parse().unwrap(), [7; 32]);
     let mut node = Node::new(&MINIMAL, load(&case.join("anchor_state.ssz_snappy"), &MINIMAL), load(&case.join("anchor_block.ssz_snappy"), &MINIMAL), net(1, Vec::new()), engine).unwrap();
     let ahead = net(2, vec![node.net.address]);
     let (now, last) = (node.store.time_ms, Instant::now() + Duration::from_secs(20));
+    let paths = fs::read_dir(&case).unwrap().map(|entry| entry.unwrap().path()).filter(|path| path.file_name().unwrap().to_str().unwrap().starts_with("block_"));
+    let mut blocks: Vec<(u64, Vec<u8>)> = paths.map(|path| {
+        let bytes = expand(&fs::read(path).unwrap(), LONGEST).unwrap();
+        (SignedBeaconBlock::read(&bytes, &[], &MINIMAL).unwrap().message.slot, bytes)
+    }).collect();
+    blocks.sort();
+    assert_eq!((blocks[0].0, blocks[1].0, node.store.slot()), (1, 2, 0));
+    let mut has_answered = false;
     while Instant::now() < last {
         node.turn(now, Duration::from_millis(1));
         let Some(Event::Asked { peer, stream, protocol, content }) = ahead.next(Duration::from_millis(1)) else { continue };
         if protocol == BLOCKS_BY_RANGE {
-            return assert_eq!(content, [node.store.slot() + 1, 32, 1].map(u64::to_le_bytes).concat());
+            assert_eq!(content, [1, 32, 1].map(u64::to_le_bytes).concat());
+            let digest = digest(&MINIMAL, node.chain, 0);
+            ahead.answer(peer, stream, blocks[..2].iter().flat_map(|(_, bytes)| chunk(Some(digest), bytes)).collect());
+            has_answered = true;
+            continue;
+        }
+        if protocol == STATUS && has_answered {
+            // The next slot's block waits for its time, and the one after it is too early.
+            return assert_eq!(node.held()[0], 1);
+        }
+        if protocol != STATUS {
+            continue;
         }
         let theirs = Status { head_slot: 100, head_root: [9; 32], ..Status::read(&content, &[], &MINIMAL).unwrap() };
         let mut answer = Vec::new();

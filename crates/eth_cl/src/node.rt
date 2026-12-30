@@ -20,8 +20,11 @@ use crate::router::{Arrived, Peer, Router};
 const BEAT: u64 = 700;
 /// It keeps every column, so that it can check and give all of them.
 const COLUMNS: usize = 128;
-/// How many blocks wait for something, and how many payloads for their block.
+/// How many blocks wait for something, how many payloads for their block, and how many bytes of each.
 const MOST_WAITING: usize = 256;
+const MOST_WAITING_BYTES: usize = 256 << 20;
+/// Of how many blocks that aren't here columns are kept.
+const MOST_WITH_COLUMNS: usize = 64;
 /// How many votes wait for the end of their slot.
 const MOST_VOTES: usize = 1 << 14;
 /// How many blocks are kept for others, the last ones.
@@ -42,9 +45,37 @@ struct Kept {
     columns: BTreeMap<u64, Vec<u8>>,
 }
 
-struct Waiting {
-    block: SignedBeaconBlock,
-    from: Peer,
+/// A block whose proposer signed it, or a payload that nobody has checked.
+pub struct Waiting<T> {
+    pub one: T,
+    pub size: usize,
+    pub from: Peer,
+}
+
+/// What a peer was asked for: something by its root, or what is in these slots.
+#[derive(Clone, Copy)]
+enum Want {
+    Status,
+    Root(Root),
+    Slots(u64, u64),
+}
+
+impl Want {
+    fn is(&self, root: &Root, slot: u64) -> bool {
+        match self {
+            Want::Status => false,
+            Want::Root(wanted) => wanted == root,
+            Want::Slots(first, count) => (*first..first + count).contains(&slot),
+        }
+    }
+}
+
+/// Keeps something for later, unless there is something for this root already or no room.
+pub fn hold<T>(all: &mut BTreeMap<Root, Waiting<T>>, root: Root, waiting: Waiting<T>) {
+    let bytes: usize = all.values().map(|one| one.size).sum();
+    if all.len() < MOST_WAITING && bytes + waiting.size <= MOST_WAITING_BYTES {
+        all.entry(root).or_insert(waiting);
+    }
 }
 
 pub struct Node {
@@ -60,15 +91,15 @@ pub struct Node {
     digests: Vec<([u8; 4], Rules)>,
     epoch: Option<u64>,
     kept: BTreeMap<Root, Kept>,
-    waiting: BTreeMap<Root, Waiting>,
-    /// Payloads and columns whose block isn't here yet.
-    payloads: BTreeMap<Root, SignedExecutionPayloadEnvelope>,
-    columns: BTreeMap<Root, BTreeMap<u64, Vec<u8>>>,
+    waiting: BTreeMap<Root, Waiting<SignedBeaconBlock>>,
+    /// Payloads and columns whose block isn't here yet. The columns have the slot of their block with them.
+    payloads: BTreeMap<Root, Waiting<SignedExecutionPayloadEnvelope>>,
+    columns: BTreeMap<Root, (u64, BTreeMap<u64, Vec<u8>>)>,
     votes: Vec<Attestation>,
     peers: BTreeSet<Peer>,
-    asked: BTreeMap<u64, (Peer, &'static str)>,
+    asked: BTreeMap<u64, (Peer, &'static str, Want)>,
     /// What was asked for by its root in this slot.
-    wanted: BTreeSet<Root>,
+    wanted: BTreeSet<(&'static str, Root)>,
     beat: u64,
     /// The head, the justified and the final block as the execution client knows them.
     told: Option<[Root; 3]>,
@@ -154,8 +185,12 @@ impl Node {
                 self.ask_status(peer);
             }
             // What failed for want of an execution client, or came before its slot.
-            let ready: Vec<Waiting> = std::mem::take(&mut self.waiting).into_values().collect();
+            let ready = std::mem::take(&mut self.waiting).into_values().collect();
             self.import(ready);
+            // Or before all of its columns.
+            for payload in std::mem::take(&mut self.payloads).into_values() {
+                self.take_payload(payload);
+            }
         }
         if now >= self.beat + BEAT {
             self.beat = now;
@@ -198,7 +233,7 @@ impl Node {
                 println!("peer {peer} is gone: {why}");
                 self.peers.remove(&peer);
                 self.router.remove_peer(peer);
-                self.asked.retain(|_, (its, _)| *its != peer);
+                self.asked.retain(|_, (its, _, _)| *its != peer);
             }
             Event::Gossip { peer, rpc } => match self.router.receive(now, peer, &rpc) {
                 Ok(arrived) => arrived.into_iter().for_each(|one| self.judge(one, now)),
@@ -213,9 +248,9 @@ impl Node {
                 }
             }
             Event::Answered { peer, ticket, answer } => {
-                let Some((_, protocol)) = self.asked.remove(&ticket) else { return };
+                let Some((_, protocol, want)) = self.asked.remove(&ticket) else { return };
                 match answer {
-                    Ok(chunks) if self.learn(peer, protocol, &chunks).is_some() => {}
+                    Ok(chunks) if self.learn(peer, protocol, want, &chunks).is_some() => {}
                     Ok(_) => self.drop_peer(peer, "its answer makes no sense"),
                     Err(why) => println!("peer {peer} gave no answer to {protocol}: {why}"),
                 }
@@ -237,21 +272,21 @@ impl Node {
         macro_rules! read {
             ($kind:ty) => { <$kind>::read(&message, &[], &rules) };
         }
+        let size = message.len();
         match (*name, verdict) {
             ("beacon_block", _) => {
-                if let Some(block) = read!(SignedBeaconBlock) {
+                if let Some(one) = read!(SignedBeaconBlock) {
                     // One that is ignored may only have come before its parent.
-                    let is_early = self.store.slot_of(&block.message.parent_root).is_none() && block.message.slot <= self.store.slot() + 1;
-                    if verdict.is_ok() || is_early {
-                        self.import(vec![Waiting { block, from: peer }]);
+                    let is_early = self.store.slot_of(&one.message.parent_root).is_none() && one.message.slot <= self.store.slot() + 1;
+                    if verdict.is_ok() || is_early && self.store.is_signed(&one) == Some(true) {
+                        self.import(vec![Waiting { one, size, from: peer }]);
                     }
                 }
             }
             ("execution_payload", _) => {
-                if let Some(payload) = read!(SignedExecutionPayloadEnvelope) {
-                    let is_early = self.store.slot_of(&payload.message.beacon_block_root).is_none();
-                    if verdict.is_ok() || is_early {
-                        self.take_payload(payload, peer);
+                if let Some(one) = read!(SignedExecutionPayloadEnvelope) {
+                    if verdict.is_ok() || self.store.slot_of(&one.message.beacon_block_root).is_none() {
+                        self.take_payload(Waiting { one, size, from: peer });
                     }
                 }
             }
@@ -283,30 +318,45 @@ impl Node {
 
     /// One that was checked, or comes for a block that names its commitments.
     fn take_column(&mut self, column: DataColumnSidecar, rules: &Rules, bytes: Vec<u8>) {
-        let root = if rules.is_gloas { column.beacon_block_root } else { column.signed_block_header.message.root(&[], rules) };
+        let (root, slot) = column_of(&column, rules);
         if let Some(kept) = self.kept.get_mut(&root) {
             kept.columns.insert(column.index, bytes);
-        } else if self.columns.len() < MOST_WAITING || self.columns.contains_key(&root) {
-            self.columns.entry(root).or_default().insert(column.index, bytes);
+        } else {
+            self.hold_column(root, slot, column.index, bytes);
         }
         if self.has_columns(&root) {
             if let Some(waiting) = self.waiting.remove(&root) {
                 self.import(vec![waiting]);
             }
             if let Some(payload) = self.payloads.remove(&root) {
-                self.take_payload(payload, 0);
+                self.take_payload(payload);
             }
         }
     }
 
+    /// The columns of the oldest block go if there are too many.
+    pub fn hold_column(&mut self, root: Root, slot: u64, index: u64, bytes: Vec<u8>) {
+        self.columns.entry(root).or_insert((slot, BTreeMap::new())).1.insert(index, bytes);
+        while self.columns.len() > MOST_WITH_COLUMNS {
+            let Some(oldest) = self.columns.iter().min_by_key(|(_, (slot, _))| *slot).map(|(root, _)| *root) else { break };
+            self.columns.remove(&oldest);
+        }
+    }
+
+    /// How many blocks and payloads wait, and of how many blocks there are columns.
+    #[cfg(test)]
+    pub fn held(&self) -> [usize; 3] {
+        [self.waiting.len(), self.payloads.len(), self.columns.len()]
+    }
+
     fn has_columns(&self, root: &Root) -> bool {
-        self.kept.get(root).map(|kept| &kept.columns).or(self.columns.get(root)).is_some_and(|columns| columns.len() == COLUMNS)
+        self.kept.get(root).map(|kept| &kept.columns).or(self.columns.get(root).map(|(_, columns)| columns)).is_some_and(|columns| columns.len() == COLUMNS)
     }
 
     /// Takes blocks whose parents are here, and then those that waited for them. The others wait, and what they need is asked for.
-    fn import(&mut self, blocks: Vec<Waiting>) {
+    fn import(&mut self, blocks: Vec<Waiting<SignedBeaconBlock>>) {
         let (mut next, mut has_new) = (blocks, false);
-        while let Some(Waiting { block: signed, from }) = next.pop() {
+        while let Some(Waiting { one: signed, size, from }) = next.pop() {
             let block = &signed.message;
             let rules = self.at(block.slot);
             let root = block.root(&[], &rules);
@@ -339,8 +389,9 @@ impl Node {
                 }
             }
             if must_wait {
-                if self.waiting.len() < MOST_WAITING {
-                    self.waiting.insert(root, Waiting { block: signed, from });
+                // Where it is asked for by its slot, that may not have come. Nobody has a reason to give one of a later slot.
+                if block.slot <= self.store.slot() + 1 {
+                    hold(&mut self.waiting, root, Waiting { one: signed, size, from });
                 }
                 continue;
             }
@@ -353,10 +404,11 @@ impl Node {
             let mut bytes = Vec::new();
             signed.write(&[], &rules, &mut bytes);
             let parent_hash = block.body.signed_execution_payload_bid.message.parent_block_hash;
-            let columns = self.columns.remove(&root).unwrap_or_default();
+            let columns = self.columns.remove(&root).map(|(_, columns)| columns).unwrap_or_default();
             self.kept.insert(root, Kept { slot: block.slot, parent: block.parent_root, parent_hash, block: bytes, payload: None, columns });
-            if let Some(payload) = self.payloads.remove(&root) {
-                self.take_payload(payload, from);
+            // The one that waited may have been anybody's.
+            if self.payloads.remove(&root).is_some_and(|payload| !self.take_payload(payload)) {
+                self.ask_root(from, PAYLOADS_BY_ROOT, root);
             }
             next.extend(self.children(&root));
         }
@@ -366,8 +418,8 @@ impl Node {
     }
 
     /// The blocks that waited for this one.
-    fn children(&mut self, root: &Root) -> Vec<Waiting> {
-        let roots: Vec<Root> = self.waiting.iter().filter(|(_, one)| one.block.message.parent_root == *root).map(|(root, _)| *root).collect();
+    fn children(&mut self, root: &Root) -> Vec<Waiting<SignedBeaconBlock>> {
+        let roots: Vec<Root> = self.waiting.iter().filter(|(_, one)| one.one.message.parent_root == *root).map(|(root, _)| *root).collect();
         roots.iter().filter_map(|root| self.waiting.remove(root)).collect()
     }
 
@@ -384,11 +436,16 @@ impl Node {
         !matches!(answer, Answer::Invalid(_))
     }
 
-    fn take_payload(&mut self, signed: SignedExecutionPayloadEnvelope, from: Peer) {
+    /// False if it isn't the payload that its block promises. That is known only once the block is here.
+    fn take_payload(&mut self, waiting: Waiting<SignedExecutionPayloadEnvelope>) -> bool {
+        let (signed, from) = (&waiting.one, waiting.from);
         let envelope = &signed.message;
         let root = envelope.beacon_block_root;
         if self.store.has_payload(&root) {
-            return;
+            return true;
+        }
+        if self.store.is_payload_of(signed) == Some(false) {
+            return false;
         }
         let commitments = self.store.block(&root).map(|block| block.body.signed_execution_payload_bid.message.blob_kzg_commitments.clone());
         let needs_columns = commitments.as_ref().is_some_and(|all| !all.is_empty()) && !self.has_columns(&root);
@@ -396,22 +453,22 @@ impl Node {
             self.ask_root(from, COLUMNS_BY_ROOT, root);
         }
         let Some(commitments) = commitments.filter(|_| !needs_columns) else {
-            if self.payloads.len() < MOST_WAITING {
-                self.payloads.insert(root, signed);
+            if envelope.payload.slot_number <= self.store.slot() + 1 {
+                hold(&mut self.payloads, root, waiting);
             }
-            return;
+            return true;
         };
         let rules = self.at(envelope.payload.slot_number);
         let answer = match self.engine.new_payload(&envelope.payload, &commitments, &envelope.parent_beacon_block_root, &envelope.execution_requests, &rules) {
             Ok(answer) => answer,
             Err(why) => {
                 println!("the execution client gives no answer: {why}");
-                self.payloads.insert(root, signed);
-                return;
+                hold(&mut self.payloads, root, waiting);
+                return true;
             }
         };
-        if !self.hear(root, &answer) || self.store.on_payload(&signed, true, true).is_none() {
-            return;
+        if !self.hear(root, &answer) || self.store.on_payload(signed, true, true).is_none() {
+            return true;
         }
         let mut bytes = Vec::new();
         signed.write(&[], &rules, &mut bytes);
@@ -421,6 +478,7 @@ impl Node {
         let children = self.children(&root);
         self.import(children);
         self.follow();
+        true
     }
 
     /// The hash of the last payload up to a block, by itself if it has one.
@@ -440,8 +498,9 @@ impl Node {
         self.store.prune();
         self.gossip.prune(&self.store);
         let first = self.rules.start(final_epoch);
-        self.waiting.retain(|_, one| one.block.message.slot > first);
-        self.payloads.retain(|_, one| one.message.payload.slot_number > first);
+        self.waiting.retain(|_, waiting| waiting.one.message.slot > first);
+        self.payloads.retain(|_, waiting| waiting.one.message.payload.slot_number > first);
+        self.columns.retain(|_, (slot, _)| *slot > first);
         while self.kept.len() > MOST_KEPT {
             let Some(oldest) = self.kept.iter().min_by_key(|(_, kept)| kept.slot).map(|(root, _)| *root) else { break };
             self.kept.remove(&oldest);
@@ -471,22 +530,22 @@ impl Node {
         }
     }
 
-    fn ask(&mut self, peer: Peer, protocol: &'static str, content: &[u8], most: usize) {
+    fn ask(&mut self, peer: Peer, protocol: &'static str, content: &[u8], most: usize, want: Want) {
         if let Some(ticket) = self.net.ask(peer, protocol, content, LONGEST, most) {
-            self.asked.insert(ticket, (peer, protocol));
+            self.asked.insert(ticket, (peer, protocol, want));
         }
     }
 
     /// Asks the peer that knows of it, or any other if that one is gone.
     fn ask_root(&mut self, peer: Peer, protocol: &'static str, root: Root) {
         let peer = if self.peers.contains(&peer) { Some(peer) } else { self.peers.first().copied() };
-        let Some(peer) = peer.filter(|_| self.wanted.insert(root)) else { return };
+        let Some(peer) = peer.filter(|_| self.wanted.insert((protocol, root))) else { return };
         if protocol == COLUMNS_BY_ROOT {
             let mut content = Vec::new();
             vec![DataColumnsByRootIdentifier { block_root: root, columns: (0..COLUMNS as u64).collect() }].write(&[eth_cl_state::ssz::Shape::List(MOST_ROOTS)], &self.rules, &mut content);
-            self.ask(peer, protocol, &content, COLUMNS);
+            self.ask(peer, protocol, &content, COLUMNS, Want::Root(root));
         } else {
-            self.ask(peer, protocol, &root, 1);
+            self.ask(peer, protocol, &root, 1, Want::Root(root));
         }
     }
 
@@ -506,13 +565,13 @@ impl Node {
     fn ask_status(&mut self, peer: Peer) {
         let mut content = Vec::new();
         self.status().write(&[], &self.rules, &mut content);
-        self.ask(peer, STATUS, &content, 1);
+        self.ask(peer, STATUS, &content, 1, Want::Status);
     }
 
     /// Goes on from this side's head to that of a peer.
     fn catch_up(&mut self, peer: Peer, theirs: &Status) {
         let ours = self.status();
-        let is_asking = self.asked.values().any(|(_, protocol)| *protocol == BLOCKS_BY_RANGE);
+        let is_asking = self.asked.values().any(|(_, protocol, _)| *protocol == BLOCKS_BY_RANGE);
         if is_asking || theirs.head_slot <= ours.head_slot || self.store.slot_of(&theirs.head_root).is_some() {
             return;
         }
@@ -522,15 +581,15 @@ impl Node {
         // Those without blocks are taken as well as those of the head, whose payload may be missing.
         if self.at(range.start_slot + RANGE).is_gloas {
             let from = ours.head_slot;
-            self.ask(peer, PAYLOADS_BY_RANGE, &[from.to_le_bytes(), (RANGE + 1).to_le_bytes()].concat(), RANGE as usize + 1);
+            self.ask(peer, PAYLOADS_BY_RANGE, &[from.to_le_bytes(), (RANGE + 1).to_le_bytes()].concat(), RANGE as usize + 1, Want::Slots(from, RANGE + 1));
         }
-        self.ask(peer, BLOCKS_BY_RANGE, &content, RANGE as usize);
+        self.ask(peer, BLOCKS_BY_RANGE, &content, RANGE as usize, Want::Slots(range.start_slot, RANGE));
         // In case the range has no block, or another chain's.
         self.ask_root(peer, BLOCKS_BY_ROOT, theirs.head_root);
     }
 
     /// Takes an answer. Without a result it makes no sense, which is the fault of the peer.
-    fn learn(&mut self, peer: Peer, protocol: &'static str, chunks: &[Chunk]) -> Option<()> {
+    fn learn(&mut self, peer: Peer, protocol: &'static str, want: Want, chunks: &[Chunk]) -> Option<()> {
         let mut blocks = Vec::new();
         for Chunk { digest, content, .. } in chunks.iter().filter(|chunk| chunk.code == SUCCESS) {
             let rules = [self.rules.fulu_fork_epoch, self.rules.gloas_fork_epoch, self.rules.epoch(self.store.slot())].map(|epoch| self.rules.at(epoch));
@@ -546,19 +605,28 @@ impl Node {
                 // The slot is at the start of a block, and says which form it has.
                 BLOCKS_BY_RANGE | BLOCKS_BY_ROOT => {
                     let form = rules.iter().find_map(|rules| SignedBeaconBlock::read(content, &[], rules).filter(|block| self.at(block.message.slot).is_gloas == rules.is_gloas));
-                    let block = form?;
-                    if *digest != self.digest_at(block.message.slot) {
+                    let one = form?;
+                    let (slot, root) = (one.message.slot, one.message.root(&[], &self.at(one.message.slot)));
+                    let is_signed = self.store.is_signed(&one);
+                    if *digest != self.digest_at(slot) || !want.is(&root, slot) || is_signed == Some(false) {
                         return None;
                     }
-                    blocks.push(Waiting { block, from: peer });
+                    // Without the proposer in a state yet, it is asked for again later.
+                    if is_signed.is_some() {
+                        blocks.push(Waiting { one, size: content.len(), from: peer });
+                    }
                 }
                 PAYLOADS_BY_RANGE | PAYLOADS_BY_ROOT => {
-                    let payload = SignedExecutionPayloadEnvelope::read(content, &[], &Rules { is_gloas: true, is_electra: false, ..self.rules })?;
-                    self.take_payload(payload, peer);
+                    let one = SignedExecutionPayloadEnvelope::read(content, &[], &Rules { is_gloas: true, is_electra: false, ..self.rules })?;
+                    let is_wanted = want.is(&one.message.beacon_block_root, one.message.payload.slot_number);
+                    if !is_wanted || !self.take_payload(Waiting { one, size: content.len(), from: peer }) {
+                        return None;
+                    }
                 }
                 COLUMNS_BY_ROOT => {
                     let (rules, column) = rules.iter().find_map(|rules| Some((*rules, DataColumnSidecar::read(content, &[], rules)?)))?;
-                    self.check_column(&column, &rules)?;
+                    let (root, slot) = column_of(&column, &rules);
+                    want.is(&root, slot).then(|| self.check_column(&column, &rules))??;
                     self.take_column(column, &rules, content.clone());
                 }
                 _ => {}
@@ -666,6 +734,12 @@ impl Node {
         }
         Some(out)
     }
+}
+
+/// The block of a column, and its slot.
+fn column_of(column: &DataColumnSidecar, rules: &Rules) -> (Root, u64) {
+    let header = &column.signed_block_header.message;
+    if rules.is_gloas { (column.beacon_block_root, column.slot) } else { (header.root(&[], rules), header.slot) }
 }
 
 /// The start of a root.
