@@ -1,0 +1,68 @@
+//! What a node starts from: the final state and its block, which it writes down each time that they change, or what the caller gives.
+
+use std::fs::{read, rename, File};
+use std::io::{ErrorKind, Write};
+use std::path::Path;
+
+use eth_cl_state::rules::Rules;
+use eth_cl_state::ssz::Ssz;
+use eth_cl_state::types::{BeaconBlock, BeaconState, SignedBeaconBlock};
+
+use crate::node::block_of;
+
+/// Both are in one file, so that they always belong together: the length of the block in 8 bytes, the signed block, and its state.
+const NAME: &str = "final";
+/// This one isn't whole yet, and nobody reads it.
+const NEW: &str = "final.new";
+
+/// The old pair stays until the new one is on the disk.
+pub fn save(folder: &Path, block: &[u8], state: &[u8]) -> std::io::Result<()> {
+    let mut file = File::create(folder.join(NEW))?;
+    for part in [&(block.len() as u64).to_le_bytes()[..], block, state] {
+        file.write_all(part)?;
+    }
+    file.sync_all()?;
+    rename(folder.join(NEW), folder.join(NAME))?;
+    File::open(folder)?.sync_all()
+}
+
+pub fn load(folder: &Path) -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
+    let path = folder.join(NAME);
+    let bytes = match read(&path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        all => all.map_err(|error| format!("{}: {error}", path.display()))?,
+    };
+    let parts = bytes.split_first_chunk().and_then(|(length, rest)| rest.split_at_checked(u64::from_le_bytes(*length) as usize));
+    let (block, state) = parts.ok_or(format!("{} is too short", path.display()))?;
+    Ok(Some((block.to_vec(), state.to_vec())))
+}
+
+/// The state and the block to start from: those in the folder if there are any, and else those of these files.
+pub fn start(rules: &Rules, state: &str, block: Option<&str>, folder: Option<&Path>) -> Result<(BeaconState, BeaconBlock), String> {
+    let file = |path: &str| read(path).map_err(|error| format!("{path}: {error}"));
+    let state_of = |bytes: &[u8]| {
+        // The slot, which says what form the state has, comes after a time and a root.
+        let slot = bytes.get(40..48).and_then(|slot| u64::read(slot, &[], rules)).ok_or("the state is too short")?;
+        BeaconState::read(bytes, &[], &rules.at(rules.epoch(slot))).ok_or("this is no state of this network".to_string())
+    };
+    let given = state_of(&file(state)?)?;
+    let (state, block) = match folder.map(load).transpose()?.flatten() {
+        Some((block, state)) => {
+            let state = state_of(&state)?;
+            if (state.genesis_time, state.genesis_validators_root) != (given.genesis_time, given.genesis_validators_root) {
+                return Err("the folder has the state of another chain".to_string());
+            }
+            (state, Some(block))
+        }
+        None => (given, block.map(file).transpose()?),
+    };
+    let now = rules.at(state.epoch(rules));
+    let block = match block {
+        Some(bytes) => SignedBeaconBlock::read(&bytes, &[], &now).ok_or("this is no block of this network")?.message,
+        None => block_of(&state, rules),
+    };
+    if block.body.root(&[], &now) != state.latest_block_header.body_root {
+        return Err("the state belongs to another block, which --block has to give".to_string());
+    }
+    Ok((state, block))
+}

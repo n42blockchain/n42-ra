@@ -86,7 +86,7 @@ member lost its record of votes, heard its own key sign elsewhere, or has stoppe
 | `eth_wire` | RLPx for the network of Ethereum's execution clients, without input or output: the handshake, the frames, AES for them, the messages that begin and end a connection, and those of `eth` that `eth_el` uses. The time of AES depends on the key, so it isn't hardened for a public network |
 | `eth_el` | An execution client for test chains with all of Ethereum's rules, around `eth_block`: the Engine API and a part of `eth_*`, all in memory. With a port for it, it exchanges blocks with other clients by `eth_wire` |
 | `eth_cl_state` | The rules of Ethereum's beacon chain in Fulu and Gloas, in memory: types, states, blocks, the head, and which messages are passed on. The client around them is `eth_cl` ([docs/THREE_PARTS.md](docs/THREE_PARTS.md)) |
-| `eth_cl` | A consensus client for test chains around `eth_cl_state`: it follows a chain of Fulu and Gloas in memory, asks an execution client about the payloads, and passes messages and blocks on in a local network |
+| `eth_cl` | A consensus client for test chains around `eth_cl_state`: it follows a chain of Fulu and Gloas in memory, starts again from the last final state, asks an execution client about the payloads, and passes messages and blocks on in a local network |
 | `stranger` | A program without a member's key that attacks a test chain, for `flood.sh` |
 | `trial`, `storm`, `bench` | The simulator of the engine, the crash test of the store, and the check of the optimized cryptography |
 
