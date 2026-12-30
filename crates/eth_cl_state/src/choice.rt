@@ -1,0 +1,446 @@
+//! Which block is the head: the votes, the blocks and the times that a node has seen, and what follows from them.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::block::{attesters, both_guilty, is_valid_attestation, is_valid_envelope};
+use crate::epoch::justification_and_finalization;
+use crate::rules::Rules;
+use crate::ssz::{Root, Ssz};
+use crate::state::*;
+use crate::transition::{apply, slots};
+use crate::types::*;
+
+/// Whether the payload of a block came. Up to Fulu it is in the block, and every node is `PENDING`.
+pub const EMPTY: u8 = 0;
+pub const FULL: u8 = 1;
+pub const PENDING: u8 = 2;
+
+/// A block, and what is taken of its payload.
+pub type Node = (Root, u8);
+
+struct Known {
+    block: BeaconBlock,
+    state: BeaconState,
+    /// Whether it came in its slot, before the votes for blocks and before those for payloads.
+    is_timely: [bool; 2],
+    /// What is justified if its epoch ended with it.
+    justified: Checkpoint,
+    has_payload: bool,
+    /// Of each member of the payload committee, whether the payload came in time, and whether its data did.
+    votes: Vec<Option<[bool; 2]>>,
+}
+
+struct Vote {
+    slot: u64,
+    root: Root,
+    has_payload: bool,
+}
+
+pub struct Store {
+    rules: Rules,
+    pub time_ms: u64,
+    pub genesis_ms: u64,
+    pub justified: Checkpoint,
+    pub finalized: Checkpoint,
+    /// What will be justified and finalized with the next epoch.
+    next_justified: Checkpoint,
+    next_finalized: Checkpoint,
+    /// The first block that came in time in this slot, or zero.
+    pub boosted: Root,
+    equivocating: BTreeSet<u64>,
+    blocks: BTreeMap<Root, Known>,
+    /// The states at the start of the epochs that are voted for.
+    targets: BTreeMap<(u64, Root), BeaconState>,
+    votes: BTreeMap<u64, Vote>,
+}
+
+fn raise(old: &mut Checkpoint, new: &Checkpoint) {
+    if new.epoch > old.epoch {
+        *old = new.clone();
+    }
+}
+
+impl Store {
+    pub fn new(state: BeaconState, block: BeaconBlock, rules: &Rules) -> Option<Store> {
+        let now = rules.at(state.epoch(rules));
+        holds(block.state_root == state.root(&[], &now))?;
+        let (root, genesis_ms) = (block.root(&[], &now), state.genesis_time.checked_mul(1000)?);
+        let start = Checkpoint { epoch: state.epoch(rules), root };
+        Some(Store {
+            rules: *rules,
+            time_ms: genesis_ms.checked_add(state.slot.checked_mul(rules.slot_ms())?)?,
+            genesis_ms,
+            justified: start.clone(),
+            finalized: start.clone(),
+            next_justified: start.clone(),
+            next_finalized: start.clone(),
+            boosted: [0; 32],
+            equivocating: BTreeSet::new(),
+            targets: BTreeMap::from([((start.epoch, root), state.clone())]),
+            blocks: BTreeMap::from([(root, Known { block, state, is_timely: [true; 2], justified: start, has_payload: false, votes: vec![None; rules.ptc_size] })]),
+            votes: BTreeMap::new(),
+        })
+    }
+
+    pub fn slot(&self) -> u64 {
+        (self.time_ms - self.genesis_ms) / self.rules.slot_ms()
+    }
+
+    pub fn slot_of(&self, root: &Root) -> Option<u64> {
+        Some(self.blocks.get(root)?.block.slot)
+    }
+
+    fn is_gloas(&self, block: &BeaconBlock) -> bool {
+        self.rules.at(self.rules.epoch(block.slot)).is_gloas
+    }
+
+    /// The node that a block builds on.
+    fn parent(&self, block: &BeaconBlock) -> Option<Node> {
+        let parent = &self.blocks.get(&block.parent_root)?.block;
+        let hash = |block: &BeaconBlock| block.body.signed_execution_payload_bid.message.clone();
+        let status = match self.is_gloas(parent) {
+            false => PENDING,
+            true if hash(block).parent_block_hash == hash(parent).block_hash => FULL,
+            true => EMPTY,
+        };
+        Some((block.parent_root, status))
+    }
+
+    fn ancestor(&self, mut node: Node, slot: u64) -> Option<Node> {
+        loop {
+            let block = &self.blocks.get(&node.0)?.block;
+            if block.slot <= slot {
+                return Some(node);
+            }
+            node = self.parent(block)?;
+        }
+    }
+
+    fn is_ancestor(&self, node: Node, of: Node) -> bool {
+        let found = self.slot_of(&node.0).and_then(|slot| self.ancestor(of, slot));
+        found.is_some_and(|found| found.0 == node.0 && (found.1 == node.1 || node.1 == PENDING))
+    }
+
+    /// The last block before this epoch or at its start.
+    fn at_epoch(&self, root: Root, epoch: u64) -> Option<Root> {
+        Some(self.ancestor((root, PENDING), self.rules.start(epoch))?.0)
+    }
+
+    fn justified_state(&self) -> Option<&BeaconState> {
+        self.targets.get(&(self.justified.epoch, self.justified.root))
+    }
+
+    /// The balance behind each node that is voted for itself.
+    fn balances(&self) -> Option<BTreeMap<Node, u64>> {
+        let (state, mut sums) = (self.justified_state()?, BTreeMap::new());
+        let epoch = state.epoch(&self.rules);
+        for (at, vote) in self.votes.iter().filter(|(at, _)| !self.equivocating.contains(at)) {
+            let (Some(validator), Some(known)) = (state.validators.get(*at as usize), self.blocks.get(&vote.root)) else { continue };
+            if validator.is_active(epoch) && !validator.slashed {
+                let status = match known.block.slot < vote.slot && self.is_gloas(&known.block) {
+                    false => PENDING,
+                    true if vote.has_payload => FULL,
+                    true => EMPTY,
+                };
+                *sums.entry((vote.root, status)).or_insert(0) += validator.effective_balance;
+            }
+        }
+        Some(sums)
+    }
+
+    fn score(&self, node: Node, balances: &BTreeMap<Node, u64>) -> u64 {
+        balances.iter().filter(|(voted, _)| self.is_ancestor(node, **voted)).map(|(_, balance)| balance).sum()
+    }
+
+    /// Percents of the balance that votes in one slot.
+    fn committee_part(&self, percent: u64) -> Option<u64> {
+        let (state, epoch) = (self.justified_state()?, self.justified_state()?.epoch(&self.rules));
+        let voters = state.active(epoch).into_iter().filter(|at| !state.validators[*at as usize].slashed);
+        Some(state.total_balance(voters) / self.rules.slots_per_epoch as u64 * percent / 100)
+    }
+
+    /// Whether so few voted for a block that the next one may leave it out.
+    fn is_weak(&self, root: Root, balances: &BTreeMap<Node, u64>) -> Option<bool> {
+        let (known, state) = (self.blocks.get(&root)?, self.justified_state()?);
+        let committees = known.state.committees(known.block.slot, &self.rules).concat();
+        let guilty = committees.iter().filter(|at| self.equivocating.contains(at));
+        let more: u64 = guilty.filter_map(|at| Some(state.validators.get(*at as usize)?.effective_balance)).sum();
+        Some(self.score((root, PENDING), balances) + more < self.committee_part(20)?)
+    }
+
+    /// The boost isn't for a block that builds on a weak one of a proposer that made two.
+    fn applies_boost(&self, balances: &BTreeMap<Node, u64>) -> Option<bool> {
+        let Some(known) = self.blocks.get(&self.boosted) else { return Some(false) };
+        let block = &known.block;
+        if !self.is_gloas(block) {
+            return Some(true);
+        }
+        let parent = &self.blocks.get(&block.parent_root)?.block;
+        if parent.slot + 1 < block.slot || !self.is_weak(block.parent_root, balances)? {
+            return Some(true);
+        }
+        let is_other = |(root, other): (&Root, &Known)| {
+            other.is_timely[1] && other.block.proposer_index == parent.proposer_index && other.block.slot + 1 == block.slot && *root != block.parent_root
+        };
+        Some(!self.blocks.iter().any(is_other))
+    }
+
+    /// Whether it is still open if the payload of the slot before is built on.
+    fn is_undecided(&self, node: Node) -> bool {
+        node.1 != PENDING && self.slot_of(&node.0).is_some_and(|slot| slot + 1 == self.slot())
+    }
+
+    fn is_backed(&self, root: &Root) -> bool {
+        let Some(known) = self.blocks.get(root) else { return false };
+        let has_most = |of: usize| known.votes.iter().flatten().filter(|vote| vote[of]).count() > known.votes.len() / 2;
+        known.has_payload
+            && ((has_most(0) && has_most(1))
+                || self.blocks.get(&self.boosted).is_none_or(|boosted| boosted.block.parent_root != *root || self.parent(&boosted.block) == Some((*root, FULL))))
+    }
+
+    /// The nodes from the justified one on that lead to a block with the right checkpoints, each with those that follow it.
+    fn tree(&self) -> BTreeMap<Node, Vec<Node>> {
+        let mut children: BTreeMap<Node, Vec<Node>> = BTreeMap::new();
+        for (root, known) in &self.blocks {
+            if let Some(parent) = self.parent(&known.block) {
+                children.entry(parent).or_default().push((*root, PENDING));
+            }
+            if self.is_gloas(&known.block) {
+                let payloads = if known.has_payload { vec![(*root, EMPTY), (*root, FULL)] } else { vec![(*root, EMPTY)] };
+                children.insert((*root, PENDING), payloads);
+            }
+        }
+        let mut nodes = vec![(self.justified.root, PENDING)];
+        let mut at = 0;
+        while let Some(node) = nodes.get(at) {
+            nodes.extend(children.get(node).cloned().unwrap_or_default());
+            at += 1;
+        }
+        // From the last on, so that what follows a node is known before it.
+        let mut tree = BTreeMap::new();
+        for node in nodes.into_iter().rev() {
+            let next = children.remove(&node).unwrap_or_default();
+            let is_leaf = next.is_empty();
+            let next: Vec<Node> = next.into_iter().filter(|child| tree.contains_key(child)).collect();
+            if !next.is_empty() || (is_leaf && self.is_viable(node.0)) {
+                tree.insert(node, next);
+            }
+        }
+        tree
+    }
+
+    fn is_viable(&self, root: Root) -> bool {
+        let (Some(known), epoch) = (self.blocks.get(&root), self.rules.epoch(self.slot())) else { return false };
+        let is_old = epoch > self.rules.epoch(known.block.slot);
+        let source = if is_old { known.justified.epoch } else { known.state.current_justified_checkpoint.epoch };
+        (self.justified.epoch == 0 || source == self.justified.epoch || source + 2 >= epoch)
+            && (self.finalized.epoch == 0 || self.at_epoch(root, self.finalized.epoch) == Some(self.finalized.root))
+    }
+
+    /// The weight of nodes, all by the same votes.
+    fn weigher(&self) -> Option<impl Fn(Node) -> u64 + '_> {
+        let balances = self.balances()?;
+        let boost = if self.applies_boost(&balances)? { self.committee_part(40)? } else { 0 };
+        Some(move |node| {
+            if self.is_undecided(node) {
+                return 0;
+            }
+            self.score(node, &balances) + if boost > 0 && self.is_ancestor(node, (self.boosted, PENDING)) { boost } else { 0 }
+        })
+    }
+
+    /// The last nodes of the tree, with their weights.
+    pub fn leaves(&self) -> Option<Vec<(Node, u64)>> {
+        let weight = self.weigher()?;
+        Some(self.tree().into_iter().filter(|(_, next)| next.is_empty()).map(|(node, _)| (node, weight(node))).collect())
+    }
+
+    pub fn head(&self) -> Option<Node> {
+        let (tree, weight) = (self.tree(), self.weigher()?);
+        let mut head = (self.justified.root, PENDING);
+        if tree.is_empty() && self.is_gloas(&self.blocks.get(&head.0)?.block) {
+            return Some((head.0, EMPTY));
+        }
+        let order = |node: &Node| {
+            let status = match (self.is_undecided(*node), node.1) {
+                (true, EMPTY) => 1,
+                (true, _) if self.is_backed(&node.0) => 2,
+                (true, _) => 0,
+                (false, status) => status,
+            };
+            (weight(*node), node.0, status)
+        };
+        while let Some(next) = tree.get(&head).and_then(|next| next.iter().max_by_key(|node| order(node))) {
+            head = *next;
+        }
+        Some(head)
+    }
+
+    /// What a proposer of this slot builds on: the head, or what is before it if the head came late and has few votes.
+    pub fn proposer_head(&self, head: Node, slot: u64) -> Option<Node> {
+        let (known, balances) = (self.blocks.get(&head.0)?, self.balances()?);
+        let (block, parent) = (&known.block, self.parent(&known.block)?);
+        let before = self.blocks.get(&parent.0)?;
+        // By then the boost has to be over.
+        holds(self.boosted != head.0)?;
+        let is_next = block.slot + 1 == slot;
+        if !is_next || !self.is_weak(head.0, &balances)? {
+            return Some(head);
+        }
+        let is_in_time = (self.time_ms - self.genesis_ms) % self.rules.slot_ms() <= self.rules.part_of_slot(1667);
+        let is_late = !known.is_timely[0]
+            && known.justified == before.justified
+            && self.rules.epoch(slot).saturating_sub(self.finalized.epoch) <= 2
+            && is_in_time
+            && before.block.slot + 1 == block.slot
+            && self.score((parent.0, PENDING), &balances) > self.committee_part(160)?;
+        let twins = self.blocks.values().filter(|other| other.block.slot == block.slot && other.block.proposer_index == block.proposer_index).count();
+        Some(if is_late || twins > 1 { parent } else { head })
+    }
+
+    pub fn on_tick(&mut self, time_ms: u64) -> Option<()> {
+        holds(time_ms >= self.time_ms)?;
+        let last = (time_ms - self.genesis_ms) / self.rules.slot_ms();
+        while self.slot() < last {
+            self.time_ms = self.genesis_ms + (self.slot() + 1) * self.rules.slot_ms();
+            self.boosted = [0; 32];
+            if self.slot() % self.rules.slots_per_epoch as u64 == 0 {
+                raise(&mut self.justified, &self.next_justified);
+                raise(&mut self.finalized, &self.next_finalized);
+            }
+        }
+        self.time_ms = time_ms;
+        Some(())
+    }
+
+    /// `is_payload_good` is what the execution client says of the payload in a block up to Fulu, whose data has to be there too.
+    pub fn on_block(&mut self, signed: &SignedBeaconBlock, is_payload_good: bool, is_data_here: bool) -> Option<()> {
+        let (block, rules) = (&signed.message, self.rules);
+        let now = rules.at(rules.epoch(block.slot));
+        let root = block.root(&[], &now);
+        if self.blocks.contains_key(&root) {
+            return Some(());
+        }
+        let before = self.blocks.get(&block.parent_root)?;
+        holds(self.parent(block)?.1 != FULL || before.has_payload)?;
+        holds(self.slot() >= block.slot && block.slot > rules.start(self.finalized.epoch))?;
+        holds(self.at_epoch(block.parent_root, self.finalized.epoch) == Some(self.finalized.root))?;
+        holds(rules.epoch(block.slot) < rules.attester_slashings_disabled_epoch || block.body.attester_slashings.is_empty())?;
+        holds(now.is_gloas || is_data_here)?;
+        let mut state = before.state.clone();
+        apply(&mut state, signed, is_payload_good, &rules)?;
+
+        let (head, into_slot) = (self.head()?.0, (self.time_ms - self.genesis_ms) % rules.slot_ms());
+        let is_timely = [if now.is_gloas { 2500 } else { 3333 }, 7500].map(|part| self.slot() == block.slot && into_slot < rules.part_of_slot(part));
+        // What its epoch would justify if it ended now.
+        let mut ended = state.clone();
+        justification_and_finalization(&mut ended, &now)?;
+        let (justified, finalized) = (ended.current_justified_checkpoint, ended.finalized_checkpoint);
+        raise(&mut self.justified, &state.current_justified_checkpoint);
+        raise(&mut self.finalized, &state.finalized_checkpoint);
+        raise(&mut self.next_justified, &justified);
+        raise(&mut self.next_finalized, &finalized);
+        let epoch = rules.epoch(self.slot());
+        if rules.epoch(block.slot) < epoch {
+            raise(&mut self.justified, &justified);
+            raise(&mut self.finalized, &finalized);
+        }
+        self.blocks.insert(root, Known { block: block.clone(), state, is_timely, justified, has_payload: false, votes: vec![None; rules.ptc_size] });
+        // Only a block with the same committees as the head gets the boost.
+        let decided = |root| Some(self.ancestor((root, PENDING), rules.start(epoch.saturating_sub(1)).saturating_sub(1))?.0);
+        if is_timely[0] && self.boosted == [0; 32] && decided(head) == decided(root) {
+            self.boosted = root;
+        }
+
+        // What a block has in it counts as if it had come by itself. A part that is of no use here doesn't make the block bad.
+        for attestation in &block.body.payload_attestations {
+            if let Some(before) = self.blocks.get_mut(&attestation.data.beacon_block_root).filter(|before| before.block.slot == attestation.data.slot) {
+                // A member with several places votes for all of them.
+                let committee = before.state.kept_payload_committee(attestation.data.slot, &now)?;
+                let voted: BTreeSet<u64> = committee.iter().zip(&attestation.aggregation_bits.0).filter(|(_, bit)| **bit).map(|(at, _)| *at).collect();
+                for (vote, _) in before.votes.iter_mut().zip(committee).filter(|(_, at)| voted.contains(at)) {
+                    *vote = Some([attestation.data.payload_present, attestation.data.blob_data_available]);
+                }
+            }
+        }
+        for attestation in &block.body.attestations {
+            let _ = self.on_attestation(attestation, true);
+        }
+        for slashing in &block.body.attester_slashings {
+            let _ = self.on_attester_slashing(slashing);
+        }
+        Some(())
+    }
+
+    pub fn on_attestation(&mut self, attestation: &Attestation, is_from_block: bool) -> Option<()> {
+        let (data, rules) = (&attestation.data, self.rules);
+        let (target, epoch, now) = (&data.target, rules.epoch(self.slot()), rules.at(data.target.epoch));
+        holds(is_from_block || target.epoch == epoch || target.epoch == epoch.saturating_sub(1))?;
+        holds(target.epoch == rules.epoch(data.slot) && data.slot < self.slot())?;
+        let known = self.blocks.get(&data.beacon_block_root)?;
+        holds(known.block.slot <= data.slot)?;
+        if now.is_gloas {
+            holds(data.index == 0 || (data.index == 1 && known.block.slot < data.slot && known.has_payload))?;
+        }
+        holds(self.at_epoch(data.beacon_block_root, target.epoch) == Some(target.root))?;
+        let place = (target.epoch, target.root);
+        if !self.targets.contains_key(&place) {
+            let mut state = self.blocks.get(&target.root)?.state.clone();
+            if state.slot < rules.start(target.epoch) {
+                slots(&mut state, rules.start(target.epoch), &rules)?;
+            }
+            self.targets.insert(place, state);
+        }
+        let state = self.targets.get(&place)?;
+        let indexed = IndexedAttestation { attesting_indices: attesters(state, attestation, &now)?, data: data.clone(), signature: attestation.signature };
+        holds(is_valid_attestation(state, &indexed, &now))?;
+        for at in indexed.attesting_indices.iter().filter(|at| !self.equivocating.contains(at)) {
+            let is_newer = |old: &Vote| if now.is_gloas { data.slot > old.slot } else { target.epoch > rules.epoch(old.slot) };
+            if self.votes.get(at).is_none_or(is_newer) {
+                self.votes.insert(*at, Vote { slot: data.slot, root: data.beacon_block_root, has_payload: data.index == 1 });
+            }
+        }
+        Some(())
+    }
+
+    pub fn on_attester_slashing(&mut self, slashing: &AttesterSlashing) -> Option<()> {
+        let state = &self.blocks.get(&self.justified.root)?.state;
+        let guilty = both_guilty(state, slashing, &self.rules.at(state.epoch(&self.rules)))?;
+        self.equivocating.extend(guilty);
+        Some(())
+    }
+
+    /// The payload of a block, which comes by itself since Gloas.
+    pub fn on_payload(&mut self, signed: &SignedExecutionPayloadEnvelope, is_payload_good: bool, is_data_here: bool) -> Option<()> {
+        let rules = self.rules;
+        let known = self.blocks.get_mut(&signed.message.beacon_block_root)?;
+        let now = rules.at(rules.epoch(known.block.slot));
+        holds(is_data_here && is_payload_good && is_valid_envelope(&known.state, signed, &now))?;
+        known.has_payload = true;
+        Some(())
+    }
+
+    /// A member of the payload committee says whether the payload and its data came in time.
+    pub fn on_payload_vote(&mut self, message: &PayloadAttestationMessage) -> Option<()> {
+        let PayloadAttestationMessage { validator_index, data, signature } = message;
+        let (rules, slot) = (self.rules, self.slot());
+        let known = self.blocks.get_mut(&data.beacon_block_root)?;
+        if data.slot != known.state.slot {
+            return Some(());
+        }
+        let now = rules.at(rules.epoch(data.slot));
+        let committee = known.state.kept_payload_committee(data.slot, &now)?;
+        holds(committee.contains(validator_index) && data.slot == slot)?;
+        let key = &known.state.validators.get(*validator_index as usize)?.pubkey;
+        holds(is_signed(key, data, known.state.domain(PTC_ATTESTER, rules.epoch(data.slot), &now), signature, &now))?;
+        for (vote, _) in known.votes.iter_mut().zip(committee).filter(|(_, at)| *at == validator_index) {
+            *vote = Some([data.payload_present, data.blob_data_available]);
+        }
+        Some(())
+    }
+
+    /// Of the payload committee for a block, as `Known` has them.
+    pub fn payload_votes(&self, root: &Root) -> Option<&[Option<[bool; 2]>]> {
+        Some(&self.blocks.get(root)?.votes)
+    }
+}

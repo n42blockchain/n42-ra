@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::transition::{apply, slots, to_fulu, to_gloas};
 use crate::{block, epoch};
+use crate::choice::{Store, PENDING};
+use crate::columns::is_of_block;
 use crate::rules::{Rules, MAINNET, MINIMAL};
 use crate::ssz::{branch_root, Bits, Shape, Ssz};
 use crate::state::queue;
@@ -165,6 +167,7 @@ vectors! {
     sanity: check_blocks 103 105 91 90;
     finality: check_blocks 5 5 5 5;
     random: check_blocks 16 16 16 16;
+    fork_choice: check_choice 74 98 43 60;
     fork: check_fork 20 47 18 45;
     transition: check_blocks 31 37 25 29;
 }
@@ -280,6 +283,98 @@ fn check_proof(_: &str, case: &Path, rules: &Rules) {
     let leaf = roots.next().unwrap();
     assert!(leaf == body.blob_kzg_commitments.root(&[rules.list(4096)], rules), "{case:?}: another leaf");
     assert!(branch_root(leaf, &roots.collect::<Vec<_>>(), 27) == body.root(&[], rules), "{case:?}: another root");
+}
+
+/// The word after a name in YAML, where nothing else ends with that name.
+fn value<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let at = text.match_indices(&format!("{name}:")).find(|(at, _)| !text[..*at].ends_with(|before: char| before.is_alphanumeric() || before == '_'))?.0;
+    text[at + name.len() + 1..].trim_start().trim_start_matches('\'').split([',', '}', '\n', '\'']).next()
+}
+
+fn hex(root: &crate::ssz::Root) -> String {
+    root.iter().fold("0x".to_string(), |text, byte| text + &format!("{byte:02x}"))
+}
+
+fn check_choice(_: &str, case: &Path, rules: &Rules) {
+    let config = fs::read_to_string(case.join("config.yaml")).unwrap().replace('\n', ",");
+    let rules = &Rules { attester_slashings_disabled_epoch: number(&config, "ATTESTER_SLASHINGS_DISABLED_EPOCH").unwrap(), ..*rules };
+    let mut store = Store::new(load(&case.join("anchor_state.ssz_snappy"), rules).unwrap(), load(&case.join("anchor_block.ssz_snappy"), rules).unwrap(), rules).unwrap();
+    let steps = fs::read_to_string(case.join("steps.yaml")).unwrap();
+    for step in format!("\n{steps}").split("\n- ").skip(1) {
+        if let Some(checks) = step.strip_prefix("checks:\n    ") {
+            check_store(&store, checks, &format!("{case:?}: {checks}"));
+            continue;
+        }
+        macro_rules! input {
+            ($name:expr) => { load(&case.join(format!("{}.ssz_snappy", value(step, $name).unwrap())), rules).unwrap() };
+        }
+        let result = match step.trim_start_matches('{').split(':').next().unwrap() {
+            "tick" => store.on_tick(number(step, "tick").unwrap() * 1000),
+            "block" => {
+                let block: SignedBeaconBlock = input!("block");
+                // An empty list stands for too few columns, and none for a block without data.
+                let is_here = step.split_once("columns: [").is_none_or(|(_, names)| {
+                    let names: Vec<&str> = names.split(']').next().unwrap().split([',', '\n', ' ']).filter(|name| !name.is_empty()).collect();
+                    let is_good = |name: &&str| is_of_block(&load(&case.join(format!("{name}.ssz_snappy")), rules).unwrap(), &block.message.root(&[], rules), rules);
+                    !names.is_empty() && names.iter().all(is_good)
+                });
+                store.on_block(&block, true, is_here)
+            }
+            "attestation" => store.on_attestation(&input!("attestation"), false),
+            "attester_slashing" => store.on_attester_slashing(&input!("attester_slashing")),
+            "execution_payload" => store.on_payload(&input!("execution_payload"), true, true),
+            "payload_attestation_message" => store.on_payload_vote(&input!("payload_attestation_message")),
+            other => panic!("{case:?}: no step {other}"),
+        };
+        assert_eq!(result.is_some(), value(step, "valid") != Some("false"), "{case:?}: {step}");
+    }
+}
+
+fn check_store(store: &Store, checks: &str, what: &str) {
+    for check in checks.replace("\n    - ", "\n     - ").split("\n    ").fold(Vec::<String>::new(), |mut all, line| {
+        match all.last_mut() {
+            Some(last) if line.starts_with(' ') => *last += &format!("\n{line}"),
+            _ => all.push(line.to_string()),
+        }
+        all
+    }) {
+        let (name, root) = (check.split(':').next().unwrap(), value(&check, "root"));
+        let whole = |name: &str| number(&check.replace('\n', ","), name);
+        let is_point = |point: &Checkpoint| (Some(point.epoch), Some(&hex(&point.root)[..])) == (whole("epoch"), root);
+        let is_right = match name {
+            "time" => Some(store.time_ms / 1000) == whole("time"),
+            "genesis_time" => Some(store.genesis_ms / 1000) == whole("genesis_time"),
+            "head" => store.head().is_some_and(|head| {
+                Some(&hex(&head.0)[..]) == root && store.slot_of(&head.0) == whole("slot") && whole("payload_status").is_none_or(|status| status == head.1 as u64)
+            }),
+            "justified_checkpoint" => is_point(&store.justified),
+            "finalized_checkpoint" => is_point(&store.finalized),
+            "proposer_boost_root" => value(&check, name) == Some(&hex(&store.boosted)),
+            "get_proposer_head" => store.head().and_then(|head| store.proposer_head(head, store.slot())).is_some_and(|head| value(&check, name) == Some(&hex(&head.0))),
+            "payload_timeliness_vote" | "payload_data_availability_vote" => {
+                let of = (name == "payload_data_availability_vote") as usize;
+                let votes = value(&check, "block_root").and_then(|root| store.payload_votes(&bytes(root))).unwrap();
+                let wanted: Vec<Option<bool>> = check.split(['[', ']']).nth(1).unwrap().split(',').map(|word| match word.trim() { "null" => None, word => Some(word == "true") }).collect();
+                votes.iter().map(|vote| vote.map(|vote| vote[of])).collect::<Vec<_>>() == wanted
+            }
+            "viable_for_head_roots_and_weights" => {
+                let mut leaves: Vec<_> = store.leaves().unwrap().into_iter().map(|((root, status), weight)| (hex(&root), weight, if status == PENDING { None } else { Some(status as u64) })).collect();
+                let mut wanted: Vec<_> = check.split("- ").skip(1).map(|leaf| {
+                    let flat = leaf.replace('\n', ",");
+                    (value(leaf, "root").unwrap().to_string(), number(&flat, "weight").unwrap(), number(&flat, "payload_status"))
+                }).collect();
+                leaves.sort();
+                wanted.sort();
+                leaves == wanted
+            }
+            other => panic!("no check of {other}"),
+        };
+        assert!(is_right, "{what}\n: not the {name}, with the head {:?}", store.head().map(|head| (hex(&head.0), head.1)));
+    }
+}
+
+fn bytes(hex: &str) -> crate::ssz::Root {
+    std::array::from_fn(|at| u8::from_str_radix(&hex[2 * at + 2..2 * at + 4], 16).unwrap())
 }
 
 /// Gloas has no such vectors.
