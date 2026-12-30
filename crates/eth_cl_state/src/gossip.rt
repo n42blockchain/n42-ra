@@ -205,6 +205,13 @@ fn execution_hash(envelope: &ExecutionPayloadEnvelope, rules: &Rules) -> Option<
 }
 
 impl Store {
+    /// Whether a block has more transactions than twice the gas at the head can pay for. It may be right nevertheless, if the limit has grown, so
+    /// it is only not taken from those who weren't asked for it.
+    pub fn is_too_full(&self, block: &BeaconBlock) -> bool {
+        let gas = self.head().and_then(|head| self.state(&head.0)).map_or(0, |state| state.latest_execution_payload_header.gas_limit);
+        block.body.execution_payload.transactions.len() as u64 > gas / self.rules.least_gas * 2
+    }
+
     /// Whether the proposer signed a block. None if no state here has the proposer. The root of a block says nothing of its signature.
     pub fn is_signed(&self, signed: &SignedBeaconBlock) -> Option<bool> {
         let (block, epoch) = (&signed.message, self.rules.epoch(signed.message.slot));
@@ -254,16 +261,23 @@ impl Gossip {
         store.blocks.get(root).ok_or(if self.stateless.contains_key(root) { Reject } else { Ignore })
     }
 
+    /// Whether the slot and the parent of a block can be right. That costs next to nothing.
+    fn is_open(&self, store: &Store, slot: u64, parent: &Root, now: u64) -> Verdict {
+        ignore_unless(!is_future(store, slot, now) && slot > store.rules.start(store.finalized.epoch))?;
+        let (known, finalized) = (self.known(store, parent)?, &store.finalized);
+        reject_unless(slot > known.block.slot && store.at_epoch(*parent, finalized.epoch) == Some(finalized.root))?;
+        Ok(())
+    }
+
     /// The header of a new block, which may come with other things. Gives the state in its slot.
     fn proposal(&mut self, store: &Store, signed: &SignedBeaconBlockHeader, now: u64) -> Result<&BeaconState, Refusal> {
-        let (header, finalized) = (&signed.message, &store.finalized);
+        let header = &signed.message;
         let epoch = store.rules.epoch(header.slot);
         let rules = store.rules.at(epoch);
-        ignore_unless(!is_future(store, header.slot, now) && header.slot > rules.start(finalized.epoch))?;
-        let (parent, state) = (self.known(store, &header.parent_root)?, head(store)?);
+        self.is_open(store, header.slot, &header.parent_root, now)?;
+        let state = head(store)?;
         let proposer = state.validators.get(header.proposer_index as usize).ok_or(Reject)?;
         reject_unless(is_signed(&proposer.pubkey, header, domain_at(state, PROPOSER, epoch, &rules), &signed.signature, &rules))?;
-        reject_unless(header.slot > parent.block.slot && store.at_epoch(header.parent_root, finalized.epoch) == Some(finalized.root))?;
         let state = moved(&mut self.moved, store, header.parent_root, header.slot)?;
         reject_unless(state.proposer(&rules) == Some(header.proposer_index))?;
         Ok(state)
@@ -279,6 +293,10 @@ impl Gossip {
             let status = self.payloads.get(&parent_root);
             ignore_unless(status != Some(&false) && (status.is_none() || !self.stateless.contains_key(&parent_root)))?;
         }
+        // All that can be told before the whole block is hashed.
+        reject_unless(body.execution_payload.transactions.iter().all(|transaction| !transaction.is_empty()))?;
+        ignore_unless(!store.is_too_full(&signed.message))?;
+        self.is_open(store, slot, &parent_root, now)?;
         let header = BeaconBlockHeader { slot, proposer_index, parent_root, state_root, body_root: body.root(&[], &rules) };
         let latest_block_hash = self.proposal(store, &SignedBeaconBlockHeader { message: header, signature: signed.signature }, now)?.latest_block_hash;
         if rules.is_gloas {
@@ -505,8 +523,7 @@ impl Gossip {
         self.is_first(&key)?;
         let known = self.known(store, beacon_block_root)?;
         ignore_unless(payload.slot_number >= store.rules.start(store.finalized.epoch))?;
-        // The least that a transaction costs.
-        let most = store.most_gas(&known.block) / 4096;
+        let most = store.most_gas(&known.block) / store.rules.least_gas;
         reject_unless(payload.transactions.len() as u64 <= most && payload.transactions.iter().all(|transaction| !transaction.is_empty()))?;
         reject_unless(store.is_payload_of(signed) == Some(true))?;
         self.seen.insert(key, store.slot());
