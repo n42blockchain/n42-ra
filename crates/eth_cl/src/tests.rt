@@ -26,6 +26,7 @@ use crate::engine::*;
 use crate::net::{Event, Net};
 use crate::node::{hold, Node, Waiting};
 use crate::request::*;
+use crate::restart;
 use crate::router::Router;
 
 const TOKEN: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpYXQiOjE3MDAwMDAwMDB9.q7vdxvYJozZ6UoScEnMgFSivYb-nzMGBXN-k-GD5t_8";
@@ -429,7 +430,31 @@ fn two_nodes_talk_over_a_socket() {
     assert!(came(&one) != of_two);
 }
 
-/// Gives a node the blocks of a case of the fork choice by gossip, and then lets another one catch up with it. Both have to find the last head of the case.
+/// An empty folder of this test.
+fn folder(name: &str) -> PathBuf {
+    let folder = std::env::temp_dir().join(format!("eth_cl-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    folder
+}
+
+#[test]
+fn a_block_and_its_state_are_replaced_together() {
+    let folder = folder("pair");
+    assert_eq!(restart::load(&folder), Ok(None));
+    for (block, state) in [(b"block 1", &b"state 1"[..]), (b"block 2", b"and 2")] {
+        restart::save(&folder, block, state).unwrap();
+        // The next one ended in the middle.
+        fs::write(folder.join("final.new"), b"block 3 and more than the next one has").unwrap();
+        assert_eq!(restart::load(&folder), Ok(Some((block.to_vec(), state.to_vec()))));
+    }
+    fs::write(folder.join("final"), [7; 20]).unwrap();
+    assert!(restart::load(&folder).unwrap_err().ends_with("is too short"));
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Gives a node the blocks of a case of the fork choice by gossip, and then lets another one catch up with it, which starts again from the final block
+/// if there is one. All have to find the last head of the case.
 fn follow(case: &str, rules: &Rules, fork: Name) {
     let Ok(tests) = std::env::var("CONSENSUS_TESTS") else { return };
     let case = Path::new(&tests).join(case);
@@ -516,13 +541,32 @@ fn follow(case: &str, rules: &Rules, fork: Name) {
     let roots: Vec<[u8; 32]> = blocks.iter().map(|block| block.root(&[], rules)).collect();
     assert!(blocks.len() > 1 && roots.last() == Some(&root(&head)) && roots.iter().zip(&blocks[1..]).all(|(root, next)| next.parent_root == *root));
 
+    let folder = folder(&format!("{fork:?}-{}", case.file_name().unwrap().to_str().unwrap()));
+    let given = folder.join("state");
+    let mut state = expand(&fs::read(case.join("anchor_state.ssz_snappy")).unwrap(), 1 << 28).unwrap();
+    fs::write(&given, &state).unwrap();
     let mut late = start(3, vec![node.net.address]);
-    let last = Instant::now() + Duration::from_secs(20);
-    while late.store.head() != node.store.head() && Instant::now() < last {
-        node.turn(now, Duration::from_millis(1));
-        late.turn(now, Duration::from_millis(1));
+    late.folder = Some(folder.clone());
+    for name in ["the late one", "after a restart"] {
+        let last = Instant::now() + Duration::from_secs(20);
+        while late.store.head() != node.store.head() && Instant::now() < last {
+            node.turn(now, Duration::from_millis(1));
+            late.turn(now, Duration::from_millis(1));
+        }
+        assert_eq!(late.store.head(), node.store.head(), "{case:?}: {name}");
+        if late.store.finalized.epoch == 0 {
+            break;
+        }
+        let before = late.store.finalized.root;
+        let (state, block) = restart::start(rules, given.to_str().unwrap(), None, Some(&folder)).unwrap();
+        assert_eq!(block.root(&[], rules), before);
+        late = Node::new(rules, state, block, net(3, vec![node.net.address]), Engine::new(listen(usize::MAX, [7; 32], fork), [7; 32])).unwrap();
     }
-    assert_eq!(late.store.head(), node.store.head(), "{case:?}: the late one");
+    // Not for a chain that began at another time.
+    state[0] ^= 1;
+    fs::write(&given, &state).unwrap();
+    assert_eq!(restart::start(rules, given.to_str().unwrap(), None, Some(&folder)).is_err(), late.store.finalized.epoch > 0);
+    fs::remove_dir_all(&folder).unwrap();
 }
 
 fn root(hex: &str) -> [u8; 32] {
