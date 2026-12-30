@@ -1,0 +1,348 @@
+//! What the rules ask of a state, and the changes that several of them make. `None` is a block or a state against the rules.
+
+use bls::PublicKey;
+use crypto::sha256;
+
+use crate::rules::Rules;
+use crate::ssz::{Root, Ssz};
+use crate::types::*;
+
+pub const FAR_FUTURE: u64 = u64::MAX;
+/// The unit of effective balances, in gwei.
+pub const INCREMENT: u64 = 1_000_000_000;
+pub const MIN_ACTIVATION_BALANCE: u64 = 32 * INCREMENT;
+pub const MAX_EFFECTIVE_BALANCE: u64 = 2048 * INCREMENT;
+/// The parts of a reward, of 64: for a timely source, target and head.
+pub const WEIGHTS: [u64; 3] = [14, 26, 14];
+pub const WEIGHT_DENOMINATOR: u64 = 64;
+pub const PROPOSER_WEIGHT: u64 = 8;
+/// In epochs, from the exit of a validator on.
+pub const WITHDRAWABILITY_DELAY: u64 = 256;
+pub const TARGET: usize = 1;
+
+/// The first byte of what a signature is for.
+pub const PROPOSER: u8 = 0;
+pub const ATTESTER: u8 = 1;
+pub const DEPOSIT: u8 = 3;
+pub const SYNC_COMMITTEE: u8 = 7;
+pub const PTC_ATTESTER: u8 = 12;
+
+/// As a check in the specification.
+pub fn holds(is_so: bool) -> Option<()> {
+    is_so.then_some(())
+}
+
+pub fn activation_exit_epoch(epoch: u64) -> u64 {
+    epoch + 5
+}
+
+fn hash(parts: &[&[u8]]) -> Root {
+    sha256(&parts.concat())
+}
+
+/// Where the shuffled list has each of these places from.
+pub fn shuffled(mut places: Vec<u64>, count: u64, seed: &Root, rules: &Rules) -> Vec<u64> {
+    for round in 0..rules.shuffle_round_count {
+        let pivot = first_u64(&hash(&[seed, &[round]])) % count;
+        let mut sources: Vec<Option<Root>> = vec![None; count as usize / 256 + 1];
+        for place in &mut places {
+            let flip = (pivot + count - *place) % count;
+            let at = flip.max(*place);
+            let source = sources[at as usize / 256].get_or_insert_with(|| hash(&[seed, &[round], &(at as u32 / 256).to_le_bytes()]));
+            if source[at as usize % 256 / 8] >> (at % 8) & 1 == 1 {
+                *place = flip;
+            }
+        }
+    }
+    places
+}
+
+fn first_u64(bytes: &Root) -> u64 {
+    bytes[..8].iter().rev().fold(0, |sum, byte| sum << 8 | *byte as u64)
+}
+
+pub fn domain(kind: u8, version: Version, genesis_validators_root: Root, rules: &Rules) -> Root {
+    let mut domain = ForkData { current_version: version, genesis_validators_root }.root(&[], rules);
+    domain.copy_within(..28, 4);
+    domain[..4].copy_from_slice(&[kind, 0, 0, 0]);
+    domain
+}
+
+pub fn signing_root(object: &impl Ssz, domain: Root, rules: &Rules) -> Root {
+    SigningData { object_root: object.root(&[], rules), domain }.root(&[], rules)
+}
+
+/// Whether one key signed it.
+pub fn is_signed(key: &crate::types::PublicKey, object: &impl Ssz, domain: Root, signature: &Signature, rules: &Rules) -> bool {
+    PublicKey::from_bytes(key).is_some_and(|key| key.verify(&signing_root(object, domain, rules), signature))
+}
+
+/// The address in withdrawal credentials.
+pub fn address(credentials: &Root) -> Address {
+    let mut address = [0; 20];
+    address.copy_from_slice(&credentials[12..]);
+    address
+}
+
+impl Validator {
+    pub fn is_active(&self, epoch: u64) -> bool {
+        self.activation_epoch <= epoch && epoch < self.exit_epoch
+    }
+
+    /// Active, and not on its way out.
+    pub fn is_staying(&self, epoch: u64) -> bool {
+        self.is_active(epoch) && self.exit_epoch == FAR_FUTURE
+    }
+
+    /// Whether it has been active for long enough to ask for its exit.
+    pub fn may_leave(&self, epoch: u64, rules: &Rules) -> bool {
+        self.is_staying(epoch) && epoch - self.activation_epoch >= rules.shard_committee_period
+    }
+
+    pub fn is_slashable(&self, epoch: u64) -> bool {
+        !self.slashed && self.activation_epoch <= epoch && epoch < self.withdrawable_epoch
+    }
+
+    /// Whether its balance goes to an address of the execution chain.
+    pub fn has_address(&self) -> bool {
+        matches!(self.withdrawal_credentials[0], 1 | 2)
+    }
+
+    pub fn is_owned_by(&self, owner: &Address) -> bool {
+        self.has_address() && address(&self.withdrawal_credentials) == *owner
+    }
+
+    pub fn is_compounding(&self) -> bool {
+        self.withdrawal_credentials[0] == 2
+    }
+
+    pub fn most_effective(&self) -> u64 {
+        if self.is_compounding() { MAX_EFFECTIVE_BALANCE } else { MIN_ACTIVATION_BALANCE }
+    }
+}
+
+/// The balance that may become active in an epoch, that may exit, and that may be consolidated.
+pub struct Churn {
+    pub activation: u64,
+    pub exit: u64,
+    pub consolidation: u64,
+}
+
+/// Takes an amount from what may leave in an epoch, and then from the epochs after it.
+fn queue(earliest: &mut u64, left: &mut u64, now: u64, churn: u64, amount: u64) -> Option<u64> {
+    let first = activation_exit_epoch(now);
+    if *earliest < first {
+        (*earliest, *left) = (first, churn);
+    }
+    if amount > *left {
+        let more = (amount - *left - 1).checked_div(churn)? + 1;
+        *earliest = earliest.checked_add(more)?;
+        *left += more * churn;
+    }
+    *left -= amount;
+    Some(*earliest)
+}
+
+impl BeaconState {
+    pub fn epoch(&self, rules: &Rules) -> u64 {
+        rules.epoch(self.slot)
+    }
+
+    pub fn block_root_at(&self, slot: u64, rules: &Rules) -> Option<Root> {
+        let kept = rules.slots_per_historical_root as u64;
+        holds(slot < self.slot && self.slot - slot <= kept)?;
+        Some(self.block_roots[(slot % kept) as usize])
+    }
+
+    pub fn active(&self, epoch: u64) -> Vec<u64> {
+        (0..self.validators.len()).filter(|at| self.validators[*at].is_active(epoch)).map(|at| at as u64).collect()
+    }
+
+    /// Of these validators, and at least one unit.
+    pub fn total_balance(&self, validators: impl Iterator<Item = u64>) -> u64 {
+        validators.map(|at| self.validators[at as usize].effective_balance).sum::<u64>().max(INCREMENT)
+    }
+
+    pub fn total_active_balance(&self, rules: &Rules) -> u64 {
+        self.total_balance(self.active(self.epoch(rules)).into_iter())
+    }
+
+    /// The base reward for each unit of balance.
+    pub fn reward_per_increment(&self, rules: &Rules) -> u64 {
+        INCREMENT * 64 / self.total_active_balance(rules).isqrt()
+    }
+
+    pub fn proposer(&self, rules: &Rules) -> u64 {
+        self.proposer_lookahead[self.slot as usize % rules.slots_per_epoch]
+    }
+
+    pub fn domain(&self, kind: u8, epoch: u64, rules: &Rules) -> Root {
+        let version = if epoch < self.fork.epoch { self.fork.previous_version } else { self.fork.current_version };
+        domain(kind, version, self.genesis_validators_root, rules)
+    }
+
+    pub fn randao_mix(&self, epoch: u64, rules: &Rules) -> Root {
+        self.randao_mixes[epoch as usize % rules.epochs_per_historical_vector]
+    }
+
+    pub fn seed(&self, epoch: u64, kind: u8, rules: &Rules) -> Root {
+        let kept = rules.epochs_per_historical_vector as u64;
+        hash(&[&[kind, 0, 0, 0], &epoch.to_le_bytes(), &self.randao_mixes[((epoch + kept - 2) % kept) as usize]])
+    }
+
+    pub fn committees_per_slot(&self, epoch: u64, rules: &Rules) -> usize {
+        (self.active(epoch).len() / rules.slots_per_epoch / rules.target_committee_size).clamp(1, rules.max_committees_per_slot)
+    }
+
+    /// All committees of a slot.
+    pub fn committees(&self, slot: u64, rules: &Rules) -> Vec<Vec<u64>> {
+        let epoch = rules.epoch(slot);
+        let (active, seed, each) = (self.active(epoch), self.seed(epoch, ATTESTER, rules), self.committees_per_slot(epoch, rules));
+        let (first, count) = (slot as usize % rules.slots_per_epoch * each, each * rules.slots_per_epoch);
+        let committee = |at: usize| {
+            let places = (active.len() * at / count) as u64..(active.len() * (at + 1) / count) as u64;
+            shuffled(places.collect(), active.len() as u64, &seed, rules).into_iter().map(|place| active[place as usize]).collect()
+        };
+        (first..first + each).map(committee).collect()
+    }
+
+    /// Takes candidates in turn, each with a chance by its balance.
+    pub fn select(&self, candidates: &[u64], seed: &Root, size: usize, shuffles: bool, rules: &Rules) -> Option<Vec<u64>> {
+        let (total, mut chosen, mut random) = (candidates.len() as u64, Vec::new(), [0; 32]);
+        holds(total > 0)?;
+        // Many places at once, as they share most of the hashes of the shuffle.
+        for first in (0u64..).step_by(256) {
+            let mut places: Vec<u64> = (first..first + 256).map(|at| at % total).collect();
+            if shuffles {
+                places = shuffled(places, total, seed, rules);
+            }
+            for (at, place) in (first..).zip(places) {
+                if chosen.len() == size {
+                    return Some(chosen);
+                }
+                let offset = (at % 16 * 2) as usize;
+                if offset == 0 {
+                    random = hash(&[seed, &(at / 16).to_le_bytes()]);
+                }
+                let value = u16::from_le_bytes([random[offset], random[offset + 1]]) as u64;
+                let candidate = candidates[place as usize];
+                if self.validators[candidate as usize].effective_balance * 0xffff >= MAX_EFFECTIVE_BALANCE * value {
+                    chosen.push(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn proposers(&self, epoch: u64, rules: &Rules) -> Option<Vec<u64>> {
+        let seed = self.seed(epoch, PROPOSER, rules);
+        let candidates: Vec<u64> = self.active(epoch).into_iter().filter(|at| rules.fulu() || !self.validators[*at as usize].slashed).collect();
+        let slots = rules.start(epoch)..rules.start(epoch + 1);
+        slots.map(|slot| Some(self.select(&candidates, &hash(&[&seed, &slot.to_le_bytes()]), 1, true, rules)?[0])).collect()
+    }
+
+    /// Who says whether the payload of a slot came in time.
+    pub fn payload_committee(&self, slot: u64, rules: &Rules) -> Option<Vec<u64>> {
+        let seed = hash(&[&self.seed(rules.epoch(slot), PTC_ATTESTER, rules), &slot.to_le_bytes()]);
+        self.select(&self.committees(slot, rules).concat(), &seed, rules.ptc_size, false, rules)
+    }
+
+    /// The same out of the state, for the epoch before, this one and the next.
+    pub fn kept_payload_committee(&self, slot: u64, rules: &Rules) -> Option<&Vec<u64>> {
+        let epochs = (rules.epoch(slot) + 1).checked_sub(self.epoch(rules))? as usize;
+        self.ptc_window.get(epochs.checked_mul(rules.slots_per_epoch)? + slot as usize % rules.slots_per_epoch)
+    }
+
+    pub fn next_sync_committee(&self, rules: &Rules) -> Option<SyncCommittee> {
+        let epoch = self.epoch(rules) + 1;
+        let chosen = self.select(&self.active(epoch), &self.seed(epoch, SYNC_COMMITTEE, rules), rules.sync_committee_size, true, rules)?;
+        let pubkeys: Vec<crate::types::PublicKey> = chosen.iter().map(|at| self.validators[*at as usize].pubkey).collect();
+        let keys: Vec<PublicKey> = pubkeys.iter().map(PublicKey::from_bytes).collect::<Option<_>>()?;
+        Some(SyncCommittee { pubkeys, aggregate_pubkey: bls::join_keys(&keys.iter().collect::<Vec<_>>())? })
+    }
+
+    pub fn increase(&mut self, at: u64, amount: u64) -> Option<()> {
+        let balance = self.balances.get_mut(at as usize)?;
+        *balance = balance.checked_add(amount)?;
+        Some(())
+    }
+
+    pub fn decrease(&mut self, at: u64, amount: u64) -> Option<()> {
+        let balance = self.balances.get_mut(at as usize)?;
+        *balance = balance.saturating_sub(amount);
+        Some(())
+    }
+
+    pub fn churn(&self, rules: &Rules) -> Churn {
+        let total = self.total_active_balance(rules);
+        let quotient = if rules.is_gloas { rules.churn_limit_quotient_gloas } else { rules.churn_limit_quotient };
+        let whole = |churn: u64| churn - churn % INCREMENT;
+        let all = whole((total / quotient).max(rules.min_per_epoch_churn_limit));
+        let activation = all.min(rules.max_per_epoch_activation_churn_limit);
+        if rules.is_gloas {
+            Churn { activation, exit: all, consolidation: whole(total / rules.consolidation_churn_limit_quotient) }
+        } else {
+            Churn { activation, exit: activation, consolidation: all - activation }
+        }
+    }
+
+    pub fn queue_exit(&mut self, amount: u64, rules: &Rules) -> Option<u64> {
+        let (now, churn) = (self.epoch(rules), self.churn(rules).exit);
+        queue(&mut self.earliest_exit_epoch, &mut self.exit_balance_to_consume, now, churn, amount)
+    }
+
+    pub fn queue_consolidation(&mut self, amount: u64, rules: &Rules) -> Option<u64> {
+        let (now, churn) = (self.epoch(rules), self.churn(rules).consolidation);
+        queue(&mut self.earliest_consolidation_epoch, &mut self.consolidation_balance_to_consume, now, churn, amount)
+    }
+
+    pub fn begin_exit(&mut self, at: u64, rules: &Rules) -> Option<()> {
+        let validator = self.validators.get(at as usize)?;
+        if validator.exit_epoch != FAR_FUTURE {
+            return Some(());
+        }
+        let exit_epoch = self.queue_exit(validator.effective_balance, rules)?;
+        let validator = &mut self.validators[at as usize];
+        (validator.exit_epoch, validator.withdrawable_epoch) = (exit_epoch, exit_epoch.checked_add(WITHDRAWABILITY_DELAY)?);
+        Some(())
+    }
+
+    pub fn slash(&mut self, at: u64, rules: &Rules) -> Option<()> {
+        let (epoch, kept) = (self.epoch(rules), rules.epochs_per_slashings_vector as u64);
+        self.begin_exit(at, rules)?;
+        let validator = self.validators.get_mut(at as usize)?;
+        validator.slashed = true;
+        validator.withdrawable_epoch = validator.withdrawable_epoch.max(epoch + kept);
+        let balance = validator.effective_balance;
+        self.slashings[(epoch % kept) as usize] += balance;
+        self.decrease(at, balance / 4096)?;
+        self.increase(self.proposer(rules), balance / 4096)?;
+        for payment in self.builder_pending_payments.iter_mut().filter(|payment| payment.proposer_index == at) {
+            *payment = BuilderPendingPayment::blank();
+        }
+        Some(())
+    }
+
+    /// What has been asked for of a validator's balance.
+    pub fn leaving(&self, at: u64) -> u64 {
+        self.pending_partial_withdrawals.iter().filter(|request| request.validator_index == at).map(|request| request.amount).sum()
+    }
+
+    /// The place of the validator with this key.
+    pub fn validator_with(&self, key: &crate::types::PublicKey) -> Option<u64> {
+        self.validators.iter().position(|validator| validator.pubkey == *key).map(|at| at as u64)
+    }
+
+    pub fn add_validator(&mut self, pubkey: crate::types::PublicKey, withdrawal_credentials: Root, amount: u64) {
+        let mut validator = Validator {
+            pubkey, withdrawal_credentials, effective_balance: 0, slashed: false, activation_eligibility_epoch: FAR_FUTURE,
+            activation_epoch: FAR_FUTURE, exit_epoch: FAR_FUTURE, withdrawable_epoch: FAR_FUTURE,
+        };
+        validator.effective_balance = (amount - amount % INCREMENT).min(validator.most_effective());
+        self.validators.push(validator);
+        self.balances.push(amount);
+        self.previous_epoch_participation.push(0);
+        self.current_epoch_participation.push(0);
+        self.inactivity_scores.push(0);
+    }
+}
