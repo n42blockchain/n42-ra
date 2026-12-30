@@ -1,0 +1,544 @@
+//! Which messages of other nodes a node passes on, as the networking part of the specification has it.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+
+use bls::PublicKey;
+use crypto::{keccak256, sha256};
+use eth_block::header::{no_ommers, Header};
+use profile::number::U256;
+use profile::rlp::Writer;
+use profile::trie::list_root;
+
+use crate::block::{attesters, both_guilty, guilty_proposer, is_active, is_valid_attestation, is_valid_envelope, may_change_address, promised};
+use crate::choice::{is_payload_vote, Known, Store, EMPTY, FULL, PENDING};
+use crate::columns::{are_cells_proved, are_in_block, is_of_block};
+use crate::rules::Rules;
+use crate::ssz::{Root, Ssz};
+use crate::state::*;
+use crate::transition::slots;
+use crate::types::*;
+
+/// How far the clocks of two nodes may be apart.
+const DISPARITY_MS: u64 = 500;
+const SUBNETS: u64 = 64;
+const SYNC_SUBNETS: usize = 4;
+/// So many of a committee are to join its votes.
+const AGGREGATORS: usize = 16;
+const COLUMNS: u64 = 128;
+
+/// Why a message isn't passed on. Only the second is the fault of who sent it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Refusal {
+    Ignore,
+    Reject,
+}
+use Refusal::{Ignore, Reject};
+
+type Verdict = Result<(), Refusal>;
+/// What a message is, and the numbers and the root that no second one may have.
+type Key = (&'static str, [u64; 3], Root);
+
+fn ignore_unless(is_so: bool) -> Verdict {
+    holds(is_so).ok_or(Ignore)
+}
+
+fn reject_unless(is_so: bool) -> Verdict {
+    holds(is_so).ok_or(Reject)
+}
+
+/// What was passed on, and what the rules ask of blocks that aren't in the store.
+#[derive(Default)]
+pub struct Gossip {
+    /// The slots of the blocks that came and have no state, as they are bad or still wait.
+    pub stateless: BTreeMap<Root, u64>,
+    /// Whether the payload of a block is good, once the execution client has said it.
+    pub payloads: BTreeMap<Root, bool>,
+    /// The headers that came with parts of columns, by their blocks.
+    pub headers: BTreeMap<Root, PartialDataColumnHeader>,
+    seen: BTreeSet<Key>,
+    /// Which votes were joined.
+    joined: BTreeMap<Key, Vec<Vec<bool>>>,
+    guilty: BTreeSet<u64>,
+    preferences: BTreeMap<(u64, Root), ProposerPreferences>,
+    /// The highest bid for a slot and what it builds on, and how many each builder made.
+    bids: BTreeMap<(u64, Root, Root), (u64, BTreeMap<u64, u64>)>,
+}
+
+fn is_future(store: &Store, slot: u64, now: u64) -> bool {
+    let now = now + DISPARITY_MS;
+    now < store.genesis_ms || (now - store.genesis_ms) / store.rules.slot_ms() < slot
+}
+
+/// When a slot begins.
+fn start_ms(store: &Store, slot: u64) -> u64 {
+    slot.saturating_mul(store.rules.slot_ms()).saturating_add(store.genesis_ms)
+}
+
+/// Whether it is now one of so many slots.
+fn is_within(store: &Store, slot: u64, count: u64, now: u64) -> bool {
+    !is_future(store, slot, now) && start_ms(store, slot.saturating_add(count)).saturating_add(DISPARITY_MS) >= now
+}
+
+/// Whether these joined votes have all of the others in them.
+pub(crate) fn has_all(old: &[bool], new: &[bool]) -> bool {
+    old.len() == new.len() && old.iter().zip(new).all(|(old, new)| *old || !new)
+}
+
+fn head(store: &Store) -> Result<&BeaconState, Refusal> {
+    Ok(&store.head().and_then(|head| store.blocks.get(&head.0)).ok_or(Ignore)?.state)
+}
+
+/// Whether a signature makes its owner one of those who join the votes of so many.
+fn is_chosen(signature: &Signature, of: usize) -> bool {
+    first_u64(&sha256(signature)) % (of / AGGREGATORS).max(1) as u64 == 0
+}
+
+/// A quarter of the committee that signs in this slot.
+fn sync_members<'a>(state: &'a BeaconState, slot: u64, part: usize, rules: &Rules) -> Option<&'a [crate::types::PublicKey]> {
+    let period = |epoch| epoch / rules.epochs_per_sync_committee_period;
+    let is_now = period(state.epoch(rules)) == period(rules.epoch(slot + 1));
+    let committee = if is_now { &state.current_sync_committee } else { &state.next_sync_committee };
+    committee.pubkeys.chunks(rules.sync_committee_size / SYNC_SUBNETS).nth(part)
+}
+
+/// Whether a proposer who wants this gas limit gets this one after the parent's.
+fn is_on_the_way(parent: u64, limit: u64, wanted: u64) -> bool {
+    let most = (parent / 1024).saturating_sub(1);
+    limit == wanted.clamp(parent - most, parent.saturating_add(most))
+}
+
+/// What the hash of a payload has to be, by the header that it makes.
+fn execution_hash(envelope: &ExecutionPayloadEnvelope, rules: &Rules) -> Option<Root> {
+    let (payload, mut hashes) = (&envelope.payload, Vec::new());
+    let withdrawals: Vec<Vec<u8>> = payload.withdrawals.iter().map(|withdrawal| {
+        let (mut fields, mut whole) = (Writer::new(), Writer::new());
+        fields.u64(withdrawal.index);
+        fields.u64(withdrawal.validator_index);
+        fields.string(&withdrawal.address);
+        fields.u64(withdrawal.amount);
+        whole.list(fields);
+        whole.finish()
+    }).collect();
+    macro_rules! add {
+        ($($kind:literal $list:ident)*) => {$(
+            let mut request = vec![$kind];
+            envelope.execution_requests.$list.write(&[rules.open(0)], rules, &mut request);
+            if request.len() > 1 {
+                hashes.extend(sha256(&request));
+            }
+        )*};
+    }
+    add! { 0 deposits 1 withdrawals 2 consolidations 3 builder_deposits 4 builder_exits }
+    let mut base_fee = payload.base_fee_per_gas;
+    base_fee.reverse();
+    let header = Header {
+        fields: 23,
+        parent: payload.parent_hash,
+        ommers: no_ommers(),
+        maker: payload.fee_recipient,
+        state_root: payload.state_root,
+        transactions_root: list_root(&payload.transactions),
+        receipts_root: payload.receipts_root,
+        bloom: payload.logs_bloom,
+        difficulty: U256::ZERO,
+        number: payload.block_number,
+        gas_limit: payload.gas_limit,
+        gas_used: payload.gas_used,
+        time: payload.timestamp,
+        extra: payload.extra_data.clone(),
+        random: payload.prev_randao,
+        nonce: [0; 8],
+        base_fee: U256::from_bytes(&base_fee)?,
+        withdrawals_root: list_root(&withdrawals),
+        blob_gas_used: payload.blob_gas_used,
+        excess_blob_gas: payload.excess_blob_gas,
+        beacon_root: envelope.parent_beacon_block_root,
+        requests_hash: sha256(&hashes),
+        access_list_hash: keccak256(&payload.block_access_list),
+        slot: payload.slot_number,
+    };
+    Some(header.hash())
+}
+
+impl Gossip {
+    fn is_first(&self, key: &Key) -> Verdict {
+        ignore_unless(!self.seen.contains(key))
+    }
+
+    /// Whether nobody has joined these votes or more yet.
+    fn has_more(&self, key: &Key, bits: &[bool]) -> Verdict {
+        ignore_unless(!self.joined.get(key).is_some_and(|all| all.iter().any(|old| has_all(old, bits))))
+    }
+
+    fn known<'a>(&self, store: &'a Store, root: &Root) -> Result<&'a Known, Refusal> {
+        store.blocks.get(root).ok_or(if self.stateless.contains_key(root) { Reject } else { Ignore })
+    }
+
+    /// The header of a new block, which may come with other things. Gives the state in its slot.
+    fn proposal(&self, store: &Store, signed: &SignedBeaconBlockHeader, now: u64) -> Result<BeaconState, Refusal> {
+        let (header, finalized) = (&signed.message, &store.finalized);
+        let epoch = store.rules.epoch(header.slot);
+        let rules = store.rules.at(epoch);
+        ignore_unless(!is_future(store, header.slot, now) && header.slot > rules.start(finalized.epoch))?;
+        let (parent, state) = (self.known(store, &header.parent_root)?, head(store)?);
+        let proposer = state.validators.get(header.proposer_index as usize).ok_or(Reject)?;
+        reject_unless(is_signed(&proposer.pubkey, header, state.domain(PROPOSER, epoch, &rules), &signed.signature, &rules))?;
+        reject_unless(header.slot > parent.block.slot && store.at_epoch(header.parent_root, finalized.epoch) == Some(finalized.root))?;
+        let mut state = parent.state.clone();
+        slots(&mut state, header.slot, &store.rules).ok_or(Reject)?;
+        reject_unless(state.proposer(&rules) == Some(header.proposer_index))?;
+        Ok(state)
+    }
+
+    pub fn block(&mut self, store: &Store, signed: &SignedBeaconBlock, now: u64) -> Verdict {
+        let BeaconBlock { slot, proposer_index, parent_root, state_root, ref body } = signed.message;
+        let (epoch, key) = (store.rules.epoch(slot), ("block", [slot, proposer_index, 0], [0; 32]));
+        let rules = store.rules.at(epoch);
+        self.is_first(&key)?;
+        reject_unless(epoch < rules.attester_slashings_disabled_epoch || body.attester_slashings.is_empty())?;
+        if !rules.is_gloas {
+            let status = self.payloads.get(&parent_root);
+            ignore_unless(status != Some(&false) && (status.is_none() || !self.stateless.contains_key(&parent_root)))?;
+        }
+        let header = BeaconBlockHeader { slot, proposer_index, parent_root, state_root, body_root: body.root(&[], &rules) };
+        let state = self.proposal(store, &SignedBeaconBlockHeader { message: header, signature: signed.signature }, now)?;
+        if rules.is_gloas {
+            let (bid, builds_on) = (&body.signed_execution_payload_bid.message, store.parent(&signed.message));
+            let is_full = builds_on == Some((parent_root, FULL));
+            ignore_unless(!is_full || self.known(store, &parent_root)?.payload.is_some())?;
+            reject_unless(bid.blob_kzg_commitments.len() <= rules.most_blobs(epoch) && bid.parent_block_root == parent_root)?;
+            reject_unless(is_full || bid.parent_block_hash == state.latest_block_hash)?;
+        } else {
+            reject_unless(body.execution_payload.timestamp == start_ms(store, slot) / 1000)?;
+            reject_unless(body.blob_kzg_commitments.len() <= rules.most_blobs(epoch))?;
+        }
+        self.seen.insert(key);
+        Ok(())
+    }
+
+    /// What holds for one vote and for joined ones. Gives a state with the committees.
+    fn vote<'a>(&self, store: &'a Store, data: &AttestationData, now: u64) -> Result<Cow<'a, BeaconState>, Refusal> {
+        let epoch = store.rules.epoch(data.slot);
+        let (rules, root) = (store.rules.at(epoch), data.beacon_block_root);
+        reject_unless(data.index <= rules.is_gloas as u64)?;
+        let known = self.known(store, &root)?;
+        let is_in = |epoch| is_within(store, rules.start(epoch), rules.slots_per_epoch as u64, now);
+        ignore_unless(is_in(epoch) || is_in(epoch + 1))?;
+        reject_unless(data.target.epoch == epoch && store.at_epoch(root, epoch) == Some(data.target.root))?;
+        ignore_unless(store.at_epoch(root, store.finalized.epoch) == Some(store.finalized.root))?;
+        if data.index == 1 {
+            reject_unless(known.block.slot != data.slot)?;
+            ignore_unless(known.payload.is_some())?;
+            reject_unless(*self.payloads.get(&root).ok_or(Ignore)?)?;
+        }
+        let mut state = Cow::Borrowed(&known.state);
+        if state.epoch(&rules) < epoch {
+            slots(state.to_mut(), rules.start(epoch), &store.rules).ok_or(Reject)?;
+        }
+        Ok(state)
+    }
+
+    pub fn aggregate(&mut self, store: &Store, signed: &SignedAggregateAndProof, now: u64) -> Verdict {
+        let AggregateAndProof { aggregator_index, aggregate, selection_proof } = &signed.message;
+        let (data, bits, epoch) = (&aggregate.data, &aggregate.aggregation_bits.0, store.rules.epoch(aggregate.data.slot));
+        let rules = store.rules.at(epoch);
+        let committees: Vec<usize> = (0..aggregate.committee_bits.0.len()).filter(|at| aggregate.committee_bits.0[*at]).collect();
+        let [index] = committees[..] else { return Err(Reject) };
+        let votes = ("votes", [index as u64, 0, 0], data.root(&[], &rules));
+        let key = ("aggregator", [data.target.epoch, *aggregator_index, 0], [0; 32]);
+        self.has_more(&votes, bits)?;
+        self.is_first(&key)?;
+        let state = self.vote(store, data, now)?;
+        let committee = state.committees(data.slot, &rules).into_iter().nth(index).ok_or(Reject)?;
+        reject_unless(is_chosen(selection_proof, committee.len()) && committee.contains(aggregator_index))?;
+        let signer = &state.validators.get(*aggregator_index as usize).ok_or(Reject)?.pubkey;
+        reject_unless(is_signed(signer, &data.slot, state.domain(SELECTION_PROOF, epoch, &rules), selection_proof, &rules))?;
+        reject_unless(is_signed(signer, &signed.message, state.domain(AGGREGATE_AND_PROOF, epoch, &rules), &signed.signature, &rules))?;
+        let attesting_indices = attesters(&state, aggregate, &rules).ok_or(Reject)?;
+        let indexed = IndexedAttestation { attesting_indices, data: data.clone(), signature: aggregate.signature };
+        reject_unless(is_valid_attestation(&state, &indexed, &rules))?;
+        self.seen.insert(key);
+        self.joined.entry(votes).or_default().push(bits.clone());
+        Ok(())
+    }
+
+    pub fn attestation(&mut self, store: &Store, vote: &SingleAttestation, subnet: u64, now: u64) -> Verdict {
+        let SingleAttestation { committee_index, attester_index, data, signature } = vote;
+        let epoch = store.rules.epoch(data.slot);
+        let (rules, key) = (store.rules.at(epoch), ("attester", [data.target.epoch, *attester_index, 0], [0; 32]));
+        self.is_first(&key)?;
+        let state = self.vote(store, data, now)?;
+        let committees = state.committees(data.slot, &rules);
+        let committee = committees.get(*committee_index as usize).ok_or(Reject)?;
+        let before = committees.len() as u64 * (data.slot % rules.slots_per_epoch as u64);
+        reject_unless((before + committee_index) % SUBNETS == subnet && committee.contains(attester_index))?;
+        let signer = &state.validators.get(*attester_index as usize).ok_or(Reject)?.pubkey;
+        reject_unless(is_signed(signer, data, state.domain(ATTESTER, epoch, &rules), signature, &rules))?;
+        self.seen.insert(key);
+        Ok(())
+    }
+
+    pub fn sync_contribution(&mut self, store: &Store, signed: &SignedContributionAndProof, now: u64) -> Verdict {
+        let ContributionAndProof { aggregator_index, contribution, selection_proof } = &signed.message;
+        let SyncCommitteeContribution { slot, beacon_block_root, subcommittee_index, ref aggregation_bits, ref signature } = *contribution;
+        let (epoch, bits) = (store.rules.epoch(slot), &aggregation_bits.0);
+        let rules = store.rules.at(epoch);
+        let votes = ("sync", [slot, subcommittee_index, 0], beacon_block_root);
+        let key = ("contributor", [slot, *aggregator_index, subcommittee_index], [0; 32]);
+        self.has_more(&votes, bits)?;
+        self.is_first(&key)?;
+        ignore_unless(is_within(store, slot, 1, now))?;
+        reject_unless(bits.contains(&true) && is_chosen(selection_proof, bits.len()))?;
+        let state = head(store)?;
+        let signer = &state.validators.get(*aggregator_index as usize).ok_or(Reject)?.pubkey;
+        let members = sync_members(state, slot, subcommittee_index as usize, &rules).ok_or(Reject)?;
+        reject_unless(members.contains(signer))?;
+        let selection = SyncAggregatorSelectionData { slot, subcommittee_index };
+        reject_unless(is_signed(signer, &selection, state.domain(SYNC_SELECTION_PROOF, epoch, &rules), selection_proof, &rules))?;
+        reject_unless(is_signed(signer, &signed.message, state.domain(CONTRIBUTION_AND_PROOF, epoch, &rules), &signed.signature, &rules))?;
+        let voters = members.iter().zip(bits).filter(|(_, bit)| **bit).map(|(key, _)| PublicKey::from_bytes(key));
+        let voters = voters.collect::<Option<Vec<PublicKey>>>().ok_or(Reject)?;
+        let root = signing_root(&beacon_block_root, state.domain(SYNC_COMMITTEE, epoch, &rules), &rules);
+        reject_unless(bls::verify_joined(&voters.iter().collect::<Vec<_>>(), &root, signature))?;
+        self.seen.insert(key);
+        self.joined.entry(votes).or_default().push(bits.clone());
+        Ok(())
+    }
+
+    pub fn sync_message(&mut self, store: &Store, message: &SyncCommitteeMessage, subnet: u64, now: u64) -> Verdict {
+        let SyncCommitteeMessage { slot, ref beacon_block_root, validator_index, ref signature } = *message;
+        let (epoch, key) = (store.rules.epoch(slot), ("sync member", [slot, validator_index, subnet], [0; 32]));
+        let rules = store.rules.at(epoch);
+        self.is_first(&key)?;
+        ignore_unless(is_within(store, slot, 1, now))?;
+        let state = head(store)?;
+        let signer = &state.validators.get(validator_index as usize).ok_or(Reject)?.pubkey;
+        reject_unless(sync_members(state, slot, subnet as usize, &rules).is_some_and(|members| members.contains(signer)))?;
+        reject_unless(is_signed(signer, beacon_block_root, state.domain(SYNC_COMMITTEE, epoch, &rules), signature, &rules))?;
+        self.seen.insert(key);
+        Ok(())
+    }
+
+    pub fn proposer_slashing(&mut self, store: &Store, slashing: &ProposerSlashing) -> Verdict {
+        let key = ("slashed proposer", [slashing.signed_header_1.message.proposer_index, 0, 0], [0; 32]);
+        self.is_first(&key)?;
+        let state = head(store)?;
+        guilty_proposer(state, slashing, &store.rules.at(state.epoch(&store.rules))).ok_or(Reject)?;
+        self.seen.insert(key);
+        Ok(())
+    }
+
+    pub fn attester_slashing(&mut self, store: &Store, slashing: &AttesterSlashing, now: u64) -> Verdict {
+        let rules = &store.rules;
+        ignore_unless(is_future(store, rules.start(rules.attester_slashings_disabled_epoch), now))?;
+        let other: BTreeSet<&u64> = slashing.attestation_2.attesting_indices.iter().collect();
+        ignore_unless(slashing.attestation_1.attesting_indices.iter().any(|at| other.contains(at) && !self.guilty.contains(at)))?;
+        let state = head(store)?;
+        let epoch = state.epoch(rules);
+        let guilty = both_guilty(state, slashing, &rules.at(epoch)).ok_or(Reject)?;
+        reject_unless(guilty.iter().any(|at| state.validators[*at as usize].is_slashable(epoch)))?;
+        self.guilty.extend(guilty);
+        Ok(())
+    }
+
+    pub fn voluntary_exit(&mut self, store: &Store, signed: &SignedVoluntaryExit, now: u64) -> Verdict {
+        let VoluntaryExit { epoch, validator_index } = signed.message;
+        let key = ("exit", [validator_index, 0, 0], [0; 32]);
+        self.is_first(&key)?;
+        ignore_unless(!is_future(store, store.rules.start(epoch), now))?;
+        let state = head(store)?;
+        let (validator, epoch) = (state.validators.get(validator_index as usize).ok_or(Reject)?, state.epoch(&store.rules));
+        ignore_unless(validator.exit_epoch == FAR_FUTURE && state.leaving(validator_index) == 0)?;
+        reject_unless(validator.may_leave(epoch, &store.rules))?;
+        let domain = domain(VOLUNTARY_EXIT, store.rules.capella_fork_version, state.genesis_validators_root, &store.rules);
+        reject_unless(is_signed(&validator.pubkey, &signed.message, domain, &signed.signature, &store.rules))?;
+        self.seen.insert(key);
+        Ok(())
+    }
+
+    pub fn bls_to_execution_change(&mut self, store: &Store, change: &SignedBLSToExecutionChange) -> Verdict {
+        let key = ("address", [change.message.validator_index, 0, 0], [0; 32]);
+        self.is_first(&key)?;
+        may_change_address(head(store)?, change, &store.rules).ok_or(Reject)?;
+        self.seen.insert(key);
+        Ok(())
+    }
+
+    pub fn column(&mut self, store: &Store, sidecar: &DataColumnSidecar, subnet: u64, now: u64) -> Verdict {
+        let (header, index) = (&sidecar.signed_block_header.message, sidecar.index);
+        // Fulu's form has a header, and Gloas's the slot by itself.
+        let slot = header.slot.max(sidecar.slot);
+        let rules = store.rules.at(store.rules.epoch(slot));
+        let key = ("column", [header.slot, header.proposer_index, index], sidecar.beacon_block_root);
+        self.is_first(&key)?;
+        reject_unless(index < COLUMNS && index == subnet)?;
+        if rules.is_gloas {
+            ignore_unless(!is_future(store, slot, now))?;
+            let block = &self.known(store, &sidecar.beacon_block_root)?.block;
+            let commitments = &block.body.signed_execution_payload_bid.message.blob_kzg_commitments;
+            reject_unless(slot == block.slot && are_cells_proved(index, commitments, &sidecar.column, &sidecar.kzg_proofs))?;
+        } else {
+            self.proposal(store, &sidecar.signed_block_header, now)?;
+            reject_unless(is_of_block(sidecar, &header.root(&[], &rules), &rules))?;
+        }
+        self.seen.insert(key);
+        Ok(())
+    }
+
+    /// Some cells of a column. In Fulu's form there may be the header of the block with them.
+    pub fn cells(&mut self, store: &Store, sidecar: &PartialDataColumnSidecar, group: &PartialDataColumnGroupID, column: u64, now: u64) -> Verdict {
+        let (bits, root) = (&sidecar.cells_present_bitmap.0, &group.beacon_block_root);
+        let count = bits.iter().filter(|bit| **bit).count();
+        reject_unless(count > 0 || !sidecar.header.is_empty())?;
+        reject_unless(sidecar.partial_column.len() == count && sidecar.kzg_proofs.len() == count)?;
+        let all = if store.rules.at(store.rules.epoch(group.slot)).is_gloas {
+            let block = &self.known(store, root)?.block;
+            reject_unless(group.slot == block.slot)?;
+            &block.body.signed_execution_payload_bid.message.blob_kzg_commitments
+        } else {
+            if let Some(header) = sidecar.header.first() {
+                let block = &header.signed_block_header.message;
+                reject_unless(self.headers.get(root).is_none_or(|old| old == header) && block.root(&[], &store.rules) == *root)?;
+                self.proposal(store, &header.signed_block_header, now)?;
+                reject_unless(are_in_block(&header.kzg_commitments, block, &header.kzg_commitments_inclusion_proof, &store.rules))?;
+                self.headers.insert(*root, header.clone());
+            }
+            if count == 0 {
+                return Ok(());
+            }
+            let header = self.headers.get(root).ok_or(Ignore)?;
+            let slot = header.signed_block_header.message.slot;
+            ignore_unless(!is_future(store, slot, now) && slot > store.rules.start(store.finalized.epoch))?;
+            &header.kzg_commitments
+        };
+        reject_unless(bits.len() == all.len())?;
+        let commitments: Vec<_> = all.iter().zip(bits).filter(|(_, bit)| **bit).map(|(commitment, _)| *commitment).collect();
+        reject_unless(are_cells_proved(column, &commitments, &sidecar.partial_column, &sidecar.kzg_proofs))
+    }
+
+    pub fn payload(&mut self, store: &Store, signed: &SignedExecutionPayloadEnvelope) -> Verdict {
+        let ExecutionPayloadEnvelope { payload, builder_index, beacon_block_root, .. } = &signed.message;
+        let key = ("payload", [*builder_index, 0, 0], *beacon_block_root);
+        self.is_first(&key)?;
+        let known = self.known(store, beacon_block_root)?;
+        ignore_unless(payload.slot_number >= store.rules.start(store.finalized.epoch))?;
+        // The least that a transaction costs.
+        let most = store.most_gas(&known.block) / 4096;
+        reject_unless(payload.transactions.len() as u64 <= most && payload.transactions.iter().all(|transaction| !transaction.is_empty()))?;
+        reject_unless(is_valid_envelope(&known.state, signed, &store.rules.at(store.rules.epoch(known.block.slot))))?;
+        reject_unless(execution_hash(&signed.message, &store.rules.at(store.rules.epoch(known.block.slot))) == Some(payload.block_hash))?;
+        self.seen.insert(key);
+        Ok(())
+    }
+
+    pub fn payload_vote(&mut self, store: &Store, message: &PayloadAttestationMessage, now: u64) -> Verdict {
+        let slot = message.data.slot;
+        let (rules, key) = (store.rules.at(store.rules.epoch(slot)), ("payload vote", [slot, message.validator_index, 0], [0; 32]));
+        reject_unless(rules.is_gloas)?;
+        self.is_first(&key)?;
+        ignore_unless(is_within(store, slot, 1, now))?;
+        let known = self.known(store, &message.data.beacon_block_root)?;
+        ignore_unless(known.block.slot == slot)?;
+        is_payload_vote(&known.state, message, &rules).ok_or(Reject)?;
+        self.seen.insert(key);
+        Ok(())
+    }
+
+    pub fn preferences(&mut self, store: &Store, signed: &SignedProposerPreferences, now: u64) -> Verdict {
+        let ProposerPreferences { dependent_root, proposal_slot, validator_index, .. } = signed.message;
+        let (epoch, key) = (store.rules.epoch(proposal_slot), (proposal_slot, dependent_root));
+        let rules = store.rules.at(epoch);
+        ignore_unless(!self.preferences.contains_key(&key) && rules.is_gloas)?;
+        let first = rules.start(epoch.saturating_sub(1));
+        ignore_unless(is_future(store, proposal_slot, now) || now <= start_ms(store, proposal_slot).saturating_add(DISPARITY_MS))?;
+        ignore_unless(!is_future(store, first, now))?;
+        let known = self.known(store, &dependent_root).or(Err(Ignore))?;
+        let last = first.saturating_sub(1);
+        reject_unless(known.block.slot <= last)?;
+        let is_before = |block: &BeaconBlock| block.parent_root == dependent_root && block.slot > last;
+        ignore_unless(store.head().is_some_and(|head| head.0 == dependent_root) || store.blocks.values().any(|known| is_before(&known.block)))?;
+        let mut state = Cow::Borrowed(&known.state);
+        if state.slot < first {
+            slots(state.to_mut(), first, &store.rules).ok_or(Reject)?;
+        }
+        reject_unless(state.proposer_lookahead.get((proposal_slot - first) as usize) == Some(&validator_index))?;
+        let signer = &state.validators.get(validator_index as usize).ok_or(Reject)?.pubkey;
+        let domain = domain(PROPOSER_PREFERENCES, rules.gloas_fork_version, state.genesis_validators_root, &rules);
+        reject_unless(is_signed(signer, &signed.message, domain, &signed.signature, &rules))?;
+        self.preferences.insert(key, signed.message.clone());
+        Ok(())
+    }
+
+    pub fn bid(&mut self, store: &Store, signed: &SignedExecutionPayloadBid, now: u64) -> Verdict {
+        let bid = &signed.message;
+        let (slot, epoch, parent) = (bid.slot, store.rules.epoch(bid.slot), bid.parent_block_root);
+        let (rules, key) = (store.rules.at(epoch), (slot, bid.parent_block_hash, parent));
+        ignore_unless(self.bids.get(&key).is_none_or(|(highest, _)| bid.value > *highest))?;
+        // Not before the votes on the payload of the slot before.
+        ignore_unless(slot > 0 && (is_within(store, slot, 1, now) || is_within(store, slot - 1, 1, now)))?;
+        ignore_unless(now >= start_ms(store, slot - 1) + rules.part_of_slot(7500))?;
+        reject_unless(bid.execution_payment == 0 && bid.block_hash != bid.parent_block_hash && bid.blob_kzg_commitments.len() <= rules.most_blobs(epoch))?;
+        let is_later = |before: u64| reject_unless(slot > before);
+        if let Some(before) = self.stateless.get(&parent) {
+            is_later(*before)?;
+            return Err(Ignore);
+        }
+        let known = store.blocks.get(&parent).ok_or(Ignore)?;
+        is_later(known.block.slot)?;
+        let now_epoch = known.state.epoch(&rules);
+        ignore_unless(epoch <= now_epoch + 1)?;
+        let dependent = store.ancestor((parent, PENDING), rules.start(epoch.saturating_sub(1)).saturating_sub(1)).ok_or(Ignore)?.0;
+        let wanted = self.preferences.get(&(slot, dependent)).ok_or(Ignore)?;
+        ignore_unless(bid.fee_recipient == wanted.fee_recipient)?;
+        let is_built_on = |known: &&Known| known.payload.is_some() && known.hash() == bid.parent_block_hash;
+        let (gas_limit, _) = store.blocks.values().find(is_built_on).and_then(|known| known.payload.as_ref()).ok_or(Ignore)?;
+        ignore_unless(is_on_the_way(*gas_limit, bid.gas_limit, wanted.target_gas_limit) && self.goes_with_head(store, bid).unwrap_or(false))?;
+        reject_unless(bid.prev_randao == known.state.randao_mix(now_epoch, &rules))?;
+        let mut state = known.state.clone();
+        slots(&mut state, slot, &store.rules).ok_or(Reject)?;
+        let builder = state.builders.get(bid.builder_index as usize).ok_or(Reject)?;
+        reject_unless(builder.version == 0 && is_active(&state, builder))?;
+        let (promised, count) = (promised(&state, bid.builder_index), self.bids.get(&key).and_then(|(_, counts)| counts.get(&bid.builder_index)));
+        ignore_unless(*count.unwrap_or(&0) < builder.balance.saturating_sub(promised) / INCREMENT)?;
+        ignore_unless(builder.balance.checked_sub(INCREMENT + promised).is_some_and(|free| free >= bid.value))?;
+        if let Some((_, exits)) = known.payload.as_ref().filter(|_| bid.parent_block_hash == state.latest_execution_payload_bid.block_hash) {
+            ignore_unless(!exits.iter().any(|exit| exit.pubkey == builder.pubkey && exit.source_address == builder.execution_address))?;
+        }
+        reject_unless(is_signed(&builder.pubkey, bid, state.domain(BUILDER, epoch, &rules), &signed.signature, &rules))?;
+        let (highest, counts) = self.bids.entry(key).or_default();
+        *highest = bid.value;
+        *counts.entry(bid.builder_index).or_default() += 1;
+        Ok(())
+    }
+
+    /// Whether the proposer may build this on the head, or instead of it.
+    fn goes_with_head(&self, store: &Store, bid: &ExecutionPayloadBid) -> Option<bool> {
+        let head = store.head()?;
+        let known = store.blocks.get(&head.0)?;
+        let (block, before) = (&known.block, known.block.body.signed_execution_payload_bid.message.parent_block_hash);
+        if bid.parent_block_root == block.parent_root && bid.parent_block_hash == before {
+            return Some(block.slot + 1 == bid.slot && (!known.is_timely[0] || store.has_twin(block)));
+        }
+        let is_against = |of: usize| known.votes.iter().flatten().filter(|vote| !vote[of]).count() > known.votes.len() / 2;
+        let is_full = head.1 != EMPTY && (block.slot + 1 != bid.slot || !(is_against(0) || is_against(1)));
+        Some(bid.parent_block_root == head.0 && bid.parent_block_hash == if is_full { known.hash() } else { before })
+    }
+}
+
+/// The groups of columns that a node keeps (EIP-7594), of 128.
+pub fn custody_groups(node: Root, count: usize) -> Option<Vec<u64>> {
+    holds(count <= COLUMNS as usize)?;
+    let (mut groups, mut at) = (BTreeSet::new(), node);
+    while groups.len() < count {
+        groups.insert(first_u64(&sha256(&at)) % COLUMNS);
+        // The number is little-endian, and starts again after the last.
+        for byte in &mut at {
+            *byte = byte.wrapping_add(1);
+            if *byte != 0 {
+                break;
+            }
+        }
+    }
+    Some(groups.into_iter().collect())
+}

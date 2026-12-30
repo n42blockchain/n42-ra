@@ -18,16 +18,32 @@ pub const PENDING: u8 = 2;
 /// A block, and what is taken of its payload.
 pub type Node = (Root, u8);
 
-struct Known {
-    block: BeaconBlock,
-    state: BeaconState,
+pub(crate) struct Known {
+    pub(crate) block: BeaconBlock,
+    pub(crate) state: BeaconState,
     /// Whether it came in its slot, before the votes for blocks and before those for payloads.
-    is_timely: [bool; 2],
+    pub(crate) is_timely: [bool; 2],
     /// What is justified if its epoch ended with it.
     justified: Checkpoint,
-    has_payload: bool,
+    /// The gas limit of its payload, and the builders that want to leave by it, once it came.
+    pub(crate) payload: Option<(u64, Vec<BuilderExitRequest>)>,
     /// Of each member of the payload committee, whether the payload came in time, and whether its data did.
-    votes: Vec<Option<[bool; 2]>>,
+    pub(crate) votes: Vec<Option<[bool; 2]>>,
+}
+
+impl Known {
+    /// The hash of the payload that a block since Gloas promises.
+    pub(crate) fn hash(&self) -> Root {
+        self.block.body.signed_execution_payload_bid.message.block_hash
+    }
+}
+
+/// Whether a member of the payload committee signed this.
+pub(crate) fn is_payload_vote(state: &BeaconState, message: &PayloadAttestationMessage, rules: &Rules) -> Option<()> {
+    let PayloadAttestationMessage { validator_index, data, signature } = message;
+    holds(state.kept_payload_committee(data.slot, rules)?.contains(validator_index))?;
+    let key = &state.validators.get(*validator_index as usize)?.pubkey;
+    holds(is_signed(key, data, state.domain(PTC_ATTESTER, rules.epoch(data.slot), rules), signature, rules))
 }
 
 struct Vote {
@@ -37,7 +53,7 @@ struct Vote {
 }
 
 pub struct Store {
-    rules: Rules,
+    pub(crate) rules: Rules,
     pub time_ms: u64,
     pub genesis_ms: u64,
     pub justified: Checkpoint,
@@ -48,7 +64,7 @@ pub struct Store {
     /// The first block that came in time in this slot, or zero.
     pub boosted: Root,
     equivocating: BTreeSet<u64>,
-    blocks: BTreeMap<Root, Known>,
+    pub(crate) blocks: BTreeMap<Root, Known>,
     /// The states at the start of the epochs that are voted for.
     targets: BTreeMap<(u64, Root), BeaconState>,
     votes: BTreeMap<u64, Vote>,
@@ -77,7 +93,7 @@ impl Store {
             boosted: [0; 32],
             equivocating: BTreeSet::new(),
             targets: BTreeMap::from([((start.epoch, root), state.clone())]),
-            blocks: BTreeMap::from([(root, Known { block, state, is_timely: [true; 2], justified: start, has_payload: false, votes: vec![None; rules.ptc_size] })]),
+            blocks: BTreeMap::from([(root, Known { block, state, is_timely: [true; 2], justified: start, payload: None, votes: vec![None; rules.ptc_size] })]),
             votes: BTreeMap::new(),
         })
     }
@@ -95,7 +111,7 @@ impl Store {
     }
 
     /// The node that a block builds on.
-    fn parent(&self, block: &BeaconBlock) -> Option<Node> {
+    pub(crate) fn parent(&self, block: &BeaconBlock) -> Option<Node> {
         let parent = &self.blocks.get(&block.parent_root)?.block;
         let hash = |block: &BeaconBlock| block.body.signed_execution_payload_bid.message.clone();
         let status = match self.is_gloas(parent) {
@@ -106,7 +122,7 @@ impl Store {
         Some((block.parent_root, status))
     }
 
-    fn ancestor(&self, mut node: Node, slot: u64) -> Option<Node> {
+    pub(crate) fn ancestor(&self, mut node: Node, slot: u64) -> Option<Node> {
         loop {
             let block = &self.blocks.get(&node.0)?.block;
             if block.slot <= slot {
@@ -122,7 +138,7 @@ impl Store {
     }
 
     /// The last block before this epoch or at its start.
-    fn at_epoch(&self, root: Root, epoch: u64) -> Option<Root> {
+    pub(crate) fn at_epoch(&self, root: Root, epoch: u64) -> Option<Root> {
         Some(self.ancestor((root, PENDING), self.rules.start(epoch))?.0)
     }
 
@@ -193,7 +209,7 @@ impl Store {
     fn is_backed(&self, root: &Root) -> bool {
         let Some(known) = self.blocks.get(root) else { return false };
         let has_most = |of: usize| known.votes.iter().flatten().filter(|vote| vote[of]).count() > known.votes.len() / 2;
-        known.has_payload
+        known.payload.is_some()
             && ((has_most(0) && has_most(1))
                 || self.blocks.get(&self.boosted).is_none_or(|boosted| boosted.block.parent_root != *root || self.parent(&boosted.block) == Some((*root, FULL))))
     }
@@ -206,7 +222,7 @@ impl Store {
                 children.entry(parent).or_default().push((*root, PENDING));
             }
             if self.is_gloas(&known.block) {
-                let payloads = if known.has_payload { vec![(*root, EMPTY), (*root, FULL)] } else { vec![(*root, EMPTY)] };
+                let payloads = if known.payload.is_some() { vec![(*root, EMPTY), (*root, FULL)] } else { vec![(*root, EMPTY)] };
                 children.insert((*root, PENDING), payloads);
             }
         }
@@ -276,6 +292,23 @@ impl Store {
         Some(head)
     }
 
+    /// Whether its proposer made two for the slot.
+    pub(crate) fn has_twin(&self, block: &BeaconBlock) -> bool {
+        self.blocks.values().filter(|other| other.block.slot == block.slot && other.block.proposer_index == block.proposer_index).count() > 1
+    }
+
+    /// The highest gas limit that the payload of a block may have, by the last payload before it. Without one it is the block's own.
+    pub(crate) fn most_gas(&self, block: &BeaconBlock) -> u64 {
+        let mut before = block;
+        while let Some(known) = self.blocks.get(&before.parent_root) {
+            if let (Some((limit, _)), Some((_, FULL))) = (&known.payload, self.parent(before)) {
+                return limit.saturating_add((limit / 1024).saturating_sub(1));
+            }
+            before = &known.block;
+        }
+        block.body.signed_execution_payload_bid.message.gas_limit
+    }
+
     /// What a proposer of this slot builds on: the head, or what is before it if the head came late and has few votes.
     pub fn proposer_head(&self, head: Node, slot: u64) -> Option<Node> {
         let (known, balances) = (self.blocks.get(&head.0)?, self.balances()?);
@@ -294,8 +327,7 @@ impl Store {
             && is_in_time
             && before.block.slot + 1 == block.slot
             && self.score((parent.0, PENDING), &balances) > self.committee_part(160)?;
-        let twins = self.blocks.values().filter(|other| other.block.slot == block.slot && other.block.proposer_index == block.proposer_index).count();
-        Some(if is_late || twins > 1 { parent } else { head })
+        Some(if is_late || self.has_twin(block) { parent } else { head })
     }
 
     pub fn on_tick(&mut self, time_ms: u64) -> Option<()> {
@@ -322,7 +354,7 @@ impl Store {
             return Some(());
         }
         let before = self.blocks.get(&block.parent_root)?;
-        holds(self.parent(block)?.1 != FULL || before.has_payload)?;
+        holds(self.parent(block)?.1 != FULL || before.payload.is_some())?;
         holds(self.slot() >= block.slot && block.slot > rules.start(self.finalized.epoch))?;
         holds(self.at_epoch(block.parent_root, self.finalized.epoch) == Some(self.finalized.root))?;
         holds(rules.epoch(block.slot) < rules.attester_slashings_disabled_epoch || block.body.attester_slashings.is_empty())?;
@@ -345,7 +377,7 @@ impl Store {
             raise(&mut self.justified, &justified);
             raise(&mut self.finalized, &finalized);
         }
-        self.blocks.insert(root, Known { block: block.clone(), state, is_timely, justified, has_payload: false, votes: vec![None; rules.ptc_size] });
+        self.blocks.insert(root, Known { block: block.clone(), state, is_timely, justified, payload: None, votes: vec![None; rules.ptc_size] });
         // Only a block with the same committees as the head gets the boost.
         let decided = |root| Some(self.ancestor((root, PENDING), rules.start(epoch.saturating_sub(1)).saturating_sub(1))?.0);
         if is_timely[0] && self.boosted == [0; 32] && decided(head) == decided(root) {
@@ -401,7 +433,7 @@ impl Store {
         let known = self.blocks.get(&data.beacon_block_root)?;
         holds(known.block.slot <= data.slot)?;
         if now.is_gloas {
-            holds(data.index == 0 || (data.index == 1 && known.block.slot < data.slot && known.has_payload))?;
+            holds(data.index == 0 || (data.index == 1 && known.block.slot < data.slot && known.payload.is_some()))?;
         }
         holds(self.at_epoch(data.beacon_block_root, target.epoch) == Some(target.root))?;
         let place = (target.epoch, target.root);
@@ -437,23 +469,22 @@ impl Store {
         let known = self.blocks.get_mut(&signed.message.beacon_block_root)?;
         let now = rules.at(rules.epoch(known.block.slot));
         holds(is_data_here && is_payload_good && is_valid_envelope(&known.state, signed, &now))?;
-        known.has_payload = true;
+        known.payload = Some((signed.message.payload.gas_limit, signed.message.execution_requests.builder_exits.clone()));
         Some(())
     }
 
     /// A member of the payload committee says whether the payload and its data came in time.
     pub fn on_payload_vote(&mut self, message: &PayloadAttestationMessage) -> Option<()> {
-        let PayloadAttestationMessage { validator_index, data, signature } = message;
+        let PayloadAttestationMessage { validator_index, data, .. } = message;
         let (rules, slot) = (self.rules, self.slot());
         let known = self.blocks.get_mut(&data.beacon_block_root)?;
         if data.slot != known.state.slot {
             return Some(());
         }
         let now = rules.at(rules.epoch(data.slot));
+        holds(data.slot == slot)?;
+        is_payload_vote(&known.state, message, &now)?;
         let committee = known.state.kept_payload_committee(data.slot, &now)?;
-        holds(committee.contains(validator_index) && data.slot == slot)?;
-        let key = &known.state.validators.get(*validator_index as usize)?.pubkey;
-        holds(is_signed(key, data, known.state.domain(PTC_ATTESTER, rules.epoch(data.slot), &now), signature, &now))?;
         for (vote, _) in known.votes.iter_mut().zip(committee).filter(|(_, at)| *at == validator_index) {
             *vote = Some([data.payload_present, data.blob_data_available]);
         }
