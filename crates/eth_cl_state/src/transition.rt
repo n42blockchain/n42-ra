@@ -1,0 +1,105 @@
+//! From block to block, through empty slots, epochs and forks.
+
+use crate::rules::Rules;
+use crate::ssz::{Bits, Ssz};
+use crate::state::*;
+use crate::types::*;
+use crate::{block, epoch};
+
+/// A state after the slots up to this block's, and the block. `is_payload_good` is as in `block::process`.
+pub fn apply(state: &mut BeaconState, signed: &SignedBeaconBlock, is_payload_good: bool, rules: &Rules) -> Option<()> {
+    let SignedBeaconBlock { message, signature } = signed;
+    slots(state, message.slot, rules)?;
+    let (epoch, rules) = (state.epoch(rules), rules.at(state.epoch(rules)));
+    let key = &state.validators.get(message.proposer_index as usize)?.pubkey;
+    holds(is_signed(key, message, state.domain(PROPOSER, epoch, &rules), signature, &rules))?;
+    block::process(state, message, is_payload_good, &rules)?;
+    holds(message.state_root == state.root(&[], &rules))
+}
+
+pub fn slots(state: &mut BeaconState, slot: u64, rules: &Rules) -> Option<()> {
+    holds(state.slot < slot)?;
+    while state.slot < slot {
+        let now = rules.at(state.epoch(rules));
+        let kept = now.slots_per_historical_root;
+        let (at, root) = (state.slot as usize % kept, state.root(&[], &now));
+        state.state_roots[at] = root;
+        if state.latest_block_header.state_root == [0; 32] {
+            state.latest_block_header.state_root = root;
+        }
+        state.block_roots[at] = state.latest_block_header.root(&[], &now);
+        if now.is_gloas {
+            state.execution_payload_availability.0[(at + 1) % kept] = false;
+        }
+        let is_last = (state.slot + 1) % now.slots_per_epoch as u64 == 0;
+        if is_last {
+            epoch::process(state, &now)?;
+        }
+        state.slot += 1;
+        if is_last {
+            let next = rules.at(state.epoch(rules));
+            if now.is_electra && !next.is_electra {
+                to_fulu(state, &next)?;
+            }
+            if !now.is_gloas && next.is_gloas {
+                to_gloas(state, &next)?;
+            }
+        }
+    }
+    Some(())
+}
+
+fn change_version(state: &mut BeaconState, current_version: Version, rules: &Rules) {
+    state.fork = Fork { previous_version: state.fork.current_version, current_version, epoch: state.epoch(rules) };
+}
+
+/// The rules are those of the new fork, here and below.
+pub fn to_fulu(state: &mut BeaconState, rules: &Rules) -> Option<()> {
+    change_version(state, rules.fulu_fork_version, rules);
+    let epoch = state.epoch(rules);
+    state.proposer_lookahead = [state.proposers(epoch, rules)?, state.proposers(epoch + 1, rules)?].concat();
+    Some(())
+}
+
+pub fn to_gloas(state: &mut BeaconState, rules: &Rules) -> Option<()> {
+    change_version(state, rules.gloas_fork_version, rules);
+    let (header, slots) = (std::mem::replace(&mut state.latest_execution_payload_header, ExecutionPayloadHeader::blank()), rules.slots_per_epoch);
+    state.latest_block_hash = header.block_hash;
+    state.latest_execution_payload_bid = ExecutionPayloadBid {
+        parent_block_hash: header.parent_hash,
+        parent_block_root: state.latest_block_header.parent_root,
+        block_hash: header.block_hash,
+        prev_randao: header.prev_randao,
+        gas_limit: header.gas_limit,
+        builder_index: block::SELF_BUILD,
+        slot: state.latest_block_header.slot,
+        execution_requests_root: ExecutionRequests::blank().root(&[], rules),
+        ..ExecutionPayloadBid::blank()
+    };
+    let kept = rules.slots_per_historical_root;
+    state.execution_payload_availability = Bits((0..kept).map(|at| at != state.slot as usize % kept).collect());
+    state.builder_pending_payments = vec![BuilderPendingPayment::blank(); 2 * slots];
+    let start = rules.start(state.epoch(rules));
+    let committees = (start..start + 2 * slots as u64).map(|slot| state.payload_committee(slot, rules)).collect::<Option<Vec<_>>>()?;
+    state.ptc_window = [vec![vec![0; rules.ptc_size]; slots], committees].concat();
+    builders_from_deposits(state, rules)
+}
+
+/// Those that paid for a builder before the fork get it now.
+fn builders_from_deposits(state: &mut BeaconState, rules: &Rules) -> Option<()> {
+    for deposit in std::mem::take(&mut state.pending_deposits) {
+        let PendingDeposit { ref pubkey, ref withdrawal_credentials, amount, slot, .. } = deposit;
+        let is_for_builder = withdrawal_credentials[0] == block::BUILDER_PREFIX;
+        if !is_for_builder {
+            state.pending_deposits.push(deposit);
+        } else if let Some(builder) = state.builders.iter_mut().find(|builder| builder.pubkey == *pubkey) {
+            builder.balance = builder.balance.checked_add(amount)?;
+        } else if is_deposit_signed(&deposit, rules) {
+            state.add_builder(*pubkey, withdrawal_credentials, amount, rules.epoch(slot), rules);
+        } else if state.validator_with(pubkey).is_some() || state.pending_deposits.iter().any(|other| other.pubkey == *pubkey && is_deposit_signed(other, rules)) {
+            // It adds to what a validator has.
+            state.pending_deposits.push(deposit);
+        }
+    }
+    Some(())
+}
