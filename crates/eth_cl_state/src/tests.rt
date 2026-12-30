@@ -4,9 +4,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::transition::{apply, slots, to_fulu, to_gloas};
 use crate::{block, epoch};
 use crate::rules::{Rules, MAINNET, MINIMAL};
-use crate::ssz::{Bits, Shape, Ssz};
+use crate::ssz::{branch_root, Bits, Shape, Ssz};
 use crate::state::queue;
 use crate::types::*;
 
@@ -140,7 +141,7 @@ macro_rules! vectors {
 
             #[test]
             fn minimal_gloas() {
-                each("minimal/gloas", stringify!($runner), $b, |kind, case| $check(kind, case, &Rules { is_gloas: true, ..MINIMAL }));
+                each("minimal/gloas", stringify!($runner), $b, |kind, case| $check(kind, case, &Rules { gloas_fork_epoch: 0, ..MINIMAL }.at(0)));
             }
 
             #[test]
@@ -150,7 +151,7 @@ macro_rules! vectors {
 
             #[test]
             fn mainnet_gloas() {
-                each("mainnet/gloas", stringify!($runner), $d, |kind, case| $check(kind, case, &Rules { is_gloas: true, ..MAINNET }));
+                each("mainnet/gloas", stringify!($runner), $d, |kind, case| $check(kind, case, &Rules { gloas_fork_epoch: 0, ..MAINNET }.at(0)));
             }
         }
     )*};
@@ -160,6 +161,12 @@ vectors! {
     ssz_static: check_kind 7380 9065 300 451;
     epoch_processing: check_step 158 176 143 158;
     operations: check_operation 373 460 337 419;
+    rewards: check_rewards 46 46 46 46;
+    sanity: check_blocks 103 105 91 90;
+    finality: check_blocks 5 5 5 5;
+    random: check_blocks 16 16 16 16;
+    fork: check_fork 20 47 18 45;
+    transition: check_blocks 31 37 25 29;
 }
 
 fn check_step(kind: &str, case: &Path, rules: &Rules) {
@@ -188,12 +195,7 @@ fn operate(kind: &str, case: &Path, state: &mut BeaconState, rules: &Rules) -> O
     }
     match kind {
         "attestation" => {
-            let slot = if rules.is_gloas {
-                let meta = text("meta.yaml");
-                meta.split("parent_slot: ").nth(1).unwrap().split([',', '}']).next().unwrap().parse().unwrap()
-            } else {
-                0
-            };
+            let slot = if rules.is_gloas { number(&text("meta.yaml"), "parent_slot").unwrap() } else { 0 };
             block::attestation(state, &load(&case.join("attestation.ssz_snappy"), rules).unwrap(), slot, rules)
         }
         "attester_slashing" => with!(block::attester_slashing),
@@ -220,6 +222,71 @@ fn operate(kind: &str, case: &Path, state: &mut BeaconState, rules: &Rules) -> O
         }
         _ => panic!("no operation {kind}"),
     }
+}
+
+/// The number after a name in a line of YAML.
+fn number(text: &str, name: &str) -> Option<u64> {
+    text.split(&format!("{name}: ")).nth(1)?.split([',', '}']).next()?.parse().ok()
+}
+
+/// The reward and the penalty of each validator, for each reason.
+fn check_rewards(_: &str, case: &Path, rules: &Rules) {
+    let state = load(&case.join("pre.ssz_snappy"), rules).unwrap();
+    for (name, deltas) in ["source", "target", "head", "inactivity_penalty"].iter().zip(epoch::deltas(&state, rules)) {
+        let (rewards, penalties): (Vec<u64>, Vec<u64>) = deltas.into_iter().unzip();
+        let mut bytes = [8u32.to_le_bytes(), (8 + 8 * rewards.len() as u32).to_le_bytes()].concat();
+        bytes.extend(rewards.iter().chain(&penalties).flat_map(|amount| amount.to_le_bytes()));
+        let wanted = wire::snappy::expand(&fs::read(case.join(format!("{name}_deltas.ssz_snappy"))).unwrap(), 1 << 28).unwrap();
+        assert!(bytes == wanted, "{case:?}: other {name} deltas");
+    }
+}
+
+/// Blocks one after the other, of which only the last may be refused. In between there may be the fork to these rules.
+fn check_blocks(kind: &str, case: &Path, rules: &Rules) {
+    if kind == "slots" {
+        let mut state: BeaconState = load(&case.join("pre.ssz_snappy"), rules).unwrap();
+        let count: u64 = fs::read_to_string(case.join("slots.yaml")).unwrap().lines().next().unwrap().parse().unwrap();
+        let slot = state.slot + count;
+        return compare(case, "post.ssz_snappy", slots(&mut state, slot, rules).map(|_| state), rules);
+    }
+    let meta = fs::read_to_string(case.join("meta.yaml")).unwrap();
+    let forks = match number(&meta, "fork_epoch") {
+        None => *rules,
+        Some(epoch) if rules.is_gloas => Rules { gloas_fork_epoch: epoch, ..*rules },
+        Some(epoch) => Rules { fulu_fork_epoch: epoch, ..*rules },
+    };
+    let (before, count) = (forks.at(0), number(&meta, "blocks_count").unwrap());
+    let mut state = load(&case.join("pre.ssz_snappy"), &before).unwrap();
+    let mut result = Some(());
+    for at in 0..count {
+        assert!(result.is_some(), "{case:?}: refuses the block before {at}");
+        let its = if number(&meta, "fork_block").is_some_and(|last| at <= last) { &before } else { rules };
+        result = apply(&mut state, &load(&case.join(format!("blocks_{at}.ssz_snappy")), its).unwrap(), true, &forks);
+    }
+    compare(case, "post.ssz_snappy", result.map(|_| state), rules);
+}
+
+fn check_fork(_: &str, case: &Path, rules: &Rules) {
+    let before = Rules { is_electra: !rules.is_gloas, is_gloas: false, ..*rules };
+    let mut state = load(&case.join("pre.ssz_snappy"), &before).unwrap();
+    let result = if rules.is_gloas { to_gloas(&mut state, rules) } else { to_fulu(&mut state, rules) };
+    compare(case, "post.ssz_snappy", result.map(|_| state), rules);
+}
+
+fn check_proof(_: &str, case: &Path, rules: &Rules) {
+    let body: BeaconBlockBody = load(&case.join("object.ssz_snappy"), rules).unwrap();
+    let text = fs::read_to_string(case.join("proof.yaml")).unwrap();
+    let mut roots = text.split("'0x").skip(1).map(|hex| std::array::from_fn(|at| u8::from_str_radix(&hex[2 * at..2 * at + 2], 16).unwrap()));
+    let leaf = roots.next().unwrap();
+    assert!(leaf == body.blob_kzg_commitments.root(&[rules.list(4096)], rules), "{case:?}: another leaf");
+    assert!(branch_root(leaf, &roots.collect::<Vec<_>>(), 27) == body.root(&[], rules), "{case:?}: another root");
+}
+
+/// Gloas has no such vectors.
+#[test]
+fn merkle_proofs() {
+    each("minimal/fulu", "merkle_proof", 4, |kind, case| check_proof(kind, case, &MINIMAL));
+    each("mainnet/fulu", "merkle_proof", 4, |kind, case| check_proof(kind, case, &MAINNET));
 }
 
 /// The vectors never use up the last of an epoch's balance.
