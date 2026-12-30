@@ -1,0 +1,494 @@
+//! What a block does to a state.
+
+use bls::{verify_joined, PublicKey};
+use crypto::sha256;
+
+use crate::rules::Rules;
+use crate::ssz::Shape::List;
+use crate::ssz::{Root, Ssz};
+use crate::state::*;
+use crate::types::*;
+
+const RANDAO: u8 = 2;
+const VOLUNTARY_EXIT: u8 = 4;
+const BLS_TO_EXECUTION_CHANGE: u8 = 10;
+const BUILDER: u8 = 11;
+const BUILDER_DEPOSIT: u8 = 14;
+/// In the place of a validator, for a withdrawal of a builder.
+const BUILDER_FLAG: u64 = 1 << 40;
+/// The index of a proposer that builds its own payload.
+const SELF_BUILD: u64 = u64::MAX;
+/// The signature that nobody made.
+const INFINITY: Signature = {
+    let mut bytes = [0; 96];
+    bytes[0] = 0xc0;
+    bytes
+};
+
+/// `is_payload_good` is what the execution client says of the block's payload. Since Gloas the payload comes by itself.
+pub fn process(state: &mut BeaconState, block: &BeaconBlock, is_payload_good: bool, rules: &Rules) -> Option<()> {
+    let (body, parent_slot) = (&block.body, state.latest_block_header.slot);
+    if rules.is_gloas {
+        parent_payload(state, block, rules)?;
+    }
+    header(state, block, rules)?;
+    withdrawals(state, &body.execution_payload.withdrawals, rules)?;
+    if rules.is_gloas {
+        bid(state, &body.signed_execution_payload_bid, rules)?;
+    } else {
+        payload(state, body, is_payload_good, rules)?;
+    }
+    randao(state, body, rules)?;
+    state.eth1_data_votes.push(body.eth1_data.clone());
+    if state.eth1_data_votes.iter().filter(|vote| **vote == body.eth1_data).count() * 2 > rules.epochs_per_eth1_voting_period * rules.slots_per_epoch {
+        state.eth1_data = body.eth1_data.clone();
+    }
+    // They come by requests of the execution chain since Fulu.
+    holds(body.deposits.is_empty())?;
+    body.proposer_slashings.iter().try_for_each(|item| proposer_slashing(state, item, rules))?;
+    body.attester_slashings.iter().try_for_each(|item| attester_slashing(state, item, rules))?;
+    body.attestations.iter().try_for_each(|item| attestation(state, item, parent_slot, rules))?;
+    body.voluntary_exits.iter().try_for_each(|item| voluntary_exit(state, item, rules))?;
+    body.bls_to_execution_changes.iter().try_for_each(|item| bls_to_execution_change(state, item, rules))?;
+    body.payload_attestations.iter().try_for_each(|item| payload_attestation(state, item, rules))?;
+    requests(state, &body.execution_requests, rules)?;
+    sync_aggregate(state, &body.sync_aggregate, rules)
+}
+
+fn requests(state: &mut BeaconState, requests: &ExecutionRequests, rules: &Rules) -> Option<()> {
+    requests.deposits.iter().try_for_each(|item| deposit_request(state, item, rules))?;
+    requests.withdrawals.iter().try_for_each(|item| withdrawal_request(state, item, rules))?;
+    requests.consolidations.iter().try_for_each(|item| consolidation_request(state, item, rules))?;
+    requests.builder_deposits.iter().try_for_each(|item| builder_deposit_request(state, item, rules))?;
+    requests.builder_exits.iter().try_for_each(|item| builder_exit_request(state, item, rules))
+}
+
+/// Whether all these validators signed it, and there is one.
+fn all_signed(state: &BeaconState, signers: &[u64], object: &impl Ssz, domain: Root, signature: &Signature, rules: &Rules) -> bool {
+    let keys = signers.iter().map(|at| PublicKey::from_bytes(&state.validators.get(*at as usize)?.pubkey)).collect::<Option<Vec<PublicKey>>>();
+    keys.is_some_and(|keys| verify_joined(&keys.iter().collect::<Vec<_>>(), &signing_root(object, domain, rules), signature))
+}
+
+pub fn header(state: &mut BeaconState, block: &BeaconBlock, rules: &Rules) -> Option<()> {
+    let BeaconBlock { slot, proposer_index, parent_root, ref body, .. } = *block;
+    holds(slot == state.slot && slot > state.latest_block_header.slot)?;
+    holds(proposer_index == state.proposer(rules) && parent_root == state.latest_block_header.root(&[], rules))?;
+    // The next slot fills in the state's root.
+    state.latest_block_header = BeaconBlockHeader { slot, proposer_index, parent_root, state_root: [0; 32], body_root: body.root(&[], rules) };
+    holds(!state.validators.get(proposer_index as usize)?.slashed)
+}
+
+fn randao(state: &mut BeaconState, body: &BeaconBlockBody, rules: &Rules) -> Option<()> {
+    let epoch = state.epoch(rules);
+    let key = &state.validators.get(state.proposer(rules) as usize)?.pubkey;
+    holds(is_signed(key, &epoch, state.domain(RANDAO, epoch, rules), &body.randao_reveal, rules))?;
+    let mix = &mut state.randao_mixes[epoch as usize % rules.epochs_per_historical_vector];
+    mix.iter_mut().zip(sha256(&body.randao_reveal)).for_each(|(byte, other)| *byte ^= other);
+    Some(())
+}
+
+pub fn proposer_slashing(state: &mut BeaconState, slashing: &ProposerSlashing, rules: &Rules) -> Option<()> {
+    let (first, second) = (&slashing.signed_header_1.message, &slashing.signed_header_2.message);
+    holds(first.slot == second.slot && first.proposer_index == second.proposer_index && first != second)?;
+    let proposer = state.validators.get(first.proposer_index as usize)?;
+    holds(proposer.is_slashable(state.epoch(rules)))?;
+    for header in [&slashing.signed_header_1, &slashing.signed_header_2] {
+        let domain = state.domain(PROPOSER, rules.epoch(first.slot), rules);
+        holds(is_signed(&proposer.pubkey, &header.message, domain, &header.signature, rules))?;
+    }
+    state.slash(first.proposer_index, rules)
+}
+
+fn is_valid_attestation(state: &BeaconState, attestation: &IndexedAttestation, rules: &Rules) -> bool {
+    let IndexedAttestation { attesting_indices, data, signature } = attestation;
+    attesting_indices.windows(2).all(|two| two[0] < two[1])
+        && all_signed(state, attesting_indices, data, state.domain(ATTESTER, data.target.epoch, rules), signature, rules)
+}
+
+pub fn attester_slashing(state: &mut BeaconState, slashing: &AttesterSlashing, rules: &Rules) -> Option<()> {
+    let (one, two) = (&slashing.attestation_1, &slashing.attestation_2);
+    let is_double = one.data != two.data && one.data.target.epoch == two.data.target.epoch;
+    let is_around = one.data.source.epoch < two.data.source.epoch && two.data.target.epoch < one.data.target.epoch;
+    holds(is_double || is_around)?;
+    holds(is_valid_attestation(state, one, rules) && is_valid_attestation(state, two, rules))?;
+    let epoch = state.epoch(rules);
+    let both = one.attesting_indices.iter().filter(|at| two.attesting_indices.binary_search(at).is_ok());
+    let guilty: Vec<u64> = both.copied().filter(|at| state.validators[*at as usize].is_slashable(epoch)).collect();
+    holds(!guilty.is_empty())?;
+    guilty.into_iter().try_for_each(|at| state.slash(at, rules))
+}
+
+/// Who voted, in order. Each committee that is named has to have somebody, and no bit may be left over.
+fn attesters(state: &BeaconState, attestation: &Attestation, rules: &Rules) -> Option<Vec<u64>> {
+    let (committees, mut bits, mut found) = (state.committees(attestation.data.slot, rules), attestation.aggregation_bits.0.iter(), Vec::new());
+    for (at, _) in attestation.committee_bits.0.iter().enumerate().filter(|(_, bit)| **bit) {
+        let before = found.len();
+        for member in committees.get(at)? {
+            if *bits.next()? {
+                found.push(*member);
+            }
+        }
+        holds(found.len() > before)?;
+    }
+    holds(bits.next().is_none())?;
+    found.sort();
+    Some(found)
+}
+
+pub fn attestation(state: &mut BeaconState, attestation: &Attestation, parent_slot: u64, rules: &Rules) -> Option<()> {
+    let (data, epoch) = (&attestation.data, state.epoch(rules));
+    let (slot, is_now) = (data.slot, data.target.epoch == epoch);
+    holds(is_now || data.target.epoch == epoch.saturating_sub(1))?;
+    holds(data.target.epoch == rules.epoch(slot) && slot < state.slot && data.index < if rules.is_gloas { 2 } else { 1 })?;
+    let attesters = attesters(state, attestation, rules)?;
+    holds(data.source == *if is_now { &state.current_justified_checkpoint } else { &state.previous_justified_checkpoint })?;
+    let has_target = data.target.root == state.block_root_at(rules.start(data.target.epoch), rules)?;
+    let is_head = data.beacon_block_root == state.block_root_at(slot, rules)?;
+    // Whether the block that it is for came in its own slot. Then nobody knew yet if its payload would.
+    let is_of_slot = slot == 0 || (is_head && data.beacon_block_root != state.block_root_at(slot - 1, rules)?);
+    let has_payload = if rules.fulu() || is_of_slot {
+        holds(data.index == 0)?;
+        true
+    } else {
+        state.execution_payload_availability.0[parent_slot as usize % rules.slots_per_historical_root] == (data.index == 1)
+    };
+    let delay = state.slot - slot;
+    let in_time = [delay <= (rules.slots_per_epoch as u64).isqrt(), has_target, has_target && is_head && has_payload && delay == 1];
+    let domain = state.domain(ATTESTER, data.target.epoch, rules);
+    holds(all_signed(state, &attesters, data, domain, &attestation.signature, rules))?;
+
+    let (per_increment, mut reward, mut weight) = (state.reward_per_increment(rules), 0, 0);
+    let flags = if is_now { &mut state.current_epoch_participation } else { &mut state.previous_epoch_participation };
+    for at in attesters {
+        let (balance, flags) = (state.validators[at as usize].effective_balance, flags.get_mut(at as usize)?);
+        let before = *flags;
+        for (flag, part) in WEIGHTS.iter().enumerate().filter(|(flag, _)| in_time[*flag] && before >> flag & 1 == 0) {
+            *flags |= 1 << flag;
+            reward += balance / INCREMENT * per_increment * part;
+        }
+        if before == 0 && *flags != 0 {
+            weight += balance;
+        }
+    }
+    if rules.is_gloas && is_of_slot {
+        let slots = rules.slots_per_epoch;
+        let payment = &mut state.builder_pending_payments[slot as usize % slots + if is_now { slots } else { 0 }];
+        if payment.withdrawal.amount > 0 {
+            payment.weight += weight;
+        }
+    }
+    state.increase(state.proposer(rules), reward / ((WEIGHT_DENOMINATOR - PROPOSER_WEIGHT) * WEIGHT_DENOMINATOR / PROPOSER_WEIGHT))
+}
+
+pub fn voluntary_exit(state: &mut BeaconState, exit: &SignedVoluntaryExit, rules: &Rules) -> Option<()> {
+    let (epoch, at) = (state.epoch(rules), exit.message.validator_index);
+    let validator = state.validators.get(at as usize)?;
+    holds(validator.may_leave(epoch, rules) && epoch >= exit.message.epoch && state.leaving(at) == 0)?;
+    // Always with Capella's version, so that it stays good (EIP-7044).
+    let domain = domain(VOLUNTARY_EXIT, rules.capella_fork_version, state.genesis_validators_root, rules);
+    holds(is_signed(&validator.pubkey, &exit.message, domain, &exit.signature, rules))?;
+    state.begin_exit(at, rules)
+}
+
+pub fn sync_aggregate(state: &mut BeaconState, aggregate: &SyncAggregate, rules: &Rules) -> Option<()> {
+    let (bits, signature) = (&aggregate.sync_committee_bits.0, &aggregate.sync_committee_signature);
+    let members = state.current_sync_committee.pubkeys.clone();
+    let keys = members.iter().zip(bits).filter(|(_, bit)| **bit).map(|(key, _)| PublicKey::from_bytes(key)).collect::<Option<Vec<PublicKey>>>()?;
+    let before = state.slot.saturating_sub(1);
+    let root = signing_root(&state.block_root_at(before, rules)?, state.domain(SYNC_COMMITTEE, rules.epoch(before), rules), rules);
+    holds((keys.is_empty() && *signature == INFINITY) || verify_joined(&keys.iter().collect::<Vec<_>>(), &root, signature))?;
+    let all = state.reward_per_increment(rules) * (state.total_active_balance(rules) / INCREMENT);
+    let reward = all * 2 / WEIGHT_DENOMINATOR / rules.slots_per_epoch as u64 / rules.sync_committee_size as u64;
+    let proposer = state.proposer(rules);
+    for (key, bit) in members.iter().zip(bits) {
+        let at = state.validator_with(key)?;
+        if *bit {
+            state.increase(at, reward)?;
+            state.increase(proposer, reward * PROPOSER_WEIGHT / (WEIGHT_DENOMINATOR - PROPOSER_WEIGHT))?;
+        } else {
+            state.decrease(at, reward)?;
+        }
+    }
+    Some(())
+}
+
+pub fn bls_to_execution_change(state: &mut BeaconState, change: &SignedBLSToExecutionChange, rules: &Rules) -> Option<()> {
+    let BLSToExecutionChange { validator_index, from_bls_pubkey, to_execution_address } = &change.message;
+    let mut wanted = sha256(from_bls_pubkey);
+    wanted[0] = 0;
+    let domain = domain(BLS_TO_EXECUTION_CHANGE, rules.genesis_fork_version, state.genesis_validators_root, rules);
+    let credentials = &mut state.validators.get_mut(*validator_index as usize)?.withdrawal_credentials;
+    holds(*credentials == wanted && is_signed(from_bls_pubkey, &change.message, domain, &change.signature, rules))?;
+    *credentials = [0; 32];
+    credentials[0] = 1;
+    credentials[12..].copy_from_slice(to_execution_address);
+    Some(())
+}
+
+pub fn payload(state: &mut BeaconState, body: &BeaconBlockBody, is_good: bool, rules: &Rules) -> Option<()> {
+    let (payload, epoch) = (body.execution_payload.clone(), state.epoch(rules));
+    holds(payload.parent_hash == state.latest_execution_payload_header.block_hash && payload.prev_randao == state.randao_mix(epoch, rules))?;
+    holds(payload.timestamp == state.genesis_time.checked_add(state.slot.checked_mul(rules.seconds_per_slot)?)?)?;
+    holds(body.blob_kzg_commitments.len() <= rules.most_blobs(epoch) && is_good)?;
+    state.latest_execution_payload_header = ExecutionPayloadHeader {
+        parent_hash: payload.parent_hash, fee_recipient: payload.fee_recipient, state_root: payload.state_root, receipts_root: payload.receipts_root,
+        logs_bloom: payload.logs_bloom, prev_randao: payload.prev_randao, block_number: payload.block_number, gas_limit: payload.gas_limit,
+        gas_used: payload.gas_used, timestamp: payload.timestamp, extra_data: payload.extra_data, base_fee_per_gas: payload.base_fee_per_gas,
+        block_hash: payload.block_hash, transactions_root: payload.transactions.root(&[List(1 << 20), List(1 << 30)], rules),
+        withdrawals_root: payload.withdrawals.root(&[List(rules.max_withdrawals_per_payload)], rules), blob_gas_used: payload.blob_gas_used,
+        excess_blob_gas: payload.excess_blob_gas,
+    };
+    Some(())
+}
+
+/// What the next payload has to pay out, and how much of the three queues that takes.
+fn expected_withdrawals(state: &BeaconState, rules: &Rules) -> Option<(Vec<Withdrawal>, [usize; 3])> {
+    let (epoch, most, mut list, mut taken) = (state.epoch(rules), rules.max_withdrawals_per_payload, Vec::new(), [0; 3]);
+    let add = |list: &mut Vec<Withdrawal>, validator_index: u64, address: Address, amount: u64| {
+        list.push(Withdrawal { index: state.next_withdrawal_index + list.len() as u64, validator_index, address, amount });
+    };
+    let left = |list: &[Withdrawal], at: u64, balance: u64| {
+        balance.saturating_sub(list.iter().filter(|other| other.validator_index == at).map(|other| other.amount).sum())
+    };
+    for payment in &state.builder_pending_withdrawals {
+        if list.len() >= most - 1 {
+            break;
+        }
+        add(&mut list, payment.builder_index | BUILDER_FLAG, payment.fee_recipient, payment.amount);
+        taken[0] += 1;
+    }
+    let limit = (list.len() + rules.max_pending_partials_per_withdrawals_sweep).min(most - 1);
+    for request in &state.pending_partial_withdrawals {
+        if request.withdrawable_epoch > epoch || list.len() >= limit {
+            break;
+        }
+        let (at, validator) = (request.validator_index, state.validators.get(request.validator_index as usize)?);
+        let balance = left(&list, at, state.balances[at as usize]);
+        if validator.exit_epoch == FAR_FUTURE && validator.effective_balance >= MIN_ACTIVATION_BALANCE && balance > MIN_ACTIVATION_BALANCE {
+            add(&mut list, at, address(&validator.withdrawal_credentials), request.amount.min(balance - MIN_ACTIVATION_BALANCE));
+        }
+        taken[1] += 1;
+    }
+    let (mut at, count) = (state.next_withdrawal_builder_index, state.builders.len());
+    for _ in 0..count.min(rules.max_builders_per_withdrawals_sweep) {
+        if list.len() >= most - 1 {
+            break;
+        }
+        let (builder, name) = (state.builders.get(at as usize)?, at | BUILDER_FLAG);
+        let balance = left(&list, name, builder.balance);
+        if builder.withdrawable_epoch <= epoch && balance > 0 {
+            add(&mut list, name, builder.execution_address, balance);
+        }
+        at = (at + 1) % count as u64;
+        taken[2] += 1;
+    }
+    let (mut at, count) = (state.next_withdrawal_validator_index, state.validators.len());
+    for _ in 0..count.min(rules.max_validators_per_withdrawals_sweep) {
+        if list.len() >= most {
+            break;
+        }
+        let validator = state.validators.get(at as usize)?;
+        let (balance, limit) = (left(&list, at, state.balances[at as usize]), validator.most_effective());
+        if !validator.has_address() {
+        } else if validator.withdrawable_epoch <= epoch && balance > 0 {
+            add(&mut list, at, address(&validator.withdrawal_credentials), balance);
+        } else if validator.effective_balance == limit && balance > limit {
+            add(&mut list, at, address(&validator.withdrawal_credentials), balance - limit);
+        }
+        at = (at + 1) % count as u64;
+    }
+    Some((list, taken))
+}
+
+/// In Fulu the block has the payload with them, and since Gloas they are kept for the payload that comes later.
+pub fn withdrawals(state: &mut BeaconState, given: &[Withdrawal], rules: &Rules) -> Option<()> {
+    if rules.is_gloas && state.latest_block_hash != state.latest_execution_payload_bid.block_hash {
+        return Some(());
+    }
+    let (list, [builders, partials, swept]) = expected_withdrawals(state, rules)?;
+    holds(rules.is_gloas || given == list)?;
+    for Withdrawal { validator_index, amount, .. } in &list {
+        if validator_index & BUILDER_FLAG != 0 {
+            let balance = &mut state.builders.get_mut((validator_index & !BUILDER_FLAG) as usize)?.balance;
+            *balance = balance.saturating_sub(*amount);
+        } else {
+            state.decrease(*validator_index, *amount)?;
+        }
+    }
+    state.next_withdrawal_index += list.len() as u64;
+    state.builder_pending_withdrawals.drain(..builders);
+    state.pending_partial_withdrawals.drain(..partials);
+    if !state.builders.is_empty() {
+        state.next_withdrawal_builder_index = (state.next_withdrawal_builder_index + swept as u64) % state.builders.len() as u64;
+    }
+    let next = match list.last() {
+        Some(last) if list.len() == rules.max_withdrawals_per_payload => last.validator_index + 1,
+        _ => state.next_withdrawal_validator_index + rules.max_validators_per_withdrawals_sweep as u64,
+    };
+    state.next_withdrawal_validator_index = next % state.validators.len() as u64;
+    if rules.is_gloas {
+        state.payload_expected_withdrawals = list;
+    }
+    Some(())
+}
+
+pub fn deposit_request(state: &mut BeaconState, request: &DepositRequest, _: &Rules) -> Option<()> {
+    let DepositRequest { pubkey, withdrawal_credentials, amount, signature, .. } = *request;
+    state.pending_deposits.push(PendingDeposit { pubkey, withdrawal_credentials, amount, signature, slot: state.slot });
+    Some(())
+}
+
+/// One that can't be granted does nothing, as the execution chain has paid for it already. So do the others below.
+pub fn withdrawal_request(state: &mut BeaconState, request: &WithdrawalRequest, rules: &Rules) -> Option<()> {
+    let is_whole = request.amount == 0;
+    if state.pending_partial_withdrawals.len() == rules.pending_partial_withdrawals_limit && !is_whole {
+        return Some(());
+    }
+    let Some(at) = state.validator_with(&request.validator_pubkey) else { return Some(()) };
+    let validator = &state.validators[at as usize];
+    if !validator.is_owned_by(&request.source_address) || !validator.may_leave(state.epoch(rules), rules) {
+        return Some(());
+    }
+    let (leaving, balance) = (state.leaving(at), state.balances[at as usize]);
+    if is_whole {
+        return if leaving == 0 { state.begin_exit(at, rules) } else { Some(()) };
+    }
+    let kept = MIN_ACTIVATION_BALANCE + leaving;
+    if validator.is_compounding() && validator.effective_balance >= MIN_ACTIVATION_BALANCE && balance > kept {
+        let amount = request.amount.min(balance - kept);
+        let withdrawable_epoch = state.queue_exit(amount, rules)?.checked_add(WITHDRAWABILITY_DELAY)?;
+        state.pending_partial_withdrawals.push(PendingPartialWithdrawal { validator_index: at, amount, withdrawable_epoch });
+    }
+    Some(())
+}
+
+pub fn consolidation_request(state: &mut BeaconState, request: &ConsolidationRequest, rules: &Rules) -> Option<()> {
+    let (epoch, known) = (state.epoch(rules), (state.validator_with(&request.source_pubkey), state.validator_with(&request.target_pubkey)));
+    let (Some(from), Some(to)) = known else { return Some(()) };
+    let (source, target) = (&state.validators[from as usize], &state.validators[to as usize]);
+    if !source.is_owned_by(&request.source_address) || !source.is_staying(epoch) {
+        return Some(());
+    }
+    // For the same validator it asks for a higher limit of its balance.
+    if from == to {
+        if !source.is_compounding() {
+            let validator = &mut state.validators[from as usize];
+            validator.withdrawal_credentials[0] = 2;
+            let (pubkey, withdrawal_credentials) = (validator.pubkey, validator.withdrawal_credentials);
+            if let Some(amount) = state.balances[from as usize].checked_sub(MIN_ACTIVATION_BALANCE).filter(|amount| *amount > 0) {
+                state.balances[from as usize] = MIN_ACTIVATION_BALANCE;
+                state.pending_deposits.push(PendingDeposit { pubkey, withdrawal_credentials, amount, signature: INFINITY, slot: 0 });
+            }
+        }
+        return Some(());
+    }
+    let has_room = state.pending_consolidations.len() != rules.pending_consolidations_limit && state.churn(rules).consolidation > MIN_ACTIVATION_BALANCE;
+    if !has_room || !target.is_compounding() || !target.is_staying(epoch) || !source.may_leave(epoch, rules) || state.leaving(from) > 0 {
+        return Some(());
+    }
+    let exit_epoch = state.queue_consolidation(source.effective_balance, rules)?;
+    let source = &mut state.validators[from as usize];
+    (source.exit_epoch, source.withdrawable_epoch) = (exit_epoch, exit_epoch.checked_add(WITHDRAWABILITY_DELAY)?);
+    state.pending_consolidations.push(PendingConsolidation { source_index: from, target_index: to });
+    Some(())
+}
+
+/// If the payload of the block before came, its requests are in this block.
+pub fn parent_payload(state: &mut BeaconState, block: &BeaconBlock, rules: &Rules) -> Option<()> {
+    let (given, before) = (&block.body.parent_execution_requests, state.latest_execution_payload_bid.clone());
+    if block.body.signed_execution_payload_bid.message.parent_block_hash != before.block_hash {
+        return holds(*given == ExecutionRequests::blank());
+    }
+    holds(given.root(&[], rules) == before.execution_requests_root)?;
+    let (slot, epoch, slots) = (state.latest_block_header.slot, state.epoch(rules), rules.slots_per_epoch);
+    let parent_epoch = rules.epoch(slot);
+    let paid = if parent_epoch == epoch || parent_epoch == epoch.saturating_sub(1) {
+        let at = slot as usize % slots + if parent_epoch == epoch { slots } else { 0 };
+        std::mem::replace(state.builder_pending_payments.get_mut(at)?, BuilderPendingPayment::blank()).withdrawal
+    } else {
+        BuilderPendingWithdrawal { fee_recipient: before.fee_recipient, amount: before.value, builder_index: before.builder_index }
+    };
+    if paid.amount > 0 {
+        state.builder_pending_withdrawals.push(paid);
+    }
+    requests(state, given, rules)?;
+    state.execution_payload_availability.0[slot as usize % rules.slots_per_historical_root] = true;
+    state.latest_block_hash = before.block_hash;
+    Some(())
+}
+
+/// What is promised to others already from a builder's balance.
+fn promised(state: &BeaconState, builder: u64) -> u64 {
+    let all = state.builder_pending_withdrawals.iter().chain(state.builder_pending_payments.iter().map(|payment| &payment.withdrawal));
+    all.filter(|payment| payment.builder_index == builder).map(|payment| payment.amount).sum()
+}
+
+fn is_active(state: &BeaconState, builder: &Builder) -> bool {
+    builder.deposit_epoch < state.finalized_checkpoint.epoch && builder.withdrawable_epoch == FAR_FUTURE
+}
+
+pub fn bid(state: &mut BeaconState, signed: &SignedExecutionPayloadBid, rules: &Rules) -> Option<()> {
+    let (bid, epoch) = (&signed.message, state.epoch(rules));
+    if bid.builder_index == SELF_BUILD {
+        holds(bid.value == 0 && signed.signature == INFINITY)?;
+    } else {
+        let builder = state.builders.get(bid.builder_index as usize)?;
+        holds(is_active(state, builder) && builder.version == 0)?;
+        holds(builder.balance.checked_sub(INCREMENT + promised(state, bid.builder_index)).is_some_and(|free| free >= bid.value))?;
+        holds(is_signed(&builder.pubkey, bid, state.domain(BUILDER, epoch, rules), &signed.signature, rules))?;
+    }
+    holds(bid.blob_kzg_commitments.len() <= rules.most_blobs(epoch) && bid.slot == state.slot && bid.slot > 0)?;
+    holds(bid.parent_block_hash == state.latest_block_hash && bid.block_hash != bid.parent_block_hash)?;
+    holds(bid.parent_block_root == state.block_root_at(state.slot - 1, rules)? && bid.prev_randao == state.randao_mix(epoch, rules))?;
+    if bid.value > 0 {
+        let withdrawal = BuilderPendingWithdrawal { fee_recipient: bid.fee_recipient, amount: bid.value, builder_index: bid.builder_index };
+        let slots = rules.slots_per_epoch;
+        state.builder_pending_payments[slots + bid.slot as usize % slots] = BuilderPendingPayment { weight: 0, withdrawal, proposer_index: state.proposer(rules) };
+    }
+    state.latest_execution_payload_bid = bid.clone();
+    Some(())
+}
+
+pub fn builder_deposit_request(state: &mut BeaconState, request: &BuilderDepositRequest, rules: &Rules) -> Option<()> {
+    let BuilderDepositRequest { pubkey, withdrawal_credentials, amount, signature } = request;
+    let (epoch, amount) = (state.epoch(rules), *amount);
+    if withdrawal_credentials[0] != 0xb0 {
+        return Some(());
+    }
+    if let Some(builder) = state.builders.iter_mut().find(|builder| builder.pubkey == *pubkey) {
+        if builder.withdrawable_epoch != FAR_FUTURE && builder.balance == 0 {
+            builder.withdrawable_epoch = epoch + rules.min_builder_withdrawability_delay;
+        }
+        builder.balance = builder.balance.checked_add(amount)?;
+        return Some(());
+    }
+    let message = DepositMessage { pubkey: *pubkey, withdrawal_credentials: *withdrawal_credentials, amount };
+    if is_signed(pubkey, &message, domain(BUILDER_DEPOSIT, rules.genesis_fork_version, [0; 32], rules), signature, rules) {
+        let execution_address = address(withdrawal_credentials);
+        let new = Builder { pubkey: *pubkey, version: 0, execution_address, balance: amount, deposit_epoch: epoch, withdrawable_epoch: FAR_FUTURE };
+        // It gets the place of one that has left with all that it had.
+        match state.builders.iter_mut().find(|builder| builder.withdrawable_epoch <= epoch && builder.balance == 0) {
+            Some(old) => *old = new,
+            None => state.builders.push(new),
+        }
+    }
+    Some(())
+}
+
+pub fn builder_exit_request(state: &mut BeaconState, request: &BuilderExitRequest, rules: &Rules) -> Option<()> {
+    let Some(at) = state.builders.iter().position(|builder| builder.pubkey == request.pubkey) else { return Some(()) };
+    let builder = &state.builders[at];
+    if is_active(state, builder) && builder.execution_address == request.source_address && promised(state, at as u64) == 0 {
+        state.builders[at].withdrawable_epoch = state.epoch(rules) + rules.min_builder_withdrawability_delay;
+    }
+    Some(())
+}
+
+pub fn payload_attestation(state: &mut BeaconState, attestation: &PayloadAttestation, rules: &Rules) -> Option<()> {
+    let data = &attestation.data;
+    holds(data.beacon_block_root == state.latest_block_header.parent_root && data.slot.checked_add(1) == Some(state.slot))?;
+    let committee = state.kept_payload_committee(data.slot, rules)?;
+    let voted: Vec<u64> = committee.iter().zip(&attestation.aggregation_bits.0).filter(|(_, bit)| **bit).map(|(at, _)| *at).collect();
+    let domain = state.domain(PTC_ATTESTER, rules.epoch(data.slot), rules);
+    holds(all_signed(state, &voted, data, domain, &attestation.signature, rules))
+}
