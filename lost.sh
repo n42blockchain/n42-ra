@@ -1,7 +1,7 @@
 #!/bin/bash
 # lost.sh: a throwaway chain of four members like that of fleet.sh, of whom one loses its record. It has to get a floor
 # from the reports of the others, vote for nothing before it holds a commit above that, and then make blocks with them again.
-# It needs `./build.sh release`, and five ports from BASE on (27134).
+# It needs `./build.sh release`, and six ports from BASE on (27134).
 set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
 source ./watched.sh "$@"
@@ -29,6 +29,9 @@ within() {
   until "$@"; do [ $SECONDS -lt $until ] || fail "$what"; sleep 0.2; done
 }
 has() { [ "$(last "$1")" -ge "$2" ]; }
+# What the member with --http says at /metrics.
+web=(--http $((base + 5)))
+shows() { ( exec 9<> "/dev/tcp/127.0.0.1/${web[1]}" && printf 'GET /metrics HTTP/1.1\r\nHost: localhost:1\r\n\r\n' >&9 && grep -q "^n42_signs_nothing $1" <&9 ) 2> /dev/null; }
 code() { local status=0; wait "$1" || status=$?; [ $status = "$2" ] || fail "it ended with $status, and not $2"; }
 
 for me in 0 1 2 3; do start $me log-$me --new; done
@@ -44,13 +47,15 @@ for word in "" "--floor 1000000"; do
 done
 mv "$folder/member-2" "$folder/blocks-2"; mkdir "$folder/member-2"
 # Without a word of its operator it asks nobody, and says what it needs.
-start 2 log-waits
+start 2 log-waits "${web[@]}"
 within 20 "it doesn't say what it needs" grep -q 'Z ERROR: signs nothing, as it lost its record: it needs a floor' "$folder/log-waits"
+within 20 "its metrics don't say that it signs nothing" shows 1
 ! grep -q 'Z the reports of the others\|Z proposes or votes' "$folder/log-waits" || fail "it signs without a floor"
 kill -KILL "${members[2]}"; wait "${members[2]}" 2> /dev/null || true
-start 2 log-again --collect
+start 2 log-again --collect "${web[@]}"
 within 60 "it never signs again" grep -q 'Z proposes or votes for the first time' "$folder/log-again"
 within 20 "it makes no blocks with the others" has log-again $((before + 6))
+within 20 "its metrics don't say that it signs again" shows 0
 
 # What it said, in this order: that its record is lost, the floor, the commit above that, and its first signature.
 grep -q 'Z odd: this member goes on without its record' "$folder/log-waits" || fail "it doesn't say that its record is gone"
@@ -109,7 +114,7 @@ for part in blocks archive; do
 done
 # What stopped a member for good holds, also without its record, and says why at each start.
 mkdir "$folder/kept"; cp -r "$folder/member-3" "$folder/kept/"; : > "$folder/member-3/record/halted"
-start 3 log-halted; sleep 5; kill -KILL "${members[3]}"; wait "${members[3]}" 2> /dev/null || true
+start 3 log-halted "${web[@]}"; within 20 "its metrics don't say that it has stopped for good" shows 1; kill -KILL "${members[3]}"; wait "${members[3]}" 2> /dev/null || true
 rm -r "$folder/member-3/record/record"; start 3 log-halted-again; sleep 8; kill -KILL "${members[3]}"; wait "${members[3]}" 2> /dev/null || true
 for log in log-halted log-halted-again; do
   grep -q "Z ERROR: this member has stopped for good" "$folder/$log" || fail "it doesn't say that it stopped"
