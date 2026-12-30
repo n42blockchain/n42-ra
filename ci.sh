@@ -60,6 +60,7 @@ check_guards() {
 }
 
 [ -d "${ETHEREUM_TESTS:-}" ] && [ -d "${ETHEREUM_BLOCKS:-}" ] && [ -d "${ETHEREUM_ENGINE:-}" ] || fail "ETHEREUM_TESTS, ETHEREUM_BLOCKS and ETHEREUM_ENGINE have to name what tools/make-ethereum-*.sh wrote"
+[ -d "${CONSENSUS_TESTS:-}/minimal" ] && [ -d "$CONSENSUS_TESTS/mainnet" ] || fail "CONSENSUS_TESTS has to name the folder tests of the vectors of ethereum/consensus-specs v1.7.4"
 ./table.sh
 ./trial-mutants.sh lines || fail "a mutant has nothing to change"
 ./build.sh build
