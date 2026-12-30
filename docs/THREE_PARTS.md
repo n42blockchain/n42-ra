@@ -111,8 +111,9 @@ C0 的结果，向量 v1.7.4，两种预设加起来，失败 0：
 | `fork_choice` | 117 | 158 |
 | `networking` | 441 | 673 |
 | `sync` | 2 | 没有 |
+| `light_client/single_merkle_proof` | 8 | 8 |
 
-`light_client`（34 个）和 `fast_confirmation`（389 个）还没有做，也没有跑。
+`light_client` 其余 18 个（`update_ranking`、`sync`、`data_collection`）和 `fast_confirmation`（389 个）不在只跟链的范围内，没有做，也没有跑。
 
 CL 在 E1 之后才开始：E1 用现成的 CL 就能验收，那时 EL 已经有用。CL 比 EL 大得多，C0 之后再看值不值得继续。
 
