@@ -1,0 +1,282 @@
+//! Simple Serialize: how each value is written, read and hashed. `read` takes only what `write` can give.
+
+use crypto::sha256;
+
+use crate::rules::Rules;
+
+pub type Root = [u8; 32];
+
+/// How many a collection may have, and so how it is hashed. The hash of a progressive one doesn't depend on that (EIP-7916).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Shape {
+    Vector(usize),
+    List(usize),
+    Progressive(usize),
+}
+
+/// The first of `shapes` is that of a collection, and the others are for what is in it.
+pub trait Ssz: Sized {
+    /// Whether several of them share a chunk of 32 bytes.
+    const IS_BASIC: bool = false;
+    /// The number of bytes, if it is the same for all values.
+    fn size(shapes: &[Shape], rules: &Rules) -> Option<usize>;
+    fn blank() -> Self;
+    fn write(&self, shapes: &[Shape], rules: &Rules, out: &mut Vec<u8>);
+    fn read(bytes: &[u8], shapes: &[Shape], rules: &Rules) -> Option<Self>;
+    fn root(&self, shapes: &[Shape], rules: &Rules) -> Root;
+}
+
+fn pair(left: &Root, right: &Root) -> Root {
+    let mut both = [0; 64];
+    both[..32].copy_from_slice(left);
+    both[32..].copy_from_slice(right);
+    sha256(&both)
+}
+
+fn chunks(bytes: &[u8]) -> Vec<Root> {
+    bytes.chunks(32).map(|part| std::array::from_fn(|at| part.get(at).copied().unwrap_or(0))).collect()
+}
+
+/// The root of a binary tree with room for `width` chunks, of which the missing ones are zero.
+pub fn merkle(mut chunks: Vec<Root>, width: usize) -> Root {
+    let (mut empty, mut width) = ([0; 32], width.max(1).next_power_of_two());
+    while width > 1 {
+        if chunks.len() % 2 == 1 {
+            chunks.push(empty);
+        }
+        for at in 0..chunks.len() / 2 {
+            chunks[at] = pair(&chunks[2 * at], &chunks[2 * at + 1]);
+        }
+        chunks.truncate(chunks.len() / 2);
+        empty = pair(&empty, &empty);
+        width /= 2;
+    }
+    chunks.first().copied().unwrap_or(empty)
+}
+
+/// Trees of 1, 4, 16 and so on chunks, one after the other (EIP-7916).
+fn progressive(chunks: &[Root], width: usize) -> Root {
+    if chunks.is_empty() {
+        return [0; 32];
+    }
+    let (first, rest) = chunks.split_at(width.min(chunks.len()));
+    pair(&merkle(first.to_vec(), width), &progressive(rest, width * 4))
+}
+
+/// The root of a container. A progressive one shows which fields it has (EIP-7495), and here it has them all.
+pub fn container(roots: Vec<Root>, is_progressive: bool) -> Root {
+    if !is_progressive {
+        let width = roots.len();
+        return merkle(roots, width);
+    }
+    pair(&progressive(&roots, 1), &std::array::from_fn(|at| (0..8).fold(0, |byte, bit| byte | ((at * 8 + bit < roots.len()) as u8) << bit)))
+}
+
+/// `per_chunk` is how many items share a chunk.
+fn collection(chunks: Vec<Root>, length: usize, per_chunk: usize, shapes: &[Shape]) -> Root {
+    let root = match shapes[0] {
+        Shape::Vector(count) => return merkle(chunks, count.div_ceil(per_chunk)),
+        Shape::List(most) => merkle(chunks, most.div_ceil(per_chunk)),
+        Shape::Progressive(_) => progressive(&chunks, 1),
+    };
+    let mut last = [0; 32];
+    last[..8].copy_from_slice(&(length as u64).to_le_bytes());
+    pair(&root, &last)
+}
+
+fn fits(shape: Shape, length: usize) -> bool {
+    match shape {
+        Shape::Vector(count) => length == count,
+        Shape::List(most) | Shape::Progressive(most) => length <= most,
+    }
+}
+
+/// Writes the parts in a row. Those without a size go to the end, and leave their place there.
+pub fn join(parts: Vec<(Option<usize>, Vec<u8>)>, out: &mut Vec<u8>) {
+    let mut at: usize = parts.iter().map(|(size, _)| size.unwrap_or(4)).sum();
+    for (size, part) in &parts {
+        if size.is_some() {
+            out.extend_from_slice(part);
+        } else {
+            out.extend_from_slice(&(at as u32).to_le_bytes());
+            at += part.len();
+        }
+    }
+    parts.iter().filter(|(size, _)| size.is_none()).for_each(|(_, part)| out.extend_from_slice(part));
+}
+
+/// The bytes of each part. Nothing may be left over, or be there twice.
+pub fn split<'a>(bytes: &'a [u8], sizes: &[Option<usize>]) -> Option<Vec<&'a [u8]>> {
+    let (mut at, mut parts, mut places) = (0, Vec::with_capacity(sizes.len()), Vec::new());
+    for size in sizes {
+        let part = bytes.get(at..at + size.unwrap_or(4))?;
+        at += part.len();
+        if size.is_none() {
+            places.push(place(part)?);
+        }
+        parts.push(part);
+    }
+    places.push(bytes.len());
+    if places[0] != at {
+        return None;
+    }
+    let mut open = 0;
+    for (part, _) in parts.iter_mut().zip(sizes).filter(|(_, size)| size.is_none()) {
+        *part = bytes.get(places[open]..places[open + 1])?;
+        open += 1;
+    }
+    Some(parts)
+}
+
+fn place(bytes: &[u8]) -> Option<usize> {
+    Some(u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize)
+}
+
+macro_rules! numbers {
+    ($($number:ty)*) => {$(
+        impl Ssz for $number {
+            const IS_BASIC: bool = true;
+            fn size(_: &[Shape], _: &Rules) -> Option<usize> {
+                Some(size_of::<$number>())
+            }
+            fn blank() -> Self {
+                0
+            }
+            fn write(&self, _: &[Shape], _: &Rules, out: &mut Vec<u8>) {
+                out.extend_from_slice(&self.to_le_bytes());
+            }
+            fn read(bytes: &[u8], _: &[Shape], _: &Rules) -> Option<Self> {
+                Some(<$number>::from_le_bytes(bytes.try_into().ok()?))
+            }
+            fn root(&self, _: &[Shape], _: &Rules) -> Root {
+                chunks(&self.to_le_bytes())[0]
+            }
+        }
+    )*};
+}
+
+numbers! { u8 u64 }
+
+impl Ssz for bool {
+    const IS_BASIC: bool = true;
+    fn size(_: &[Shape], _: &Rules) -> Option<usize> {
+        Some(1)
+    }
+    fn blank() -> Self {
+        false
+    }
+    fn write(&self, _: &[Shape], _: &Rules, out: &mut Vec<u8>) {
+        out.push(*self as u8);
+    }
+    fn read(bytes: &[u8], _: &[Shape], _: &Rules) -> Option<Self> {
+        match bytes {
+            [0] => Some(false),
+            [1] => Some(true),
+            _ => None,
+        }
+    }
+    fn root(&self, shapes: &[Shape], rules: &Rules) -> Root {
+        (*self as u8).root(shapes, rules)
+    }
+}
+
+/// Bytes of a fixed number. A number of 256 bits is one too, as its root is the same.
+impl<const N: usize> Ssz for [u8; N] {
+    fn size(_: &[Shape], _: &Rules) -> Option<usize> {
+        Some(N)
+    }
+    fn blank() -> Self {
+        [0; N]
+    }
+    fn write(&self, _: &[Shape], _: &Rules, out: &mut Vec<u8>) {
+        out.extend_from_slice(self);
+    }
+    fn read(bytes: &[u8], _: &[Shape], _: &Rules) -> Option<Self> {
+        bytes.try_into().ok()
+    }
+    fn root(&self, _: &[Shape], _: &Rules) -> Root {
+        merkle(chunks(self), N.div_ceil(32))
+    }
+}
+
+impl<T: Ssz> Ssz for Vec<T> {
+    fn size(shapes: &[Shape], rules: &Rules) -> Option<usize> {
+        let Shape::Vector(count) = shapes[0] else { return None };
+        Some(count * T::size(&shapes[1..], rules)?)
+    }
+    fn blank() -> Self {
+        Vec::new()
+    }
+    fn write(&self, shapes: &[Shape], rules: &Rules, out: &mut Vec<u8>) {
+        let size = T::size(&shapes[1..], rules);
+        if size.is_some() {
+            return self.iter().for_each(|item| item.write(&shapes[1..], rules, out));
+        }
+        let part = |item: &T| {
+            let mut bytes = Vec::new();
+            item.write(&shapes[1..], rules, &mut bytes);
+            (size, bytes)
+        };
+        join(self.iter().map(part).collect(), out);
+    }
+    fn read(bytes: &[u8], shapes: &[Shape], rules: &Rules) -> Option<Self> {
+        let size = T::size(&shapes[1..], rules);
+        // The first place tells how many there are.
+        let each = size.unwrap_or(4);
+        let length = if size.is_some() || bytes.is_empty() { bytes.len() } else { place(bytes)? };
+        if length % each != 0 || length > bytes.len() || !fits(shapes[0], length / each) {
+            return None;
+        }
+        let parts = if size.is_some() { bytes.chunks(each).collect() } else { split(bytes, &vec![None; length / each])? };
+        parts.into_iter().map(|part| T::read(part, &shapes[1..], rules)).collect()
+    }
+    fn root(&self, shapes: &[Shape], rules: &Rules) -> Root {
+        let size = T::size(&shapes[1..], rules).filter(|_| T::IS_BASIC);
+        let roots = if size.is_some() {
+            let mut bytes = Vec::new();
+            self.write(shapes, rules, &mut bytes);
+            chunks(&bytes)
+        } else {
+            self.iter().map(|item| item.root(&shapes[1..], rules)).collect()
+        };
+        collection(roots, self.len(), size.map_or(1, |size| 32 / size), shapes)
+    }
+}
+
+/// Eight in a byte, from the lowest on. A list ends with one more that is set.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Bits(pub Vec<bool>);
+
+fn pack(bits: &[bool]) -> Vec<u8> {
+    bits.chunks(8).map(|eight| eight.iter().rev().fold(0, |byte, bit| byte << 1 | *bit as u8)).collect()
+}
+
+impl Ssz for Bits {
+    fn size(shapes: &[Shape], _: &Rules) -> Option<usize> {
+        if let Shape::Vector(count) = shapes[0] { Some(count.div_ceil(8)) } else { None }
+    }
+    fn blank() -> Self {
+        Bits(Vec::new())
+    }
+    fn write(&self, shapes: &[Shape], rules: &Rules, out: &mut Vec<u8>) {
+        let mut bits = self.0.clone();
+        if Bits::size(shapes, rules).is_none() {
+            bits.push(true);
+        }
+        out.extend(pack(&bits));
+    }
+    fn read(bytes: &[u8], shapes: &[Shape], _: &Rules) -> Option<Self> {
+        let mut bits: Vec<bool> = bytes.iter().flat_map(|byte| (0..8).map(move |bit| byte >> bit & 1 == 1)).collect();
+        if let Shape::Vector(count) = shapes[0] {
+            let is_good = bytes.len() == count.div_ceil(8) && bits[count..].iter().all(|bit| !bit);
+            bits.truncate(count);
+            return is_good.then_some(Bits(bits));
+        }
+        let end = bits.iter().rposition(|bit| *bit)?;
+        bits.truncate(end);
+        (end / 8 + 1 == bytes.len() && fits(shapes[0], end)).then_some(Bits(bits))
+    }
+    fn root(&self, shapes: &[Shape], _: &Rules) -> Root {
+        collection(chunks(&pack(&self.0)), self.0.len(), 256, shapes)
+    }
+}
