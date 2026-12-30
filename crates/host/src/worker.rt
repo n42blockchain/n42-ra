@@ -77,6 +77,8 @@ pub struct Worker<D> {
     /// Final blocks that the archive and the history lack, only with a line.
     late: Option<Late>,
     log: Blocks<D>,
+    /// A block that came whose bytes are the draft of the log. It gets its name there only when it is checked.
+    drafted: Option<Hash>,
     pub(crate) archive: Archive<D>,
     /// Only for programs that ask by RPC.
     receipts: Option<Receipts<D>>,
@@ -191,6 +193,7 @@ impl<D: Disk> Worker<D> {
             before_ahead: None,
             late: None,
             log,
+            drafted: None,
             archive,
             receipts: None,
             history: None,
@@ -423,7 +426,19 @@ impl<D: Disk> Worker<D> {
         }
         self.check_beside(&header, &hash)?;
         self.checks.check_header(&header)?;
-        let block = self.checks.read(bytes, header)?;
+        // Nothing on the disk is taken for the block before it has its name, so the bytes may go there before the check is done. Not while a draft
+        // of its own waits for its name. The bytes are those that `body::write` gives of the block, as each read takes only the shortest form.
+        let block = if self.checks.form == Form::Beside && self.ahead.is_none() && !self.log.has(&hash) {
+            let (log, checks) = (&mut self.log, &self.checks);
+            let (block, drafted) = both(true, || checks.read(bytes, header), || log.draft(bytes, 0));
+            self.drafted = None;
+            drafted.map_err(|error| format!("the log of blocks: {error:?}"))?;
+            let block = block?;
+            self.drafted = Some(hash);
+            block
+        } else {
+            self.checks.read(bytes, header)?
+        };
         clock::mark("checked", text(&hash));
         let link = link(&hash, &block.header);
         self.here.insert(hash, block);
@@ -520,13 +535,18 @@ impl<D: Disk> Worker<D> {
         }
         let Some(block) = self.here.get(hash) else { return Verdict::NotYet };
         let view = view_of(&block.header);
-        // One that is there already keeps its bytes.
-        let bytes = if self.log.has(hash) { Vec::new() } else { body::write(block) };
-        if let Err(error) = self.log.put(*hash, view, origin, &bytes) {
+        // One that is there already keeps its bytes. One that came here may have them in the draft: they were checked now.
+        let is_drafted = self.drafted == Some(*hash) && origin == Origin::Check && !self.log.has(hash);
+        let bytes = if is_drafted || self.log.has(hash) { Vec::new() } else { body::write(block) };
+        if is_drafted || !bytes.is_empty() {
+            self.drafted = None;
+        }
+        let put = if is_drafted { self.log.name_draft(*hash, view, &[]) } else { self.log.put(*hash, view, origin, &bytes) };
+        if let Err(error) = put {
             self.problem = Some(format!("the log of blocks: {error:?}"));
             return Verdict::NotYet;
         }
-        if clock::is_on() && self.checks.form == Form::Holds && !bytes.is_empty() {
+        if clock::is_on() && matches!(self.checks.form, Form::Holds | Form::Beside) && (is_drafted || !bytes.is_empty()) {
             let all: usize = self.here.values().flat_map(|block| &block.transactions).map(Vec::len).sum();
             println!("holds block {} 0x{} with {} transactions, and of {} blocks {all} bytes of transactions", block.header.number, text(hash), block.transactions.len(), self.here.len());
         }
@@ -1011,6 +1031,7 @@ impl<D: Disk> Worker<D> {
     /// that is late is written beside this.
     fn prepare(&mut self, view: u64, parent: &Hash, proof: &Certificate, now: Time) -> Result<Ahead, String> {
         let mut block = self.unsealed(Vec::new(), view, parent, proof, now)?;
+        self.drafted = None;
         let line = self.line.as_ref().ok_or("there is no line")?;
         let (log, branches, checks, here, known) = (&mut self.log, &mut self.branches, &self.checks, &self.here, &self.known);
         let settings = &checks.genesis.settings;
