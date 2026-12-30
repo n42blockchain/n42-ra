@@ -9,6 +9,7 @@ use crate::transition::{apply, slots, to_fulu, to_gloas};
 use crate::{block, epoch};
 use crate::choice::{Store, PENDING};
 use crate::columns::is_of_block;
+use crate::gossip::{custody_groups, has_all, Gossip, Refusal};
 use crate::rules::{Rules, MAINNET, MINIMAL};
 use crate::ssz::{branch_root, Bits, Shape, Ssz};
 use crate::state::queue;
@@ -171,6 +172,7 @@ vectors! {
     fork_choice: check_choice 74 98 43 60;
     fork: check_fork 20 47 18 45;
     transition: check_blocks 31 37 25 29;
+    networking: check_network 221 337 220 336;
 }
 
 fn check_step(kind: &str, case: &Path, rules: &Rules) {
@@ -391,6 +393,115 @@ fn bytes(hex: &str) -> crate::ssz::Root {
     std::array::from_fn(|at| u8::from_str_radix(&hex[2 * at + 2..2 * at + 4], 16).unwrap())
 }
 
+fn check_network(kind: &str, case: &Path, rules: &Rules) {
+    // Each entry of a list on one line.
+    let text = fs::read_to_string(case.join("meta.yaml")).unwrap();
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ").replace(" - ", "\n- ").replace(" messages:", "\nmessages:").replace(" seen_", "\nseen_");
+    if !kind.starts_with("gossip_") {
+        let numbers = |name| flat.split_once(&format!("{name}: [")).unwrap().1.split(']').next().unwrap().split(", ").filter_map(|number| number.parse().ok()).collect::<Vec<u64>>();
+        if kind == "compute_columns_for_custody_group" {
+            // There are as many groups as columns.
+            return assert_eq!(numbers("result"), [value(&text, "custody_group").unwrap().parse::<u64>().unwrap()]);
+        }
+        assert_eq!(kind, "get_custody_groups");
+        let mut node = [0; 32];
+        for digit in flat.split_once("node_id: ").unwrap().1.bytes().take_while(u8::is_ascii_digit) {
+            let mut rest = (digit - b'0') as u32;
+            for byte in &mut node {
+                rest += *byte as u32 * 10;
+                *byte = rest as u8;
+                rest >>= 8;
+            }
+        }
+        let count = flat.split_once("custody_group_count: ").unwrap().1.split(' ').next().unwrap().parse().unwrap();
+        return assert_eq!(custody_groups(node, count), Some(numbers("result")), "{case:?}");
+    }
+    let (mut rules, mut fork) = (*rules, None);
+    // One case has the settings of its preset.
+    if let Ok(config) = fs::read_to_string(case.join("config.yaml")) {
+        let config = config.replace('\n', ",");
+        rules.attester_slashings_disabled_epoch = number(&config, "ATTESTER_SLASHINGS_DISABLED_EPOCH").unwrap();
+        fork = number(&config, "GLOAS_FORK_EPOCH");
+        let mut schedule: Vec<(u64, usize)> = config.split("- EPOCH: ").skip(1).filter_map(|entry| {
+            Some((entry.split(',').next()?.parse().ok()?, number(entry, "MAX_BLOBS_PER_BLOCK")? as usize))
+        }).collect();
+        schedule.sort_by_key(|(epoch, _)| u64::MAX - epoch);
+        rules.blob_schedule = schedule.leak();
+    }
+    let rules = &rules;
+    macro_rules! input {
+        ($name:expr) => { load(&case.join(format!("{}.ssz_snappy", $name)), rules).unwrap_or_else(|| panic!("{case:?}: no {}", $name)) };
+    }
+    let entries = |from: &str| -> Vec<String> {
+        flat.split_once(from).map_or(Vec::new(), |(_, rest)| rest.lines().skip(1).take_while(|line| line.starts_with("- ")).map(str::to_string).collect())
+    };
+    let mut gossip = Gossip::default();
+    let mut store: Option<Store> = None;
+    for entry in entries("blocks:") {
+        let signed: SignedBeaconBlock = input!(value(&entry, "block").unwrap());
+        let (block, root) = (&signed.message, signed.message.root(&[], rules));
+        match value(&entry, "payload_status") {
+            Some("VALID") => drop(gossip.payloads.insert(root, true)),
+            Some("INVALIDATED") => drop(gossip.payloads.insert(root, false)),
+            Some("NOT_VALIDATED") | None => {}
+            Some(other) => panic!("{case:?}: {other}"),
+        }
+        let Some(store) = &mut store else {
+            store = Store::new(input!("state"), block.clone(), rules);
+            continue;
+        };
+        if entry.contains("failed: true") || entry.contains("pending: true") {
+            gossip.stateless.insert(root, block.slot);
+            continue;
+        }
+        let late = if entry.contains("late: true") { rules.slot_ms() / 2 } else { 0 };
+        store.time_ms = store.time_ms.max(store.genesis_ms + block.slot * rules.slot_ms() + late);
+        store.on_block(&signed, true, true).unwrap_or_else(|| panic!("{case:?}: refuses {entry}"));
+        store.boosted = [0; 32];
+        if let Some(payload) = value(&entry, "payload") {
+            store.on_payload(&input!(payload), true, true).unwrap_or_else(|| panic!("{case:?}: refuses the payload of {entry}"));
+        }
+    }
+    let mut store = store.unwrap();
+    // Even where the fork is later, the blocks and states have its form.
+    store.rules.gloas_fork_epoch = fork.unwrap_or(rules.gloas_fork_epoch);
+    let store = &store;
+    for entry in entries("seen_partial_data_column_headers:") {
+        gossip.headers.insert(bytes(value(&entry, "block_root").unwrap()), input!(entry.split("header: ").nth(1).unwrap()));
+    }
+    let messages = entries("messages:");
+    assert!(!messages.is_empty(), "{case:?}");
+    for entry in messages {
+        let name = value(&entry, "message").unwrap();
+        let (now, subnet) = (number(&entry, "current_time_ms").unwrap_or(0), number(&entry, "subnet_id").unwrap_or(0));
+        let verdict = match name.split("_0x").next().unwrap() {
+            "attester_slashing" => gossip.attester_slashing(store, &input!(name), now),
+            "aggregate" => gossip.aggregate(store, &input!(name), now),
+            "single_attestation" => gossip.attestation(store, &input!(name), subnet, now),
+            "block" => gossip.block(store, &input!(name), now),
+            "bls_to_execution_change" => gossip.bls_to_execution_change(store, &input!(name)),
+            "data_column_sidecar" => gossip.column(store, &input!(name), subnet, now),
+            "execution_payload_bid" => gossip.bid(store, &input!(name), now),
+            "execution_payload_envelope" => gossip.payload(store, &input!(name)),
+            "partial_data_column_sidecar" => gossip.cells(store, &input!(name), &input!(value(&entry, "group_id").unwrap()), number(&entry, "column_index").unwrap(), now),
+            "payload_attestation_message" => gossip.payload_vote(store, &input!(name), now),
+            "proposer_preferences" => gossip.preferences(store, &input!(name), now),
+            "proposer_slashing" => gossip.proposer_slashing(store, &input!(name)),
+            "contribution" => gossip.sync_contribution(store, &input!(name), now),
+            "sync_committee_message" => gossip.sync_message(store, &input!(name), subnet, now),
+            "voluntary_exit" => gossip.voluntary_exit(store, &input!(name), now),
+            other => panic!("nothing takes a {other}"),
+        };
+        let wanted = match value(&entry, "expected").unwrap() {
+            "valid" => Ok(()),
+            "ignore" => Err(Refusal::Ignore),
+            "reject" => Err(Refusal::Reject),
+            other => panic!("{case:?}: {other}"),
+        };
+        assert_eq!(verdict, wanted, "{case:?}: {entry}");
+    }
+}
+
 /// Gloas has no such vectors.
 #[test]
 fn merkle_proofs() {
@@ -403,6 +514,13 @@ fn merkle_proofs() {
 fn optimistic_sync() {
     each("minimal/fulu", "sync", 1, |kind, case| check_choice(kind, case, &MINIMAL));
     each("mainnet/fulu", "sync", 1, |kind, case| check_choice(kind, case, &MAINNET));
+}
+
+/// The vectors never send fewer votes than before, only the same.
+#[test]
+fn joined_votes_have_fewer_in_them() {
+    assert!(has_all(&[true, true], &[true, false]) && has_all(&[true, false], &[true, false]));
+    assert!(!has_all(&[true, false], &[true, true]) && !has_all(&[true, false], &[false, true]) && !has_all(&[true], &[true, false]));
 }
 
 /// The vectors never use up the last of an epoch's balance.
