@@ -13,6 +13,7 @@ use crate::gossip::{custody_groups, domain_at, has_all, keep, Gossip, Refusal};
 use crate::rules::{Rules, MAINNET, MINIMAL};
 use crate::ssz::{branch_root, Bits, Shape, Ssz};
 use crate::state::queue;
+use crate::topics::{digest, open, topic};
 use crate::types::*;
 
 fn below(folder: &Path) -> Vec<PathBuf> {
@@ -459,6 +460,7 @@ fn check_network(kind: &str, case: &Path, rules: &Rules) {
             Some((entry.split(',').next()?.parse().ok()?, number(entry, "MAX_BLOBS_PER_BLOCK")? as usize))
         }).collect();
         schedule.sort_by_key(|(epoch, _)| u64::MAX - epoch);
+        schedule.push((number(&config, "ELECTRA_FORK_EPOCH").unwrap(), 9));
         rules.blob_schedule = schedule.leak();
     }
     let rules = &rules;
@@ -518,23 +520,14 @@ fn check_network(kind: &str, case: &Path, rules: &Rules) {
                 assert!(early(vote.message.aggregate.data.slot).is_none_or(|now| gossip.aggregate(store, &vote, now) == Err(Refusal::Ignore)), "{case:?}: early");
             }
         }
-        let verdict = match name.split("_0x").next().unwrap() {
-            "attester_slashing" => gossip.attester_slashing(store, &input!(name), now),
-            "aggregate" => gossip.aggregate(store, &input!(name), now),
-            "single_attestation" => gossip.attestation(store, &input!(name), subnet, now),
-            "block" => gossip.block(store, &input!(name), now),
-            "bls_to_execution_change" => gossip.bls_to_execution_change(store, &input!(name)),
-            "data_column_sidecar" => gossip.column(store, &input!(name), subnet, now),
-            "execution_payload_bid" => gossip.bid(store, &input!(name), now),
-            "execution_payload_envelope" => gossip.payload(store, &input!(name)),
-            "partial_data_column_sidecar" => gossip.cells(store, &input!(name), &input!(value(&entry, "group_id").unwrap()), number(&entry, "column_index").unwrap(), now),
-            "payload_attestation_message" => gossip.payload_vote(store, &input!(name), now),
-            "proposer_preferences" => gossip.preferences(store, &input!(name), now),
-            "proposer_slashing" => gossip.proposer_slashing(store, &input!(name)),
-            "contribution" => gossip.sync_contribution(store, &input!(name), now),
-            "sync_committee_message" => gossip.sync_message(store, &input!(name), subnet, now),
-            "voluntary_exit" => gossip.voluntary_exit(store, &input!(name), now),
-            other => panic!("nothing takes a {other}"),
+        let verdict = if kind == "gossip_partial_data_column_sidecar" {
+            gossip.cells(store, &input!(name), &input!(value(&entry, "group_id").unwrap()), number(&entry, "column_index").unwrap(), now)
+        } else {
+            // Those with bids have the preferences of the proposers with them.
+            let topic = if name.starts_with("proposer_preferences_") { "proposer_preferences" } else { value(&text, "topic").unwrap() };
+            let topic = topic.to_string() + &number(&entry, "subnet_id").map_or(String::new(), |subnet| format!("_{subnet}"));
+            let (_, message) = open(&topic, &fs::read(case.join(format!("{name}.ssz_snappy"))).unwrap());
+            gossip.take(store, &topic, &message.unwrap(), rules, now)
         };
         let wanted = match value(&entry, "expected").unwrap() {
             "valid" => Ok(()),
@@ -543,6 +536,9 @@ fn check_network(kind: &str, case: &Path, rules: &Rules) {
             other => panic!("{case:?}: {other}"),
         };
         assert_eq!(verdict, wanted, "{case:?}: {entry}");
+        for (topic, message) in [("beacon_blocks", &[][..]), ("sync_committee_01", &[0; 144]), ("beacon_block", &[0; 9])] {
+            assert_eq!(gossip.take(store, topic, message, rules, now), Err(Refusal::Reject), "{topic}");
+        }
         // Without a validator's signature a vote mustn't cost the step into an epoch.
         let unsigned = ["gossip_beacon_attestation__reject_invalid_signature", "gossip_beacon_aggregate_and_proof__reject_invalid_aggregator_signature"];
         let is_unsigned = unsigned.iter().any(|name| case.ends_with(name));
@@ -588,4 +584,41 @@ fn an_exit_takes_no_epoch_that_it_does_not_need() {
     assert_eq!((earliest, left), (7, 0));
     assert_eq!(queue(&mut earliest, &mut left, 1, 10, 1), Some(8));
     assert_eq!(left, 9);
+}
+
+/// The values are those of test_compute_fork_digest.py in the specification. The first and the last epoch of an entry are both in it.
+#[test]
+fn digests_are_those_of_the_specification() {
+    let schedule = &[(300, 300), (250, 275), (200, 200), (150, 175), (100, 100), (9, 9), (0, 9)];
+    let rules = Rules { blob_schedule: schedule, ..MAINNET };
+    for (epoch, wanted) in [
+        (9, 0xab3ae6c8u32), (99, 0xab3ae6c8), (100, 0xdf67557b), (101, 0xdf67557b), (150, 0x8ab38b59), (199, 0x8ab38b59), (200, 0xd9b81438),
+        (201, 0xd9b81438), (250, 0x4ef32a62), (299, 0x4ef32a62), (300, 0xca100d64), (301, 0xca100d64),
+    ] {
+        assert_eq!(digest(&rules, [0; 32], epoch), wanted.to_be_bytes(), "{epoch}");
+    }
+    for (root, early, late) in [(1, 0x89671111u32, 0xfd3aa2a2u32), (2, 0xf49b0e24, 0x80c6bd97), (3, 0x86544e4f, 0xf209fdfc)] {
+        assert_eq!((digest(&rules, [root; 32], 9), digest(&rules, [root; 32], 100)), (early.to_be_bytes(), late.to_be_bytes()));
+    }
+    let minimal = Rules { blob_schedule: schedule, ..MINIMAL };
+    for (rules, early, late) in [
+        (minimal, 0x30f8c25bu32, 0x44a571e8u32),
+        (Rules { gloas_fork_epoch: 0, ..rules }, 0x0432f5a9, 0x706f461a),
+        (Rules { gloas_fork_epoch: 0, ..minimal }, 0x6e69a671, 0x1a3415c2),
+    ] {
+        assert_eq!((digest(&rules, [0; 32], 9), digest(&rules, [0; 32], 100)), (early.to_be_bytes(), late.to_be_bytes()));
+    }
+    assert_eq!(topic([0xab, 0x3a, 0xe6, 0x08], "beacon_block"), "/eth2/ab3ae608/beacon_block/ssz_snappy");
+}
+
+/// The hashes are of Python's hashlib.
+#[test]
+fn messages_are_named_by_what_is_in_them() {
+    let name = topic([1, 2, 3, 4], "beacon_block");
+    let hex = |id: [u8; 20]| id.iter().fold(String::new(), |text, byte| text + &format!("{byte:02x}"));
+    let (id, message) = open(&name, &wire::snappy::compress(b"some message"));
+    assert_eq!((hex(id), message), ("771b087acfcd7bdd695f0b8b555d2f2aef516cae".to_string(), Some(b"some message".to_vec())));
+    // This says that it is longer than it is.
+    let (id, message) = open(&name, &[200, 1, 2]);
+    assert_eq!((hex(id), message), ("9753ac2b203694f7a38528515daeee1224fec977".to_string(), None));
 }

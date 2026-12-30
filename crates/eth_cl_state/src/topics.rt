@@ -1,0 +1,70 @@
+//! The names of topics and messages in GossipSub, and what takes the messages of each topic.
+
+use crypto::sha256;
+use wire::snappy::expand;
+
+use crate::choice::Store;
+use crate::gossip::{Gossip, Refusal, Verdict};
+use crate::rules::Rules;
+use crate::ssz::{Root, Ssz};
+use crate::state::fork_root;
+
+/// Of a message before it is compressed.
+pub const LONGEST: usize = 10 << 20;
+
+/// What tells the messages of one fork, or of one number of blobs, from others. It is for Fulu and later.
+pub fn digest(rules: &Rules, genesis_validators_root: Root, epoch: u64) -> [u8; 4] {
+    let version = if rules.at(epoch).is_gloas { rules.gloas_fork_version } else { rules.fulu_fork_version };
+    let (first, most) = rules.blobs(epoch);
+    let (fork, blobs) = (fork_root(version, genesis_validators_root, rules), sha256(&[first.to_le_bytes(), (most as u64).to_le_bytes()].concat()));
+    std::array::from_fn(|at| fork[at] ^ blobs[at])
+}
+
+/// The whole name of a topic.
+pub fn topic(digest: [u8; 4], name: &str) -> String {
+    let [a, b, c, d] = digest;
+    format!("/eth2/{a:02x}{b:02x}{c:02x}{d:02x}/{name}/ssz_snappy")
+}
+
+/// What all call a message that came with these data, and the message itself if it can be expanded.
+pub fn open(topic: &str, data: &[u8]) -> ([u8; 20], Option<Vec<u8>>) {
+    let message = expand(data, LONGEST).ok();
+    let hash = sha256(&[&[message.is_some() as u8, 0, 0, 0][..], &(topic.len() as u64).to_le_bytes(), topic.as_bytes(), message.as_deref().unwrap_or(data)].concat());
+    (std::array::from_fn(|at| hash[at]), message)
+}
+
+impl Gossip {
+    /// Judges a message of the topic with this short name, in the form that these rules give it. Topics that aren't known here are refused.
+    pub fn take(&mut self, store: &Store, name: &str, message: &[u8], rules: &Rules, now: u64) -> Verdict {
+        macro_rules! read {
+            () => { &Ssz::read(message, &[], rules).ok_or(Refusal::Reject)? };
+        }
+        let subnet = |of: &str| {
+            let number = name.strip_prefix(of)?;
+            number.parse().ok().filter(|subnet: &u64| subnet.to_string() == number)
+        };
+        if let Some(subnet) = subnet("beacon_attestation_") {
+            return self.attestation(store, read!(), subnet, now);
+        }
+        if let Some(subnet) = subnet("data_column_sidecar_") {
+            return self.column(store, read!(), subnet, now);
+        }
+        if let Some(subnet) = subnet("sync_committee_") {
+            return self.sync_message(store, read!(), subnet, now);
+        }
+        match name {
+            "beacon_block" => self.block(store, read!(), now),
+            "beacon_aggregate_and_proof" => self.aggregate(store, read!(), now),
+            "sync_committee_contribution_and_proof" => self.sync_contribution(store, read!(), now),
+            "attester_slashing" => self.attester_slashing(store, read!(), now),
+            "proposer_slashing" => self.proposer_slashing(store, read!()),
+            "voluntary_exit" => self.voluntary_exit(store, read!(), now),
+            "bls_to_execution_change" => self.bls_to_execution_change(store, read!()),
+            "execution_payload" if rules.is_gloas => self.payload(store, read!()),
+            "execution_payload_bid" if rules.is_gloas => self.bid(store, read!(), now),
+            "payload_attestation_message" if rules.is_gloas => self.payload_vote(store, read!(), now),
+            "proposer_preferences" if rules.is_gloas => self.preferences(store, read!(), now),
+            _ => Err(Refusal::Reject),
+        }
+    }
+}
