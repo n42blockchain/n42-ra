@@ -54,7 +54,7 @@ pub fn listen_at(address: SocketAddr, service: impl Service) -> std::io::Result<
         let (its_service, its_callers) = (service.clone(), callers.clone());
         let thread = std::thread::Builder::new().name("rpc caller".to_string()).spawn(move || {
             // Whoever leaves early has no use for the reason.
-            let _ = serve(socket, &*its_service);
+            let _ = serve(socket, &*its_service, PATIENCE);
             its_callers.fetch_sub(1, Ordering::SeqCst);
         });
         if thread.is_err() {
@@ -64,13 +64,15 @@ pub fn listen_at(address: SocketAddr, service: impl Service) -> std::io::Result<
     Ok(address)
 }
 
-fn serve(mut socket: TcpStream, service: &impl Service) -> std::io::Result<()> {
-    socket.set_read_timeout(Some(PATIENCE))?;
-    socket.set_write_timeout(Some(PATIENCE))?;
+pub(crate) fn serve(mut socket: TcpStream, service: &impl Service, patience: Duration) -> std::io::Result<()> {
+    socket.set_read_timeout(Some(patience))?;
+    socket.set_write_timeout(Some(patience))?;
     socket.set_nodelay(true)?;
     let mut came: Vec<u8> = Vec::new();
     loop {
-        let Some(end) = find(&mut socket, &mut came, b"\r\n\r\n")? else {
+        // It may be silent for half of this before it asks, so the question itself has the other half at least.
+        let by = Instant::now() + patience * 2;
+        let Some(end) = find(&mut socket, &mut came, b"\r\n\r\n", by)? else {
             return refuse(&mut socket, "431 Request Header Fields Too Large");
         };
         let head = String::from_utf8_lossy(&came[..end]).to_string();
@@ -88,7 +90,7 @@ fn serve(mut socket: TcpStream, service: &impl Service) -> std::io::Result<()> {
             let accept = base64(&crypto::sha1(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes()));
             let start = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept:";
             socket.write_all(format!("{start} {accept}\r\n\r\n").as_bytes())?;
-            return talk(socket, came, service, PATIENCE);
+            return talk(socket, came, service, patience);
         }
         // A page that a false name leads here sends no origin with this, but it does send the name.
         if head.starts_with("GET /metrics ") && field("host").is_some_and(|name| name.starts_with("127.0.0.1:") || name.starts_with("localhost:")) {
@@ -116,11 +118,11 @@ fn serve(mut socket: TcpStream, service: &impl Service) -> std::io::Result<()> {
             socket.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
         }
         while came.len() < length {
-            more(&mut socket, &mut came)?;
+            more_by(&mut socket, &mut came, by)?;
         }
         let mut body: Vec<u8> = came.drain(..length).collect();
         if is_chunked {
-            match chunks(&mut socket, &mut came, service.longest_body())? {
+            match chunks(&mut socket, &mut came, service.longest_body(), by)? {
                 Ok(whole) => body = whole,
                 Err(why) => return refuse(&mut socket, why),
             }
@@ -143,21 +145,21 @@ fn serve(mut socket: TcpStream, service: &impl Service) -> std::io::Result<()> {
 }
 
 /// Reads up to this mark. Nothing if it doesn't come soon enough.
-fn find(socket: &mut TcpStream, came: &mut Vec<u8>, mark: &[u8]) -> std::io::Result<Option<usize>> {
+fn find(socket: &mut TcpStream, came: &mut Vec<u8>, mark: &[u8], by: Instant) -> std::io::Result<Option<usize>> {
     loop {
         let at = came.windows(mark.len()).position(|part| part == mark);
         if at.is_some() || came.len() > LONGEST_HEAD {
             return Ok(at);
         }
-        more(socket, came)?;
+        more_by(socket, came, by)?;
     }
 }
 
 /// A body in chunks, each after its length in hex. Fields after the last one are refused.
-fn chunks(socket: &mut TcpStream, came: &mut Vec<u8>, longest: usize) -> std::io::Result<Result<Vec<u8>, &'static str>> {
+fn chunks(socket: &mut TcpStream, came: &mut Vec<u8>, longest: usize, by: Instant) -> std::io::Result<Result<Vec<u8>, &'static str>> {
     let mut body = Vec::new();
     loop {
-        let Some(end) = find(socket, came, b"\r\n")? else { return Ok(Err("400 Bad Request")) };
+        let Some(end) = find(socket, came, b"\r\n", by)? else { return Ok(Err("400 Bad Request")) };
         let line = String::from_utf8_lossy(&came[..end]).to_string();
         let digits = line.split(';').next().unwrap_or("").trim();
         let Some(length) = usize::from_str_radix(digits, 16).ok().filter(|_| !digits.starts_with('+')) else { return Ok(Err("400 Bad Request")) };
@@ -166,7 +168,7 @@ fn chunks(socket: &mut TcpStream, came: &mut Vec<u8>, longest: usize) -> std::io
         }
         came.drain(..end + 2);
         while came.len() < length + 2 {
-            more(socket, came)?;
+            more_by(socket, came, by)?;
         }
         body.extend(came.drain(..length));
         if came.drain(..2).as_slice() != b"\r\n" {
@@ -183,6 +185,14 @@ fn give(socket: &mut TcpStream, kind: &str, text: &str, is_last: bool) -> std::i
     let start = format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n", text.len());
     socket.write_all(start.as_bytes())?;
     socket.write_all(text.as_bytes())
+}
+
+/// A caller that sends a little now and then would keep its place for ever.
+fn more_by(socket: &mut TcpStream, came: &mut Vec<u8>, by: Instant) -> std::io::Result<()> {
+    if Instant::now() > by {
+        return Err(wrong("a question that takes too long"));
+    }
+    more(socket, came)
 }
 
 fn more(socket: &mut TcpStream, came: &mut Vec<u8>) -> std::io::Result<()> {
