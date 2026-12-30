@@ -1,0 +1,672 @@
+//! What a beacon node does with what comes: it takes blocks and votes, follows the head, tells the execution client, and gives others what they ask
+//! for. It makes no blocks and no votes. All is in memory, and the caller says what time it is.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use eth_cl_state::choice::{Store, FULL};
+use eth_cl_state::gossip::{Gossip, Refusal};
+use eth_cl_state::rules::Rules;
+use eth_cl_state::ssz::{Root, Ssz};
+use eth_cl_state::topics::{digest, topic, LONGEST};
+use eth_cl_state::types::*;
+
+use crate::engine::{Answer, Engine};
+use crate::net::{Event, Net};
+use crate::request::*;
+use crate::router::{Arrived, Peer, Router};
+
+/// How often the router's time goes on, in ms.
+const BEAT: u64 = 700;
+/// It keeps every column, so that it can check and give all of them.
+const COLUMNS: usize = 128;
+/// How many blocks wait for something, and how many payloads for their block.
+const MOST_WAITING: usize = 256;
+/// How many votes wait for the end of their slot.
+const MOST_VOTES: usize = 1 << 14;
+/// How many blocks are kept for others, the last ones.
+const MOST_KEPT: usize = 2048;
+/// How many blocks it asks for at once, and how many bytes it gives at once.
+const RANGE: u64 = 32;
+const MOST_ANSWER_BYTES: usize = 24 << 20;
+const MOST_ROOTS: usize = 128;
+
+struct Kept {
+    slot: u64,
+    parent: Root,
+    /// The hash of the payload that it builds on, since Gloas.
+    parent_hash: Root,
+    block: Vec<u8>,
+    /// Since Gloas, with its hash.
+    payload: Option<(Root, Vec<u8>)>,
+    columns: BTreeMap<u64, Vec<u8>>,
+}
+
+struct Waiting {
+    block: SignedBeaconBlock,
+    from: Peer,
+}
+
+pub struct Node {
+    rules: Rules,
+    /// The validators' root of the first state, which names the chain.
+    pub chain: Root,
+    pub store: Store,
+    gossip: Gossip,
+    router: Router,
+    pub net: Net,
+    engine: Engine,
+    /// The topics' digests now, and the rules behind them.
+    digests: Vec<([u8; 4], Rules)>,
+    epoch: Option<u64>,
+    kept: BTreeMap<Root, Kept>,
+    waiting: BTreeMap<Root, Waiting>,
+    /// Payloads and columns whose block isn't here yet.
+    payloads: BTreeMap<Root, SignedExecutionPayloadEnvelope>,
+    columns: BTreeMap<Root, BTreeMap<u64, Vec<u8>>>,
+    votes: Vec<Attestation>,
+    peers: BTreeSet<Peer>,
+    asked: BTreeMap<u64, (Peer, &'static str)>,
+    /// What was asked for by its root in this slot.
+    wanted: BTreeSet<Root>,
+    beat: u64,
+    /// The head, the justified and the final block as the execution client knows them.
+    told: Option<[Root; 3]>,
+    pub is_optimistic: bool,
+}
+
+/// The block that a chain starts with, or any whose state is known, without its body if that is empty.
+pub fn block_of(state: &BeaconState, rules: &Rules) -> BeaconBlock {
+    let BeaconBlockHeader { slot, proposer_index, parent_root, .. } = state.latest_block_header;
+    let state_root = state.root(&[], &rules.at(state.epoch(rules)));
+    BeaconBlock { slot, proposer_index, parent_root, state_root, body: BeaconBlockBody::blank() }
+}
+
+impl Node {
+    pub fn new(rules: &Rules, state: BeaconState, block: BeaconBlock, net: Net, engine: Engine) -> Option<Node> {
+        let chain = state.genesis_validators_root;
+        let store = Store::new(state, block, rules)?;
+        Some(Node {
+            rules: *rules,
+            chain,
+            store,
+            gossip: Gossip::default(),
+            router: Router::default(),
+            net,
+            engine,
+            digests: Vec::new(),
+            epoch: None,
+            kept: BTreeMap::new(),
+            waiting: BTreeMap::new(),
+            payloads: BTreeMap::new(),
+            columns: BTreeMap::new(),
+            votes: Vec::new(),
+            peers: BTreeSet::new(),
+            asked: BTreeMap::new(),
+            wanted: BTreeSet::new(),
+            beat: 0,
+            told: None,
+            is_optimistic: true,
+        })
+    }
+
+    fn at(&self, slot: u64) -> Rules {
+        self.rules.at(self.rules.epoch(slot))
+    }
+
+    fn digest_at(&self, slot: u64) -> [u8; 4] {
+        digest(&self.rules, self.chain, self.rules.epoch(slot))
+    }
+
+    /// Takes one event, or waits for it a little.
+    pub fn turn(&mut self, now: u64, most: Duration) {
+        if let Some(event) = self.net.next(most) {
+            self.take(event, now);
+        }
+        self.tick(now);
+        for (peer, rpc) in std::mem::take(&mut self.router.out) {
+            self.net.gossip(peer, rpc);
+        }
+    }
+
+    fn drop_peer(&mut self, peer: Peer, why: &str) {
+        println!("peer {peer} has to go: {why}");
+        self.net.stop(peer);
+    }
+
+    fn tick(&mut self, now: u64) {
+        let slot = self.store.slot();
+        if now > self.store.time_ms {
+            self.store.on_tick(now);
+        }
+        let epoch = self.rules.epoch(self.store.slot());
+        if self.epoch != Some(epoch) {
+            self.epoch = Some(epoch);
+            self.set_topics(epoch);
+        }
+        if self.store.slot() != slot {
+            self.wanted.clear();
+            for vote in std::mem::take(&mut self.votes) {
+                self.store.on_attestation(&vote, false);
+            }
+            for peer in self.peers.clone() {
+                self.ask_status(peer);
+            }
+            // What failed for want of an execution client, or came before its slot.
+            let ready: Vec<Waiting> = std::mem::take(&mut self.waiting).into_values().collect();
+            self.import(ready);
+        }
+        if now >= self.beat + BEAT {
+            self.beat = now;
+            self.router.tick();
+        }
+    }
+
+    /// The topics of this epoch and of those beside it, as messages come around a fork.
+    fn set_topics(&mut self, epoch: u64) {
+        self.digests.clear();
+        for epoch in epoch.saturating_sub(1)..=epoch + 1 {
+            let one = digest(&self.rules, self.chain, epoch);
+            if self.digests.iter().all(|(old, _)| *old != one) {
+                self.digests.push((one, self.rules.at(epoch)));
+            }
+        }
+        let mut topics = BTreeSet::new();
+        for (digest, rules) in &self.digests {
+            let mut names = vec!["beacon_block", "beacon_aggregate_and_proof", "attester_slashing", "proposer_slashing", "voluntary_exit", "bls_to_execution_change", "sync_committee_contribution_and_proof"];
+            if rules.is_gloas {
+                names.extend(["execution_payload", "execution_payload_bid", "payload_attestation_message", "proposer_preferences"]);
+            }
+            topics.extend(names.iter().map(|name| topic(*digest, name)));
+            topics.extend((0..COLUMNS).map(|at| topic(*digest, &format!("data_column_sidecar_{at}"))));
+        }
+        self.router.set_topics(topics);
+    }
+
+    fn take(&mut self, event: Event, now: u64) {
+        match event {
+            Event::Came { peer, id } => {
+                if !self.router.add_peer(peer) {
+                    return self.drop_peer(peer, "there are too many");
+                }
+                println!("peer {peer} is {}", id.to_text());
+                self.peers.insert(peer);
+                self.ask_status(peer);
+            }
+            Event::Gone { peer, why } => {
+                println!("peer {peer} is gone: {why}");
+                self.peers.remove(&peer);
+                self.router.remove_peer(peer);
+                self.asked.retain(|_, (its, _)| *its != peer);
+            }
+            Event::Gossip { peer, rpc } => match self.router.receive(now, peer, &rpc) {
+                Ok(arrived) => arrived.into_iter().for_each(|one| self.judge(one, now)),
+                Err(why) => self.drop_peer(peer, why),
+            },
+            Event::Asked { peer, stream, protocol, content } => {
+                let answer = self.answer(&protocol, &content).unwrap_or_else(|| refusal(INVALID_REQUEST, "it makes no sense"));
+                self.net.answer(peer, stream, answer);
+                if protocol == GOODBYE {
+                    self.net.stop(peer);
+                }
+            }
+            Event::Answered { peer, ticket, answer } => {
+                let Some((_, protocol)) = self.asked.remove(&ticket) else { return };
+                match answer {
+                    Ok(chunks) if self.learn(peer, protocol, &chunks).is_some() => {}
+                    Ok(_) => self.drop_peer(peer, "its answer makes no sense"),
+                    Err(why) => println!("peer {peer} gave no answer to {protocol}: {why}"),
+                }
+            }
+        }
+    }
+
+    fn judge(&mut self, arrived: Arrived, now: u64) {
+        let Arrived { peer, id, topic, message } = arrived;
+        let parts: Vec<&str> = topic.split('/').collect();
+        let hex = |digest: &[u8; 4]| digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let found = self.digests.iter().find(|(digest, _)| parts.get(2).is_some_and(|its| **its == hex(digest)));
+        let (Some((_, rules)), Some(name)) = (found, parts.get(3)) else { return };
+        let rules = *rules;
+        let verdict = self.gossip.take(&self.store, name, &message, &rules, now);
+        if let Some(peer) = self.router.judge(&id, verdict) {
+            return self.drop_peer(peer, &format!("its {name} breaks a rule"));
+        }
+        macro_rules! read {
+            ($kind:ty) => { <$kind>::read(&message, &[], &rules) };
+        }
+        match (*name, verdict) {
+            ("beacon_block", _) => {
+                if let Some(block) = read!(SignedBeaconBlock) {
+                    // One that is ignored may only have come before its parent.
+                    let is_early = self.store.slot_of(&block.message.parent_root).is_none() && block.message.slot <= self.store.slot() + 1;
+                    if verdict.is_ok() || is_early {
+                        self.import(vec![Waiting { block, from: peer }]);
+                    }
+                }
+            }
+            ("execution_payload", _) => {
+                if let Some(payload) = read!(SignedExecutionPayloadEnvelope) {
+                    let is_early = self.store.slot_of(&payload.message.beacon_block_root).is_none();
+                    if verdict.is_ok() || is_early {
+                        self.take_payload(payload, peer);
+                    }
+                }
+            }
+            (_, Err(Refusal::Ignore | Refusal::Reject)) => {}
+            // Votes count from the next slot on.
+            ("beacon_aggregate_and_proof", _) => {
+                if let Some(signed) = read!(SignedAggregateAndProof).filter(|_| self.votes.len() < MOST_VOTES) {
+                    self.votes.push(signed.message.aggregate);
+                }
+            }
+            ("attester_slashing", _) => {
+                if let Some(slashing) = read!(AttesterSlashing) {
+                    self.store.on_attester_slashing(&slashing);
+                }
+            }
+            ("payload_attestation_message", _) => {
+                if let Some(vote) = read!(PayloadAttestationMessage) {
+                    self.store.on_payload_vote(&vote);
+                }
+            }
+            (name, _) if name.starts_with("data_column_sidecar_") => {
+                if let Some(column) = read!(DataColumnSidecar) {
+                    self.take_column(column, &rules, message);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// One that was checked, or comes for a block that names its commitments.
+    fn take_column(&mut self, column: DataColumnSidecar, rules: &Rules, bytes: Vec<u8>) {
+        let root = if rules.is_gloas { column.beacon_block_root } else { column.signed_block_header.message.root(&[], rules) };
+        if let Some(kept) = self.kept.get_mut(&root) {
+            kept.columns.insert(column.index, bytes);
+        } else if self.columns.len() < MOST_WAITING || self.columns.contains_key(&root) {
+            self.columns.entry(root).or_default().insert(column.index, bytes);
+        }
+        if self.has_columns(&root) {
+            if let Some(waiting) = self.waiting.remove(&root) {
+                self.import(vec![waiting]);
+            }
+            if let Some(payload) = self.payloads.remove(&root) {
+                self.take_payload(payload, 0);
+            }
+        }
+    }
+
+    fn has_columns(&self, root: &Root) -> bool {
+        self.kept.get(root).map(|kept| &kept.columns).or(self.columns.get(root)).is_some_and(|columns| columns.len() == COLUMNS)
+    }
+
+    /// Takes blocks whose parents are here, and then those that waited for them. The others wait, and what they need is asked for.
+    fn import(&mut self, blocks: Vec<Waiting>) {
+        let (mut next, mut has_new) = (blocks, false);
+        while let Some(Waiting { block: signed, from }) = next.pop() {
+            let block = &signed.message;
+            let rules = self.at(block.slot);
+            let root = block.root(&[], &rules);
+            let is_old = block.slot <= self.rules.start(self.store.finalized.epoch);
+            if is_old || self.store.slot_of(&root).is_some() || self.gossip.stateless.contains_key(&root) {
+                continue;
+            }
+            let needs_parent = self.store.slot_of(&block.parent_root).is_none();
+            let needs_payload = !needs_parent && self.store.parent(block).is_some_and(|parent| parent.1 == FULL) && !self.store.has_payload(&block.parent_root);
+            let needs_columns = !rules.is_gloas && !block.body.blob_kzg_commitments.is_empty() && !self.has_columns(&root);
+            let mut must_wait = needs_parent || needs_payload || needs_columns || block.slot > self.store.slot();
+            if needs_parent && !self.waiting.contains_key(&block.parent_root) {
+                self.ask_root(from, BLOCKS_BY_ROOT, block.parent_root);
+            }
+            if needs_payload {
+                self.ask_root(from, PAYLOADS_BY_ROOT, block.parent_root);
+            }
+            if needs_columns {
+                self.ask_root(from, COLUMNS_BY_ROOT, root);
+            }
+            let mut is_good = true;
+            if !must_wait && !rules.is_gloas {
+                let body = &block.body;
+                match self.engine.new_payload(&body.execution_payload, &body.blob_kzg_commitments, &block.parent_root, &body.execution_requests, &rules) {
+                    Ok(answer) => is_good = self.hear(root, &answer),
+                    Err(why) => {
+                        println!("the execution client gives no answer: {why}");
+                        must_wait = true;
+                    }
+                }
+            }
+            if must_wait {
+                if self.waiting.len() < MOST_WAITING {
+                    self.waiting.insert(root, Waiting { block: signed, from });
+                }
+                continue;
+            }
+            if self.store.on_block(&signed, is_good, true).is_none() {
+                println!("block {} at {} is bad", show(&root), block.slot);
+                self.gossip.stateless.insert(root, block.slot);
+                continue;
+            }
+            has_new = true;
+            let mut bytes = Vec::new();
+            signed.write(&[], &rules, &mut bytes);
+            let parent_hash = block.body.signed_execution_payload_bid.message.parent_block_hash;
+            let columns = self.columns.remove(&root).unwrap_or_default();
+            self.kept.insert(root, Kept { slot: block.slot, parent: block.parent_root, parent_hash, block: bytes, payload: None, columns });
+            if let Some(payload) = self.payloads.remove(&root) {
+                self.take_payload(payload, from);
+            }
+            next.extend(self.children(&root));
+        }
+        if has_new {
+            self.follow();
+        }
+    }
+
+    /// The blocks that waited for this one.
+    fn children(&mut self, root: &Root) -> Vec<Waiting> {
+        let roots: Vec<Root> = self.waiting.iter().filter(|(_, one)| one.block.message.parent_root == *root).map(|(root, _)| *root).collect();
+        roots.iter().filter_map(|root| self.waiting.remove(root)).collect()
+    }
+
+    /// What the execution client says of a payload. One that it can't check yet counts as good until it can.
+    fn hear(&mut self, root: Root, answer: &Answer) -> bool {
+        match answer {
+            Answer::Valid => drop(self.gossip.payloads.insert(root, true)),
+            Answer::Invalid(_) => {
+                println!("the execution client refuses the payload of {}", show(&root));
+                self.gossip.payloads.insert(root, false);
+            }
+            Answer::Syncing => {}
+        }
+        !matches!(answer, Answer::Invalid(_))
+    }
+
+    fn take_payload(&mut self, signed: SignedExecutionPayloadEnvelope, from: Peer) {
+        let envelope = &signed.message;
+        let root = envelope.beacon_block_root;
+        if self.store.has_payload(&root) {
+            return;
+        }
+        let commitments = self.store.block(&root).map(|block| block.body.signed_execution_payload_bid.message.blob_kzg_commitments.clone());
+        let needs_columns = commitments.as_ref().is_some_and(|all| !all.is_empty()) && !self.has_columns(&root);
+        if needs_columns {
+            self.ask_root(from, COLUMNS_BY_ROOT, root);
+        }
+        let Some(commitments) = commitments.filter(|_| !needs_columns) else {
+            if self.payloads.len() < MOST_WAITING {
+                self.payloads.insert(root, signed);
+            }
+            return;
+        };
+        let rules = self.at(envelope.payload.slot_number);
+        let answer = match self.engine.new_payload(&envelope.payload, &commitments, &envelope.parent_beacon_block_root, &envelope.execution_requests, &rules) {
+            Ok(answer) => answer,
+            Err(why) => {
+                println!("the execution client gives no answer: {why}");
+                self.payloads.insert(root, signed);
+                return;
+            }
+        };
+        if !self.hear(root, &answer) || self.store.on_payload(&signed, true, true).is_none() {
+            return;
+        }
+        let mut bytes = Vec::new();
+        signed.write(&[], &rules, &mut bytes);
+        if let Some(kept) = self.kept.get_mut(&root) {
+            kept.payload = Some((envelope.payload.block_hash, bytes));
+        }
+        let children = self.children(&root);
+        self.import(children);
+        self.follow();
+    }
+
+    /// The hash of the last payload up to a block, by itself if it has one.
+    fn hash_of(&self, root: &Root, has_payload: bool) -> Option<Root> {
+        let block = self.store.block(root)?;
+        let bid = &block.body.signed_execution_payload_bid.message;
+        Some(match self.at(block.slot).is_gloas {
+            false => block.body.execution_payload.block_hash,
+            true if has_payload => bid.block_hash,
+            true => bid.parent_block_hash,
+        })
+    }
+
+    /// Tells the execution client where the head is, and lets go of what is before the final block.
+    fn follow(&mut self) {
+        let final_epoch = self.store.finalized.epoch;
+        self.store.prune();
+        self.gossip.prune(&self.store);
+        let first = self.rules.start(final_epoch);
+        self.waiting.retain(|_, one| one.block.message.slot > first);
+        self.payloads.retain(|_, one| one.message.payload.slot_number > first);
+        while self.kept.len() > MOST_KEPT {
+            let Some(oldest) = self.kept.iter().min_by_key(|(_, kept)| kept.slot).map(|(root, _)| *root) else { break };
+            self.kept.remove(&oldest);
+        }
+
+        let Some(head) = self.store.head() else { return };
+        let (justified, finalized) = (self.store.justified.root, self.store.finalized.root);
+        let hashes = [(head.0, head.1 == FULL), (justified, false), (finalized, false)].map(|(root, has_payload)| self.hash_of(&root, has_payload).unwrap_or([0; 32]));
+        // The first block of a chain has no payload.
+        if self.told == Some(hashes) || hashes[0] == [0; 32] {
+            return;
+        }
+        let slot = self.store.slot_of(&head.0).unwrap_or(0);
+        match self.engine.update(&hashes[0], &hashes[1], &hashes[2], &self.at(slot)) {
+            Ok(Answer::Invalid(Some(last))) => {
+                println!("the execution client refuses the head {}", show(&head.0));
+                // The next one is told with the next block.
+                self.store.forget_after(&last, head.0);
+            }
+            Ok(answer) => {
+                self.told = Some(hashes);
+                self.is_optimistic = answer != Answer::Valid;
+                let state = if self.is_optimistic { "not checked" } else { "checked" };
+                println!("head {} at slot {slot}, payload {state}, final epoch {final_epoch}", show(&head.0));
+            }
+            Err(why) => println!("the execution client gives no answer: {why}"),
+        }
+    }
+
+    fn ask(&mut self, peer: Peer, protocol: &'static str, content: &[u8], most: usize) {
+        if let Some(ticket) = self.net.ask(peer, protocol, content, LONGEST, most) {
+            self.asked.insert(ticket, (peer, protocol));
+        }
+    }
+
+    /// Asks the peer that knows of it, or any other if that one is gone.
+    fn ask_root(&mut self, peer: Peer, protocol: &'static str, root: Root) {
+        let peer = if self.peers.contains(&peer) { Some(peer) } else { self.peers.first().copied() };
+        let Some(peer) = peer.filter(|_| self.wanted.insert(root)) else { return };
+        if protocol == COLUMNS_BY_ROOT {
+            let mut content = Vec::new();
+            vec![DataColumnsByRootIdentifier { block_root: root, columns: (0..COLUMNS as u64).collect() }].write(&[eth_cl_state::ssz::Shape::List(MOST_ROOTS)], &self.rules, &mut content);
+            self.ask(peer, protocol, &content, COLUMNS);
+        } else {
+            self.ask(peer, protocol, &root, 1);
+        }
+    }
+
+    fn status(&self) -> Status {
+        let head = self.store.head().map_or(self.store.finalized.root, |head| head.0);
+        let Checkpoint { epoch, root } = self.store.finalized;
+        Status {
+            fork_digest: self.digest_at(self.store.slot()),
+            finalized_root: if epoch == 0 { [0; 32] } else { root },
+            finalized_epoch: epoch,
+            head_root: head,
+            head_slot: self.store.slot_of(&head).unwrap_or(0),
+            earliest_available_slot: self.kept.values().map(|kept| kept.slot).min().unwrap_or(self.store.slot_of(&head).unwrap_or(0)),
+        }
+    }
+
+    fn ask_status(&mut self, peer: Peer) {
+        let mut content = Vec::new();
+        self.status().write(&[], &self.rules, &mut content);
+        self.ask(peer, STATUS, &content, 1);
+    }
+
+    /// Goes on from this side's head to that of a peer.
+    fn catch_up(&mut self, peer: Peer, theirs: &Status) {
+        let ours = self.status();
+        let is_asking = self.asked.values().any(|(_, protocol)| *protocol == BLOCKS_BY_RANGE);
+        if is_asking || theirs.head_slot <= ours.head_slot || self.store.slot_of(&theirs.head_root).is_some() {
+            return;
+        }
+        let range = BlocksByRange { start_slot: ours.head_slot + 1, count: RANGE, step: 1 };
+        let mut content = Vec::new();
+        range.write(&[], &self.rules, &mut content);
+        // Those without blocks are taken as well as those of the head, whose payload may be missing.
+        if self.at(range.start_slot + RANGE).is_gloas {
+            let from = ours.head_slot;
+            self.ask(peer, PAYLOADS_BY_RANGE, &[from.to_le_bytes(), (RANGE + 1).to_le_bytes()].concat(), RANGE as usize + 1);
+        }
+        self.ask(peer, BLOCKS_BY_RANGE, &content, RANGE as usize);
+        // In case the range has no block, or another chain's.
+        self.ask_root(peer, BLOCKS_BY_ROOT, theirs.head_root);
+    }
+
+    /// Takes an answer. Without a result it makes no sense, which is the fault of the peer.
+    fn learn(&mut self, peer: Peer, protocol: &'static str, chunks: &[Chunk]) -> Option<()> {
+        let mut blocks = Vec::new();
+        for Chunk { digest, content, .. } in chunks.iter().filter(|chunk| chunk.code == SUCCESS) {
+            let rules = [self.rules.fulu_fork_epoch, self.rules.gloas_fork_epoch, self.rules.epoch(self.store.slot())].map(|epoch| self.rules.at(epoch));
+            match protocol {
+                STATUS => {
+                    let theirs = Status::read(content, &[], &self.rules)?;
+                    if self.digests.iter().all(|(digest, _)| *digest != theirs.fork_digest) {
+                        self.drop_peer(peer, "it is on another chain");
+                    } else {
+                        self.catch_up(peer, &theirs);
+                    }
+                }
+                // The slot is at the start of a block, and says which form it has.
+                BLOCKS_BY_RANGE | BLOCKS_BY_ROOT => {
+                    let form = rules.iter().find_map(|rules| SignedBeaconBlock::read(content, &[], rules).filter(|block| self.at(block.message.slot).is_gloas == rules.is_gloas));
+                    let block = form?;
+                    if *digest != self.digest_at(block.message.slot) {
+                        return None;
+                    }
+                    blocks.push(Waiting { block, from: peer });
+                }
+                PAYLOADS_BY_RANGE | PAYLOADS_BY_ROOT => {
+                    let payload = SignedExecutionPayloadEnvelope::read(content, &[], &Rules { is_gloas: true, is_electra: false, ..self.rules })?;
+                    self.take_payload(payload, peer);
+                }
+                COLUMNS_BY_ROOT => {
+                    let (rules, column) = rules.iter().find_map(|rules| Some((*rules, DataColumnSidecar::read(content, &[], rules)?)))?;
+                    self.check_column(&column, &rules)?;
+                    self.take_column(column, &rules, content.clone());
+                }
+                _ => {}
+            }
+        }
+        let has_blocks = !blocks.is_empty();
+        // The last one is taken first.
+        blocks.reverse();
+        self.import(blocks);
+        if protocol == BLOCKS_BY_RANGE && has_blocks {
+            self.ask_status(peer);
+        }
+        Some(())
+    }
+
+    /// Whether a column that was asked for belongs to its block, as gossip would check it.
+    fn check_column(&self, column: &DataColumnSidecar, rules: &Rules) -> Option<()> {
+        use eth_cl_state::columns::{are_cells_proved, is_of_block};
+        let is_good = if rules.is_gloas {
+            let block = self.store.block(&column.beacon_block_root)?;
+            are_cells_proved(column.index, &block.body.signed_execution_payload_bid.message.blob_kzg_commitments, &column.column, &column.kzg_proofs)
+        } else {
+            is_of_block(column, &column.signed_block_header.message.root(&[], rules), rules)
+        };
+        is_good.then_some(())
+    }
+
+    /// The roots of the head's chain in these slots, the first one first, each with the hash of the payload that the next one builds on.
+    fn slots(&self, first: u64, count: u64) -> Vec<(Root, Option<Root>)> {
+        let Some(head) = self.store.head() else { return Vec::new() };
+        let (mut at, mut next_hash, mut chain) = (head.0, self.hash_of(&head.0, head.1 == FULL), Vec::new());
+        while let Some(kept) = self.kept.get(&at).filter(|kept| kept.slot >= first) {
+            if kept.slot - first < count {
+                chain.push((at, next_hash));
+            }
+            (at, next_hash) = (kept.parent, Some(kept.parent_hash));
+        }
+        chain.reverse();
+        chain.truncate(MOST_ROOTS);
+        chain
+    }
+
+    /// The chunks for a question. Nothing if it makes no sense.
+    fn answer(&self, protocol: &str, content: &[u8]) -> Option<Vec<u8>> {
+        let rules = &self.rules;
+        let mut one = Vec::new();
+        let range = |content: &[u8]| Some((u64::read(content.get(..8)?, &[], rules)?, u64::read(content.get(8..16)?, &[], rules)?));
+        let roots = |content: &[u8]| Vec::<Root>::read(content, &[eth_cl_state::ssz::Shape::List(MOST_ROOTS)], rules);
+        let mut chosen: Vec<(Root, Option<Root>)> = Vec::new();
+        match protocol {
+            STATUS => {
+                Status::read(content, &[], rules)?;
+                self.status().write(&[], rules, &mut one);
+                return Some(chunk(None, &one));
+            }
+            METADATA => {
+                MetaData { seq_number: 0, attnets: [0; 8], syncnets: [0; 1], custody_group_count: COLUMNS as u64 }.write(&[], rules, &mut one);
+                return Some(chunk(None, &one));
+            }
+            PING | GOODBYE => return (content.len() == 8).then(|| chunk(None, &[0; 8])),
+            BLOCKS_BY_RANGE | PAYLOADS_BY_RANGE | COLUMNS_BY_RANGE => {
+                let (first, count) = range(content)?;
+                chosen = self.slots(first, count);
+            }
+            BLOCKS_BY_ROOT | PAYLOADS_BY_ROOT => chosen.extend(roots(content)?.into_iter().map(|root| (root, None))),
+            COLUMNS_BY_ROOT => {}
+            _ => return None,
+        }
+        // Which columns, and of which blocks.
+        let mut columns: Vec<(Root, Vec<u64>)> = Vec::new();
+        if protocol == COLUMNS_BY_RANGE {
+            let wanted = Vec::<u64>::read(content.get(20..)?, &[eth_cl_state::ssz::Shape::List(COLUMNS)], rules)?;
+            columns.extend(chosen.iter().map(|(root, _)| (*root, wanted.clone())));
+        } else if protocol == COLUMNS_BY_ROOT {
+            let wanted = Vec::<DataColumnsByRootIdentifier>::read(content, &[eth_cl_state::ssz::Shape::List(MOST_ROOTS)], rules)?;
+            columns.extend(wanted.into_iter().map(|one| (one.block_root, one.columns)));
+        }
+        let mut out = Vec::new();
+        let mut give = |slot: u64, bytes: &[u8]| {
+            let has_room = out.len() + bytes.len() <= MOST_ANSWER_BYTES;
+            if has_room {
+                out.extend(chunk(Some(self.digest_at(slot)), bytes));
+            }
+            has_room
+        };
+        'all: for (root, wanted) in &columns {
+            let Some(kept) = self.kept.get(root) else { continue };
+            for column in wanted.iter().filter_map(|index| kept.columns.get(index)) {
+                if !give(kept.slot, column) {
+                    break 'all;
+                }
+            }
+        }
+        for (root, next_hash) in chosen.iter().filter(|_| columns.is_empty() && protocol != COLUMNS_BY_RANGE) {
+            let Some(kept) = self.kept.get(root) else { continue };
+            let is_payload = protocol == PAYLOADS_BY_RANGE || protocol == PAYLOADS_BY_ROOT;
+            let bytes = match &kept.payload {
+                _ if !is_payload => &kept.block,
+                Some((hash, bytes)) if next_hash.is_none_or(|next| next == *hash) => bytes,
+                _ => continue,
+            };
+            if !give(kept.slot, bytes) {
+                break;
+            }
+        }
+        Some(out)
+    }
+}
+
+/// The start of a root.
+pub fn show(root: &Root) -> String {
+    root[..6].iter().map(|byte| format!("{byte:02x}")).collect()
+}

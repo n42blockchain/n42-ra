@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eth_block::engine::{field, Engine as Execution};
 use eth_block::header::{Blobs, Header};
@@ -12,7 +12,7 @@ use eth_cl_state::gossip::{request_bytes, Refusal};
 use eth_cl_state::rules::{Rules, MINIMAL};
 use eth_cl_state::ssz::Ssz;
 use eth_cl_state::types::{ExecutionPayload, ExecutionPayloadEnvelope, ExecutionRequests, SignedBeaconBlock, SignedExecutionPayloadEnvelope};
-use eth_cl_state::topics::{open, topic, LONGEST};
+use eth_cl_state::topics::{digest, open, topic, LONGEST};
 use evm::Name;
 use gossip::rpc::{Publication, Rpc};
 use profile::json::{parse, Json};
@@ -22,6 +22,7 @@ use wire::snappy::{compress, expand, longest};
 
 use crate::engine::*;
 use crate::net::{Event, Net};
+use crate::node::Node;
 use crate::request::*;
 use crate::router::Router;
 
@@ -96,11 +97,11 @@ fn an_execution_client_finds_the_hash_of_each_payload() {
 }
 
 /// Answers so many questions, each on a connection of its own.
-fn listen(count: usize, secret: [u8; 32]) -> SocketAddr {
+fn listen(count: usize, secret: [u8; 32], fork: Name) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     std::thread::spawn(move || {
-        let mut client = execution(Name::Osaka);
+        let mut client = execution(fork);
         for _ in 0..count {
             let (mut socket, _) = listener.accept().unwrap();
             let (mut came, mut piece) = (Vec::new(), [0; 1000]);
@@ -135,7 +136,7 @@ fn listen(count: usize, secret: [u8; 32]) -> SocketAddr {
 fn the_answers_of_an_execution_client_are_read() {
     let secret = [7; 32];
     let first = execution(Name::Osaka).head;
-    let engine = Engine::new(listen(5, secret), secret);
+    let engine = Engine::new(listen(5, secret, Name::Osaka), secret);
     let requests = ExecutionRequests::blank();
     assert_eq!(engine.update(&first, &first, &first, &MINIMAL), Ok(Answer::Valid));
     assert_eq!(engine.update(&[1; 32], &first, &first, &MINIMAL), Ok(Answer::Syncing));
@@ -147,7 +148,7 @@ fn the_answers_of_an_execution_client_are_read() {
     let wrong = engine.new_payload(&payload, &[], &[0; 32], &requests, &gloas).unwrap_err();
     assert!(wrong.contains("-38005"), "{wrong}");
     // Another secret, and nobody there.
-    let refused = Engine::new(listen(1, secret), [8; 32]).update(&first, &first, &first, &MINIMAL).unwrap_err();
+    let refused = Engine::new(listen(1, secret, Name::Osaka), [8; 32]).update(&first, &first, &first, &MINIMAL).unwrap_err();
     assert!(refused.contains("401"), "{refused}");
     assert!(Engine::new("127.0.0.1:1".parse().unwrap(), secret).update(&first, &first, &first, &MINIMAL).is_err());
 }
@@ -378,12 +379,15 @@ fn wrong_answers_are_refused() {
     assert_eq!(read(1, &wrong), Err("its frames are wrong"));
 }
 
+fn net(key: u8, targets: Vec<SocketAddr>) -> Net {
+    Net::start(&SecretKey::from_bytes(&[key; 32]).unwrap(), "127.0.0.1:0".parse().unwrap(), targets).unwrap()
+}
+
 #[test]
 fn two_nodes_talk_over_a_socket() {
-    let start = |key: u8, targets: Vec<SocketAddr>| Net::start(&SecretKey::from_bytes(&[key; 32]).unwrap(), "127.0.0.1:0".parse().unwrap(), targets).unwrap();
     let next = |net: &Net| net.next(Duration::from_secs(20)).expect("no event");
-    let one = start(1, Vec::new());
-    let two = start(2, vec![one.address]);
+    let one = net(1, Vec::new());
+    let two = net(2, vec![one.address]);
     let came = |net: &Net| match next(net) {
         Event::Came { peer, .. } => peer,
         _ => panic!("something else came first"),
@@ -419,4 +423,87 @@ fn two_nodes_talk_over_a_socket() {
     assert!(!one.gossip(of_two, vec![1]));
     // It calls again.
     assert!(came(&one) != of_two);
+}
+
+/// Gives a node the blocks of a case of the fork choice by gossip, and then lets another one catch up with it. Both have to find the last head of the case.
+fn follow(case: &str, rules: &Rules, fork: Name) {
+    let Ok(tests) = std::env::var("CONSENSUS_TESTS") else { return };
+    let case = Path::new(&tests).join(case);
+    let start = |key: u8, targets: Vec<SocketAddr>| {
+        let engine = Engine::new(listen(usize::MAX, [7; 32], fork), [7; 32]);
+        Node::new(rules, load(&case.join("anchor_state.ssz_snappy"), rules), load(&case.join("anchor_block.ssz_snappy"), rules), net(key, targets), engine).unwrap()
+    };
+    let mut node = start(1, Vec::new());
+    let feeder = net(2, vec![node.net.address]);
+    let Some(Event::Came { peer, .. }) = feeder.next(Duration::from_secs(20)) else { panic!("no connection") };
+    let genesis = node.store.genesis_ms;
+    let steps = fs::read_to_string(case.join("steps.yaml")).unwrap();
+    let (mut now, mut head, mut proposals) = (node.store.time_ms, String::new(), BTreeSet::new());
+    for step in format!("\n{steps}").split("\n- ").skip(1) {
+        let word = |name: &str| step.split_once(name).unwrap().1.split_whitespace().next().unwrap().trim_matches([',', '}', '\'']).to_string();
+        if step.starts_with("{tick:") {
+            now = genesis + word("tick:").parse::<u64>().unwrap() * 1000;
+            node.turn(now, Duration::ZERO);
+        } else if step.starts_with("{block:") {
+            let name = word("block:");
+            let message = expand(&fs::read(case.join(format!("{name}.ssz_snappy"))).unwrap(), LONGEST).unwrap();
+            let digest = digest(rules, node.chain, rules.epoch(node.store.slot()));
+            // Of two by the same proposer only the first is passed on. The other one is asked for by its root when one comes that builds on it.
+            let block = SignedBeaconBlock::read(&message, &[], rules).unwrap().message;
+            if !proposals.insert((block.slot, block.proposer_index)) {
+                continue;
+            }
+            let rpc = Rpc { messages: vec![Publication { topic: topic(digest, "beacon_block"), data: compress(&message), is_signed: false }], ..Rpc::default() }.encode();
+            assert!(feeder.gossip(peer, rpc));
+            let is_there = |node: &Node| node.store.block(&root(&name["block_".len()..])).is_some();
+            let last = Instant::now() + Duration::from_secs(20);
+            while !is_there(&node) && Instant::now() < last {
+                node.turn(now, Duration::from_millis(5));
+                while let Some(event) = feeder.next(Duration::ZERO) {
+                    let Event::Asked { stream, protocol, content, .. } = event else { continue };
+                    let answer = if protocol == BLOCKS_BY_ROOT {
+                        let name = format!("block_0x{}.ssz_snappy", content.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
+                        let block = expand(&fs::read(case.join(name)).unwrap(), LONGEST).unwrap();
+                        chunk(Some(digest), &block)
+                    } else {
+                        refusal(UNAVAILABLE, "only blocks by their roots")
+                    };
+                    feeder.answer(peer, stream, answer);
+                }
+            }
+            assert!(is_there(&node), "{case:?}: {name}");
+        } else if step.contains("head:") {
+            head = word("root: ");
+        }
+    }
+    assert_eq!(node.store.head().unwrap().0, root(&head), "{case:?}");
+
+    let mut late = start(3, vec![node.net.address]);
+    let last = Instant::now() + Duration::from_secs(20);
+    while late.store.head() != node.store.head() && Instant::now() < last {
+        node.turn(now, Duration::from_millis(1));
+        late.turn(now, Duration::from_millis(1));
+    }
+    assert_eq!(late.store.head(), node.store.head(), "{case:?}: the late one");
+}
+
+fn root(hex: &str) -> [u8; 32] {
+    std::array::from_fn(|at| u8::from_str_radix(&hex[2 * at + 2..2 * at + 4], 16).unwrap())
+}
+
+/// The last head has more votes than the other one, and all of them came in blocks, both by gossip and by catching up.
+#[test]
+fn votes_in_blocks_move_the_head_in_fulu() {
+    follow("minimal/fulu/fork_choice/withholding/pyspec_tests/withholding_attack_unviable_honest_chain", &MINIMAL, Name::Osaka);
+}
+
+#[test]
+fn votes_in_blocks_move_the_head_in_gloas() {
+    follow("minimal/gloas/fork_choice/withholding/pyspec_tests/withholding_attack", &Rules { is_gloas: true, gloas_fork_epoch: 0, ..MINIMAL }, Name::Amsterdam);
+}
+
+/// Seven blocks of the second chain aren't passed on, as their proposers made two for a slot.
+#[test]
+fn missing_parents_are_asked_for() {
+    follow("minimal/fulu/fork_choice/on_block/pyspec_tests/justified_update_monotonic", &MINIMAL, Name::Osaka);
 }
