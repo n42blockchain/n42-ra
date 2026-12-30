@@ -1,0 +1,351 @@
+//! The connections to other beacon nodes over TCP, each on a thread of its own. The program takes the events with `next`, and what it sends waits
+//! for the thread of the peer. A peer that takes its messages slowly loses some, and one that breaks a rule loses the connection.
+
+use std::collections::BTreeMap;
+use std::io::{Error, ErrorKind};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use eth_cl_state::topics::LONGEST;
+use gossip::router::PROTOCOLS as GOSSIP;
+use secp::SecretKey;
+use stream::connection::{Event as Happened, Local};
+use stream::identify::multiaddr;
+use stream::identity::{Identity, PeerId};
+use stream::link::{random, Link};
+use stream::{varint, yamux};
+
+use crate::request::*;
+use crate::router::{Peer, MOST_PEERS};
+
+/// The questions that this node takes. Goodbye, ping and metadata among them come to the program like the others.
+const SERVED: [&str; 10] = [STATUS, GOODBYE, PING, METADATA, BLOCKS_BY_RANGE, BLOCKS_BY_ROOT, COLUMNS_BY_RANGE, COLUMNS_BY_ROOT, PAYLOADS_BY_RANGE, PAYLOADS_BY_ROOT];
+/// Of a question: 128 roots, each with all 128 columns.
+const LONGEST_QUESTION: usize = 128 * (4 + 32 + 4 + 128 * 8);
+/// Of an RPC of gossip, with the names around the longest message.
+const LONGEST_RPC: usize = LONGEST + LONGEST / 6 + (64 << 10);
+/// How many streams a peer may have open, and how much may be on its way on one.
+const LIMITS: yamux::Limits = yamux::Limits { theirs: 32, ours: 1024, window: 16 << 20 };
+/// So many events wait for the program. Then nothing more is read.
+const MOST_EVENTS: usize = 64;
+/// How much may wait for one peer.
+const MOST_WAITING: usize = 32 << 20;
+const HANDSHAKE_TIME: Duration = Duration::from_secs(10);
+/// For all of a question or an answer, and for a message to be taken.
+const ANSWER_TIME: Duration = Duration::from_secs(30);
+/// After so much silence the other side is asked for a sign of life, and after twice that it is gone.
+const SILENCE: Duration = Duration::from_secs(20);
+/// How long it waits for the peer before it looks for something to send.
+const LOOK: Duration = Duration::from_millis(10);
+const PIECE: usize = 64 << 10;
+
+pub enum Event {
+    Came { peer: Peer, id: PeerId },
+    /// An RPC for the router.
+    Gossip { peer: Peer, rpc: Vec<u8> },
+    /// A question, to be answered with its stream.
+    Asked { peer: Peer, stream: u32, protocol: String, content: Vec<u8> },
+    Answered { peer: Peer, ticket: u64, answer: Result<Vec<Chunk>, String> },
+    /// After this nothing comes from it any more. No answer comes to what it was asked.
+    Gone { peer: Peer, why: String },
+}
+
+enum Command {
+    Gossip(Vec<u8>),
+    Ask { ticket: u64, protocol: &'static str, question: Vec<u8>, answer: Chunks },
+    Answer { stream: u32, bytes: Vec<u8> },
+    Stop,
+}
+
+impl Command {
+    fn size(&self) -> usize {
+        match self {
+            Command::Gossip(bytes) | Command::Answer { bytes, .. } => bytes.len(),
+            _ => 0,
+        }
+    }
+}
+
+struct Line {
+    commands: Sender<Command>,
+    waiting: Arc<AtomicUsize>,
+}
+
+struct Shared {
+    local: Arc<Local>,
+    lines: Mutex<BTreeMap<Peer, Line>>,
+    events: SyncSender<Event>,
+    next: AtomicU64,
+    is_ending: AtomicBool,
+}
+
+pub struct Net {
+    shared: Arc<Shared>,
+    events: Receiver<Event>,
+    pub address: SocketAddr,
+}
+
+impl Net {
+    /// Takes callers at this address, and calls the others again and again.
+    pub fn start(key: &SecretKey, listen: SocketAddr, targets: Vec<SocketAddr>) -> std::io::Result<Net> {
+        let listener = TcpListener::bind(listen)?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let local = Arc::new(Local {
+            identity: Arc::new(Identity::new(key, random()?)),
+            protocols: GOSSIP.iter().chain(&SERVED).map(|name| name.to_string()).collect(),
+            protocol_version: "eth2/1.0.0".to_string(),
+            agent_version: "n42-ra".to_string(),
+            addresses: vec![multiaddr(&address)],
+            limits: LIMITS,
+        });
+        let (sender, events) = sync_channel(MOST_EVENTS);
+        let shared = Arc::new(Shared { local, lines: Mutex::new(BTreeMap::new()), events: sender, next: AtomicU64::new(1), is_ending: AtomicBool::new(false) });
+        for target in targets {
+            let shared = shared.clone();
+            thread::spawn(move || {
+                while !shared.is_ending.load(Ordering::SeqCst) {
+                    if let Ok((link, id)) = Link::dial(target, &shared.local, None, Instant::now() + HANDSHAKE_TIME) {
+                        shared.keep(link, id);
+                    }
+                    thread::sleep(Duration::from_secs(1));
+                }
+            });
+        }
+        let its = shared.clone();
+        thread::spawn(move || {
+            let handshakes = Arc::new(AtomicUsize::new(0));
+            while !its.is_ending.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((socket, _)) if handshakes.load(Ordering::SeqCst) < MOST_PEERS => its.clone().welcome(socket, handshakes.clone()),
+                    Ok(_) => {}
+                    Err(_) => thread::sleep(Duration::from_millis(50)),
+                }
+            }
+        });
+        Ok(Net { shared, events, address })
+    }
+
+    /// The next event, or none in this time.
+    pub fn next(&self, most: Duration) -> Option<Event> {
+        self.events.recv_timeout(most).ok()
+    }
+
+    /// False if it is gone or has too much waiting.
+    fn send(&self, peer: Peer, command: Command) -> bool {
+        let lines = self.shared.lines.lock().unwrap();
+        let Some(line) = lines.get(&peer) else { return false };
+        let size = command.size();
+        if size > 0 && line.waiting.load(Ordering::SeqCst) + size > MOST_WAITING {
+            return false;
+        }
+        line.waiting.fetch_add(size, Ordering::SeqCst);
+        line.commands.send(command).is_ok()
+    }
+
+    pub fn gossip(&self, peer: Peer, rpc: Vec<u8>) -> bool {
+        self.send(peer, Command::Gossip(rpc))
+    }
+
+    /// Asks for at most so many chunks, each of at most so many bytes. The answer comes with the ticket that this gives.
+    pub fn ask(&self, peer: Peer, protocol: &'static str, content: &[u8], longest: usize, most: usize) -> Option<u64> {
+        let has_digest = ![STATUS, GOODBYE, PING, METADATA].contains(&protocol);
+        let ticket = self.shared.next.fetch_add(1, Ordering::SeqCst);
+        let question = if protocol == METADATA { Vec::new() } else { question(content) };
+        self.send(peer, Command::Ask { ticket, protocol, question, answer: Chunks::answer(has_digest, longest, most) }).then_some(ticket)
+    }
+
+    /// The chunks of the whole answer, one after the other.
+    pub fn answer(&self, peer: Peer, stream: u32, bytes: Vec<u8>) -> bool {
+        self.send(peer, Command::Answer { stream, bytes })
+    }
+
+    pub fn stop(&self, peer: Peer) {
+        self.send(peer, Command::Stop);
+    }
+}
+
+impl Drop for Net {
+    fn drop(&mut self) {
+        self.shared.is_ending.store(true, Ordering::SeqCst);
+        for line in self.shared.lines.lock().unwrap().values() {
+            let _ = line.commands.send(Command::Stop);
+        }
+    }
+}
+
+/// What this side asked on a stream.
+struct Open {
+    ticket: u64,
+    question: Vec<u8>,
+    answer: Chunks,
+    chunks: Vec<Chunk>,
+    until: Instant,
+}
+
+fn wrong(why: &str) -> Error {
+    Error::new(ErrorKind::InvalidData, why)
+}
+
+impl Shared {
+    fn welcome(self: Arc<Self>, socket: TcpStream, handshakes: Arc<AtomicUsize>) {
+        handshakes.fetch_add(1, Ordering::SeqCst);
+        thread::spawn(move || {
+            let link = Link::accept(socket, &self.local, Instant::now() + HANDSHAKE_TIME);
+            handshakes.fetch_sub(1, Ordering::SeqCst);
+            if let Ok((link, id)) = link {
+                self.keep(link, id);
+            }
+        });
+    }
+
+    /// Runs until the connection ends.
+    fn keep(&self, mut link: Link, id: PeerId) {
+        let peer = self.next.fetch_add(1, Ordering::SeqCst);
+        let (commands, waiting) = (channel(), Arc::new(AtomicUsize::new(0)));
+        {
+            let mut lines = self.lines.lock().unwrap();
+            if lines.len() >= MOST_PEERS || self.is_ending.load(Ordering::SeqCst) {
+                return;
+            }
+            lines.insert(peer, Line { commands: commands.0, waiting: waiting.clone() });
+        }
+        let _ = self.events.send(Event::Came { peer, id });
+        let why = self.serve(&mut link, peer, &commands.1, &waiting).err().map_or(String::new(), |error| error.to_string());
+        self.lines.lock().unwrap().remove(&peer);
+        let _ = link.finish(Instant::now() + Duration::from_millis(500));
+        let _ = self.events.send(Event::Gone { peer, why });
+    }
+
+    /// An error says why it ended, and none that this side wanted it.
+    fn serve(&self, link: &mut Link, peer: Peer, commands: &Receiver<Command>, waiting: &AtomicUsize) -> std::io::Result<()> {
+        let (mut gossip_out, mut early) = (None, Vec::new());
+        let mut gossip_in: Option<(u32, Vec<u8>)> = None;
+        let (mut asked, mut served) = (BTreeMap::<u32, Open>::new(), BTreeMap::<u32, (String, Chunks, Instant)>::new());
+        let (mut heard, mut has_pinged) = (Instant::now(), false);
+        let gossip_stream = link.open(&GOSSIP);
+        let tell = |event: Event| self.events.send(event).map_err(|_| wrong("nobody listens"));
+        let done = |ticket: u64, answer: Result<Vec<Chunk>, String>| tell(Event::Answered { peer, ticket, answer });
+        loop {
+            while let Ok(command) = commands.try_recv() {
+                waiting.fetch_sub(command.size(), Ordering::SeqCst);
+                let until = Instant::now() + ANSWER_TIME;
+                match command {
+                    Command::Gossip(rpc) => {
+                        let mut bytes = Vec::with_capacity(rpc.len() + 4);
+                        varint::put_message(&rpc, &mut bytes);
+                        match gossip_out {
+                            Some(stream) => link.write_all(stream, &bytes, until)?,
+                            // Until the stream is open. Of a peer that never opens one, no more than this is kept.
+                            None if early.len() + bytes.len() <= MOST_WAITING => early.extend(bytes),
+                            None => {}
+                        }
+                    }
+                    Command::Ask { ticket, protocol, question, answer } => match link.open(&[protocol]) {
+                        Some(stream) => {
+                            asked.insert(stream, Open { ticket, question, answer, chunks: Vec::new(), until });
+                        }
+                        None => done(ticket, Err("there are too many streams".to_string()))?,
+                    },
+                    Command::Answer { stream, bytes } => {
+                        // The other side may have given it up.
+                        if link.write_all(stream, &bytes, until).is_ok() {
+                            link.close(stream);
+                        }
+                    }
+                    Command::Stop => return Ok(()),
+                }
+            }
+            let now = Instant::now();
+            let late: Vec<u32> = asked.iter().filter(|(_, open)| now >= open.until).map(|(stream, _)| *stream).collect();
+            for stream in late {
+                link.reset(stream);
+                if let Some(open) = asked.remove(&stream) {
+                    done(open.ticket, Err("it took too long".to_string()))?;
+                }
+            }
+            let late: Vec<u32> = served.iter().filter(|(_, (_, _, until))| now >= *until).map(|(stream, _)| *stream).collect();
+            for stream in late {
+                link.reset(stream);
+                served.remove(&stream);
+            }
+            if now >= heard + SILENCE * 2 {
+                return Err(wrong("it is silent"));
+            }
+            if now >= heard + SILENCE && !has_pinged {
+                has_pinged = true;
+                link.ping(1);
+            }
+
+            let Some(happened) = link.next(now + LOOK)? else { continue };
+            (heard, has_pinged) = (Instant::now(), false);
+            match happened {
+                Happened::Opened { stream, is_ours: true, .. } if Some(stream) == gossip_stream => {
+                    link.write_all(stream, &std::mem::take(&mut early), now + ANSWER_TIME)?;
+                    gossip_out = Some(stream);
+                }
+                Happened::Opened { stream, is_ours: true, .. } => {
+                    if let Some(open) = asked.get(&stream) {
+                        // If the stream ended already, that comes as an event.
+                        let _ = link.write_all(stream, &open.question, open.until);
+                        link.close(stream);
+                    }
+                }
+                Happened::Opened { stream, protocol, .. } if GOSSIP.contains(&&protocol[..]) => {
+                    if let Some((old, _)) = gossip_in.replace((stream, Vec::new())) {
+                        link.reset(old);
+                    }
+                }
+                Happened::Opened { stream, protocol, .. } if protocol == METADATA => tell(Event::Asked { peer, stream, protocol, content: Vec::new() })?,
+                Happened::Opened { stream, protocol, .. } => {
+                    served.insert(stream, (protocol, Chunks::question(LONGEST_QUESTION), now + ANSWER_TIME));
+                }
+                Happened::Readable(stream) => loop {
+                    let bytes = link.read(stream, PIECE);
+                    if bytes.is_empty() {
+                        break;
+                    }
+                    if let Some((_, partial)) = gossip_in.as_mut().filter(|(its, _)| *its == stream) {
+                        partial.extend(bytes);
+                        let mut at = 0;
+                        while let Some((rpc, size)) = varint::read_message(&partial[at..], LONGEST_RPC).map_err(|_| wrong("it sent an RPC that is too long"))? {
+                            tell(Event::Gossip { peer, rpc: rpc.to_vec() })?;
+                            at += size;
+                        }
+                        partial.drain(..at);
+                    } else if let Some(open) = asked.get_mut(&stream) {
+                        match open.answer.read(&bytes) {
+                            Ok(chunks) => open.chunks.extend(chunks),
+                            Err(why) => {
+                                link.reset(stream);
+                                done(open.ticket, Err(why.to_string()))?;
+                                asked.remove(&stream);
+                            }
+                        }
+                    } else if let Some((protocol, question, _)) = served.get_mut(&stream) {
+                        if let Some(chunk) = question.read(&bytes).map_err(wrong)?.pop() {
+                            tell(Event::Asked { peer, stream, protocol: protocol.clone(), content: chunk.content })?;
+                            served.remove(&stream);
+                        }
+                    }
+                },
+                Happened::Ended(stream) | Happened::Refused(stream) | Happened::Reset(stream) => {
+                    if Some(stream) == gossip_out {
+                        return Err(wrong("it ended the gossip"));
+                    }
+                    if let Some(open) = asked.remove(&stream) {
+                        let is_good = matches!(happened, Happened::Ended(_)) && open.answer.is_whole();
+                        done(open.ticket, if is_good { Ok(open.chunks) } else { Err("it gave no whole answer".to_string()) })?;
+                    }
+                    served.remove(&stream);
+                }
+                Happened::GoneAway(_) => return Err(wrong("it said goodbye")),
+                _ => {}
+            }
+        }
+    }
+}

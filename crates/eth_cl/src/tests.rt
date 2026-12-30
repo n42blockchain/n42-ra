@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eth_block::engine::{field, Engine as Execution};
 use eth_block::header::{Blobs, Header};
@@ -17,9 +17,11 @@ use evm::Name;
 use gossip::rpc::{Publication, Rpc};
 use profile::json::{parse, Json};
 use profile::number::U256;
+use secp::SecretKey;
 use wire::snappy::{compress, expand, longest};
 
 use crate::engine::*;
+use crate::net::{Event, Net};
 use crate::request::*;
 use crate::router::Router;
 
@@ -374,4 +376,47 @@ fn wrong_answers_are_refused() {
     let mut wrong = one;
     *wrong.last_mut().unwrap() ^= 1;
     assert_eq!(read(1, &wrong), Err("its frames are wrong"));
+}
+
+#[test]
+fn two_nodes_talk_over_a_socket() {
+    let start = |key: u8, targets: Vec<SocketAddr>| Net::start(&SecretKey::from_bytes(&[key; 32]).unwrap(), "127.0.0.1:0".parse().unwrap(), targets).unwrap();
+    let next = |net: &Net| net.next(Duration::from_secs(20)).expect("no event");
+    let one = start(1, Vec::new());
+    let two = start(2, vec![one.address]);
+    let came = |net: &Net| match next(net) {
+        Event::Came { peer, .. } => peer,
+        _ => panic!("something else came first"),
+    };
+    let (of_two, of_one) = (came(&one), came(&two));
+
+    // A large RPC and a small one behind it.
+    let large = noise(1, 11 << 20);
+    assert!(one.gossip(of_two, large.clone()) && one.gossip(of_two, vec![1]));
+    for sent in [large, vec![1]] {
+        let Event::Gossip { rpc, .. } = next(&two) else { panic!("no gossip") };
+        assert!(rpc == sent);
+    }
+
+    // Answers with chunks, without any, with wrong ones, and to a question without content.
+    let good = [chunk(Some([1; 4]), &[5; 100]), chunk(Some([1; 4]), &[6; 100])].concat();
+    let cases = [(BLOCKS_BY_RANGE, &b"which"[..], good.clone(), Some(2)), (BLOCKS_BY_ROOT, b"which", Vec::new(), Some(0)), (METADATA, b"", chunk(None, b"me"), Some(1)),
+        (BLOCKS_BY_ROOT, b"which", good[..50].to_vec(), None), (PING, b"which", [chunk(None, b"1"), chunk(None, b"1"), chunk(None, b"1")].concat(), None)];
+    for (name, content, answer, expected) in cases {
+        let ticket = two.ask(of_one, name, content, 100, 2).unwrap();
+        let Event::Asked { peer, stream, protocol, content: its } = next(&one) else { panic!("no question") };
+        assert_eq!((peer, &protocol[..], &its[..]), (of_two, name, content));
+        assert!(one.answer(peer, stream, answer));
+        let Event::Answered { ticket: its, answer, .. } = next(&two) else { panic!("no answer") };
+        assert_eq!((its, answer.ok().map(|chunks| chunks.len())), (ticket, expected));
+    }
+
+    // What waits for a peer has a bound.
+    let many = (0..100).filter(|_| one.gossip(of_two, vec![0; 10 << 20])).count();
+    assert!(many >= 3 && many < 100, "{many}");
+    two.stop(of_one);
+    while !matches!(next(&one), Event::Gone { .. }) {}
+    assert!(!one.gossip(of_two, vec![1]));
+    // It calls again.
+    assert!(came(&one) != of_two);
 }
