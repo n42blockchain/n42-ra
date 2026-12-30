@@ -1,6 +1,6 @@
 #!/bin/bash
 # build.sh [build|release|test [CRATE...]]: compiles the crates of crates.list with no proofs, and runs their tests.
-# A release is at O3; the others use the baseline code generator, which compiles fastest.
+# All of it is at O3, a release as one program and the others crate by crate.
 #
 # It uses the compiler alone, without Bazel. No theorem covers what it builds.
 # It yields the machine: it refuses to start, and stops, while another client measures.
@@ -45,7 +45,7 @@ if grep -rnE 'dialect\((Rattle|[^R])' crates --include='*.rt'; then die "a modul
 # A chain without real checks of signatures is for tests alone.
 if grep -rn 'with_checks_for_tests' crates --include='*.rt' | grep -v '/tests\(/[a-z]*\)\?\.rt:\|/verify/src/chain\.rt:'; then die "a check is left out"; fi
 
-out=build/$mode; lib=build/library-$(sha256sum "$RATTLE" | cut -c1-16)
+out=build/$mode; lib=build/library-o3-$(sha256sum "$RATTLE" | cut -c1-16)
 mkdir -p "$out"
 
 # Everything that a crate needs of those below it, even indirectly.
@@ -62,11 +62,14 @@ run() { "$RATTLE" "$1" --library-crates "$(IFS=,; echo "${library[*]}")" "${@:2}
 
 # compile FOLDER NAME ROOT OPTION...
 compile() {
-  local step
-  for step in interface:rti codegen-interface:rtc 'object --baseline:rto'; do
-    # The step's words are split on purpose.
-    run ${step%:*} --crate-name "$2" --output "$1/$2.${step##*:}" "${@:4}" "$3"
+  local step it exports=() tests=()
+  for step in interface:rti codegen-interface:rtc bodies:bodies; do
+    run "${step%:*}" --crate-name "$2" --output "$1/$2.${step#*:}" "${@:4}" "$3"
   done
+  # The code of those below that may be copied into this crate's.
+  for it in "${@:4}"; do case $it in *.rti) exports+=("${it%.rti}.export") ;; --tests) tests=(--tests) ;; esac; done
+  run export --crate-name "$2" --output "$1/$2.export" "${tests[@]}" "$1/$2.bodies"
+  run object --crate-name "$2" --output "$1/$2.rto" "${@:4}" "$1/$2.bodies" "${exports[@]}"
 }
 
 if [ "$mode" = release ]; then

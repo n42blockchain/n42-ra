@@ -73,7 +73,7 @@ TEST_SECONDS=${TEST_SECONDS:-180} ./build.sh test > "$scratch/test" 2>&1 & testi
 check_guards > "$scratch/guards" 2>&1 & guarding=$!
 wait $releasing || { cat "$scratch/release"; fail "the release build"; }
 
-# The tests use the baseline code generator, so this checks the optimized cryptography.
+# The tests run each crate's own object, so this checks the cryptography as a release has it, optimized as one program.
 [ "$(./build/release/bench)" = "913 verdicts, 128 signatures, 10 of BLS, 2749 of ECDSA, 852 of links and 10 of evidence hold" ] || fail "the optimized cryptography is wrong"
 
 # Short runs, all at once. `./storm.sh`, `./trial.sh`, `./trial-mutants.sh` and `./fleet.sh 600` alone are the long ones.
