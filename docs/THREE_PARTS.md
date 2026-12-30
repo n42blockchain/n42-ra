@@ -3,18 +3,20 @@
 用户 2026-12-26 的要求：推进极限性能；为以太坊的执行层（EL）和共识层（CL）做计划；自研链、极限性能、以太坊是三个部分，互相隔离好，同时充分共用。
 本文只定结构、次序和验收。以太坊部分目前能读区块、按父块核对区块头、执行区块并核对区块头里的每一项，包括状态根和区块访问列表（`eth_block`），从 Frontier 到 Amsterdam 的全部分叉都支持。`tests@v21.0.3` 在进程内 0 个失败：83,559 个单笔交易的状态测试、750 个单独的交易、104,901 个区块测试、用 Engine API 送的 83,694 个、切换分支的 416 个。程序是 `eth_el`（Engine API 加 JWT，全在内存里，只用于测试链，可以和别的客户端交换区块和交易）。[Hive](https://github.com/ethereum/hive) 的真容器里跑完的见下表；`consume-*` 只核对对错，没有核对报错的文字。不支持的见 [KNOWN_LIMITS.md](KNOWN_LIMITS.md)。极限性能的程序是 `speed_node`，在 `perf/u1`。
 
-| Hive 的组（Hive `28abc34d`，2026-12-28 和 29） | 用例 | 失败 | `eth_el` 的版本 |
-|---|---|---|---|
-| `ethereum/engine` | 383 | 0 | `86ec68d` |
-| `ethereum/sync` | 2 | 0 | `86ec68d` |
-| `ethereum/rpc-compat` | 471 | 0 | `86ec68d` |
-| `consume-reorg` | 416 | 0 | `86ec68d` |
-| `consume-sync` | 18 | 0 | `86ec68d` |
-| `consume-enginex`，分七段跑 | 83,694 | 0 | `9d90a71` |
-| `consume-engine`，分段跑 | 83,694 | 0 | `3002dcd` |
-| `consume-rlp`，Paris 以前的分叉和 Amsterdam 自己的，分段跑 | 26,088 | 0 | `3002dcd` |
+下表都是 `eth_el` 的 `e007a37`、Hive `28abc34d`，2026-12-29 和 30 跑的；分段的加起来时，重复的用例只算一次。
 
-`ethereum/engine` 另有 19 个 Paris 用例被 Hive 自己跳过（“fork configuration is not possible”）。它在 `9d90a71` 上第一次跑时有 9 个失败，改好后才全过。`consume-engine` 有 9 个、`consume-rlp` 有 4 个用例第一次作废（客户端启动时整个运行被暂停，或者碰到容器的内存上限），单独重跑后都通过。`consume-rlp` 其余的用例没有在 Hive 里跑，只在进程内跑过。
+| Hive 的组 | 用例 | 失败 | 哪台机器 |
+|---|---|---|---|
+| `ethereum/engine` | 383 | 0 | 服务器 |
+| `ethereum/sync` | 2 | 0 | 服务器 |
+| `ethereum/rpc-compat` | 471 | 0 | 服务器 |
+| `consume-reorg` | 416 | 0 | 服务器 |
+| `consume-sync` | 18 | 0 | 服务器 |
+| `consume-enginex`，分七段跑 | 83,694 | 0 | 服务器 |
+| `consume-engine`，分段跑 | 83,694 | 0 | Paris 到 Cancun、跨分叉的和 BPO 的共 23,193 个在服务器，Prague、Osaka、Amsterdam 的 60,501 个在 PC |
+| `consume-rlp`，Paris 以前的分叉和 Amsterdam 自己的，分段跑 | 26,088 | 0 | PC |
+
+`ethereum/engine` 另有 19 个 Paris 用例被 Hive 自己跳过（“fork configuration is not possible”）。更早的版本上，它第一次跑时有 9 个失败（`9d90a71`），改好后才全过；`consume-engine` 有 9 个、`consume-rlp` 有 4 个用例第一次作废（客户端启动时整个运行被暂停，或者碰到容器的内存上限），单独重跑后都通过（`3002dcd`）。`consume-rlp` 其余的用例没有在 Hive 里跑，只在进程内跑过。
 
 ## 1. 三个部分
 
