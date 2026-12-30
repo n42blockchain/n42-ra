@@ -9,9 +9,9 @@ use eth_block::engine::{field, Engine as Execution};
 use eth_block::header::{Blobs, Header};
 use eth_block::state::State;
 use eth_cl_state::gossip::{request_bytes, Refusal};
-use eth_cl_state::rules::{Rules, MINIMAL};
+use eth_cl_state::rules::{Rules, MAINNET, MINIMAL};
 use eth_cl_state::ssz::Ssz;
-use eth_cl_state::types::{ExecutionPayload, ExecutionPayloadEnvelope, ExecutionRequests, SignedBeaconBlock, SignedExecutionPayloadEnvelope};
+use eth_cl_state::types::{BeaconBlock, ExecutionPayload, ExecutionPayloadEnvelope, ExecutionRequests, SignedBeaconBlock, SignedExecutionPayloadEnvelope, Status};
 use eth_cl_state::topics::{digest, open, topic, LONGEST};
 use evm::Name;
 use gossip::rpc::{Publication, Rpc};
@@ -20,6 +20,7 @@ use profile::number::U256;
 use secp::SecretKey;
 use wire::snappy::{compress, expand, longest};
 
+use crate::config;
 use crate::engine::*;
 use crate::net::{Event, Net};
 use crate::node::Node;
@@ -478,6 +479,24 @@ fn follow(case: &str, rules: &Rules, fork: Name) {
     }
     assert_eq!(node.store.head().unwrap().0, root(&head), "{case:?}");
 
+    // A stranger gets the blocks of the head's chain in their order.
+    let ask = |node: &mut Node, protocol: &'static str, content: &[u8]| {
+        feeder.ask(peer, protocol, content, LONGEST, 128).unwrap();
+        let mut asked = Vec::new();
+        loop {
+            node.turn(now, Duration::from_millis(1));
+            match feeder.next(Duration::from_millis(1)) {
+                Some(Event::Answered { answer, .. }) => return (answer.unwrap(), asked),
+                Some(Event::Asked { protocol, content, .. }) => asked.push((protocol, content)),
+                _ => {}
+            }
+        }
+    };
+    let (chunks, _) = ask(&mut node, BLOCKS_BY_RANGE, &[[0; 8], 128u64.to_le_bytes(), 1u64.to_le_bytes()].concat());
+    let blocks: Vec<BeaconBlock> = chunks.iter().map(|chunk| SignedBeaconBlock::read(&chunk.content, &[], rules).unwrap().message).collect();
+    let roots: Vec<[u8; 32]> = blocks.iter().map(|block| block.root(&[], rules)).collect();
+    assert!(blocks.len() > 8 && roots.last() == Some(&root(&head)) && roots.iter().zip(&blocks[1..]).all(|(root, next)| next.parent_root == *root));
+
     let mut late = start(3, vec![node.net.address]);
     let last = Instant::now() + Duration::from_secs(20);
     while late.store.head() != node.store.head() && Instant::now() < last {
@@ -506,4 +525,48 @@ fn votes_in_blocks_move_the_head_in_gloas() {
 #[test]
 fn missing_parents_are_asked_for() {
     follow("minimal/fulu/fork_choice/on_block/pyspec_tests/justified_update_monotonic", &MINIMAL, Name::Osaka);
+}
+
+/// Whoever is ahead is asked for the slots after the head, all at once.
+#[test]
+fn a_range_is_asked_of_a_peer_that_is_ahead() {
+    let Ok(tests) = std::env::var("CONSENSUS_TESTS") else { return };
+    let case = Path::new(&tests).join("minimal/fulu/fork_choice/on_block/pyspec_tests/basic");
+    let engine = Engine::new("127.0.0.1:1".parse().unwrap(), [7; 32]);
+    let mut node = Node::new(&MINIMAL, load(&case.join("anchor_state.ssz_snappy"), &MINIMAL), load(&case.join("anchor_block.ssz_snappy"), &MINIMAL), net(1, Vec::new()), engine).unwrap();
+    let ahead = net(2, vec![node.net.address]);
+    let (now, last) = (node.store.time_ms, Instant::now() + Duration::from_secs(20));
+    while Instant::now() < last {
+        node.turn(now, Duration::from_millis(1));
+        let Some(Event::Asked { peer, stream, protocol, content }) = ahead.next(Duration::from_millis(1)) else { continue };
+        if protocol == BLOCKS_BY_RANGE {
+            return assert_eq!(content, [node.store.slot() + 1, 32, 1].map(u64::to_le_bytes).concat());
+        }
+        let theirs = Status { head_slot: 100, head_root: [9; 32], ..Status::read(&content, &[], &MINIMAL).unwrap() };
+        let mut answer = Vec::new();
+        theirs.write(&[], &MINIMAL, &mut answer);
+        ahead.answer(peer, stream, chunk(None, &answer));
+    }
+    panic!("no question for a range");
+}
+
+#[test]
+fn a_schedule_of_blobs_is_read() {
+    let old = "PRESET_BASE: 'minimal'\nGENESIS_FORK_VERSION: 0x10000000\nCAPELLA_FORK_VERSION: 0x40000000\nELECTRA_FORK_EPOCH: 0\nMAX_BLOBS_PER_BLOCK_ELECTRA: 9\nFULU_FORK_VERSION: 0x70000000
+FULU_FORK_EPOCH: 0\nMIN_PER_EPOCH_CHURN_LIMIT_ELECTRA: 1\nMAX_PER_EPOCH_ACTIVATION_EXIT_CHURN_LIMIT: 2\nCHURN_LIMIT_QUOTIENT: 3\nSHARD_COMMITTEE_PERIOD: 64 # epochs\nSLOT_DURATION_MS: 6000\n";
+    let rules = config::read(&format!("{old}BLOB_SCHEDULE:\n  - EPOCH: 0\n    MAX_BLOBS_PER_BLOCK: 21\n  - EPOCH: 5\n    MAX_BLOBS_PER_BLOCK: 30\n")).unwrap();
+    assert_eq!((rules.blob_schedule, rules.blobs(4), rules.shard_committee_period), (&[(5, 30), (0, 21), (0, 9)][..], (0, 21), 64));
+    assert!(config::read(&old.replace("PRESET_BASE: 'minimal'", "PRESET_BASE: 'other'")).is_none() && config::read(&old[..100]).is_none());
+}
+
+/// The settings that the vectors were made with are those of the presets.
+#[test]
+fn a_config_is_read() {
+    let Ok(tests) = std::env::var("CONSENSUS_TESTS") else { return };
+    for (preset, name, blobs) in [(MINIMAL, "minimal", &[(0, 9)][..]), (MAINNET, "mainnet", &[(419_072, 21), (412_672, 15), (0, 9)])] {
+        let text = fs::read_to_string(Path::new(&tests).join(name).join("fulu/fork_choice/on_block/pyspec_tests/basic/config.yaml")).unwrap();
+        let read = config::read(&text).unwrap();
+        // But that all forks begin with the first epoch.
+        assert_eq!(format!("{read:?}"), format!("{:?}", Rules { blob_schedule: blobs, ..preset }));
+    }
 }
