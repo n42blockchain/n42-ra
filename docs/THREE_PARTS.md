@@ -88,9 +88,29 @@ E2 的树怎样存是最大的未知：先量，再定格式。
 
 | 步 | 做什么 | 验收 |
 |---|---|---|
-| C0 | SSZ、Gloas 的状态转换和分叉选择，只在内存里 | `ethereum/consensus-specs` 的 Gloas 测试向量全过 |
+| C0 | SSZ、Fulu 和 Gloas 的状态转换、分叉选择和消息转发规则，只在内存里（`eth_cl_state`） | `ethereum/consensus-specs` v1.7.4 的测试向量，见下表 |
 | C1 | 从检查点开始跟随：请求、GossipSub、discv5、数据列。不签名 | 在 Hoodi 上带着自己的 EL 跟一周，头和最终确认与另一个 CL 相同 |
 | C2 | 验证者职责 | 另行决定。涉及密钥和罚没，不在本计划内 |
+
+C0 的结果，向量 v1.7.4，两种预设加起来，失败 0：
+
+| 组 | Fulu | Gloas |
+|---|---|---|
+| `ssz_static` | 7,680 | 9,516 |
+| `epoch_processing` | 301 | 334 |
+| `operations` | 710 | 879 |
+| `rewards` | 92 | 92 |
+| `sanity` | 194 | 195 |
+| `finality` | 10 | 10 |
+| `random` | 32 | 32 |
+| `fork` | 38 | 92 |
+| `transition` | 56 | 66 |
+| `merkle_proof` | 8 | 没有 |
+| `fork_choice` | 117 | 158 |
+| `networking` | 441 | 673 |
+| `sync` | 2 | 没有 |
+
+`light_client`（34 个）和 `fast_confirmation`（389 个）还没有做，也没有跑。
 
 CL 在 E1 之后才开始：E1 用现成的 CL 就能验收，那时 EL 已经有用。CL 比 EL 大得多，C0 之后再看值不值得继续。
 
