@@ -1,0 +1,165 @@
+//! The Engine API from the side that asks: which payloads are good, and which one is the head.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crypto::{hmac_sha256, sha256};
+use eth_block::engine::{array, field};
+use eth_cl_state::gossip::request_bytes;
+use eth_cl_state::rules::Rules;
+use eth_cl_state::ssz::Root;
+use eth_cl_state::types::{ExecutionPayload, ExecutionRequests, PublicKey};
+use profile::json::{parse_escaped, Json};
+use profile::number::U256;
+
+/// As long as the specification of the Engine API gives a payload.
+const PATIENCE: Duration = Duration::from_secs(8);
+const LONGEST_ANSWER: usize = 1 << 20;
+
+/// What an execution client says of a payload.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Answer {
+    Valid,
+    /// With the last good payload before it, if that is known.
+    Invalid(Option<Root>),
+    /// It can't say yet.
+    Syncing,
+}
+
+pub struct Engine {
+    address: SocketAddr,
+    secret: [u8; 32],
+}
+
+fn show(bytes: &[u8]) -> String {
+    bytes.iter().fold("0x".to_string(), |text, byte| text + &format!("{byte:02x}"))
+}
+
+fn list<T>(all: &[T], one: impl Fn(&T) -> String) -> String {
+    format!("[{}]", all.iter().map(one).collect::<Vec<_>>().join(","))
+}
+
+/// Base64 for URLs, without padding.
+fn base64(bytes: &[u8]) -> String {
+    let digits = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let three = |three: &[u8]| {
+        let bits = three.iter().chain(&[0, 0]).take(3).fold(0, |bits, byte| bits << 8 | *byte as usize);
+        (0..=three.len()).map(|at| digits[bits >> (18 - 6 * at) & 63] as char).collect::<String>()
+    };
+    bytes.chunks(3).map(three).collect()
+}
+
+/// A token of JWT, signed with HS256.
+pub fn token(secret: &[u8; 32], now: u64) -> String {
+    let signed = format!("{}.{}", base64(br#"{"alg":"HS256","typ":"JWT"}"#), base64(format!(r#"{{"iat":{now}}}"#).as_bytes()));
+    let code = base64(&hmac_sha256(secret, &[signed.as_bytes()]));
+    format!("{signed}.{code}")
+}
+
+fn show_payload(payload: &ExecutionPayload, rules: &Rules) -> Option<String> {
+    let mut base_fee = payload.base_fee_per_gas;
+    base_fee.reverse();
+    let base_fee = show(&U256::from_bytes(&base_fee)?.to_bytes());
+    let base_fee = base_fee[2..].trim_start_matches('0');
+    let mut fields = vec![format!(r#""baseFeePerGas":"0x{}""#, if base_fee.is_empty() { "0" } else { base_fee })];
+    for (name, bytes) in [
+        ("parentHash", &payload.parent_hash[..]), ("feeRecipient", &payload.fee_recipient), ("stateRoot", &payload.state_root),
+        ("receiptsRoot", &payload.receipts_root), ("logsBloom", &payload.logs_bloom), ("prevRandao", &payload.prev_randao),
+        ("extraData", &payload.extra_data), ("blockHash", &payload.block_hash),
+    ] {
+        fields.push(format!(r#""{name}":"{}""#, show(bytes)));
+    }
+    for (name, number) in [
+        ("blockNumber", payload.block_number), ("gasLimit", payload.gas_limit), ("gasUsed", payload.gas_used), ("timestamp", payload.timestamp),
+        ("blobGasUsed", payload.blob_gas_used), ("excessBlobGas", payload.excess_blob_gas),
+    ] {
+        fields.push(format!(r#""{name}":"{number:#x}""#));
+    }
+    fields.push(format!(r#""transactions":{}"#, list(&payload.transactions, |bytes| format!("\"{}\"", show(bytes)))));
+    fields.push(format!(r#""withdrawals":{}"#, list(&payload.withdrawals, |one| {
+        format!(r#"{{"index":"{:#x}","validatorIndex":"{:#x}","address":"{}","amount":"{:#x}"}}"#, one.index, one.validator_index, show(&one.address), one.amount)
+    })));
+    if rules.is_gloas {
+        fields.push(format!(r#""blockAccessList":"{}","slotNumber":"{:#x}""#, show(&payload.block_access_list), payload.slot_number));
+    }
+    Some(format!("{{{}}}", fields.join(",")))
+}
+
+/// The parameters of `engine_newPayload`, in the version that `new_payload` asks for.
+pub fn payload_parameters(payload: &ExecutionPayload, commitments: &[PublicKey], parent: &Root, requests: &ExecutionRequests, rules: &Rules) -> Option<String> {
+    let blob = |commitment: &PublicKey| format!("\"0x01{}\"", &show(&sha256(commitment))[4..]);
+    let requests = list(&request_bytes(requests, rules), |request| format!("\"{}\"", show(request)));
+    Some(format!("[{},{},\"{}\",{requests}]", show_payload(payload, rules)?, list(commitments, blob), show(parent)))
+}
+
+/// An answer with a `PayloadStatusV1`.
+fn status(result: &Json) -> Result<Answer, String> {
+    match field(result, "status")? {
+        Json::Text(text) => match text.as_str() {
+            "VALID" => Ok(Answer::Valid),
+            "SYNCING" | "ACCEPTED" => Ok(Answer::Syncing),
+            "INVALID" | "INVALID_BLOCK_HASH" => Ok(Answer::Invalid(field(result, "latestValidHash").and_then(array).ok())),
+            other => Err(format!("the status {other}")),
+        },
+        _ => Err("no text as status".to_string()),
+    }
+}
+
+impl Engine {
+    pub fn new(address: SocketAddr, secret: [u8; 32]) -> Engine {
+        Engine { address, secret }
+    }
+
+    /// `requests` are those of the block up to Fulu, and those of the envelope since Gloas.
+    pub fn new_payload(&self, payload: &ExecutionPayload, commitments: &[PublicKey], parent: &Root, requests: &ExecutionRequests, rules: &Rules) -> Result<Answer, String> {
+        let parameters = payload_parameters(payload, commitments, parent, requests, rules).ok_or("a base fee without an end")?;
+        status(&self.call(if rules.is_gloas { "engine_newPayloadV5" } else { "engine_newPayloadV4" }, &parameters)?)
+    }
+
+    /// The hashes are those of payloads. This side makes no blocks, so it asks for none.
+    pub fn update(&self, head: &Root, safe: &Root, finalized: &Root, rules: &Rules) -> Result<Answer, String> {
+        let parameters = format!(r#"[{{"headBlockHash":"{}","safeBlockHash":"{}","finalizedBlockHash":"{}"}},null]"#, show(head), show(safe), show(finalized));
+        let result = self.call(if rules.is_gloas { "engine_forkchoiceUpdatedV4" } else { "engine_forkchoiceUpdatedV3" }, &parameters)?;
+        status(field(&result, "payloadStatus")?)
+    }
+
+    fn call(&self, method: &str, parameters: &str) -> Result<Json, String> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|error| error.to_string())?.as_secs();
+        let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{parameters}}}"#);
+        // In HTTP/1.0 the answer ends with the connection, and never comes in chunks.
+        let head = format!(
+            "POST / HTTP/1.0\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            self.address, token(&self.secret, now), body.len(),
+        );
+        let answer = self.exchange(&[head.as_bytes(), body.as_bytes()].concat()).map_err(|error| format!("{method}: {error}"))?;
+        let answer = String::from_utf8_lossy(&answer);
+        let wrong = || format!("{method}: {}", answer.chars().take(300).collect::<String>());
+        let (head, body) = answer.split_once("\r\n\r\n").ok_or_else(wrong)?;
+        if head.split(' ').nth(1) != Some("200") {
+            return Err(wrong());
+        }
+        // An error has a negative number in it, which this doesn't read, and is told of as it is.
+        let json = parse_escaped(body.trim()).map_err(|_| wrong())?;
+        field(&json, "result").cloned().map_err(|_| wrong())
+    }
+
+    fn exchange(&self, question: &[u8]) -> std::io::Result<Vec<u8>> {
+        let until = Instant::now() + PATIENCE;
+        let mut socket = TcpStream::connect_timeout(&self.address, PATIENCE)?;
+        socket.set_write_timeout(Some(PATIENCE))?;
+        socket.write_all(question)?;
+        let (mut answer, mut piece) = (Vec::new(), [0; 4096]);
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() || answer.len() > LONGEST_ANSWER {
+                return Err(std::io::Error::other("an answer that is too long or takes too long"));
+            }
+            socket.set_read_timeout(Some(left))?;
+            match socket.read(&mut piece)? {
+                0 => return Ok(answer),
+                count => answer.extend_from_slice(&piece[..count]),
+            }
+        }
+    }
+}

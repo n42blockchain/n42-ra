@@ -1,0 +1,147 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use eth_block::engine::{field, Engine as Execution};
+use eth_block::header::{Blobs, Header};
+use eth_block::state::State;
+use eth_cl_state::gossip::request_bytes;
+use eth_cl_state::rules::{Rules, MINIMAL};
+use eth_cl_state::ssz::Ssz;
+use eth_cl_state::types::{ExecutionPayload, ExecutionPayloadEnvelope, ExecutionRequests, SignedBeaconBlock, SignedExecutionPayloadEnvelope};
+use evm::Name;
+use profile::json::{parse, Json};
+use profile::number::U256;
+use wire::snappy::expand;
+
+use crate::engine::*;
+
+const TOKEN: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpYXQiOjE3MDAwMDAwMDB9.q7vdxvYJozZ6UoScEnMgFSivYb-nzMGBXN-k-GD5t_8";
+
+/// The token is of Python's hmac.
+#[test]
+fn a_token_is_as_others_make_it() {
+    assert_eq!(token(&[7; 32], 1_700_000_000), TOKEN);
+}
+
+/// An execution client that knows only a first block, so it can say of others whether their hash is right, and no more.
+fn execution(fork: Name) -> Execution {
+    let first = Header {
+        fields: 21, parent: [0; 32], ommers: [0; 32], maker: [0; 20], state_root: [0; 32], transactions_root: [0; 32], receipts_root: [0; 32], bloom: [0; 256],
+        difficulty: U256::ZERO, number: 0, gas_limit: 0, gas_used: 0, time: 0, extra: Vec::new(), random: [0; 32], nonce: [0; 8],
+        base_fee: U256::from_u64(7), withdrawals_root: [0; 32], blob_gas_used: 0, excess_blob_gas: 0, beacon_root: [0; 32], requests_hash: [0; 32],
+        access_list_hash: [0; 32], slot: 0,
+    };
+    let blobs = Blobs { first: 0, since: 0, fork, target: 6, most: 9, fraction: 5_007_716 };
+    let rules = eth_block::header::Rules { chain: 1, blobs: vec![blobs], forks: Vec::new(), has_deposits: true };
+    Execution::new(rules, first, State::new(BTreeMap::new(), Vec::new(), fork))
+}
+
+fn load<T: Ssz>(file: &Path, rules: &Rules) -> T {
+    T::read(&expand(&fs::read(file).unwrap(), 1 << 28).unwrap(), &[], rules).unwrap()
+}
+
+/// The files of the good cases below a folder whose names begin with this.
+fn files(folder: &str, start: &str) -> Vec<PathBuf> {
+    let below = |path: &Path| fs::read_dir(path).unwrap().map(|entry| entry.unwrap().path()).collect::<Vec<PathBuf>>();
+    let cases = below(&Path::new(&std::env::var("CONSENSUS_TESTS").unwrap()).join(folder));
+    let good = |case: &PathBuf| case.join("post.ssz_snappy").exists() || case.to_str().unwrap().contains("__valid");
+    let all = cases.iter().filter(|case| good(case)).flat_map(|case| below(case));
+    all.filter(|file| file.file_name().unwrap().to_str().unwrap().starts_with(start)).collect()
+}
+
+/// The vectors have the hashes of the payloads, and another client than this one made them.
+#[test]
+fn an_execution_client_finds_the_hash_of_each_payload() {
+    if std::env::var("CONSENSUS_TESTS").is_err() {
+        return;
+    }
+    let (mut fulu, mut gloas) = (execution(Name::Osaka), execution(Name::Amsterdam));
+    let mut say = |method: &str, parameters: &str| {
+        let Json::List(parameters) = parse(parameters).unwrap() else { panic!("no list") };
+        let client = if method.ends_with('4') { &mut fulu } else { &mut gloas };
+        client.call(method, &parameters).unwrap()
+    };
+    let (mut count, mut with_requests) = ([0, 0, 0], 0);
+    for file in files("minimal/fulu/sanity/blocks/pyspec_tests", "blocks_") {
+        let block: SignedBeaconBlock = load(&file, &MINIMAL);
+        let (body, payload) = (&block.message.body, &block.message.body.execution_payload);
+        with_requests += (request_bytes(&body.execution_requests, &MINIMAL).len() > 0) as usize;
+        let parameters = payload_parameters(payload, &body.blob_kzg_commitments, &block.message.parent_root, &body.execution_requests, &MINIMAL).unwrap();
+        let answer = say("engine_newPayloadV4", &parameters);
+        // The transactions of some are random bytes. That is looked at only after the hash.
+        assert!(answer.contains("SYNCING") || answer.contains("a transaction with blobs"), "{file:?}: {answer}");
+        count[answer.contains("SYNCING") as usize] += 1;
+    }
+    let rules = Rules { gloas_fork_epoch: 0, ..MINIMAL }.at(0);
+    for file in files("minimal/gloas/networking/gossip_execution_payload_envelope/pyspec_tests", "execution_payload_envelope_") {
+        let mut envelope = load::<SignedExecutionPayloadEnvelope>(&file, &rules).message;
+        let parameters = |envelope: &ExecutionPayloadEnvelope| payload_parameters(&envelope.payload, &[], &envelope.parent_beacon_block_root, &envelope.execution_requests, &rules).unwrap();
+        let answer = say("engine_newPayloadV5", &parameters(&envelope));
+        assert!(answer.contains("SYNCING"), "{file:?}: {answer}");
+        envelope.payload.slot_number += 1;
+        assert!(say("engine_newPayloadV5", &parameters(&envelope)).contains("block hash"));
+        count[2] += 1;
+    }
+    assert_eq!((count, with_requests), ([7, 177, 12], 14));
+}
+
+/// Answers so many questions, each on a connection of its own.
+fn listen(count: usize, secret: [u8; 32]) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut client = execution(Name::Osaka);
+        for _ in 0..count {
+            let (mut socket, _) = listener.accept().unwrap();
+            let (mut came, mut piece) = (Vec::new(), [0; 1000]);
+            let (head, body) = loop {
+                let count = socket.read(&mut piece).unwrap();
+                came.extend_from_slice(&piece[..count]);
+                let text = String::from_utf8(came.clone()).unwrap();
+                let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                let length: usize = head.split("Content-Length: ").nth(1).unwrap().lines().next().unwrap().parse().unwrap();
+                if body.len() == length {
+                    break (head.to_string(), body.to_string());
+                }
+            };
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+            if !(now - 5..=now).any(|now| head.contains(&format!("Authorization: Bearer {}\r\n", token(&secret, now)))) {
+                socket.write_all(b"HTTP/1.1 401 Unauthorized\r\n\r\n").unwrap();
+                continue;
+            }
+            let question = parse(&body).unwrap();
+            let (Json::Text(method), Json::List(parameters)) = (field(&question, "method").unwrap(), field(&question, "params").unwrap()) else { panic!("{body}") };
+            let answer = match client.call(method, parameters) {
+                Ok(result) => format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#),
+                Err((code, what)) => format!(r#"{{"jsonrpc":"2.0","id":1,"error":{{"code":{code},"message":"{what}"}}}}"#),
+            };
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{answer}").as_bytes()).unwrap();
+        }
+    });
+    address
+}
+
+#[test]
+fn the_answers_of_an_execution_client_are_read() {
+    let secret = [7; 32];
+    let first = execution(Name::Osaka).head;
+    let engine = Engine::new(listen(5, secret), secret);
+    let requests = ExecutionRequests::blank();
+    assert_eq!(engine.update(&first, &first, &first, &MINIMAL), Ok(Answer::Valid));
+    assert_eq!(engine.update(&[1; 32], &first, &first, &MINIMAL), Ok(Answer::Syncing));
+    let payload = ExecutionPayload { parent_hash: first, ..ExecutionPayload::blank() };
+    assert_eq!(engine.new_payload(&payload, &[], &[0; 32], &requests, &MINIMAL), Ok(Answer::Invalid(None)));
+    // It knows Osaka only.
+    let gloas = Rules { is_gloas: true, ..MINIMAL };
+    assert!(engine.update(&first, &first, &first, &gloas).is_ok());
+    let wrong = engine.new_payload(&payload, &[], &[0; 32], &requests, &gloas).unwrap_err();
+    assert!(wrong.contains("-38005"), "{wrong}");
+    // Another secret, and nobody there.
+    let refused = Engine::new(listen(1, secret), [8; 32]).update(&first, &first, &first, &MINIMAL).unwrap_err();
+    assert!(refused.contains("401"), "{refused}");
+    assert!(Engine::new("127.0.0.1:1".parse().unwrap(), secret).update(&first, &first, &first, &MINIMAL).is_err());
+}
