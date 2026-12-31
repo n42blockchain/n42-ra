@@ -221,11 +221,15 @@ fn a_damaged_list_of_blocks_is_made_again() {
 
 /// Its last snapshot is of another version then.
 fn make_other_version(disk: &FaultyDisk) {
+    make_older(disk, 2);
+}
+
+fn make_older(disk: &FaultyDisk, by: u8) {
     let (mut log, recovered) = Log::open(disk.clone(), 1 << 20).unwrap();
     let mut other = recovered.snapshot.unwrap().state;
     // Its form comes behind the certificate, which has its length first.
     let form = 4 + u32::from_le_bytes(other[..4].try_into().unwrap()) as usize;
-    other[form] -= 1;
+    other[form] -= by;
     log.snapshot(&other).unwrap();
 }
 
@@ -281,7 +285,7 @@ fn blocks_without_a_certificate_come_again_after_a_new_snapshot() {
                     *of = block.hash;
                 }
                 let fresh = chain.world().take_fresh();
-                archive.commit_with(&[block], &proof, &fresh, &mut || Ok((chain.encode(), Vec::new()))).unwrap();
+                archive.commit_with(&[block], &proof, &fresh, &mut || Ok((chain.encode(), Default::default()))).unwrap();
             }
         };
         let is_right = |archive: &Archive<FaultyDisk>, chain: &Chain, end: usize| {
@@ -428,7 +432,7 @@ fn the_archive_of_a_member_gives_all_its_blocks() {
         chain.add(block).unwrap();
     }
     let fresh = chain.world().take_fresh();
-    archive.commit_with(&all, &proof, &fresh, &mut || Ok((chain.encode(), Vec::new()))).unwrap();
+    archive.commit_with(&all, &proof, &fresh, &mut || Ok((chain.encode(), Default::default()))).unwrap();
     let hashes = |blocks: &[Recorded]| blocks.iter().map(|block| block.hash).collect::<Vec<_>>();
     // The member still has it open.
     let found = archived(&"testdata/recorded/contracts-genesis.json".to_string(), &format!("{path}/archive"));
@@ -448,7 +452,7 @@ fn a_room_is_given_back_one_snapshot_later() {
     for (count, block) in blocks[..6].iter().enumerate() {
         chain.add(block).unwrap();
         let fresh = chain.world().take_fresh();
-        archive.commit_with(&[block], &Certificate::Start, &fresh, &mut || Ok((chain.encode(), vec![((2 << count) - 1) << 40]))).unwrap();
+        archive.commit_with(&[block], &Certificate::Start, &fresh, &mut || Ok((chain.encode(), (vec![((2 << count) - 1) << 40], Vec::new())))).unwrap();
         let freed = (0..10u64).filter(|page| disk[1].read_at("entries", (40 + page) * 4096, 4096).unwrap() == [0; 4096]).count();
         assert_eq!(freed, count);
     }
@@ -491,4 +495,216 @@ fn the_disk_knows_the_name_of_each_entry() {
     let accounts = entries.iter().filter(|(name, value)| name.len() == 20 && Account::decode(value).is_some()).count();
     let slots = entries.iter().filter(|(name, value)| name.len() == 52 && value.len() == 32).count();
     assert!(accounts > 0 && slots > 0 && accounts + slots == entries.len(), "{accounts} and {slots} of {}", entries.len());
+}
+
+/// A chain with 4200 slots at genesis, in two full twigs, of which the first three blocks clear all but each 40th. Block n writes slot 40 n, so an old
+/// entry dies in each. A contract that every block calls does that.
+fn old_state() -> (String, Vec<Recorded>) {
+    // for i in 1400 * (NUMBER - 1)..1400 * NUMBER { if i % 40 != 0 { slots[i] = 0 } }; slots[40 * NUMBER] = NUMBER
+    let code = "0x61057860014303025b6028810615601557600081555b6001018061057843021160085743436028025500";
+    let text = read_to_string("testdata/genesis/state.json").unwrap();
+    let (before, after) = text.split_once("\"0x0000F90827F1C53a10cb7A02335B175320002935\": {").unwrap();
+    let after = after.split_once('}').unwrap().1;
+    let slots: Vec<String> = (0..4200).map(|slot| format!("\"0x{slot:064x}\": \"0x7\"")).collect();
+    let text = format!("{before}\"0x0000F90827F1C53a10cb7A02335B175320002935\": {{\"balance\": \"0x0\", \"nonce\": \"0x1\", \"code\": \"{code}\", \"storage\": {{{}}}}}{after}", slots.join(", "));
+    let blocks = super::chain_on(&super::genesis_of(&text, 8), &(1..=14).collect::<Vec<u64>>(), &[], false);
+    (text, blocks)
+}
+
+fn open_old(disks: &[FaultyDisk; 2], genesis: &str) -> Result<(Archive<FaultyDisk>, Chain, Found), String> {
+    let chain = Chain::start(super::genesis_of(genesis, 8)).unwrap().with_checks_for_tests(|header, _| Ok(Certificate::decode(header.extra()?.certificate).ok()), |_, _, root| Some(*root));
+    Archive::open(disks[0].clone(), Some(disks[1].clone()), chain, Sizes { piece: 1 << 20, blocks: 3, bytes: u64::MAX, ..Sizes::USUAL })
+}
+
+const TWIG: u64 = 2048 * 128;
+
+/// How many of the two twigs have no room in the old place any more.
+fn freed(disk: &FaultyDisk) -> usize {
+    (0..2u64).filter(|twig| disk.read_at("entries", twig * TWIG, TWIG as usize).unwrap().iter().all(|byte| *byte == 0)).count()
+}
+
+/// Packed after the first snapshot that finds them sparse, and freed after the next one.
+#[test]
+fn old_twigs_are_packed() {
+    let (genesis, blocks) = old_state();
+    let disk = two(1);
+    let (mut archive, mut chain, _) = open_old(&disk, &genesis).unwrap();
+    let mut states = Vec::new();
+    for end in 1..=blocks.len() {
+        go_on(&mut archive, &mut chain, &blocks[..end]).unwrap();
+        states.push(chain.encode());
+        assert_eq!((disk[1].length("packed").unwrap() > 0, freed(&disk[1])), (end >= 3, if end >= 6 { 2 } else { 0 }), "{end}");
+    }
+    drop(archive);
+    // Each start loads all live entries, and compares each with its leaf.
+    let start = || {
+        let (_, mut chain, found) = open_old(&disk, &genesis).unwrap();
+        assert!(chain.encode() == states[blocks.len() - 1]);
+        // The rest of a clearing: these are still there.
+        assert!(chain.world().rooms().1.is_empty());
+        found.snapshot
+    };
+    assert_eq!(start(), 12);
+    let newest = disk[0].list().unwrap().into_iter().filter(|name| name.starts_with("snapshot-")).last().unwrap();
+    disk[0].flip(&newest, 100);
+    assert_eq!(start(), 9);
+    // Now there is no other place for its entries. No live bit may be wrong, also if no entry after it moves, or if it says too much.
+    let mut state = disk[1].clone();
+    let bits = state.read_at("packed", 0, 256).unwrap();
+    let last = (0..2048usize).rfind(|slot| bits[slot / 8] >> (slot % 8) & 1 == 1).unwrap();
+    let flipped = |slot: usize| {
+        let mut bits = bits.clone();
+        bits[slot / 8] ^= 1 << (slot % 8);
+        bits
+    };
+    for damaged in [flipped(last), flipped(last + 1), vec![0; 256]] {
+        state.write_at("packed", 0, &damaged).unwrap();
+        let error = open_old(&disk, &genesis).err().unwrap();
+        assert!(error.contains("in the files of the state is wrong"), "{error}");
+    }
+    state.write_at("packed", 0, &bits).unwrap();
+    // Neither is there one for an entry that is damaged itself.
+    disk[1].flip("packed", 264 + 5);
+    let error = open_old(&disk, &genesis).err().unwrap();
+    assert!(error.contains("in the files of the state is wrong"), "{error}");
+}
+
+/// As `crash` does, with every write and sync of the log and of the state, also while old rooms are given back.
+fn crash_with_old_twigs(which: usize) {
+    let (genesis, blocks) = old_state();
+    let blocks = &blocks[..8];
+    let mut chain = open_old(&two(0), &genesis).unwrap().1;
+    let mut states = vec![chain.encode()];
+    for block in blocks {
+        chain.add(block).unwrap();
+        states.push(chain.encode());
+    }
+    let mut halves = 0;
+    for steps in 0..2000 {
+        let disk = two(steps);
+        disk[which].crash_after(steps);
+        let mut durable = 0;
+        let result = open_old(&disk, &genesis).and_then(|(mut archive, mut chain, _)| {
+            for end in 1..=blocks.len() {
+                go_on(&mut archive, &mut chain, &blocks[..end])?;
+                durable = end;
+            }
+            Ok(())
+        });
+        if !disk[which].has_crashed() {
+            assert!(result.is_ok() && steps > 30, "{steps}");
+            return assert!(which == 0 || halves > 0);
+        }
+        disk.iter().for_each(|disk| disk.restart_after_power_loss());
+        halves += (disk[1].length("entries").is_ok_and(|length| length >= 2 * TWIG) && freed(&disk[1]) == 1) as u32;
+        // Half of the next starts are cut off as well.
+        if steps % 2 == 0 {
+            disk[steps as usize / 2 % 2].crash_after(steps % 11);
+            let _ = open_old(&disk, &genesis);
+            disk.iter().for_each(|disk| disk.restart_after_power_loss());
+        }
+        let (mut archive, mut chain, _) = open_old(&disk, &genesis).unwrap();
+        let height = chain.head().number as usize;
+        assert!(height >= durable && chain.encode() == states[height], "{steps}");
+        go_on(&mut archive, &mut chain, blocks).unwrap();
+        drop(archive);
+        assert!(open_old(&disk, &genesis).unwrap().1.encode() == states[blocks.len()], "{steps}");
+    }
+    panic!("it crashes for ever");
+}
+
+#[test]
+fn a_crash_of_the_log_harms_no_old_twigs() {
+    crash_with_old_twigs(0);
+}
+
+#[test]
+fn a_crash_of_the_state_harms_no_old_twigs() {
+    crash_with_old_twigs(1);
+}
+
+/// An error of `packed` alone doesn't stop anything, and nothing more is packed until the next start. The other files stop the program as ever.
+#[test]
+fn a_disk_that_refuses_packed_twigs_stops_nothing() {
+    let (genesis, blocks) = old_state();
+    let mut unpacked = 0;
+    for steps in 0..2000 {
+        let disk = two(1);
+        let (mut archive, mut chain, _) = open_old(&disk, &genesis).unwrap();
+        let begun = disk[1].operations();
+        disk[1].fail_after(steps);
+        let result = go_on(&mut archive, &mut chain, &blocks);
+        let state = chain.encode();
+        let is_over = steps >= disk[1].operations() - begun;
+        disk[1].fail_after(u64::MAX);
+        drop(archive);
+        if let Err(error) = result {
+            assert!(error.contains("the files of the state"), "{error}");
+            continue;
+        }
+        unpacked += (freed(&disk[1]) == 0) as u32;
+        let (mut archive, mut chain, _) = open_old(&disk, &genesis).unwrap();
+        assert!(chain.encode() == state, "{steps}");
+        drop((archive, chain));
+        if is_over {
+            // The write and the sync of each of the two twigs in turn.
+            assert!(unpacked >= 3, "{unpacked}");
+            return;
+        }
+    }
+    panic!("it fails for ever");
+}
+
+/// The other twig is packed as ever.
+#[test]
+fn a_twig_with_a_damaged_entry_keeps_its_room() {
+    let (genesis, blocks) = old_state();
+    let [mut disk, other] = [two(1), two(1)];
+    let (mut archive, mut chain, _) = open_old(&other, &genesis).unwrap();
+    go_on(&mut archive, &mut chain, &blocks[..3]).unwrap();
+    drop(archive);
+    let live = (0..2048u64).rfind(|slot| !is_dead(&other, &genesis, *slot)).unwrap();
+
+    let (mut archive, mut chain, _) = open_old(&disk, &genesis).unwrap();
+    go_on(&mut archive, &mut chain, &blocks[..2]).unwrap();
+    disk[1].write_at("entries", live * 128 + 30, &[255]).unwrap();
+    go_on(&mut archive, &mut chain, &blocks[..8]).unwrap();
+    assert_eq!(freed(&disk[1]), 1);
+    assert!(disk[1].read_at("entries", live * 128, 128).unwrap().iter().any(|byte| *byte != 0));
+}
+
+/// An earlier version of this program leaves the file of the packed twigs as it is, and may write another chain beside it.
+#[test]
+fn packed_twigs_of_another_history_dont_count() {
+    let (genesis, blocks) = old_state();
+    for by in [0, 1] {
+        let disk = two(1);
+        let (mut archive, mut chain, _) = open_old(&disk, &genesis).unwrap();
+        go_on(&mut archive, &mut chain, &blocks[..3]).unwrap();
+        let state = chain.encode();
+        drop(archive);
+        // Another entry in each place of the first twig, and one that is dead has no room any more in the old place.
+        let mut disks = [disk[0].clone(), disk[1].clone()];
+        let checked = |at: usize, bytes: &[u8]| [bytes, &crypto::blake3(&[&(at as u64).to_le_bytes(), bytes].concat())[..8]].concat();
+        let mut packed = checked(0, &[255; 256]);
+        (0..2048).for_each(|slot| packed.extend_from_slice(&checked(slot, &[&[20, 32][..], &[9; 118]].concat())));
+        let dead = (0..2048u64).find(|slot| is_dead(&disk, &genesis, *slot)).unwrap();
+        disks[1].write_at("entries", dead * 128, &[0; 128]).unwrap();
+        disks[1].write_at("packed", 0, &packed).unwrap();
+        make_older(&disk[0], by);
+        let again = open_old(&disk, &genesis);
+        if by == 0 {
+            assert!(again.err().unwrap().contains("in the files of the state is wrong"));
+            continue;
+        }
+        let (_, mut chain, found) = again.unwrap();
+        assert!((found.snapshot, found.again) == (3, 0) && chain.encode() == state);
+        assert_eq!(disk[1].length("packed"), Ok(0));
+    }
+}
+
+/// Whether this slot is of a key that has a newer one.
+fn is_dead(disk: &[FaultyDisk; 2], genesis: &str, slot: u64) -> bool {
+    let live = open_old(disk, genesis).unwrap().1.world().rooms().1;
+    live.iter().any(|(twig, live)| *twig == 0 && live[slot as usize / 8] >> (slot % 8) & 1 == 0)
 }

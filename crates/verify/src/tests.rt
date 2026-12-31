@@ -7,6 +7,7 @@ use execute::codes::Codes;
 use profile::header::{Header, HeaderError, Rules};
 use profile::json::{parse, Json};
 use profile::number::{hex_digit, U256};
+use profile::pieces::write_twig;
 use profile::rlp::Writer;
 use profile::twigs::{Change, Fresh, Kept, Twigs};
 use profile::{Address, Hash};
@@ -418,6 +419,84 @@ fn rooms_of_dead_entries_are_given_back() {
         freed = dead;
     }
     assert!(freed.iter().map(|dead| dead.count_ones()).sum::<u32>() > 100);
+}
+
+/// The live entries of an old twig stand side by side in `packed`, as they are. The twig isn't sparse any more then.
+#[test]
+fn the_entries_of_sparse_twigs_are_packed() {
+    let disk = FaultyDisk::new(1);
+    let state = Arc::new(State::open(disk.clone()).unwrap());
+    let mut tree = Twigs::new();
+    tree.keep_in(state.clone());
+    let change = |number: usize, value: Option<u8>| Change { key: crypto::blake3(&number.to_le_bytes()), name: number.to_le_bytes().to_vec(), value: value.map(|value| vec![value; 9]) };
+    for block in 0..4usize {
+        // The slots of a block go by the keys, so those that stay are anywhere in the twig.
+        tree.apply((0..2048).map(|at| change(block * 2048 + at, Some(1))).collect());
+    }
+    // One twig has all, one has 1000, one has 60, and one has none.
+    let gone = (2048 + 1000..2 * 2048).chain(2 * 2048 + 60..4 * 2048);
+    tree.apply(gone.map(|number| change(number, None)).collect());
+    state.write(&tree.take_fresh()).unwrap();
+    let sparse = tree.sparse(9);
+    assert_eq!(sparse.iter().map(|(twig, live)| (*twig, live.iter().map(|bits| bits.count_ones()).sum::<u32>())).collect::<Vec<_>>(), [(1, 1000), (2, 60)]);
+    assert_eq!(tree.sparse(1), sparse[..1]);
+    // Reads come from the files, and what others get from them.
+    tree.remember(0);
+    let shown = |tree: &Twigs| {
+        let keys: Vec<Hash> = (0..4 * 2048).map(|number| change(number, None).key).filter(|key| tree.get(key).is_some()).collect();
+        assert_eq!(keys.len(), 2048 + 1000 + 60);
+        let then = tree.then(&[]);
+        (then.prove(&keys).unwrap(), (0..5).map(|twig| write_twig(&then.seen().unwrap(), twig, 0)).collect::<Vec<_>>())
+    };
+    let before = shown(&tree);
+    for (twig, live) in &sparse {
+        assert!(state.pack(*twig, live).unwrap());
+        let start = twig * 2048 * 128;
+        let mut at = start as u64;
+        assert!(disk.read_at("packed", at, 256).unwrap() == live[..]);
+        at += 264;
+        for slot in (0..2048).filter(|slot| live[slot / 8] >> (slot % 8) & 1 == 1) {
+            assert!(disk.read_at("packed", at, 128) == disk.read_at("entries", (start + slot * 128) as u64, 128));
+            at += 128;
+        }
+    }
+    assert!(tree.sparse(9).is_empty());
+    assert!(shown(&tree) == before);
+    state.free_packed(&[1, 2]);
+    assert!(shown(&tree) == before);
+    assert!(disk.read_at("entries", 2048 * 128, 2 * 2048 * 128).unwrap().iter().all(|byte| *byte == 0));
+    assert!((0..128).all(|slot| state.entry(3 * 2048 + slot).is_some()));
+
+    // With a damaged entry a twig stays as it is, and nobody asks for it again before the next start.
+    let disk = FaultyDisk::new(1);
+    let state = Arc::new(State::open(disk.clone()).unwrap());
+    // So many live entries in so many pages: the live bits and their hash take the room of more than two.
+    let some = |(count, pages): (usize, usize)| {
+        let mut live = [0; 256];
+        (0..count).map(|at| at % pages * 32 + at / pages).for_each(|slot| live[slot / 8] |= 1 << (slot % 8));
+        live
+    };
+    assert_eq!([(29, 2), (30, 2), (30, 3), (30, 4), (0, 1)].map(|twig| state.is_sparse(0, &some(twig))), [true, false, false, true, false]);
+    let live = sparse[1].1;
+    let entries: BTreeMap<usize, (Vec<u8>, Vec<u8>)> = (0..2048).map(|slot| (slot, (vec![1; 20], vec![2; 32]))).collect();
+    state.write(&Fresh { entries, ..Fresh::default() }).unwrap();
+    state.sync().unwrap();
+    // Of the room that the file has for a twig, all pages behind its entries are given back, and nothing else.
+    let mut file = disk.clone();
+    for (count, pages) in [(29, 1), (30, 2)] {
+        file.write_at("packed", 0, &[255; 2 * 2048 * 128]).unwrap();
+        assert!(state.pack(0, &some((count, 4))).unwrap());
+        let (now, used) = (file.read_at("packed", 0, 2 * 2048 * 128).unwrap(), 264 + count * 128);
+        assert!(now[..256] == some((count, 4)) && now[264..used].chunks_exact(128).all(|entry| entry[..] != [0; 128] && entry[..] != [255; 128]));
+        assert!(now[used..pages * 4096].iter().chain(&now[2048 * 128..]).all(|byte| *byte == 255), "{count}");
+        assert!(now[pages * 4096..2048 * 128].iter().all(|byte| *byte == 0), "{count}");
+    }
+    state.drop_packed().unwrap();
+    let state = Arc::new(State::open(disk.clone()).unwrap());
+    let last = (0..2048).filter(|slot| live[slot / 8] >> (slot % 8) & 1 == 1).last().unwrap();
+    disk.flip("entries", last as u64 * 128 + 30);
+    assert!(state.is_sparse(0, &live) && !state.pack(0, &live).unwrap() && !state.is_sparse(0, &live));
+    assert!(state.entry(last).is_none() && state.entry(last - 1).is_some());
 }
 
 /// A snapshot after each final block, so that rooms go as early as they can. The states before are still whole then, and so is

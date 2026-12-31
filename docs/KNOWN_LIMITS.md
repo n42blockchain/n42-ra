@@ -24,6 +24,11 @@
   after 70 days or 18. From three quarters of it on the node says so every 500 blocks. After that it goes on, but a start runs all blocks since the last snapshot again, and nothing old goes from the disk any more.
 - **A long snapshot holds up blocks.** The thread that runs them writes it, which took 0.5 s for 128 MiB, 0.9 s for 256 MiB and 4.8 s for 1 GiB when measured, with three times that in memory.
 - **The list of all blocks has one copy**, in `blocks` beside the state, with a check for each line. If one is damaged, all blocks run again. With `--keep` they can't, and the folder is of no use.
+- **The room of old entries comes back only in part.** Old twigs with few live entries are packed into `packed` beside the state, 8 after each commit, and lose their old room after the next snapshot.
+  - One that was packed when a crash or an error came before that snapshot may keep its old room for ever, if some of its entries die before the next start.
+  - One that is packed isn't packed again, so a page or a few stay for it even if nothing in it is live any more. Its leaves take 64 KiB anyway.
+  - Where the file system can't give back a part of a file, nothing gets smaller, and each start packs the same twigs again.
+  - Peers may ask for the state after a block up to 256 blocks back. Once the old room of a twig is gone, a member can't give that twig as it was, if an entry that was live then is dead now, and says that it isn't available. The answer is never wrong. With full blocks the snapshots come much faster than each 256 blocks, so this happens more often.
 - **There is no way back to a version with another form of the snapshot.** A folder without its first blocks, by `--keep` or an import, only starts with the version that wrote its snapshot. A later one
   refuses it and leaves it as it was. But an earlier one may write genesis over its state before it stops.
 - **Evidence of double votes is incomplete.** A message with a false certificate isn't looked at, though its signature may be true. A member compares

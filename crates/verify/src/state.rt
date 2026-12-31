@@ -1,6 +1,7 @@
 //! The entries of the state's tree, the leaves of its full twigs, the codes and a line for each block, each in a file of its own, at a place that their
 //! number gives. They never change once their blocks are final. Blocks that run again after a crash write the same bytes there once more.
 
+use std::collections::BTreeMap;
 use std::sync::{RwLock, RwLockWriteGuard};
 
 use prim::Reader;
@@ -12,6 +13,8 @@ const ENTRIES: &str = "entries";
 const LEAVES: &str = "leaves";
 const CODES: &str = "codes";
 const BLOCKS: &str = "blocks";
+/// Where a twig has its first entry in `entries`, this may have its live bits, 8 bytes of a hash of them and its number, and its live entries side by side.
+const PACKED: &str = "packed";
 /// The hash of a block, its view, its first record in the archive, and 8 bytes of a hash of all that and of the block's number.
 const BLOCK: usize = 56;
 /// The lengths of the name and of the value in one byte each, both, zeros, and 8 bytes of a hash of all that and of the place. The longest is an account, with 20 and 76 bytes.
@@ -20,21 +23,26 @@ const CHECKED: usize = ENTRY - 8;
 const TWIG: usize = 2048;
 /// What a disk gives back at the least.
 const PAGE: usize = 32 * ENTRY;
+/// The live bits of a twig, and their length with the hash.
+pub(crate) type Live = [u8; TWIG / 8];
+const HEAD: usize = TWIG / 8 + 8;
 
 pub struct State<D> {
     /// The threads that run a block read at the same time.
     disk: RwLock<D>,
+    /// The live bits that these twigs have in their file, or none if they are to stay as they are.
+    packed: RwLock<BTreeMap<usize, Live>>,
 }
 
 impl<D: Disk> State<D> {
     pub fn open(mut disk: D) -> Result<State<D>, DiskError> {
-        for file in [ENTRIES, LEAVES, CODES, BLOCKS] {
+        for file in [ENTRIES, LEAVES, CODES, BLOCKS, PACKED] {
             if !disk.list()?.iter().any(|name| name == file) {
                 disk.create(file)?;
             }
         }
         disk.sync_names()?;
-        Ok(State { disk: RwLock::new(disk) })
+        Ok(State { disk: RwLock::new(disk), packed: RwLock::new(BTreeMap::new()) })
     }
 
     fn disk(&self) -> RwLockWriteGuard<'_, D> {
@@ -117,6 +125,57 @@ impl<D: Disk> State<D> {
         }
     }
 
+    /// Finds the packed twigs that a snapshot of this folder counts on. If one still has all in the old place, its new one may not be durable.
+    pub fn find_packed(&self) -> Result<(), DiskError> {
+        let twigs = self.disk.read().unwrap().length(PACKED)?.div_ceil((TWIG * ENTRY) as u64) as usize;
+        for twig in 0..twigs {
+            let Ok(head) = self.disk.read().unwrap().read_at(PACKED, (twig * TWIG * ENTRY) as u64, HEAD) else { continue };
+            let live: Live = head[..TWIG / 8].try_into().unwrap();
+            if check(twig, &live) == head[TWIG / 8..] && (0..TWIG).any(|at| is_live(&live, at) && self.entry(twig * TWIG + at).is_none()) {
+                self.packed.write().unwrap().insert(twig, live);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whatever is packed is of another history.
+    pub fn drop_packed(&self) -> Result<(), DiskError> {
+        self.disk().remove(PACKED)?;
+        self.disk().create(PACKED)?;
+        self.disk().sync_names()
+    }
+
+    /// Gives back the old room of twigs whose new one is durable. Nobody needs what was dead when they were packed.
+    pub fn free_packed(&self, twigs: &[usize]) {
+        twigs.iter().for_each(|twig| self.disk().free(ENTRIES, (twig * TWIG * ENTRY) as u64, (TWIG * ENTRY) as u64));
+    }
+
+    /// Writes these entries of a full twig side by side. False if one is damaged. Then the twig stays as it is until the next start.
+    pub fn pack(&self, twig: usize, live: &Live) -> Result<bool, DiskError> {
+        let start = (twig * TWIG * ENTRY) as u64;
+        let entries = self.disk.read().unwrap().read_at(ENTRIES, start, TWIG * ENTRY)?;
+        let mut bytes = [&live[..], &check(twig, live)].concat();
+        for (at, entry) in entries.chunks_exact(ENTRY).enumerate().filter(|(at, _)| is_live(live, *at)) {
+            if check(twig * TWIG + at, &entry[..CHECKED]) != entry[CHECKED..] {
+                println!("odd: entry {} in the files of the state is damaged, and the program ends when it needs it", twig * TWIG + at);
+                self.packed.write().unwrap().insert(twig, [0; TWIG / 8]);
+                return Ok(false);
+            }
+            bytes.extend_from_slice(entry);
+        }
+        self.disk().write_at(PACKED, start, &bytes)?;
+        // Some file systems give a file that grows more room than it needs, here for each twig.
+        let used = bytes.len().next_multiple_of(PAGE) as u64;
+        self.disk().free(PACKED, start + used, (TWIG * ENTRY) as u64 - used);
+        self.packed.write().unwrap().insert(twig, *live);
+        Ok(true)
+    }
+
+    pub fn sync_packed(&self) -> Result<(), DiskError> {
+        self.disk().sync(PACKED)
+    }
+
+    /// All but `PACKED`.
     pub fn sync(&self) -> Result<(), DiskError> {
         self.disk().sync(ENTRIES)?;
         self.disk().sync(CODES)?;
@@ -125,11 +184,22 @@ impl<D: Disk> State<D> {
     }
 }
 
+fn is_live(live: &Live, at: usize) -> bool {
+    live[at / 8] >> (at % 8) & 1 == 1
+}
+
 fn check(slot: usize, bytes: &[u8]) -> [u8; 8] {
     crypto::blake3(&[&(slot as u64).to_le_bytes(), bytes].concat())[..8].try_into().unwrap()
 }
 
 impl<D: Disk> Kept for State<D> {
+    /// If it is half of its pages or less, and it isn't packed yet.
+    fn is_sparse(&self, twig: usize, live: &Live) -> bool {
+        let count: u32 = live.iter().map(|bits| bits.count_ones()).sum();
+        let pages = live.chunks_exact(PAGE / ENTRY / 8).filter(|page| page.iter().any(|bits| *bits != 0)).count();
+        2 * (HEAD + count as usize * ENTRY).div_ceil(PAGE) <= pages && !self.packed.read().unwrap().contains_key(&twig)
+    }
+
     /// Whoever asks compares their hash.
     fn leaves(&self, twig: usize) -> Option<Vec<Hash>> {
         let bytes = self.disk.read().unwrap().read_at(LEAVES, (twig * TWIG * 32) as u64, TWIG * 32).ok()?;
@@ -142,7 +212,16 @@ impl<D: Disk> Kept for State<D> {
     }
 
     fn entry(&self, slot: usize) -> Option<(Vec<u8>, Vec<u8>)> {
-        let bytes = self.disk.read().unwrap().read_at(ENTRIES, (slot * ENTRY) as u64, ENTRY).ok()?;
+        let (twig, at) = (slot / TWIG, slot % TWIG);
+        let before = self.packed.read().unwrap().get(&twig).map(|live| (0..at).filter(|at| is_live(live, *at)).count());
+        let packed = before.and_then(|before| self.entry_at(PACKED, twig * TWIG * ENTRY + HEAD + before * ENTRY, slot));
+        packed.or_else(|| self.entry_at(ENTRIES, slot * ENTRY, slot))
+    }
+}
+
+impl<D: Disk> State<D> {
+    fn entry_at(&self, file: &str, place: usize, slot: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+        let bytes = self.disk.read().unwrap().read_at(file, place as u64, ENTRY).ok()?;
         if check(slot, &bytes[..CHECKED]) != bytes[CHECKED..] {
             return None;
         }
