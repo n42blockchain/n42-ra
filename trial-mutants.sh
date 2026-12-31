@@ -58,12 +58,12 @@ start any-parent 's/^            if self\.block_of(justify) == block\.link\.pare
 start any-header-view 's/^            && self\.config\.schedule\.is_in_order(justify\.view(), block\.link\.view, \*view)$//'
 start vote-without-the-parent 's/^            && self\.has_run(&parent)$//'
 start vote-before-the-check 's/^        if block\.checked == Progress::Good {$/        if true {/'
-start no-second-look 's/if self\.is_in(view) \&\& is_same \&\& self\.may_vote_for() {/if self.is_in(view) {/'
+start no-second-look 's/Phase::Vote => self\.is_in(view) \&\& .*,$/Phase::Vote => self.is_in(view),/'
 start commit-before-it-ran 's/^        if !self\.has_run(&block) || !matches/        if !matches/'
-start no-marks-for-votes 's/self\.record\.marks\.vote(self\.view)/self.record.marks.may_vote(self.view, self.view)/'
-start no-marks-for-commits 's/self\.record\.marks\.commit(view)/self.record.marks.may_commit(view, view)/'
-start no-marks-for-timeouts 's/^        self\.record\.marks\.give_up(self\.view);$//'
-start sign-before-the-record 's/^        self\.after\.push((self\.tickets + 1, then));$/        self.after.push((0, then));/'
+start no-marks-for-votes 's/marks\.vote(view)/marks.may_vote(view, view)/' waiting.rt
+start no-marks-for-commits 's/marks\.commit(view)/marks.may_commit(view, view)/' waiting.rt
+start no-marks-for-timeouts 's/^                marks\.give_up(view);$//' waiting.rt
+start sign-before-the-record 's/^        self\.list\.push((self\.given + 1, then));$/        self.list.push((0, then));/' waiting.rt
 start lock-not-in-the-record 's/^                self\.record\.lock = self\.lock\.clone();$//'
 start lock-of-a-block-not-here 's/self\.lock\.view() > self\.record\.lock\.view() \&\& self\.has_run.*{$/self.lock.view() > self.record.lock.view() {/'
 start two-blocks-in-a-view 's/ || is_taken || / || /'
@@ -80,7 +80,7 @@ start no-hold 's/^        let owes = .*$/        let owes = false;/'
 start hold-forever 's/^        if (has_given_up \&\& !is_waiting) || /        if /'
 start no-lock-from-timeouts 's/^                if highest\.view() > self\.lock\.view() {$/                if false {/'
 start no-retry-of-records 's/^                self\.record_again = now\.saturating_add(RETRY);$//'
-start no-second-timeout 's/^        if !self\.after\.iter()\.any(|(_, then)| matches!(then, Then::GiveUp { \.\. })) {$/        if false {/'
+start no-second-timeout 's/^        if !self\.after\.has_timeout() \&\& /        if false \&\& /'
 start no-fetch 's/^        self\.fetch(now, out);$//'
 start no-announcement 's/^        if is_start \&\& (self\.saved\.view > 0 .*$/        if false {/'
 start timeout-certificate-not-in-the-record 's/^            (None, timeout) => timeout\.clone(),$/            (None, _) => None,/'

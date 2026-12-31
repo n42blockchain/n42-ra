@@ -17,11 +17,16 @@ and writes only its own memory, with no use after free and no data race. That is
 **Proved** of the highest certificate that a member goes by (`Lock` in `member/src/lock.rt`): its view never goes down, as only `raise` changes it. This says
 nothing of the lock in the member's record.
 
+**Shown by the types**, as other code doesn't compile (`member/src/waiting.rt`): a member signs a vote or a vote to commit only with a permit, which is good for
+one signature, one view and one block. It is made as the marks say yes, and handed out once the disk reports the record of those marks. A Timeout is signed
+only for a view up to the last one that a durable record gave up. That the disk tells the truth is trusted, and that the marks are those of the record is
+up to `Member`.
+
 **Not proved**:
 
-- **That a member votes rightly.** `Member` asks `vote` and `commit` before it signs, but no contract says so, nor that it signs only once the marks are
-  durable, or that a start finds the marks that it wrote. The rules for locks, for certificates and for finality have no contract either, so
-  neither safety nor progress of the chain is proved. The tests, the simulators and `trial-mutants.sh` speak for them.
+- **That a member votes rightly.** `Member` asks many rules before it signs, such as those for locks and for certificates, that a member that abstains is
+  silent, and when a Timeout for a lower view helps those behind. None of them has a contract, nor has finality, or that a start finds the marks that it
+  wrote. So neither safety nor progress of the chain is proved. The tests, the simulators and `trial-mutants.sh` speak for them.
 - That anything else is correct. No other function has a contract. Nothing says that decoding inverts encoding, or that a forged
   signature is refused. Only the tests speak for that.
 - That the code doesn't panic, end or run for ever. In this dialect an overflow or an index out of bounds panics.

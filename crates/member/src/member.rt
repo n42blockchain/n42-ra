@@ -17,7 +17,8 @@ use profile::Hash;
 
 use crate::keys::{Keys, Signature};
 use crate::lock::Lock;
-use crate::record::{Halt, Record, Then};
+use crate::record::{Halt, Record};
+use crate::waiting::{Permit, Then, Waiting, NO_BLOCK};
 
 /// Milliseconds since 1970, since slots depend on the time of blocks.
 pub type Time = u64;
@@ -35,8 +36,6 @@ const MOST_SPARE: usize = 16;
 /// How far a commit may be ahead for its ancestors to be fetched one by one, from the top. Otherwise ranges of final
 /// blocks come from the bottom, so that few have to be kept at once.
 const NARROW_GAP: u64 = 32;
-/// What is signed in place of a block for timeouts and new views.
-const NO_BLOCK: Hash = [0; 32];
 /// How many messages may wait while the member enters a view.
 const MOST_WAITING: usize = 1024;
 /// How many proposals for later views are kept, for the nearest of these.
@@ -283,8 +282,7 @@ pub struct Member<K> {
     record: Record,
     /// What the disk said when the member started.
     saved: profile::views::Saved,
-    tickets: u64,
-    after: Vec<(u64, Then)>,
+    after: Waiting,
     /// When to record again if there is no answer.
     record_again: Time,
 
@@ -306,8 +304,6 @@ pub struct Member<K> {
     withheld_timeout: Option<TimeoutCertificate>,
     /// The lower views that it gave up for others, and when it may say so again.
     helped: BTreeMap<u64, Time>,
-    /// A durable record says that it gave up this view.
-    given_up_until: u64,
     blocks: BTreeMap<Hash, Block>,
     /// What is missing: how often it was asked for, and when to do so next.
     missing: BTreeMap<Hash, (u32, Time)>,
@@ -334,8 +330,6 @@ pub struct Member<K> {
     /// Whether it learned a commit that no record has yet, and the ticket of the record that has the last one.
     is_news: bool,
     noted: u64,
-    /// The last ticket that is durable.
-    durable: u64,
     now: Time,
     halted: Option<Halt>,
 }
@@ -470,14 +464,12 @@ impl<K: Keys> Member<K> {
             withheld,
             withheld_timeout,
             helped: BTreeMap::new(),
-            given_up_until: record.marks.timed_out,
             lock: Lock::new(lock, lock_phase),
             proof: record.committed.clone(),
+            after: Waiting::new(&record.marks),
             halted: record.halted,
             record,
             saved,
-            tickets: 0,
-            after: Vec::new(),
             record_again: Time::MAX,
             committed: head,
             first: head.hash,
@@ -497,7 +489,6 @@ impl<K: Keys> Member<K> {
             accused: BTreeSet::new(),
             is_news: false,
             noted: 0,
-            durable: 0,
             recorded: record_commit,
             now: 0,
             keys,
@@ -595,7 +586,7 @@ impl<K: Keys> Member<K> {
         if self.halted.is_some() {
             // That it stopped has to reach the disk, or a restart would go on.
             if let Event::Recorded { ticket } = event {
-                if ticket >= self.tickets {
+                if self.after.is_last(ticket) {
                     self.record_again = Time::MAX;
                 }
             } else if now >= self.record_again {
@@ -731,11 +722,10 @@ impl<K: Keys> Member<K> {
         self.record.has_heard = false;
         if was_silent && self.record.marks.timed_out >= self.view {
             // Now its Timeout may go, with the lock of now, and only once this record is durable.
-            self.after.retain(|(_, then)| !matches!(then, Then::GiveUp { .. }));
-            self.record(Then::GiveUp { view: self.view }, out);
-        } else {
-            self.write(out);
+            self.after.drop_timeouts();
+            self.after.mark(&mut self.record.marks, Phase::Timeout, self.view, NO_BLOCK);
         }
+        self.write(out);
     }
 
     /// Does whatever has become possible.
@@ -798,18 +788,18 @@ impl<K: Keys> Member<K> {
 
     /// Has `then` done once the record is durable, and not before.
     fn record(&mut self, then: Then, out: &mut Vec<Action>) {
-        self.after.push((self.tickets + 1, then));
+        self.after.push(then);
         self.write(out);
     }
 
     fn write(&mut self, out: &mut Vec<Action>) {
         self.update_record();
         self.recorded = self.record.committed.view();
-        self.tickets += 1;
+        let ticket = self.after.ticket();
         if std::mem::take(&mut self.is_news) {
-            self.noted = self.tickets;
+            self.noted = ticket;
         }
-        out.push(Action::Record { ticket: self.tickets, record: self.record.clone() });
+        out.push(Action::Record { ticket, record: self.record.clone() });
     }
 
     /// Moves the last commit and the lock of the record on, as far as their blocks are durable.
@@ -848,18 +838,17 @@ impl<K: Keys> Member<K> {
 
     /// Whether each commit that it learned is durable. Nothing is signed before.
     fn has_noted(&self) -> bool {
-        !self.is_news && self.durable >= self.noted
+        !self.is_news && self.after.is_durable(self.noted)
     }
 
     /// Each record has all of those before it.
     fn recorded(&mut self, now: Time, ticket: u64, out: &mut Vec<Action>) {
-        self.durable = self.durable.max(ticket);
-        if ticket >= self.tickets {
+        self.after.recorded(ticket);
+        if self.after.is_last(ticket) {
             self.record_again = Time::MAX;
         }
         while self.has_noted() {
-            let Some(at) = self.after.iter().position(|(of, _)| *of <= ticket) else { return };
-            let (_, then) = self.after.remove(at);
+            let Some(then) = self.after.next() else { return };
             self.release(now, then, out);
         }
     }
@@ -882,7 +871,7 @@ impl<K: Keys> Member<K> {
                     self.give_up(now, true, out);
                     return;
                 }
-                let signature = self.keys.sign(Phase::Proposal, view, &block);
+                let signature = self.keys.sign(Permit::proposal(view, block));
                 self.keep_evidence(self.me(), Phase::Proposal, view, block, signature, out);
                 let justify = self.lock.clone();
                 let message = Message::Proposal {
@@ -898,27 +887,26 @@ impl<K: Keys> Member<K> {
                 out.push(Action::Broadcast { message });
                 self.proposal = Some(Proposal { view, block, justifies: vec![justify], signature });
             }
-            Then::Vote { view, block } => {
-                let is_same = self.proposal.as_ref().is_some_and(|proposal| proposal.block == block);
-                if self.is_in(view) && is_same && self.may_vote_for() {
-                    self.send_vote(now, Phase::Vote, view, block, out);
+            Then::Sign(permit) => {
+                let (phase, view, block) = permit.parts();
+                let is_right = match phase {
+                    Phase::Vote => self.is_in(view) && self.proposal.as_ref().is_some_and(|proposal| proposal.block == block) && self.may_vote_for(),
+                    // The member may be about to leave the view, or to give it up. That is signed only after this.
+                    Phase::Commit => {
+                        let is_placed = self.undecided().is_none() && matches!(self.ancestry(&block), Ancestry::Whole);
+                        self.view == view && self.record.marks.floor < view && is_placed
+                    }
+                    _ => {
+                        if self.view == view && self.entering.is_none() {
+                            self.send_timeout(now, permit, out);
+                        }
+                        return;
+                    }
+                };
+                if is_right {
+                    self.send_vote(now, permit, out);
                 } else {
-                    out.push(Action::Unsent { phase: Phase::Vote, view });
-                }
-            }
-            // The member may be about to leave the view, or to give it up. That is signed only after this.
-            Then::Commit { view, block } => {
-                let is_placed = self.undecided().is_none() && matches!(self.ancestry(&block), Ancestry::Whole);
-                if self.view == view && self.record.marks.floor < view && is_placed {
-                    self.send_vote(now, Phase::Commit, view, block, out);
-                } else {
-                    out.push(Action::Unsent { phase: Phase::Commit, view });
-                }
-            }
-            Then::GiveUp { view } => {
-                self.given_up_until = self.given_up_until.max(view);
-                if self.view == view && self.entering.is_none() {
-                    self.send_timeout(now, out);
+                    out.push(Action::Unsent { phase, view });
                 }
             }
         }
@@ -930,8 +918,9 @@ impl<K: Keys> Member<K> {
         self.view == view && self.entering.is_none() && marks.timed_out < view && marks.floor < view
     }
 
-    fn send_vote(&mut self, now: Time, phase: Phase, view: u64, block: Hash, out: &mut Vec<Action>) {
-        let signature = self.keys.sign(phase, view, &block);
+    fn send_vote(&mut self, now: Time, permit: Permit, out: &mut Vec<Action>) {
+        let (phase, view, block) = permit.parts();
+        let signature = self.keys.sign(permit);
         let leader = self.leader(view);
         self.keep_evidence(self.me(), phase, view, block, signature, out);
         if leader == self.me() {
@@ -998,7 +987,7 @@ impl<K: Keys> Member<K> {
             // The leader that the certificate leads to says so, even if another one took this member further.
             if let Some(after) = self.config.schedule.after_timeout(timeout.view) {
                 if Some(self.leader(after)) == self.config.me && !self.record.abstains {
-                    let signature = self.keys.sign(Phase::NewView, after, &NO_BLOCK);
+                    let signature = self.keys.sign(Permit::new_view(after));
                     let leader = self.me() as u32;
                     let message = Message::NewView { view: after, timeout: timeout.clone(), leader, signature };
                     out.push(Action::Broadcast { message });
@@ -1045,8 +1034,8 @@ impl<K: Keys> Member<K> {
         }
         // The others may have missed it. If it isn't recorded yet, it goes out as soon as it is.
         self.deadline = self.config.timers.again(now);
-        if !self.after.iter().any(|(_, then)| matches!(then, Then::GiveUp { .. })) {
-            self.record(Then::GiveUp { view: self.view }, out);
+        if !self.after.has_timeout() && self.after.mark(&mut self.record.marks, Phase::Timeout, self.view, NO_BLOCK) {
+            self.write(out);
         }
     }
 
@@ -1055,24 +1044,24 @@ impl<K: Keys> Member<K> {
         if self.entering.is_some() || (counts && self.record.marks.timed_out >= self.view) {
             return;
         }
-        self.record.marks.give_up(self.view);
+        self.after.mark(&mut self.record.marks, Phase::Timeout, self.view, NO_BLOCK);
         if counts {
             self.record.timeouts = self.record.timeouts.saturating_add(1);
         }
         self.propose_at = None;
         self.deadline = self.config.timers.again(now);
-        self.record(Then::GiveUp { view: self.view }, out);
+        self.write(out);
     }
 
     /// A member without its record sends none before it has its floor (ruling 52 h). It may have had a higher lock than the
     /// one that it would tell. A Timeout is good for ever, so it would still count when this member is sound again and
     /// another one has lost its record. Nothing is lost by that: whoever can give it a floor makes a quorum without it.
-    fn send_timeout(&mut self, now: Time, out: &mut Vec<Action>) {
+    fn send_timeout(&mut self, now: Time, permit: Permit, out: &mut Vec<Action>) {
         if self.record.abstains {
             return;
         }
         let (view, sender) = (self.view, self.me());
-        let signature = self.keys.sign(Phase::Timeout, view, &NO_BLOCK);
+        let signature = self.keys.sign(permit);
         let highest = self.lock.clone();
         let message = Message::Timeout { view, highest, sender: sender as u32, signature, timeout: self.timeout.clone() };
         out.push(Action::Broadcast { message });
@@ -1087,7 +1076,8 @@ impl<K: Keys> Member<K> {
         let marks = self.record.marks.clone();
         // Only what all others enter by: Timeouts that made it join show nothing.
         let is_led_by_others = self.lock.view() >= view || self.timeout.as_ref().is_some_and(|timeout| timeout.view >= view);
-        let may_say_so = !self.record.abstains && view > marks.floor && view > marks.committed && self.given_up_until >= view;
+        let may_say_so = !self.record.abstains && view > marks.floor && view > marks.committed;
+        let Some(permit) = self.after.timeout(view) else { return };
         if is_led_by_others || !may_say_so || !self.has_noted() || view.saturating_add(MOST_BEHIND) < self.view {
             return;
         }
@@ -1101,7 +1091,7 @@ impl<K: Keys> Member<K> {
         self.helped.retain(|view, _| *view >= lowest);
         self.helped.insert(view, self.config.timers.again(now));
         let me = self.me();
-        let signature = self.keys.sign(Phase::Timeout, view, &NO_BLOCK);
+        let signature = self.keys.sign(permit);
         let highest = self.lock.clone();
         let message = Message::Timeout { view, highest, sender: me as u32, signature, timeout: self.timeout.clone() };
         out.push(Action::Broadcast { message });
@@ -1295,7 +1285,7 @@ impl<K: Keys> Member<K> {
         self.saved.marks.floor = view;
         // Nothing that waits for the record will be signed any more, and no block is sealed.
         self.propose_at = None;
-        self.after.retain(|(_, then)| matches!(then, Then::Enter { .. }));
+        self.after.sign_nothing();
         self.write(out);
     }
 
@@ -1338,7 +1328,7 @@ impl<K: Keys> Member<K> {
         let collects = self.is_leader() && self.prepared && self.last_commit() < self.view;
         // Its own timeout has to be out before.
         let has_given_up = marks.timed_out >= self.view;
-        let is_waiting = self.after.iter().any(|(_, then)| matches!(then, Then::GiveUp { .. }));
+        let is_waiting = self.after.has_timeout();
         if (has_given_up && !is_waiting) || (!has_given_up && !owes && !collects) {
             let lock = self.lock.clone();
             self.enter_after(&lock, self.lock.phase(), out);
@@ -2145,10 +2135,9 @@ impl<K: Keys> Member<K> {
         }
         if block.checked == Progress::Good {
             // The marks have the last word.
-            if !self.record.marks.vote(self.view) {
-                return;
+            if self.after.mark(&mut self.record.marks, Phase::Vote, self.view, hash) {
+                self.write(out);
             }
-            self.record(Then::Vote { view: self.view, block: hash }, out);
         }
     }
 
@@ -2163,10 +2152,9 @@ impl<K: Keys> Member<K> {
         if !self.has_run(&block) || !matches!(self.ancestry(&block), Ancestry::Whole) {
             return;
         }
-        if !self.record.marks.commit(view) {
-            return;
+        if self.after.mark(&mut self.record.marks, Phase::Commit, view, block) {
+            self.write(out);
         }
-        self.record(Then::Commit { view, block }, out);
     }
 
     // The leader's part.
