@@ -1,6 +1,6 @@
 use std::os::unix::fs::MetadataExt;
 
-use crate::disk::{Disk, DiskError, Folder};
+use crate::disk::{Disk, DiskError, Folder, Part};
 use crate::faulty::{FaultyDisk, Random};
 use crate::log::{Log, LogError};
 
@@ -411,4 +411,96 @@ fn a_crash_while_segments_go_leaves_no_gap() {
             assert!((log.first()..=9).all(|number| log.read(number).is_ok()), "seed {seed} step {step}");
         }
     }
+}
+
+fn part<'a, D: Disk>(disk: &'a D, name: &str) -> Part<'a, D> {
+    Part { disk, name: name.to_string(), offset: 0, length: 0, hash: [0; 32] }
+}
+
+/// A disk with a durable file of 100 bytes for each number, all of them that number.
+fn with_files(seed: u64, last: u8) -> FaultyDisk {
+    let mut other = FaultyDisk::new(seed);
+    for number in 1..=last {
+        put(&mut other, &format!("{number}"), &[number; 100]);
+    }
+    other
+}
+
+fn put<D: Disk>(disk: &mut D, name: &str, bytes: &[u8]) {
+    disk.create(name).unwrap();
+    disk.write_at(name, 0, bytes).unwrap();
+    disk.sync(name).unwrap();
+    disk.sync_names().unwrap();
+}
+
+/// Whatever the crash, each record has its file, no file is without its record, and what went stays away.
+#[test]
+fn a_record_keeps_its_file_as_long_as_it_stays() {
+    let mut finished = 0;
+    for seed in 0..20u64 {
+        for step in 0..140u64 {
+            let (disk, other) = (FaultyDisk::new(seed * 97 + step), with_files(1, 9));
+            let mut log = Log::open(disk.clone(), 300).unwrap().0;
+            disk.crash_after(step);
+            let mut work = || -> Result<(), LogError> {
+                for number in 1..=9u8 {
+                    if log.append_with(&[number], &part(&other, &format!("{number}")))?.is_none() {
+                        return Err(LogError::Stopped);
+                    }
+                    log.commit()?;
+                    if number % 3 == 0 {
+                        log.snapshot(&[number])?;
+                        log.prune(u64::MAX)?;
+                    }
+                }
+                Ok(())
+            };
+            let done = work();
+            if seed % 2 == 0 { disk.restart_after_power_loss() } else { disk.restart_after_kill() }
+            let log = Log::open(disk.clone(), 300).unwrap().0;
+            for number in log.first()..=log.last() {
+                assert_eq!(log.read_file(number, 0, 100), Ok(vec![number as u8; 100]), "seed {seed} step {step}");
+            }
+            let files = disk.list().unwrap().iter().filter(|name| name.starts_with("file-")).count() as u64;
+            assert_eq!(files, log.last() + 1 - log.first(), "seed {seed} step {step}");
+            assert!(done.is_err() || log.last() == 9 && log.first() > 1);
+            finished += done.is_ok() as u32;
+        }
+    }
+    assert!(finished > 0 && finished < 20 * 140);
+}
+
+/// A file counts like bytes of the log, also after a start. Otherwise a segment would never be full, and no file would ever go.
+#[test]
+fn a_segment_is_full_by_its_files() {
+    let (disk, other) = (FaultyDisk::new(1), with_files(1, 9));
+    for number in 1..=9u8 {
+        let mut log = Log::open(disk.clone(), 1000).unwrap().0;
+        log.append_with(&[number], &part(&other, &format!("{number}"))).unwrap().unwrap();
+        log.snapshot(&[number]).unwrap();
+        log.prune(u64::MAX).unwrap();
+    }
+    let log = Log::open(disk.clone(), 1000).unwrap().0;
+    // The records alone take less than 1000 bytes.
+    assert!(log.first() > 1);
+    assert_eq!(disk.list().unwrap().iter().filter(|name| name.starts_with("file-")).count() as u64, 10 - log.first());
+}
+
+#[test]
+fn a_real_file_gets_a_second_name() {
+    let path = format!("{}/n42-links-{}", std::env::temp_dir().to_str().unwrap(), std::process::id());
+    for folder in ["", "/a", "/b"] {
+        Folder::create(&format!("{path}{folder}")).unwrap();
+    }
+    let mut from = Folder::open(&format!("{path}/a")).unwrap();
+    put(&mut from, "one", &[7; 100]);
+    let open = || Log::open(Folder::open(&format!("{path}/b")).unwrap(), 4096).unwrap().0;
+    let mut log = open();
+    assert_eq!(log.append_with(&[1], &part(&from, "one")), Ok(Some(1)));
+    assert_eq!(log.append_with(&[2], &part(&from, "two")), Ok(None));
+    log.commit().unwrap();
+    from.remove("one").unwrap();
+    drop(log);
+    assert_eq!(open().read_file(1, 90, 10), Ok(vec![7; 10]));
+    std::fs::remove_dir_all(&path).unwrap();
 }

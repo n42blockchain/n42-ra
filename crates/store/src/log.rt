@@ -10,10 +10,14 @@
 //!
 //! Payloads are hostile. Each segment has a secret random salt that goes into its records' checksums, so that no payload
 //! can hold a record that looks real. The salt must never leave this file.
+//!
+//! A record can have a file beside the log, for bytes that are durable elsewhere already. It counts like bytes of the segment and goes with it.
+//! Its contents aren't checked here.
 
-use crate::disk::{Disk, DiskError};
+use crate::disk::{Disk, DiskError, Part};
 use crypto::sha256;
 use prim::{Reader, Writer};
+use std::collections::BTreeSet;
 
 pub const MAX_RECORD_BYTES: usize = 8 << 20;
 /// Opening and writing a snapshot each take about three times its length in memory, and writing one took 5 s for each GiB when measured.
@@ -74,6 +78,8 @@ pub struct Log<D> {
     segments: Vec<Segment>,
     /// The numbers of the snapshots that are kept, in order.
     snapshots: Vec<u64>,
+    /// The records that have a file.
+    files: BTreeSet<u64>,
     last: u64,
     durable: u64,
     segment_bytes: u64,
@@ -160,6 +166,10 @@ fn decode_segment_header(bytes: &[u8], first: u64) -> Option<[u8; 32]> {
     if encode_segment_header(first, &salt).as_slice() == bytes.get(..SEGMENT_HEADER_BYTES)? { Some(salt) } else { None }
 }
 
+fn file_name(number: u64) -> String {
+    format!("file-{number:016x}")
+}
+
 fn numbered(name: &str, prefix: &str) -> Option<u64> {
     let digits = name.strip_prefix(prefix)?;
     let number = u64::from_str_radix(digits, 16).ok()?;
@@ -174,6 +184,7 @@ impl<D: Disk> Log<D> {
             disk,
             segments: Vec::new(),
             snapshots: Vec::new(),
+            files: BTreeSet::new(),
             last: 0,
             durable: 0,
             segment_bytes,
@@ -192,6 +203,8 @@ impl<D: Disk> Log<D> {
                 firsts.push(first);
             } else if let Some(number) = numbered(&name, "snapshot-") {
                 self.snapshots.push(number);
+            } else if let Some(number) = numbered(&name, "file-") {
+                self.files.insert(number);
             } else {
                 return Err(LogError::Corrupt(format!("there is a file {name}")));
             }
@@ -252,6 +265,9 @@ impl<D: Disk> Log<D> {
             self.disk.sync_names().map_err(LogError::Disk)?;
         }
         self.snapshots = good;
+        // What a crash left of a record that never was, or of one that went.
+        let first = self.segments.first().map_or(u64::MAX, |segment| segment.first);
+        self.drop_files(first).map_err(LogError::Disk)?;
         if self.segments.is_empty() {
             self.start_segment().map_err(LogError::Disk)?;
         }
@@ -358,7 +374,8 @@ impl<D: Disk> Log<D> {
             return Err(LogError::TooLarge);
         }
         let newest = &self.segments[self.segments.len() - 1];
-        if newest.length >= self.segment_bytes && !newest.starts.is_empty() {
+        let files: u64 = self.files.range(newest.first..).map(|number| self.disk.length(&file_name(*number)).unwrap_or(0)).sum();
+        if newest.length + files >= self.segment_bytes && !newest.starts.is_empty() {
             self.commit()?;
             self.guarded(|log| log.start_segment().map_err(LogError::Disk))?;
         }
@@ -373,6 +390,34 @@ impl<D: Disk> Log<D> {
             log.last = number;
             Ok(number)
         })
+    }
+
+    /// Writes a record that has this file, whole. Nothing if the file can't have a name here.
+    pub fn append_with(&mut self, payload: &[u8], from: &Part<'_, D>) -> Result<Option<u64>, LogError> {
+        let number = self.last + 1;
+        if self.stopped || self.disk.link(from.disk, &from.name, &file_name(number)).is_err() {
+            return Ok(None);
+        }
+        // Before the record, as that says that the file is here.
+        self.guarded(|log| log.disk.sync_names().map_err(LogError::Disk))?;
+        let number = self.append(payload)?;
+        self.files.insert(number);
+        Ok(Some(number))
+    }
+
+    /// Bytes of the file of a record.
+    pub fn read_file(&self, number: u64, offset: u64, count: usize) -> Result<Vec<u8>, LogError> {
+        self.disk.read_at(&file_name(number), offset, count).map_err(LogError::Disk)
+    }
+
+    /// Drops the files that no record from `first` on has.
+    fn drop_files(&mut self, first: u64) -> Result<(), DiskError> {
+        let old: Vec<u64> = self.files.range(..first).chain(self.files.range(self.last + 1..)).copied().collect();
+        for number in old {
+            self.disk.remove(&file_name(number))?;
+            self.files.remove(&number);
+        }
+        Ok(())
     }
 
     /// Makes every record so far durable, and gives the number of the last.
@@ -452,7 +497,10 @@ impl<D: Disk> Log<D> {
                 // snapshot covers it.
                 log.disk.sync_names().map_err(LogError::Disk)?;
             }
-            Ok(log.segments[0].first)
+            // After a crash, a start does the rest.
+            let first = log.segments[0].first;
+            log.drop_files(first).map_err(LogError::Disk)?;
+            Ok(first)
         })
     }
 }
