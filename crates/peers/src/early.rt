@@ -1,0 +1,142 @@
+//! The name of a long block, hashed while the rest of it still arrives. One thread does that for all connections together, and only for one of a
+//! named peer. Whatever goes wrong, or takes too long, the name is made when the block is whole, as that of any other message.
+
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::thread::Builder;
+use std::time::{Duration, Instant};
+
+use crypto::Keccak256;
+use gossip::router::Reader;
+use gossip::rpc::Id;
+use wire::gossip::id_of;
+
+/// How many bytes may wait for the thread.
+pub const MOST_WAITING: usize = 4 << 20;
+/// How long the end of a block waits for its name.
+const END_TIME: Duration = Duration::from_millis(20);
+/// The whole block has to come within this time, or the thread ends.
+pub const MOST_TIME: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+pub struct Helper {
+    is_busy: Arc<AtomicBool>,
+}
+
+/// The thread is free again when this is dropped.
+struct Busy(Arc<AtomicBool>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The connection's end of it. Without it, the thread ends too.
+pub struct Early {
+    /// Where the data is in the bytes that come, and how many have come.
+    data: Range<usize>,
+    at: usize,
+    pieces: Sender<Vec<u8>>,
+    pub waiting: Arc<AtomicUsize>,
+    id: Receiver<Id>,
+}
+
+impl Helper {
+    /// `None` if it has another one. The hash has all that comes before the data.
+    fn begin(&self, hash: Keccak256, data: Range<usize>, time: Duration) -> Option<Early> {
+        if self.is_busy.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        let busy = Busy(self.is_busy.clone());
+        let (pieces, from) = channel();
+        let (to, id) = channel();
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let (left, length) = (waiting.clone(), data.len());
+        let work = move || {
+            let id = hash_all(hash, length, &from, &left, Instant::now() + time);
+            drop((from, busy));
+            if let Some(id) = id {
+                // Perhaps nobody waits for it any more.
+                let _ = to.send(id);
+            }
+        };
+        Builder::new().name("block name".to_string()).spawn(work).ok()?;
+        Some(Early { data, at: 0, pieces, waiting, id })
+    }
+
+    #[cfg(test)]
+    pub fn is_free(&self) -> bool {
+        !self.is_busy.load(Ordering::SeqCst)
+    }
+}
+
+/// `None` if the bytes stop before there are so many, or take too long.
+fn hash_all(mut hash: Keccak256, length: usize, pieces: &Receiver<Vec<u8>>, waiting: &AtomicUsize, until: Instant) -> Option<Id> {
+    let mut left = length;
+    while left > 0 {
+        let piece = pieces.recv_timeout(until.checked_duration_since(Instant::now())?).ok()?;
+        hash.update(&piece);
+        left = left.checked_sub(piece.len())?;
+        waiting.fetch_sub(piece.len(), Ordering::SeqCst);
+    }
+    Some(id_of(hash))
+}
+
+/// The long block that a connection brings just now, if it is named early.
+#[derive(Default)]
+pub struct Naming {
+    pub early: Option<Early>,
+    /// A block broke off, took too long or was none, so no other of this connection is named early.
+    is_over: bool,
+}
+
+impl Naming {
+    /// These bytes begin a message that isn't whole yet. Nothing happens if it can't be a block.
+    pub fn begin(&mut self, helper: &Helper, reader: &Reader, bytes: &[u8], time: Duration) {
+        if self.is_over {
+            return;
+        }
+        let Some((data, hash)) = reader.begun_block(bytes) else { return };
+        let Some(early) = helper.begin(hash, data, time) else { return };
+        self.early = Some(early);
+        self.go_on(bytes.to_vec());
+    }
+
+    /// Gives the thread what is data of the next bytes. It never waits.
+    pub fn go_on(&mut self, mut piece: Vec<u8>) {
+        let Some(early) = &mut self.early else { return };
+        let at = early.at;
+        early.at += piece.len();
+        piece.truncate(early.data.end.saturating_sub(at));
+        piece.drain(..piece.len().min(early.data.start.saturating_sub(at)));
+        if piece.is_empty() {
+            return;
+        }
+        if early.waiting.fetch_add(piece.len(), Ordering::SeqCst) + piece.len() > MOST_WAITING {
+            // The thread is too slow. The other side can't help it.
+            self.early = None;
+        } else if early.pieces.send(piece).is_err() {
+            // It ended by itself, as the block took too long.
+            self.break_off();
+        }
+    }
+
+    /// The name, if the message that begins these bytes is whole now. It waits a little for what is still in the line.
+    pub fn end(&mut self, reader: &Reader, bytes: &[u8]) -> Option<Id> {
+        let end = reader.block_end();
+        let early = self.early.take_if(|early| bytes.len() >= early.data.end + end.len())?;
+        if !bytes[early.data.end..].starts_with(&end) {
+            self.is_over = true;
+            return None;
+        }
+        early.id.recv_timeout(END_TIME).ok()
+    }
+
+    /// The rest of the message won't come.
+    pub fn break_off(&mut self) {
+        self.is_over |= self.early.take().is_some();
+    }
+}

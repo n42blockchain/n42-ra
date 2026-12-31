@@ -1,0 +1,334 @@
+//! The names of long blocks that are hashed while they arrive.
+
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use gossip::router::{frame, Peer, Reader, Router, Verdict};
+use gossip::rpc::{Publication, Rpc};
+use stream::identity::PeerId;
+use stream::link::Link;
+use wire::gossip::{message_id, Topic};
+
+use super::node::{at, came, framed, key, next, say, settings, soon, stranger, until, GENESIS};
+use super::Random;
+use crate::early::{Helper, Naming, MOST_TIME, MOST_WAITING};
+use crate::{Event, Node, Target};
+
+const LONG: usize = 1 << 20;
+
+fn name() -> String {
+    Topic::Block.name(&GENESIS)
+}
+
+fn named(data: &[u8]) -> [u8; 20] {
+    message_id(&GENESIS, &name(), data)
+}
+
+/// A node that knows the peers with these numbers.
+fn node(port: u16, numbers: &[u8]) -> Node {
+    let mut own = settings(port, &[]);
+    // Nobody listens there, but these may call.
+    own.targets = numbers.iter().map(|number| Target { address: at(1), id: Some(PeerId::new(key(*number).public())) }).collect();
+    Node::start(own).unwrap()
+}
+
+/// The next block has this name and comes from that peer.
+fn comes(node: &Node, peer: Peer, data: &[u8]) {
+    match next(node) {
+        Event::Check { topic: Topic::Block, id, data: other, peer: from } => {
+            assert!(from == peer && *other == data && id == named(data));
+            // Else it takes the room of later ones.
+            node.judge(&id, Verdict::Ignore);
+        }
+        event => panic!("{event:?}"),
+    }
+}
+
+fn write(link: &mut Link, stream: u32, bytes: &[u8], cut: usize) {
+    bytes.chunks(cut).for_each(|part| link.write_all(stream, part, soon()).unwrap());
+}
+
+/// The peer has sent the start of a long message, and what that begins has begun.
+fn is_started(node: &Node, peer: Peer) {
+    until("the start is there", || node.hub.keeps(peer) > 0);
+}
+
+/// Not only because the thread's time is over.
+fn is_free(node: &Node) {
+    let began = Instant::now();
+    until("it is free", || node.hub.helper.is_free());
+    assert!(began.elapsed() < MOST_TIME / 2);
+}
+
+/// One connection's side of it, without a connection.
+struct Side {
+    helper: Helper,
+    reader: Reader,
+    naming: Naming,
+}
+
+impl Side {
+    fn new() -> Side {
+        Side { helper: Helper::default(), reader: Router::new(GENESIS, &[Topic::Block], 1, 0).reader(), naming: Naming::default() }
+    }
+
+    fn begin(&mut self, bytes: &[u8], time: Duration) {
+        self.naming.begin(&self.helper, &self.reader, bytes, time);
+    }
+
+    /// On a busy computer the thread may need more time than a connection would wait.
+    fn is_free(&self) {
+        until("the thread has ended", || self.helper.is_free());
+    }
+
+    fn end(&mut self, bytes: &[u8]) -> Option<[u8; 20]> {
+        self.naming.end(&self.reader, bytes)
+    }
+
+    /// Whether this block would still get help.
+    fn helps(&mut self, bytes: &[u8]) -> bool {
+        self.begin(bytes, MOST_TIME);
+        let helps = self.naming.early.take().is_some();
+        self.is_free();
+        helps
+    }
+}
+
+/// All cuts in front of the data, in it and behind it.
+#[test]
+fn pieces_have_the_name_of_the_whole() {
+    let mut random = Random(1);
+    let mut side = Side::new();
+    for length in [1usize, 5, 200, 65_535, 65_536, 65_537, 300_000] {
+        let data = random.bytes(length);
+        let whole = frame(&name(), &data);
+        let bytes = [&whole[..], b"the next one"].concat();
+        let (range, _) = side.reader.begun_block(&bytes).unwrap();
+        for cut in [1, range.start - 1, range.start, range.start + 1, 135, 136, 137, 65_535, 65_536, 65_537, bytes.len()] {
+            if bytes.len() / cut > 40_000 {
+                continue;
+            }
+            let first = cut.max(range.start).min(bytes.len());
+            side.begin(&bytes[..first], MOST_TIME);
+            for (at, piece) in bytes[first..].chunks(cut).enumerate() {
+                let before = first + at * cut;
+                if before < whole.len() {
+                    assert!(side.end(&bytes[..before]).is_none());
+                }
+                side.naming.go_on(piece.to_vec());
+            }
+            side.is_free();
+            assert!(side.end(&bytes[..whole.len() - 1]).is_none());
+            assert_eq!(side.end(&bytes), Some(named(&data)), "{length} {cut}");
+        }
+    }
+}
+
+/// It has one block at a time, so few bytes that wait, and an end in any case. Nobody waits long.
+#[test]
+fn the_thread_does_only_so_much() {
+    let mut side = Side::new();
+    let short = frame(&name(), &[1; 100]);
+    side.begin(&short[..50], MOST_TIME);
+    let mut other = Naming::default();
+    other.begin(&side.helper, &side.reader, &short, MOST_TIME);
+    assert!(other.early.is_none());
+    // The other side is gone.
+    let began = Instant::now();
+    side.naming.break_off();
+    side.is_free();
+    assert!(began.elapsed() < MOST_TIME / 2);
+    assert!(!side.helps(&short));
+
+    // Too much at once ends the thread, and so much is right. The peer isn't to blame, nor for the end of any other message.
+    let mut side = Side::new();
+    side.naming.break_off();
+    side.begin(&frame(&name(), &vec![1; MOST_WAITING + 1]), MOST_TIME);
+    assert!(side.naming.early.is_none());
+    side.is_free();
+    let data = vec![1; MOST_WAITING];
+    let bytes = frame(&name(), &data);
+    side.begin(&bytes, MOST_TIME);
+    side.is_free();
+    assert_eq!(side.end(&bytes), Some(named(&data)));
+    // What it has taken makes room.
+    let data = &data[..3 * LONG];
+    let bytes = frame(&name(), data);
+    let start = side.reader.begun_block(&bytes).unwrap().0.start;
+    side.begin(&bytes[..start], MOST_TIME);
+    let waiting = side.naming.early.as_ref().unwrap().waiting.clone();
+    waiting.store(MOST_WAITING - LONG, Ordering::SeqCst);
+    for piece in bytes[start..].chunks(LONG) {
+        side.naming.go_on(piece.to_vec());
+        until("it is taken", || waiting.load(Ordering::SeqCst) == MOST_WAITING - LONG);
+    }
+    side.is_free();
+    assert_eq!(side.end(&bytes), Some(named(data)));
+
+    // The end comes, and the thread isn't done. That is nobody's fault either.
+    side.begin(&short[..50], MOST_TIME);
+    let began = Instant::now();
+    assert_eq!(side.end(&short), None);
+    assert!((Duration::from_millis(20)..MOST_TIME / 2).contains(&began.elapsed()));
+    side.is_free();
+    assert!(side.helps(&short));
+
+    // Nothing more comes, and the connection stays. So few bytes have no name.
+    side.begin(&short[..50], Duration::from_millis(50));
+    side.is_free();
+    assert_eq!(side.end(&short), None);
+    side.begin(&short[..50], Duration::from_millis(50));
+    side.is_free();
+    side.naming.go_on(short[50..].to_vec());
+    assert!(side.naming.early.is_none() && !side.helps(&short));
+
+    // It has another topic behind the data.
+    let mut side = Side::new();
+    let mut other = short.to_vec();
+    *other.last_mut().unwrap() ^= 1;
+    side.begin(&other, MOST_TIME);
+    side.is_free();
+    assert!(side.end(&other).is_none() && !side.helps(&short));
+}
+
+#[test]
+fn a_long_block_has_its_name_however_it_comes() {
+    let mut random = Random(2);
+    let node = node(27110, &[151]);
+    let mut link = stranger(151, 27110);
+    let peer = came(&node);
+    let stream = say(&mut link, &[]);
+    for (length, cut) in [
+        (LONG - 100, 65_536), (LONG - 64, 1 << 22), (LONG, 65_519), (LONG + 1, 65_536), (LONG + 65_535, 65_537), (LONG + 65_536, 1 << 22),
+        (LONG + 65_537, 4000), (LONG + 200_000, 65_536), (2 * LONG + 7, 1 << 22),
+    ] {
+        let data = random.bytes(length);
+        // A short one right behind it has its own name.
+        let short = random.bytes(50);
+        write(&mut link, stream, &[&frame(&name(), &data)[..], &frame(&name(), &short)].concat(), cut);
+        comes(&node, peer, &data);
+        comes(&node, peer, &short);
+    }
+    // Here there is time to name the first before its last byte comes, and the other comes with that.
+    is_free(&node);
+    let (data, short) = (random.bytes(LONG + 200_000), random.bytes(50));
+    let bytes = frame(&name(), &data);
+    let (most, last) = bytes.split_at(LONG + 100_000);
+    link.write_all(stream, most, soon()).unwrap();
+    is_started(&node, peer);
+    assert!(!node.hub.helper.is_free());
+    let (rest, last) = last.split_at(last.len() - 1);
+    link.write_all(stream, rest, soon()).unwrap();
+    is_free(&node);
+    link.write_all(stream, &[last, &frame(&name(), &short)].concat(), soon()).unwrap();
+    comes(&node, peer, &data);
+    comes(&node, peer, &short);
+}
+
+/// Two blocks in one RPC, one behind something else, and one of a stranger are named as before.
+#[test]
+fn only_a_block_alone_of_a_named_peer_is_named_early() {
+    let node = node(27111, &[152]);
+    let block = |at: u8| Publication { topic: name(), data: vec![at; 2 * LONG], is_signed: false };
+    let two = framed(&Rpc { messages: vec![block(1), block(2)], ..Rpc::default() });
+    let behind = framed(&Rpc { subscriptions: vec![(true, name())], messages: vec![block(3)], ..Rpc::default() });
+    let alone = framed(&Rpc { messages: vec![block(4)], ..Rpc::default() });
+    for (number, bytes, blocks) in [(152, two, vec![1, 2]), (152, behind, vec![3]), (153, alone, vec![4])] {
+        let mut link = stranger(number, 27111);
+        let peer = came(&node);
+        let (start, rest) = bytes.split_at(LONG + 100_000);
+        let stream = say(&mut link, start);
+        is_started(&node, peer);
+        assert!(node.hub.helper.is_free(), "{number} {blocks:?}");
+        link.write_all(stream, rest, soon()).unwrap();
+        blocks.iter().for_each(|at| comes(&node, peer, &block(*at).data));
+        drop(link);
+        assert!(matches!(next(&node), Event::Went { .. }));
+    }
+}
+
+/// The second one doesn't wait for the first, whose thread goes on.
+#[test]
+fn two_may_send_the_same_block_at_once() {
+    let node = node(27113, &[155, 156]);
+    let mut links = [155, 156].map(|number| {
+        let link = stranger(number, 27113);
+        (came(&node), link)
+    });
+    let data = Random(3).bytes(2 * LONG);
+    let bytes = frame(&name(), &data);
+    let (start, rest) = bytes.split_at(LONG + 100_000);
+    let first = say(&mut links[0].1, start);
+    is_started(&node, links[0].0);
+    assert!(!node.hub.helper.is_free());
+    let second = say(&mut links[1].1, &bytes);
+    comes(&node, links[1].0, &data);
+    assert!(!node.hub.helper.is_free());
+    links[0].1.write_all(first, rest, soon()).unwrap();
+    is_free(&node);
+    // It was the same message, so nobody checks it again: the next event is another block.
+    let data = Random(4).bytes(2 * LONG);
+    let bytes = frame(&name(), &data);
+    links[0].1.write_all(first, &bytes[..LONG + 100_000], soon()).unwrap();
+    is_started(&node, links[0].0);
+    assert!(!node.hub.helper.is_free());
+    // For the second it isn't free at the right time, and later is too late.
+    let (peer, link) = &mut links[1];
+    let other = Random(5).bytes(2 * LONG);
+    let others = frame(&name(), &other);
+    link.write_all(second, &others[..LONG + 100_000], soon()).unwrap();
+    is_started(&node, *peer);
+    links[0].1.write_all(first, &bytes[LONG + 100_000..], soon()).unwrap();
+    comes(&node, links[0].0, &data);
+    is_free(&node);
+    let (peer, link) = &mut links[1];
+    link.write_all(second, &others[LONG + 100_000..LONG + 500_000], soon()).unwrap();
+    until("more is there", || node.hub.keeps(*peer) > LONG + 400_000);
+    assert!(node.hub.helper.is_free());
+    link.write_all(second, &others[LONG + 500_000..], soon()).unwrap();
+    comes(&node, *peer, &other);
+    assert_eq!(node.peers().len(), 2);
+}
+
+/// After a block that breaks off, or is none, that connection names the next ones as before. A new one gets help again.
+#[test]
+fn who_breaks_off_gets_no_more_help() {
+    let node = node(27114, &[157]);
+    let bytes = frame(&name(), &[3; 2 * LONG]);
+    let (start, rest) = bytes.split_at(LONG + 100_000);
+    let mut other = rest.to_vec();
+    // A topic that nobody has, with a name of the same length.
+    *other.last_mut().unwrap() ^= 1;
+    for is_none in [false, true] {
+        let mut link = stranger(157, 27114);
+        let peer = came(&node);
+        let mut stream = say(&mut link, start);
+        is_started(&node, peer);
+        assert!(!node.hub.helper.is_free());
+        if is_none {
+            link.write_all(stream, &other, soon()).unwrap();
+        } else {
+            // A new stream ends the old one.
+            stream = say(&mut link, &[]);
+        }
+        until("the first has gone", || node.hub.keeps(peer) == 0);
+        is_free(&node);
+        let data = vec![4 + is_none as u8; 2 * LONG];
+        let whole = frame(&name(), &data);
+        link.write_all(stream, &whole[..LONG + 100_000], soon()).unwrap();
+        is_started(&node, peer);
+        assert!(node.hub.helper.is_free());
+        link.write_all(stream, &whole[LONG + 100_000..], soon()).unwrap();
+        comes(&node, peer, &data);
+        drop(link);
+        assert!(matches!(next(&node), Event::Went { .. }));
+    }
+    // It ends with its connection too.
+    let mut link = stranger(157, 27114);
+    let peer = came(&node);
+    say(&mut link, start);
+    is_started(&node, peer);
+    assert!(!node.hub.helper.is_free());
+    drop(link);
+    is_free(&node);
+}
