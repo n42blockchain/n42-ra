@@ -17,7 +17,7 @@ and writes only its own memory, with no use after free and no data race. That is
 **Not proved**:
 
 - **That a member votes rightly.** `Member` asks `vote` and `commit` before it signs, but no contract says so, nor that it signs only once the marks are
-  durable, that a start finds the marks that it wrote, or what `merge` gives. The rules for locks, for certificates and for finality have no contract either, so
+  durable, or that a start finds the marks that it wrote. The rules for locks, for certificates and for finality have no contract either, so
   neither safety nor progress of the chain is proved. The tests, the simulators and `trial-mutants.sh` speak for them.
 - That anything else is correct. No other function has a contract. Nothing says that decoding inverts encoding, or that a forged
   signature is refused. Only the tests speak for that.
