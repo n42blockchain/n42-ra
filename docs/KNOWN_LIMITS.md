@@ -148,6 +148,7 @@
   one that is sound. There is no way yet to take it over: a throwaway chain that needs the new version begins anew. Never move a record away, and never put an older one back.
   With a member that has stopped for good, keep its folder as it is and look for the cause.
   A record of the second form is taken over at the first start. After that there is no way back for the folder: an earlier version can't read the new form, and takes the record for a damaged one.
+- **Once the archive has a block of more than 4 MiB as a file of its own, there is no way back for the folder.** An earlier version stops with `there is a file file-…` and changes nothing. Blocks that it wrote are taken as they are.
 - **An answer with blocks is unpacked up to 64 MiB a block,** though the chain's gas allows about 1 MB. `n42` has at most 16 such questions open at
   once, so peers that answer falsely can fill 1 GiB, beside the 256 MiB of whole blocks that may wait.
 - **A block whose transactions all depend on each other gains nothing from several threads.** With 2000 calls that write the same slot, one
