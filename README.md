@@ -24,6 +24,8 @@ It uses no library but Rattle's own: cryptography, storage, consensus and networ
 - **Transactions can have a post-quantum signature.** Where the genesis file allows it, those of type 5 carry one of Falcon-512. The members' own votes don't.
 - **A new node can take the state from its peers.** `--give-state` and `--take-state` are off by default. A member may start from
   it as after `--import`: with `--floor`, and silent until the others have a commit above that.
+- **An experiment on branches of their own measures how fast it can get.** `speed_node` took 1,030,117 transfers a second, the median of three times 120 seconds. That isn't the speed of `n42`:
+  seven voters share one node that executes, on one machine. [THREE_PARTS.md](docs/THREE_PARTS.md) (in Chinese) has the conditions.
 - **`n42` is only for throwaway chains.** [PROFILE1.md](docs/PROFILE1.md) has the steps to more, and [NODE_DESIGN.md](docs/NODE_DESIGN.md) the design
   of the node.
 
