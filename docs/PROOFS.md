@@ -20,6 +20,9 @@ nothing of the lock in the member's record.
 **Proved** of the record as it is written (`RecordFile::write` in `keep/src/record.rt`): no mark and no view of its lock goes down, whatever record is given. That the disk
 then has these bytes is trusted.
 
+**Proved** of some decoders, for any bytes: they always end and never panic, unless memory or stack run out. These are `Reader` in `prim`, a certificate and a certificate of Timeouts in `profile`, and
+a member's record in `keep`, but for its checksum, as SHA-256 has no such proof yet.
+
 **Shown by the types**, as other code doesn't compile (`member/src/waiting.rt`): a member signs a vote or a vote to commit only with a permit, which is good for
 one signature, one view and one block. It is made as the marks say yes, and handed out once the disk reports the record of those marks. A Timeout is signed
 only for a view up to the last one that a durable record gave up. That the disk tells the truth is trusted, and that the marks are those of the record is
@@ -30,9 +33,9 @@ up to `Member`.
 - **That a member votes rightly.** `Member` asks many rules before it signs, such as those for locks and for certificates, that a member that abstains is
   silent, and when a Timeout for a lower view helps those behind. None of them has a contract, nor has finality, or that a start finds the marks that it
   wrote. So neither safety nor progress of the chain is proved. The tests, the simulators and `trial-mutants.sh` speak for them.
-- That anything else is correct. No other function has a contract. Nothing says that decoding inverts encoding, or that a forged
+- That anything else is correct. No other rule has a contract. Nothing says that decoding inverts encoding, or that a forged
   signature is refused. Only the tests speak for that.
-- That the code doesn't panic, end or run for ever. In this dialect an overflow or an index out of bounds panics.
+- That the rest of the code doesn't panic, end or run for ever. In this dialect an overflow or an index out of bounds panics.
 - What `build.sh` builds. It uses the same sources, but skips the proofs, and so gives no guarantee.
 
 **Trusted**: what [Rattle's threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) lists, such as AnTT's
