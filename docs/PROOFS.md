@@ -14,6 +14,9 @@ and writes only its own memory, with no use after free and no data race. That is
 - So for one and the same `Marks`, of two times that `vote` says yes, the second is for a later view. The same goes for `commit`. After a yes of `commit`, `vote` says
   yes only above that view, and after `give_up` only above the view given up. Four functions in `view_tests.rt` put the steps together, each for one order of calls.
 
+**Proved** of the highest certificate that a member goes by (`Lock` in `member/src/lock.rt`): its view never goes down, as only `raise` changes it. This says
+nothing of the lock in the member's record.
+
 **Not proved**:
 
 - **That a member votes rightly.** `Member` asks `vote` and `commit` before it signs, but no contract says so, nor that it signs only once the marks are

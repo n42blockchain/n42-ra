@@ -16,6 +16,7 @@ use profile::views::{Entry, Schedule, Timers};
 use profile::Hash;
 
 use crate::keys::{Keys, Signature};
+use crate::lock::Lock;
 use crate::record::{Halt, Record, Then};
 
 /// Milliseconds since 1970, since slots depend on the time of blocks.
@@ -277,9 +278,7 @@ pub struct Member<K> {
     /// The highest timeout certificate, for members that are behind.
     timeout: Option<TimeoutCertificate>,
 
-    /// The highest certificate that this member knows, and the round it is of.
-    lock: Certificate,
-    lock_phase: Phase,
+    lock: Lock,
     /// As it will be on the disk with the next `Action::Record`, or is there already.
     record: Record,
     /// What the disk said when the member started.
@@ -472,8 +471,7 @@ impl<K: Keys> Member<K> {
             withheld_timeout,
             helped: BTreeMap::new(),
             given_up_until: record.marks.timed_out,
-            lock_phase,
-            lock,
+            lock: Lock::new(lock, lock_phase),
             proof: record.committed.clone(),
             halted: record.halted,
             record,
@@ -952,7 +950,7 @@ impl<K: Keys> Member<K> {
         // The lock of this moment is never above the view.
         if let Some((lock, phase)) = &next.lock {
             if lock.view() <= self.view {
-                self.raise(lock.clone(), *phase);
+                self.lock.raise(lock.clone(), *phase);
             }
         }
         if let Some(entering) = &mut self.entering {
@@ -989,7 +987,7 @@ impl<K: Keys> Member<K> {
         let Some(Entering { view, lock, timeout, is_start }) = self.entering.take() else { return };
         self.view = view;
         if let Some((lock, phase)) = lock {
-            self.raise(lock, phase);
+            self.lock.raise(lock, phase);
         }
         self.proposal = None;
         self.propose_at = None;
@@ -1167,15 +1165,6 @@ impl<K: Keys> Member<K> {
         [Phase::Vote, Phase::Commit].into_iter().find(|phase| self.keys.is_valid(certificate, *phase))
     }
 
-    /// Of two for the same view, the one that makes the block final says more.
-    fn raise(&mut self, certificate: Certificate, phase: Phase) {
-        let says_more = phase == Phase::Commit && self.lock_phase == Phase::Vote;
-        if certificate.view() > self.lock.view() || (certificate.view() == self.lock.view() && says_more) {
-            self.lock = certificate;
-            self.lock_phase = phase;
-        }
-    }
-
     /// Whether a commit that isn't above the last one is of another chain. Nobody can commit an ancestor after its descendant, so
     /// it has to be of a block since the oldest that is remembered. What is older the archive has to tell.
     fn is_foreign(&self, view: u64, block: &Hash) -> bool {
@@ -1207,7 +1196,7 @@ impl<K: Keys> Member<K> {
 
     fn rival_lock(&self, certificate: &Certificate) -> Option<Certificate> {
         let next = self.entering.as_ref().and_then(|entering| entering.lock.as_ref()).map(|(lock, _)| lock);
-        [Some(&self.lock), next].into_iter().flatten().find(|lock| is_rival(certificate, lock)).cloned()
+        [Some(&*self.lock), next].into_iter().flatten().find(|lock| is_rival(certificate, lock)).cloned()
     }
 
     /// Keeps a certificate that was verified in case it makes a block final. No view has two blocks with one.
@@ -1322,7 +1311,7 @@ impl<K: Keys> Member<K> {
         let of = certificate.view();
         if of < self.view || (of == self.view && phase == Phase::Vote) {
             let had_one = self.lock.view() == self.view;
-            self.raise(certificate.clone(), phase);
+            self.lock.raise(certificate.clone(), phase);
             if of == self.view && about > self.view && self.held.is_none() {
                 self.held = Some(had_one);
             }
@@ -1352,7 +1341,7 @@ impl<K: Keys> Member<K> {
         let is_waiting = self.after.iter().any(|(_, then)| matches!(then, Then::GiveUp { .. }));
         if (has_given_up && !is_waiting) || (!has_given_up && !owes && !collects) {
             let lock = self.lock.clone();
-            self.enter_after(&lock, self.lock_phase, out);
+            self.enter_after(&lock, self.lock.phase(), out);
         }
     }
 
@@ -1374,7 +1363,7 @@ impl<K: Keys> Member<K> {
                 }
                 None => certificate.highest = Certificate::Start,
             }
-        } else if certificate.highest != self.lock {
+        } else if certificate.highest != *self.lock {
             match self.checked_phase(&certificate.highest) {
                 Some(phase) => self.note_commit(&certificate.highest, phase, out),
                 None => certificate.highest = Certificate::Start,
@@ -1470,7 +1459,7 @@ impl<K: Keys> Member<K> {
         if self.withheld.is_some() || self.withheld_timeout.is_some() || !self.has_noted() {
             return None;
         }
-        let mut best = match self.lock_phase {
+        let mut best = match self.lock.phase() {
             Phase::Commit => Proof::Commit(self.lock.clone()),
             _ => Proof::Vote(self.lock.clone()),
         };
@@ -1503,7 +1492,7 @@ impl<K: Keys> Member<K> {
     /// that keeps a certificate back gives the best of the others (ruling 52 a and d).
     pub fn way_out(&self, view: u64) -> Option<Proof> {
         let schedule = &self.config.schedule;
-        let of_lock = self.lock.view().checked_add(1).filter(|_| self.lock != Certificate::Start);
+        let of_lock = self.lock.view().checked_add(1).filter(|_| *self.lock != Certificate::Start);
         let of_timeout = self.timeout.as_ref().and_then(|timeout| schedule.after_timeout(timeout.view));
         // Of two that lead to the same view, the lock says more, as it names a block.
         if of_lock > Some(view) && of_lock >= of_timeout {
@@ -1642,7 +1631,7 @@ impl<K: Keys> Member<K> {
                         }
                         is_signed = true;
                     }
-                    self.adopt(&self.lock.clone(), self.lock_phase, view, out);
+                    self.adopt(&self.lock.clone(), self.lock.phase(), view, out);
                 }
                 self.take_relayed(&timeout, out);
                 // A member that has just halted signs nothing more, so it helps nobody.
@@ -1696,7 +1685,7 @@ impl<K: Keys> Member<K> {
                 return;
             }
         }
-        let phase = if justify == self.lock { Some(self.lock_phase) } else { self.checked_phase(&justify) };
+        let phase = if justify == *self.lock { Some(self.lock.phase()) } else { self.checked_phase(&justify) };
         let Some(phase) = phase else { return };
         self.adopt(&justify, phase, view, out);
         if view < self.view {
@@ -1950,7 +1939,7 @@ impl<K: Keys> Member<K> {
             // Another member may have told of it, or of a later one.
             if certificate.view() <= self.lock.view() || self.is_block_here(&certificate) {
                 self.withheld = None;
-                self.raise(certificate, phase);
+                self.lock.raise(certificate, phase);
             }
         }
         if let Some(timeout) = &self.withheld_timeout {
@@ -2249,7 +2238,7 @@ impl<K: Keys> Member<K> {
     /// Two certificates of which the later one isn't for a block above the committed one of the earlier, as the headers alone show.
     fn fork(&self) -> Option<Vec<Certificate>> {
         let commits = [&self.proof].into_iter().chain(self.told.values());
-        let mut known: Vec<(&Certificate, Link, bool)> = commits.map(|commit| (commit, true)).chain([(&self.lock, false)])
+        let mut known: Vec<(&Certificate, Link, bool)> = commits.map(|commit| (commit, true)).chain([(&*self.lock, false)])
             .filter_map(|(proof, is_commit)| Some((proof, self.blocks.get(&self.block_of(proof))?.link, is_commit))).collect();
         known.sort_by_key(|(proof, _, _)| proof.view());
         let mut top: Option<(&Certificate, Link)> = None;
