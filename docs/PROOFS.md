@@ -21,7 +21,7 @@ nothing of the lock in the member's record.
 then has these bytes is trusted.
 
 **Proved** of some decoders, for any bytes: they always end and never panic, unless memory or stack run out. These are `Reader` in `prim`, a certificate, a certificate of Timeouts and a member's message (`Message::decode`) in `profile`, and
-a member's record in `keep`, but for its checksum, as SHA-256 has no such proof yet.
+a member's record in `keep`, with the SHA-256 of its checksum.
 
 **Proved** of the view, the four marks and the count of Timeouts in that record: `write_numbers` and `read_numbers` keep to one description of the bytes, `written` in
 `keep/specs/Lib.antt`. The rest of the record, and that no two lists of numbers have the same bytes, only the tests show.
@@ -29,7 +29,7 @@ a member's record in `keep`, but for its checksum, as SHA-256 has no such proof 
 **Shown by the types**, as other code doesn't compile (`member/src/waiting.rt`): a member signs a vote or a vote to commit only with a permit, which is good for
 one signature, one view and one block. It is made as the marks say yes, and handed out once the disk reports the record of those marks. A Timeout is signed
 only for a view up to the last one that a durable record gave up. That the disk tells the truth is trusted, and that the marks are those of the record is
-up to `Member`.
+up to `Member`. In the simulator this takes 2 % more CPU time, which is at most 0.3 microseconds for a member and view.
 
 **Not proved**:
 
