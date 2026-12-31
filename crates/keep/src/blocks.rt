@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use crypto::sha256;
 use prim::{Reader, Writer};
 use profile::Hash;
-use store::disk::{Disk, DiskError};
+use store::disk::{Disk, DiskError, Part};
 
 const TEMPORARY: &str = "block.tmp";
 const PREFIX: &str = "block-";
@@ -56,7 +56,8 @@ pub struct Found {
 struct Held {
     view: u64,
     origin: Origin,
-    is_damaged: bool,
+    /// How many bytes it has, and their hash. Nothing if the file is damaged.
+    bytes: Option<(usize, Hash)>,
 }
 
 pub struct Blocks<D> {
@@ -97,12 +98,12 @@ fn read_name(name: &str) -> Option<(Hash, u64, Origin)> {
 }
 
 /// The checksum covers the name's parts too.
-fn checksum(hash: &Hash, view: u64, bytes: &[u8]) -> Hash {
+fn checksum(hash: &Hash, view: u64, of_bytes: &Hash) -> Hash {
     let mut out = Writer::new();
     out.fixed(&MAGIC);
     out.fixed(hash);
     out.u64(view);
-    out.fixed(&sha256(bytes));
+    out.fixed(of_bytes);
     sha256(&out.finish())
 }
 
@@ -123,21 +124,23 @@ fn read<D: Disk>(disk: &D, name: &str, hash: &Hash, view: u64) -> Result<Option<
         return Ok(None);
     }
     let bytes = &all[HEAD_BYTES..all.len() - 32];
-    let is_right = checksum(hash, view, bytes)[..] == all[all.len() - 32..];
+    let is_right = checksum(hash, view, &sha256(bytes))[..] == all[all.len() - 32..];
     Ok(is_right.then(|| bytes.to_vec()))
 }
 
-fn write<D: Disk>(disk: &mut D, name: &str, hash: &Hash, view: u64, bytes: &[u8]) -> Result<(), DiskError> {
+/// Gives the hash of the bytes.
+fn write<D: Disk>(disk: &mut D, name: &str, hash: &Hash, view: u64, bytes: &[u8]) -> Result<Hash, DiskError> {
+    let of_bytes = sha256(bytes);
     let mut out = Writer::new();
     out.fixed(&MAGIC);
     out.u64(bytes.len() as u64);
     out.fixed(bytes);
-    out.fixed(&checksum(hash, view, bytes));
+    out.fixed(&checksum(hash, view, &of_bytes));
     disk.create(name)?;
     disk.write_at(name, 0, &out.finish())?;
     disk.sync(name)?;
     disk.close(name);
-    Ok(())
+    Ok(of_bytes)
 }
 
 impl<D: Disk> Blocks<D> {
@@ -164,7 +167,8 @@ impl<D: Disk> Blocks<D> {
         found.sort_by(|left, right| (left.view, left.hash).cmp(&(right.view, right.hash)));
         let mut held = BTreeMap::new();
         for block in &found {
-            let one = Held { view: block.view, origin: block.origin, is_damaged: block.bytes.is_none() };
+            let bytes = block.bytes.as_ref().map(|bytes| (bytes.len(), sha256(bytes)));
+            let one = Held { view: block.view, origin: block.origin, bytes };
             // A name only ever takes the place of another one, so nothing here makes two files of a block.
             if held.insert(block.hash, one).is_some() {
                 return Err(BlocksError::Stranger(name_of(&block.hash, block.view, block.origin)));
@@ -191,7 +195,8 @@ impl<D: Disk> Blocks<D> {
             let old = name_of(&hash, before.view, before.origin);
             self.disk.rename(&old, &name).and_then(|_| self.disk.sync_names()).map_err(BlocksError::Disk)?;
         }
-        if before.is_none_or(|before| before.is_damaged) {
+        let mut held = before.and_then(|before| before.bytes);
+        if held.is_none() {
             // A crash can leave a part of it, which counts as damaged. One that is damaged keeps its name until then, as that says where this
             // member may have voted.
             let written = match before {
@@ -202,13 +207,14 @@ impl<D: Disk> Blocks<D> {
                     }
                     write(&mut self.disk, &name, &hash, view, bytes)
                 }
-                Some(_) => write(&mut self.disk, TEMPORARY, &hash, view, bytes).and_then(|_| self.disk.rename(TEMPORARY, &name)),
+                Some(_) => write(&mut self.disk, TEMPORARY, &hash, view, bytes).and_then(|of_bytes| self.disk.rename(TEMPORARY, &name).map(|_| of_bytes)),
             };
-            written.and_then(|_| self.disk.sync_names()).map_err(BlocksError::Disk)?;
+            let of_bytes = written.and_then(|of_bytes| self.disk.sync_names().map(|_| of_bytes)).map_err(BlocksError::Disk)?;
+            held = Some((bytes.len(), of_bytes));
             self.removed.clear();
         }
         self.stopped = false;
-        self.held.insert(hash, Held { view, origin, is_damaged: false });
+        self.held.insert(hash, Held { view, origin, bytes: held });
         Ok(())
     }
 
@@ -227,7 +233,13 @@ impl<D: Disk> Blocks<D> {
 
     /// Whether it is here and can be read.
     pub fn has(&self, hash: &Hash) -> bool {
-        self.held.get(hash).is_some_and(|held| !held.is_damaged)
+        self.held.get(hash).is_some_and(|held| held.bytes.is_some())
+    }
+
+    /// The durable file of a block, for one that gives it another name. Nothing here writes to a file any more once it has its name.
+    pub fn file(&self, hash: &Hash) -> Option<Part<'_, D>> {
+        let Held { view, origin, bytes } = *self.held.get(hash).filter(|_| !self.stopped)?;
+        bytes.map(|(length, of_bytes)| Part { disk: &self.disk, name: name_of(hash, view, origin), offset: HEAD_BYTES as u64, length, hash: of_bytes })
     }
 
     pub fn count(&self) -> usize {

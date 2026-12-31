@@ -3,15 +3,19 @@
 //!
 //! Nobody relies on what a follower has, and it can get every block again. So a crash may take the last ones away. But
 //! what is left has to be right: a start runs all blocks after the last snapshot again, with every check.
+//!
+//! A block that is longer than one record isn't written twice: its file, which was durable before the vote, gets a second name here. A version of
+//! this program from before that refuses such a folder, and changes nothing in it.
 
 use std::sync::Arc;
 
+use crypto::sha256;
 use execute::world::Rooms;
 use prim::{Reader, Writer};
 use profile::certificate::Certificate;
 use profile::twigs::Fresh;
 use profile::Hash;
-use store::disk::{Disk, DiskError};
+use store::disk::{Disk, DiskError, Part};
 use store::log::{Log, LogError, MAX_SNAPSHOT_BYTES};
 
 use crate::body;
@@ -29,6 +33,8 @@ const FIRST: u8 = 1;
 const LAST: u8 = 2;
 /// A record that is no block, but the certificate of the commit of the block before it.
 const PROOF: u8 = 4;
+/// The bytes of this block are in the record's file. The record says from where on, how many they are, and their hash.
+const FILE: u8 = 8;
 
 #[derive(Clone, Copy)]
 pub struct Sizes {
@@ -202,12 +208,11 @@ impl<D: Disk> Archive<D> {
         // Those that wait for the certificate of their commit.
         let mut waiting: Vec<Vec<u8>> = Vec::new();
         while next <= archive.log.last() {
-            let record = archive.log.read(next).map_err(text)?;
+            let (kind, piece) = archive.piece(next)?;
             next += 1;
-            archive.new_bytes += record.len() as u64;
-            let Some((kind, piece)) = record.split_first() else { return Err("the archive has an empty record".to_string()) };
-            if *kind == PROOF {
-                let proof = Certificate::decode(piece).map_err(|error| format!("a certificate of the archive: {error:?}"))?;
+            archive.new_bytes += piece.len() as u64;
+            if kind == PROOF {
+                let proof = Certificate::decode(&piece).map_err(|error| format!("a certificate of the archive: {error:?}"))?;
                 for bytes in std::mem::take(&mut waiting) {
                     archive.run_again(&mut chain, &bytes, &mut found)?;
                 }
@@ -222,7 +227,7 @@ impl<D: Disk> Archive<D> {
                 start = next - 1;
             }
             let mut bytes = if kind & FIRST != 0 { Vec::new() } else { block.take().ok_or("a block has no start")? };
-            bytes.extend_from_slice(piece);
+            bytes.extend_from_slice(&piece);
             if kind & LAST == 0 {
                 block = Some(bytes);
                 continue;
@@ -271,12 +276,28 @@ impl<D: Disk> Archive<D> {
         self.block_at(*self.starts.get(number.checked_sub(1)? as usize)?)
     }
 
+    /// What a record says that it is, and its bytes of a block or certificate, which may be in its file.
+    fn piece(&self, record: u64) -> Result<(u8, Vec<u8>), String> {
+        let mut bytes = self.log.read(record).map_err(text)?;
+        if bytes.is_empty() {
+            return Err("the archive has an empty record".to_string());
+        }
+        let kind = bytes.remove(0);
+        if kind & FILE != 0 {
+            let mut input = Reader::new(&bytes);
+            let place = input.u64().and_then(|offset| Ok((offset, input.u64()?, input.array::<32>()?)));
+            let (offset, length, hash) = place.map_err(|error| format!("record {record} of the archive: {error:?}"))?;
+            let there = self.log.read_file(record, offset, length as usize).ok().filter(|there| sha256(there) == hash);
+            bytes = there.ok_or_else(|| format!("the file of record {record} of the archive is damaged or gone"))?;
+        }
+        Ok((kind, bytes))
+    }
+
     fn block_at(&self, mut record: u64) -> Option<Vec<u8>> {
         let mut bytes = Vec::new();
         loop {
-            let piece = self.log.read(record).ok()?;
-            let (kind, piece) = piece.split_first()?;
-            bytes.extend_from_slice(piece);
+            let (kind, piece) = self.piece(record).ok()?;
+            bytes.extend_from_slice(&piece);
             if kind & LAST != 0 {
                 return Some(bytes);
             }
@@ -311,7 +332,7 @@ impl<D: Disk> Archive<D> {
 
     /// Keeps the last block of `chain`, which has just run.
     pub fn add(&mut self, block: &Recorded, chain: &mut Chain) -> Result<(), String> {
-        self.append(block)?;
+        self.append(block, None)?;
         self.keep_state(&chain.world().take_fresh())?;
         if self.is_snapshot_due() {
             self.snapshot(&chain.encode(), chain.world().rooms())?;
@@ -325,7 +346,21 @@ impl<D: Disk> Archive<D> {
         state.write_block(number, &block.hash, view_of(&block.header), self.starts[number as usize - 1]).map_err(of_state)
     }
 
-    fn append(&mut self, block: &Recorded) -> Result<(), String> {
+    /// The bytes of a block that is longer than one record stay where they are, if they are in a file.
+    fn append(&mut self, block: &Recorded, file: Option<Part<'_, D>>) -> Result<(), String> {
+        self.new_blocks += 1;
+        if let Some(file) = file.filter(|file| file.length > self.sizes.piece) {
+            let mut record = Writer::new();
+            record.u8(FIRST | LAST | FILE);
+            record.u64(file.offset);
+            record.u64(file.length as u64);
+            record.fixed(&file.hash);
+            if let Some(written) = self.log.append_with(&record.finish(), &file).map_err(text)? {
+                self.begins(block.header.number, written)?;
+                self.new_bytes += file.length as u64;
+                return self.note(block);
+            }
+        }
         let bytes = body::write(block);
         let count = bytes.len().div_ceil(self.sizes.piece);
         for (at, piece) in bytes.chunks(self.sizes.piece).enumerate() {
@@ -337,7 +372,6 @@ impl<D: Disk> Archive<D> {
                 self.begins(block.header.number, written)?;
             }
         }
-        self.new_blocks += 1;
         self.new_bytes += bytes.len() as u64;
         self.note(block)
     }
@@ -373,15 +407,16 @@ impl<D: Disk> Archive<D> {
 
     /// Makes these final blocks durable, with the certificate of the commit of the last one, which
     /// `state` gives as `chain::encode` writes it, with what `World::rooms` says of it. All blocks of the archive have to come this way, or none.
-    pub fn commit_with(
+    pub fn commit_with<'a>(
         &mut self,
         blocks: &[&Recorded],
+        files: &dyn Fn(&Hash) -> Option<Part<'a, D>>,
         proof: &Certificate,
         fresh: &Fresh,
         state: &mut dyn FnMut() -> Result<(Vec<u8>, Rooms), String>,
     ) -> Result<(), String> {
         for block in blocks {
-            self.append(block)?;
+            self.append(block, files(&block.hash))?;
         }
         self.log.append(&[&[PROOF][..], &proof.encode()].concat()).map_err(text)?;
         self.proof = proof.clone();
