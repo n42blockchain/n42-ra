@@ -20,7 +20,7 @@ nothing of the lock in the member's record.
 **Proved** of the record as it is written (`RecordFile::write` in `keep/src/record.rt`): no mark and no view of its lock goes down, whatever record is given. That the disk
 then has these bytes is trusted.
 
-**Proved** of some decoders, for any bytes: they always end and never panic, unless memory or stack run out. These are `Reader` in `prim`, a certificate and a certificate of Timeouts in `profile`, and
+**Proved** of some decoders, for any bytes: they always end and never panic, unless memory or stack run out. These are `Reader` in `prim`, a certificate, a certificate of Timeouts and a member's message (`Message::decode`) in `profile`, and
 a member's record in `keep`, but for its checksum, as SHA-256 has no such proof yet.
 
 **Shown by the types**, as other code doesn't compile (`member/src/waiting.rt`): a member signs a vote or a vote to commit only with a permit, which is good for
