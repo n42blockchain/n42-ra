@@ -4,8 +4,10 @@
 //! Nobody relies on what a follower has, and it can get every block again. So a crash may take the last ones away. But
 //! what is left has to be right: a start runs all blocks after the last snapshot again, with every check.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use keep::blocks::{names_from, read_linked, Blocks};
 use prim::clock::timed;
 use prim::parts::in_parts;
 use prim::{Reader, Writer};
@@ -28,6 +30,8 @@ const FIRST: u8 = 1;
 const LAST: u8 = 2;
 /// A record that is no block, but the certificate of the commit of the block before it.
 const PROOF: u8 = 4;
+/// Of a block whose bytes are in a file beside the log. The record has their number and that file's name.
+const FILE: u8 = 8;
 
 #[derive(Clone, Copy)]
 pub struct Sizes {
@@ -66,6 +70,8 @@ pub struct Archive<D> {
     /// What `World::dead` gave at the last snapshot, and what of it was given back already.
     dead: Vec<u64>,
     freed: Vec<u64>,
+    /// Blocks that have their file here and come next, with its name and the number of its bytes.
+    linked: BTreeMap<Hash, (String, u64)>,
 }
 
 /// What a start found.
@@ -135,7 +141,7 @@ impl<D: Disk> Archive<D> {
 
     fn open_as(disk: D, state: Option<D>, mut chain: Chain, sizes: Sizes, is_proved: bool) -> Result<(Archive<D>, Chain, Found), String> {
         let (log, recovered) = Log::open(disk, sizes.segment).map_err(text)?;
-        let mut archive = Archive { log, sizes, new_blocks: 0, new_bytes: 0, proof: Certificate::Start, starts: Vec::new(), first: 0, state: None, dead: Vec::new(), freed: Vec::new() };
+        let mut archive = Archive { log, sizes, new_blocks: 0, new_bytes: 0, proof: Certificate::Start, starts: Vec::new(), first: 0, state: None, dead: Vec::new(), freed: Vec::new(), linked: BTreeMap::new() };
         let mut found = Found { snapshot: 0, again: 0, cut: recovered.cut, damaged: recovered.damaged_snapshots, unproved: 0 };
         let mut next = archive.log.first();
         let mut why = "there is no snapshot of the state";
@@ -210,7 +216,13 @@ impl<D: Disk> Archive<D> {
                 start = next - 1;
             }
             let mut bytes = if kind & FIRST != 0 { Vec::new() } else { block.take().ok_or("a block has no start")? };
-            bytes.extend_from_slice(piece);
+            if kind & FILE != 0 {
+                // It was durable before its record, so the disk has lost it.
+                bytes = archive.file(piece).ok_or_else(|| format!("the file of a block of the archive is damaged or gone, after block {}", chain.head().number))?;
+                archive.new_bytes += bytes.len() as u64;
+            } else {
+                bytes.extend_from_slice(piece);
+            }
             if kind & LAST == 0 {
                 block = Some(bytes);
                 continue;
@@ -264,12 +276,30 @@ impl<D: Disk> Archive<D> {
         loop {
             let piece = self.log.read(record).ok()?;
             let (kind, piece) = piece.split_first()?;
+            if kind & FILE != 0 {
+                return self.file(piece);
+            }
             bytes.extend_from_slice(piece);
             if kind & LAST != 0 {
                 return Some(bytes);
             }
             record += 1;
         }
+    }
+
+    /// The block of a record that names a file.
+    fn file(&self, record: &[u8]) -> Option<Vec<u8>> {
+        let (length, name) = record.split_first_chunk::<8>()?;
+        read_linked(self.log.disk(), std::str::from_utf8(name).ok()?, u64::from_le_bytes(*length))
+    }
+
+    /// Takes the file of a block that comes next, if the block is longer than one record. Then its bytes aren't written once more.
+    pub fn link(&mut self, hash: &Hash, blocks: &Blocks<D>) -> Result<(), String> {
+        let least = self.sizes.piece;
+        if let Some(file) = self.log.with_files(|disk| Ok(blocks.link(hash, disk, least))).map_err(text)? {
+            self.linked.insert(*hash, file);
+        }
+        Ok(())
     }
 
     /// Keeps what `World::take_fresh` gives for final blocks. A start runs the blocks after the last snapshot again and writes theirs
@@ -323,6 +353,9 @@ impl<D: Disk> Archive<D> {
 
     /// What `commit_records` writes of a block.
     pub fn records(&self, block: &Recorded) -> Records {
+        if let Some((name, length)) = self.linked.get(&block.hash) {
+            return (vec![[&[FIRST | LAST | FILE][..], &length.to_le_bytes(), name.as_bytes()].concat()], *length as usize);
+        }
         let bytes = body::write(block);
         let pieces: Vec<(usize, &[u8])> = bytes.chunks(self.sizes.piece).enumerate().collect();
         let records = in_parts(&pieces, 1, |(at, piece)| {
@@ -380,6 +413,11 @@ impl<D: Disk> Archive<D> {
         runs: &Runs,
         state: &mut dyn FnMut() -> Result<(Vec<u8>, Vec<u64>), String>,
     ) -> Result<(), String> {
+        // The names first, as a record says that its file is here.
+        if !self.linked.is_empty() {
+            timed("late: names", || self.log.with_files(|disk| disk.sync_names())).map_err(text)?;
+            self.linked.clear();
+        }
         timed("late: append", || blocks.iter().zip(records).try_for_each(|(block, records)| self.append(block, records)))?;
         self.log.append(&[&[PROOF][..], &proof.encode()].concat()).map_err(text)?;
         self.proof = proof.clone();
@@ -410,7 +448,9 @@ impl<D: Disk> Archive<D> {
                 timed("snapshot: free", || self.state.iter().for_each(|state| state.free(&self.dead, &self.freed)));
                 self.freed = std::mem::replace(&mut self.dead, dead);
                 let old = (self.starts.len() as u64).checked_sub(self.sizes.keep).and_then(|old| self.starts.get(old as usize));
-                old.map_or(Ok(()), |old| self.log.prune(*old).map(|_| ())).map_err(text)
+                let first = self.log.first();
+                old.map_or(Ok(()), |old| self.log.prune(*old).map(|_| ())).map_err(text)?;
+                if self.log.first() > first { self.drop_files() } else { Ok(()) }
             }
             // Then a start takes longer, with an older one.
             Err(LogError::TooLarge) => {
@@ -419,6 +459,15 @@ impl<D: Disk> Archive<D> {
             }
             Err(error) => Err(text(error)),
         }
+    }
+}
+
+impl<D: Disk> Archive<D> {
+    /// Removes the files of blocks before the first one that is still here. Those that a crash leaves go the next time.
+    fn drop_files(&mut self) -> Result<(), String> {
+        let Some(bytes) = self.block(self.first()) else { return Ok(()) };
+        let from = names_from(view_of(&body::header(&bytes)?));
+        self.log.with_files(|disk| disk.list()?.iter().filter(|name| name.starts_with("block-") && **name < from).try_for_each(|name| disk.remove(name))).map_err(text)
     }
 }
 
