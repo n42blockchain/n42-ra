@@ -1,0 +1,247 @@
+//! A start that is stopped at any of its own writes, by a kill or by a loss of power. The next one ends as if nothing had happened.
+
+use super::*;
+use crate::start::{start, Disks, Ready};
+use crate::transfer;
+use member::keys::Bls;
+use member::member::Config;
+use profile::views::{Schedule, Timers};
+
+/// The record, the blocks, the archive, the state, the receipts and the places of transactions.
+type Six = [FaultyDisk; 6];
+
+const BLOCKS: usize = 34;
+/// So many of them are final in the record only. Two more come after the start.
+const AHEAD: usize = 3;
+const MORE: usize = 2;
+const KEPT: u64 = 20;
+/// Small files, so that a start makes some of each kind.
+const SMALL: Sizes = Sizes { piece: 300, blocks: 4, segment: 1 << 14, ..Sizes::USUAL };
+
+fn with_money() -> Genesis {
+    let mut genesis = own();
+    let account = Account { nonce: 0, balance: U256::from_u64(u64::MAX), code_hash: profile::account::NO_CODE };
+    genesis.accounts.insert(sender().address, Funded { account, code: Vec::new(), storage: BTreeMap::new() });
+    genesis
+}
+
+fn sender() -> transfer::Account {
+    transfer::Account::new(secp::SecretKey::from_bytes(&[7; 32]).unwrap()).unwrap()
+}
+
+fn chain() -> Chain {
+    trusting_chain(with_money(), |_, _, root| Some(*root))
+}
+
+/// Blocks that write to slots, and then to these again, so that old twigs have little left. With the commit of each.
+fn filled() -> &'static [(Vec<u8>, Certificate)] {
+    static ALL: OnceLock<Vec<(Vec<u8>, Certificate)>> = OnceLock::new();
+    ALL.get_or_init(|| {
+        let [archive, state, blocks] = three(0);
+        let mut worker = Worker::open(archive, state, blocks, chain(), SMALL).unwrap().worker;
+        let (mut sender, number) = (sender(), with_money().settings.chain);
+        let (mut all, mut parent, mut last) = (Vec::new(), worker.last_final(), Certificate::Start);
+        for view in 1..=BLOCKS as u64 {
+            for transaction in (0..10).flat_map(|_| sender.fill(number).unwrap()) {
+                worker.add_transaction(&transaction).unwrap();
+            }
+            parent = worker.build(view, &parent.hash, &last, (parent.time + 8) * 1000, &|_| [0; SEAL_BYTES]).unwrap();
+            last = proof(view, parent.hash);
+            assert_eq!(worker.run(&parent.hash), Verdict::Good);
+            all.push((worker.bytes(&parent.hash).unwrap(), last.clone()));
+            worker.commit(&[parent.hash], &last).unwrap();
+            assert_eq!(worker.waiting(), 0, "{view}");
+        }
+        all
+    })
+}
+
+fn begin(disks: &Six, sizes: Sizes) -> Result<Ready<Bls, FaultyDisk>, String> {
+    let genesis = with_money();
+    let (hash, committee) = (genesis.header.hash(), Committee::new(&genesis).unwrap());
+    let config = Config { me: Some(1), genesis: hash, schedule: Schedule::new(&genesis.settings), timers: Timers::new(&genesis.settings, genesis.header.time) };
+    let owner = Owner { genesis: hash, key: genesis.settings.members[1].key };
+    let [record, blocks, archive, state, receipts, places] = disks.clone();
+    let disks = Disks { record, blocks, archive, state, receipts: Some([receipts, places]) };
+    start(disks, chain(), sizes, config, Bls { committee, key: Some(key(1)), tell: None }, owner, None, None)
+}
+
+/// A member's folders as a stop between the record and the archive leaves them.
+fn stopped(sizes: Sizes) -> Six {
+    let disks = [0u64, 1, 2, 3, 4, 5].map(FaultyDisk::new);
+    let all = filled();
+    let (head, last) = (BLOCKS - MORE - AHEAD, BLOCKS - MORE);
+    let mut worker = Worker::open(disks[2].clone(), disks[3].clone(), disks[1].clone(), chain(), Sizes { segment: sizes.segment, ..SMALL }).unwrap().worker;
+    worker.keep_receipts([disks[4].clone(), disks[5].clone()]).unwrap();
+    end_all(&mut worker, &all[..head]).unwrap();
+    for (bytes, _) in &all[head..last] {
+        let link = worker.arrived(bytes).unwrap();
+        assert_eq!(worker.check(&link.hash, LATE), Verdict::Good, "{:?}", worker.refusals);
+    }
+    let genesis = with_money();
+    let owner = Owner { genesis: genesis.header.hash(), key: genesis.settings.members[1].key };
+    let (committed, view) = (all[last - 1].1.clone(), last as u64);
+    let marks = Marks { voted: view, committed: view, timed_out: 0, floor: 0 };
+    let record = Record { view: view + 1, marks, lock: committed.clone(), highest: committed.clone(), committed, ..Record::new() };
+    RecordFile::create(disks[0].clone(), owner, record).unwrap();
+    disks
+}
+
+/// The same files on other disks, all durable.
+fn copied(from: &Six, seed: u64) -> Six {
+    [0usize, 1, 2, 3, 4, 5].map(|at| {
+        let mut to = FaultyDisk::new(6 * seed + at as u64);
+        for name in from[at].list().unwrap() {
+            to.create(&name).unwrap();
+            let count = from[at].length(&name).unwrap() as usize;
+            if count > 0 {
+                to.write_at(&name, 0, &from[at].read_at(&name, 0, count).unwrap()).unwrap();
+            }
+            to.sync(&name).unwrap();
+        }
+        to.sync_names().unwrap();
+        to
+    })
+}
+
+/// All that a program or the engine can ask for, of the last blocks.
+fn look(ready: &mut Ready<Bls, FaultyDisk>) -> (Record, Vec<String>) {
+    let worker = &mut ready.worker;
+    let last = worker.last_final();
+    let root = worker.tip(&last.hash).unwrap().results.state_root;
+    let mut found = vec![format!("{last:?} {root:?} {:?} {:?} {:?}", worker.proof(), worker.links(), ready.lost.is_some())];
+    for number in last.number + 1 - KEPT..=last.number {
+        let bytes = worker.final_bytes(number).unwrap();
+        let block = body::header(&bytes).and_then(|header| worker.checks().read(&bytes, header)).unwrap();
+        let receipts = worker.receipts().unwrap();
+        let places: Vec<_> = block.transactions.iter().map(|bytes| receipts.place(&crypto::keccak256(bytes))).collect();
+        let here = (0..places.len() as u64).map(|at| Some((number, at))).collect::<Vec<_>>();
+        assert_eq!(places, here, "{number}");
+        found.push(format!("{:?} {:?} {:?}", block.hash, worker.number_of(&block.hash), receipts.of(number).unwrap()));
+    }
+    // Each entry of the tree is read from the files here.
+    worker.world(&last.hash).unwrap();
+    (ready.core.durable().clone(), found)
+}
+
+/// A start ends at a write of a disk, and the one after it at another write. The third one is undisturbed. If a disk has more
+/// than 40 writes, a kill ends some of them, and a loss of power the ones between.
+fn stopped_at_any_write(is_power: bool, sizes: Sizes, before: &dyn Fn(&mut Six)) -> BTreeSet<String> {
+    let mut folder = stopped(sizes);
+    before(&mut folder);
+    let whole = copied(&folder, 1);
+    let first = whole.each_ref().map(FaultyDisk::operations);
+    let mut ready = begin(&whole, sizes).unwrap();
+    let counts = [0usize, 1, 2, 3, 4, 5].map(|at| whole[at].operations() - first[at]);
+    assert_eq!(ready.moved, AHEAD);
+    let expected = look(&mut ready);
+    end_all(&mut ready.worker, filled()).unwrap();
+    let end = ready.worker.tip(&ready.worker.last_final().hash).unwrap().results.clone();
+    let seeds = (0..6usize).flat_map(|which| {
+        let step = counts[which] as usize / 40 + 1;
+        (if step > 1 { is_power as u64 } else { 0 }..counts[which]).step_by(step).map(move |stop| (which, stop))
+    });
+    let seeds: Vec<(usize, u64)> = seeds.collect();
+    let try_one = |which: usize, stop: u64| {
+        let mut points = Vec::new();
+        let mut disks = copied(&folder, 100 * which as u64 + stop + 2);
+        for stop in [stop, (stop * 7 + 3) % counts[which]] {
+            disks[which].crash_after(stop);
+            let result = begin(&disks, sizes);
+            // A start doesn't fail if it can't pack, or give room back. Those are writes to the state alone.
+            let is_spared = which == 3 && disks[which].latest().starts_with("write");
+            assert!(result.is_err() == disks[which].has_crashed() || is_spared, "{which} {stop} {}: {:?}", disks[which].latest(), result.err());
+            if disks[which].has_crashed() {
+                points.push(format!("{which} {}", disks[which].latest()));
+            }
+            drop(result);
+            disks.iter().for_each(|disk| if is_power { disk.restart_after_power_loss() } else { disk.restart_after_kill() });
+        }
+        let point = format!("disk {which}, write {stop}");
+        let mut result = begin(&disks, sizes);
+        // After a loss of power the files of the state may have the length that a snapshot counts on, and not the bytes. The operator hears what helps.
+        if is_power && result.as_ref().is_err_and(|why| why.contains("Move their folder away")) {
+            println!("{point}: {}", result.err().unwrap());
+            points.push("moved away".to_string());
+            disks[3] = FaultyDisk::new(1);
+            result = begin(&disks, sizes);
+        }
+        let mut ready = result.map_err(|why| format!("{point}: {why}")).unwrap();
+        assert!(look(&mut ready) == expected, "{point}");
+        end_all(&mut ready.worker, filled()).unwrap();
+        assert_eq!(ready.worker.tip(&ready.worker.last_final().hash).unwrap().results, end, "{point}");
+        points
+    };
+    let points: BTreeSet<String> = std::thread::scope(|scope| {
+        let parts = seeds.chunks(seeds.len().div_ceil(4));
+        let threads: Vec<_> = parts.map(|part| scope.spawn(|| part.iter().flat_map(|(which, stop)| try_one(*which, *stop)).collect::<Vec<_>>())).collect();
+        threads.into_iter().flat_map(|thread| thread.join().unwrap()).collect()
+    });
+    println!("{counts:?} writes: {points:?}");
+    points
+}
+
+fn has(points: &BTreeSet<String>, all: &[&str]) {
+    for point in all {
+        assert!(points.contains(&point.to_string()), "no start ended at {point}: {points:?}");
+    }
+}
+
+#[test]
+fn a_kill_at_any_write_of_a_start_changes_nothing() {
+    // It goes on from a snapshot, and makes another one, files for blocks and receipts, and the places of transactions.
+    let points = stopped_at_any_write(false, SMALL, &|_| {});
+    has(&points, &["0 rename to record", "1 rename to block", "2 create file", "2 write log", "2 rename to snapshot", "3 write entries", "4 write log", "5 remove places", "5 write places"]);
+}
+
+#[test]
+fn a_power_loss_at_any_write_of_a_start_changes_nothing() {
+    assert!(!stopped_at_any_write(true, SMALL, &|_| {}).contains("moved away"));
+}
+
+/// A snapshot is due before the record is looked at, and another one after the blocks that it has. Twigs are packed, and old blocks go.
+const AT_ONCE: Sizes = Sizes { blocks: 1, keep: KEPT + 2, segment: 1 << 10, ..SMALL };
+
+#[test]
+fn a_kill_changes_nothing_with_a_snapshot_at_once() {
+    let points = stopped_at_any_write(false, AT_ONCE, &|_| {});
+    has(&points, &["2 rename to snapshot", "2 remove log", "3 write packed", "4 rename to snapshot"]);
+}
+
+#[test]
+fn a_power_loss_changes_nothing_with_a_snapshot_at_once() {
+    let points = stopped_at_any_write(true, AT_ONCE, &|_| {});
+    has(&points, &["2 rename to snapshot", "2 remove snapshot", "3 write packed", "4 rename to snapshot"]);
+    assert!(!points.contains("moved away"));
+}
+
+/// All blocks run again, and the state is written once more.
+fn with_a_new_state(is_power: bool, made: &str) {
+    let points = stopped_at_any_write(is_power, SMALL, &|disks| disks[3] = FaultyDisk::new(9));
+    has(&points, &[made, "3 write entries", "3 write blocks", "2 rename to snapshot"]);
+}
+
+#[test]
+fn a_kill_changes_nothing_while_the_state_is_made_again() {
+    with_a_new_state(false, "3 create entries");
+}
+
+#[test]
+fn a_power_loss_changes_nothing_while_the_state_is_made_again() {
+    with_a_new_state(true, "3 create leaves");
+}
+
+/// What a kill left behind the last whole record goes.
+#[test]
+fn a_kill_changes_nothing_while_a_torn_end_is_cut() {
+    let tear = |disks: &mut Six| {
+        for at in [2, 4] {
+            let newest = disks[at].list().unwrap().into_iter().filter(|name| name.starts_with("log-")).max().unwrap();
+            let end = disks[at].length(&newest).unwrap();
+            disks[at].write_at(&newest, end, &[7; 90]).unwrap();
+        }
+        let [_, blocks, archive, state, ..] = copied(disks, 99);
+        assert_eq!(Worker::open(archive, state, blocks, chain(), SMALL).unwrap().archive.cut, 90);
+    };
+    has(&stopped_at_any_write(false, SMALL, &tear), &["2 rename to log", "4 rename to log"]);
+}
