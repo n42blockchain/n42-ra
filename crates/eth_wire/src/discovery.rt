@@ -1,0 +1,272 @@
+//! Node Discovery v4 as functions without input or output, for IPv4. It only answers: nobody is looked for or called. Written from the devp2p specification.
+//!
+//! An address proves itself by a Pong that names our Ping. Before that it gets nothing but a Pong and that Ping. What a stranger can make this side keep and
+//! send has the bounds below.
+
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, SocketAddrV4};
+
+use crypto::keccak256;
+use profile::rlp::{Reader, RlpError, Writer};
+use profile::Hash;
+use secp::{recover, PublicKey, SecretKey};
+
+use crate::message::list;
+
+/// No packet is longer.
+pub const MOST_PACKET: usize = 1280;
+/// The hash, and the signature with its sign. The type and the data follow.
+const SIGNED: usize = 32;
+const TYPED: usize = SIGNED + 65;
+
+const PING: u8 = 1;
+const PONG: u8 = 2;
+const FIND: u8 = 3;
+const NEIGHBORS: u8 = 4;
+const GET_RECORD: u8 = 5;
+const RECORD: u8 = 6;
+
+/// How many seconds a packet of ours is good for, and our Ping waits for its Pong.
+const WAIT: u64 = 20;
+/// For so long an address needs no other proof.
+const PROVED: u64 = 12 * 3600;
+/// How many nodes are kept, and of one address.
+const MOST_NODES: usize = 256;
+const MOST_OF_ONE: usize = 16;
+/// How many nodes an answer has. They fit into one packet.
+const MOST_NEAR: usize = 12;
+/// How many packets go out in `WINDOW` seconds: to one address, and of answers and of Pings to all.
+const WINDOW: u64 = 10;
+const MOST_TO_ONE: u32 = 40;
+const MOST_TO_ALL: u32 = 320;
+
+/// The x and y of a node's key.
+type Id = [u8; 64];
+type Node = (SocketAddrV4, Id);
+
+/// Until when this holds, in seconds since 1970, and the node's port for connections.
+#[derive(Clone, Copy)]
+struct Until {
+    time: u64,
+    port: u16,
+}
+
+pub struct Discovery {
+    key: SecretKey,
+    at: SocketAddrV4,
+    record: Vec<u8>,
+    /// Those that have proved their address.
+    nodes: BTreeMap<Node, Until>,
+    /// Our Pings that wait, with their hashes.
+    pings: BTreeMap<Node, (Until, Hash)>,
+    window: u64,
+    sent: BTreeMap<Ipv4Addr, u32>,
+    /// Of answers and of Pings.
+    sent_to_all: [u32; 2],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Packet {
+    Ping { port: u16 },
+    Pong(Hash),
+    Find(Id),
+    GetRecord,
+}
+
+/// What a packet says, and until when it is good. More may follow in each list, and after it.
+pub(crate) fn read(kind: u8, data: &[u8]) -> Result<(Packet, u64), RlpError> {
+    let mut items = Reader::new(data).list()?;
+    let packet = match kind {
+        PING => {
+            items.u64()?;
+            let port = endpoint(&mut items)?;
+            endpoint(&mut items)?;
+            Packet::Ping { port }
+        }
+        PONG => {
+            endpoint(&mut items)?;
+            Packet::Pong(items.array()?)
+        }
+        FIND => Packet::Find(items.array()?),
+        GET_RECORD => Packet::GetRecord,
+        _ => return Err(RlpError::Kind),
+    };
+    Ok((packet, items.u64()?))
+}
+
+/// The port for connections. Where the packet comes from is known better than the sender can say.
+fn endpoint(items: &mut Reader<'_>) -> Result<u16, RlpError> {
+    let mut all = items.list()?;
+    let (address, udp, tcp) = (all.string()?, all.u64()?, all.u64()?);
+    if ![4, 16].contains(&address.len()) || udp > 0xffff {
+        return Err(RlpError::Size);
+    }
+    u16::try_from(tcp).map_err(|_| RlpError::Size)
+}
+
+fn write_endpoint(at: &SocketAddrV4, port: u16) -> Writer {
+    let mut all = Writer::new();
+    all.string(&at.ip().octets());
+    all.u64(at.port() as u64);
+    all.u64(port as u64);
+    all
+}
+
+/// Whether nobody outside reaches it.
+fn is_inside(address: &Ipv4Addr) -> bool {
+    address.is_loopback() || address.is_private() || address.is_link_local() || address.is_unspecified()
+}
+
+impl Discovery {
+    /// `at` is the own address for both kinds of packets. It may be 0.0.0.0, and isn't said then.
+    pub fn new(key: SecretKey, at: SocketAddrV4) -> Discovery {
+        let mut items = Writer::new();
+        items.u64(1);
+        let mut add = |name: &[u8], value: &[u8]| {
+            items.string(name);
+            items.string(value);
+        };
+        let port = at.port().to_be_bytes();
+        let port = if port[0] == 0 { &port[1..] } else { &port[..] };
+        add(b"id", b"v4");
+        if !at.ip().is_unspecified() {
+            add(b"ip", &at.ip().octets());
+        }
+        add(b"secp256k1", &key.public().to_bytes());
+        add(b"tcp", port);
+        add(b"udp", port);
+        let items = items.finish();
+        let (mut content, mut record) = (Writer::new(), Writer::new());
+        content.encoded(&items);
+        record.string(&key.sign(&keccak256(&list(content))));
+        record.encoded(&items);
+        Discovery { key, at, record: list(record), nodes: BTreeMap::new(), pings: BTreeMap::new(), window: 0, sent: BTreeMap::new(), sent_to_all: [0; 2] }
+    }
+
+    /// The packets to send back to where this one came from. `now` is in seconds since 1970.
+    pub fn answer(&mut self, packet: &[u8], from: SocketAddrV4, now: u64) -> Vec<Vec<u8>> {
+        self.try_answer(packet, from, now).unwrap_or_default()
+    }
+
+    fn try_answer(&mut self, packet: &[u8], from: SocketAddrV4, now: u64) -> Option<Vec<Vec<u8>>> {
+        if packet.len() <= TYPED || packet.len() > MOST_PACKET {
+            return None;
+        }
+        let hash = keccak256(&packet[SIGNED..]);
+        if packet[..SIGNED] != hash {
+            return None;
+        }
+        let (said, until) = read(packet[TYPED], &packet[TYPED + 1..]).ok()?;
+        // Others count with signed numbers, so a larger one is a time before 1970.
+        if until <= now || until > i64::MAX as u64 {
+            return None;
+        }
+        let [r, s] = [0, 32].map(|at| *packet[SIGNED + at..].first_chunk::<32>().unwrap());
+        let id = recover(&keccak256(&packet[TYPED..]), &r, &s, packet[TYPED - 1] == 1)?;
+        let node = (from, id);
+        if let Packet::Pong(named) = said {
+            self.prove(node, &named, now);
+            return None;
+        }
+        let is_known = self.nodes.get(&node).is_some_and(|until| now < until.time);
+        if !is_known && !matches!(said, Packet::Ping { .. }) || !self.may_send(*from.ip(), 0, now) {
+            return None;
+        }
+        let mut items = Writer::new();
+        let kind = match said {
+            Packet::Find(target) => {
+                items.list(self.near(&node, &target, now));
+                NEIGHBORS
+            }
+            Packet::GetRecord => {
+                items.string(&hash);
+                items.encoded(&self.record);
+                return Some(vec![self.packet(RECORD, items)]);
+            }
+            _ => {
+                items.list(write_endpoint(&from, 0));
+                items.string(&hash);
+                PONG
+            }
+        };
+        items.u64(now + WAIT);
+        let mut answers = vec![self.packet(kind, items)];
+        if let Packet::Ping { port } = said {
+            self.pings.retain(|_, (until, _)| now < until.time);
+            if !is_known && !self.pings.contains_key(&node) && self.may_send(*from.ip(), 1, now) {
+                let mut items = Writer::new();
+                items.u64(4);
+                items.list(write_endpoint(&self.at, self.at.port()));
+                items.list(write_endpoint(&from, 0));
+                items.u64(now + WAIT);
+                let ping = self.packet(PING, items);
+                // Only who gets it knows the hash, as it covers our signature.
+                self.pings.insert(node, (Until { time: now + WAIT, port }, *ping.first_chunk().unwrap()));
+                answers.push(ping);
+            }
+        }
+        Some(answers)
+    }
+
+    /// A newcomer takes the place of the oldest one of its address, or of all.
+    fn prove(&mut self, node: Node, named: &Hash, now: u64) {
+        let Some((until, _)) = self.pings.get(&node).copied().filter(|(until, hash)| now < until.time && hash == named) else { return };
+        self.pings.remove(&node);
+        self.nodes.retain(|_, until| now < until.time);
+        let is_its = |other: &Node| other.0.ip() == node.0.ip();
+        let has_its_share = self.nodes.keys().filter(|other| is_its(other)).count() >= MOST_OF_ONE;
+        if has_its_share || self.nodes.len() >= MOST_NODES {
+            let oldest = self.nodes.iter().filter(|(other, _)| !has_its_share || is_its(other)).min_by_key(|(_, until)| until.time).map(|(other, _)| *other);
+            oldest.map(|other| self.nodes.remove(&other));
+        }
+        self.nodes.insert(node, Until { time: now + PROVED, ..until });
+    }
+
+    /// Those that are nearest to the target, without the asking one. It isn't told of inner addresses if it comes from outside.
+    fn near(&self, asking: &Node, target: &Id, now: u64) -> Writer {
+        let target = keccak256(target);
+        let mut all = BTreeMap::new();
+        for (node, until) in &self.nodes {
+            if now < until.time && node != asking && (is_inside(asking.0.ip()) || !is_inside(node.0.ip())) {
+                let mut distance = keccak256(&node.1);
+                distance.iter_mut().zip(target).for_each(|(byte, other)| *byte ^= other);
+                all.insert(distance, (node, until.port));
+            }
+        }
+        let mut nodes = Writer::new();
+        for (node, port) in all.values().take(MOST_NEAR) {
+            let mut one = write_endpoint(&node.0, *port);
+            one.string(&node.1);
+            nodes.list(one);
+        }
+        nodes
+    }
+
+    fn may_send(&mut self, to: Ipv4Addr, sort: usize, now: u64) -> bool {
+        if self.window != now / WINDOW {
+            (self.window, self.sent_to_all) = (now / WINDOW, [0; 2]);
+            self.sent.clear();
+        }
+        // No address is kept beyond the number for all.
+        if self.sent_to_all[sort] >= MOST_TO_ALL || self.sent.get(&to).is_some_and(|count| *count >= MOST_TO_ONE) {
+            return false;
+        }
+        self.sent_to_all[sort] += 1;
+        *self.sent.entry(to).or_default() += 1;
+        true
+    }
+
+    fn packet(&self, kind: u8, items: Writer) -> Vec<u8> {
+        sign(&self.key, &[&[kind], &list(items)[..]].concat())
+    }
+}
+
+/// The packet with this type and data.
+pub(crate) fn sign(key: &SecretKey, typed: &[u8]) -> Vec<u8> {
+    let hash = keccak256(typed);
+    let signature = key.sign(&hash);
+    let [r, s] = [0, 32].map(|at| *signature[at..].first_chunk::<32>().unwrap());
+    let is_odd = recover(&hash, &r, &s, true) == Some(key.public().to_x_y());
+    let signed = [&signature[..], &[is_odd as u8], typed].concat();
+    [&keccak256(&signed)[..], &signed].concat()
+}
