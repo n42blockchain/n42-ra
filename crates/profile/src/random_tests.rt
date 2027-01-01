@@ -1,0 +1,114 @@
+//! Valid bytes of other members, changed at random. Each reader refuses them, or has read all of them in their only form.
+
+use std::fs::read_to_string;
+
+use crate::certificate::{Certificate, Committee, TimeoutCertificate};
+use crate::genesis::Genesis;
+use crate::message::Message;
+use crate::tests::{hex, lines};
+use crate::Hash;
+
+pub struct Random(pub u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    pub fn below(&mut self, limit: usize) -> usize {
+        (self.next() % limit as u64) as usize
+    }
+}
+
+/// Up to three changes of the one, some with a piece of the other. A tenth is only noise.
+pub fn changed(random: &mut Random, one: &[u8], other: &[u8]) -> Vec<u8> {
+    if random.below(10) == 0 {
+        return (0..random.below(300)).map(|_| random.next() as u8).collect();
+    }
+    let mut bytes = one.to_vec();
+    for _ in 0..1 + random.below(3) {
+        let at = random.below(bytes.len() + 1);
+        let part = at..bytes.len().min(at + 1 + random.below(40));
+        match random.below(8) {
+            0 => drop(bytes.drain(part)),
+            1 => drop(bytes.splice(at..at, other.iter().copied().skip(random.below(other.len())).take(1 + random.below(40)))),
+            2 => bytes.truncate(at),
+            3 => drop(bytes.splice(at.., other[at.min(other.len())..].iter().copied())),
+            4 | 5 => {
+                let number = [0, 1, 127, 128, 255, u64::MAX][random.below(6)].to_le_bytes();
+                bytes[at..].iter_mut().zip(&number[..1 << random.below(4)]).for_each(|(byte, new)| *byte = *new);
+            }
+            _ => bytes[part].iter_mut().take(1).for_each(|byte| *byte ^= 1 << random.below(8)),
+        }
+    }
+    bytes
+}
+
+/// The most KiB of addresses that the test had so far. Room that is only reserved counts too.
+pub fn peak() -> usize {
+    let status = read_to_string("/proc/self/status").unwrap();
+    status.lines().find_map(|line| line.strip_prefix("VmPeak:")?.trim().trim_end_matches(" kB").parse().ok()).unwrap()
+}
+
+/// What its signer has signed, and the certificates that it needs. A timeout's own one has a block of zeros.
+fn claims(message: &Message) -> (Option<(u8, u64, Hash, u32, [u8; 96])>, Vec<Certificate>) {
+    let given_up = |timeout: &TimeoutCertificate| Certificate::Of { view: timeout.view, block: [0; 32], joined: timeout.joined.clone() };
+    match message {
+        Message::Proposal { view, block, justify, proposer, signature, prepared, .. } => {
+            (Some((1, *view, *block, *proposer, *signature)), [Some(justify.clone()), prepared.clone()].into_iter().flatten().collect())
+        }
+        Message::Vote(vote) => (Some((2, vote.view, vote.block, vote.voter, vote.signature)), Vec::new()),
+        Message::Commit(vote) => (Some((3, vote.view, vote.block, vote.voter, vote.signature)), Vec::new()),
+        Message::Timeout { view, highest, sender, signature, .. } => (Some((5, *view, [0; 32], *sender, *signature)), vec![highest.clone()]),
+        Message::NewView { view, timeout, leader, signature } => {
+            (Some((6, *view, [0; 32], *leader, *signature)), vec![given_up(timeout), timeout.highest.clone()])
+        }
+        Message::Prepared { certificate, .. } | Message::Decide { certificate, .. } => (None, vec![certificate.clone()]),
+    }
+}
+
+#[test]
+fn changed_messages_are_refused_or_count_for_no_more() {
+    let committee = Committee::new(&Genesis::read_unbound(&read_to_string("testdata/genesis/unbound.json").unwrap()).unwrap()).unwrap();
+    let wires: Vec<Vec<u8>> = lines("testdata/profile-messages.txt").iter().filter(|line| line[0] != "hundred").map(|line| hex(&line[3])).collect();
+    let (signed, certified): (Vec<_>, Vec<_>) = wires.iter().map(|wire| claims(&Message::decode(wire).unwrap())).unzip();
+    let known = [certified.concat(), vec![Certificate::Start]].concat();
+    let (mut random, mut good, mut checks, before) = (Random(1), 0, 0, peak());
+    for round in 0..20_000 {
+        let [one, other] = [0; 2].map(|_| &wires[random.below(wires.len())]);
+        // Alone, or with its chain, or changed inside of a right length.
+        let sealed = |wire: &[u8]| Message::decode(wire).unwrap().seal_for(&committee);
+        let bytes = match round % 3 {
+            0 => changed(&mut random, one, other),
+            1 => changed(&mut random, &sealed(one), &sealed(other)),
+            _ => {
+                let (kind, body) = (if random.below(4) == 0 { random.below(9) as u8 } else { one[0] }, changed(&mut random, &one[5..], &other[5..]));
+                [&[kind][..], &(body.len() as u32).to_le_bytes(), &body].concat()
+            }
+        };
+        let (form, read) = if round % 3 == 1 { (Message::open_alone(&bytes, &committee).ok(), Message::open(&bytes, &committee)) } else { (Message::decode(&bytes).ok(), Message::read(&bytes, &committee)) };
+        assert!(read.ok() == form.clone().filter(|message| message.is_in_range(&committee)), "{bytes:02x?}");
+        let Some(message) = form else { continue };
+        good += 1;
+        let (again, length) = (if round % 3 == 1 { message.seal_for(&committee) } else { message.encode() }, message.encode().len());
+        if again != bytes {
+            // Only the unsigned timeout beside it can have been left out. All before that is the same.
+            let fields = again.len() - length + 5..again.len() - 4;
+            assert!(again.ends_with(&[0; 4]) && bytes.get(fields.clone()) == Some(&again[fields]), "{bytes:02x?}");
+            assert!(matches!(message, Message::Vote(_) | Message::Commit(_) | Message::Timeout { .. }), "{bytes:02x?}");
+        }
+        let (by, needs) = claims(&message);
+        if checks < 60 && by.is_some() && !signed.contains(&by) {
+            checks += 1;
+            assert_eq!(message.is_signed(&committee), Some(false), "{bytes:02x?}");
+        }
+        if checks < 60 && needs.iter().any(|certificate| !known.contains(certificate)) {
+            checks += 1;
+            assert!(!message.is_certified(&committee), "{bytes:02x?}");
+        }
+    }
+    assert!(good > 1000 && good < 19_000 && checks == 60 && peak() < before + (32 << 10), "{good} good, {checks} checked, {before} and then {} KiB", peak());
+}
