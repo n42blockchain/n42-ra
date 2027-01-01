@@ -1,4 +1,4 @@
-//! Connections to other execution clients by RLPx and eth/69: they get headers and bodies from here, and blocks that are missing here are fetched from them.
+//! Connections to other execution clients by RLPx and eth/69 to 71: they get headers and bodies from here, and blocks that are missing here are fetched from them.
 //! Each side names its new transactions, and the other one asks for those that it lacks.
 //!
 //! All that a peer sends is untrusted. A message has at most `MOST` bytes, and nothing of a second one is kept. Only one fetch runs at a time: its headers
@@ -15,8 +15,8 @@ use eth_block::blobs::UNPROVED;
 use eth_block::body::Block;
 use eth_block::engine::{array, Engine, MOST_POOLED};
 use eth_block::header::Header;
-use eth_wire::blocks::{ask_headers, asked_headers, bodies, headers, pooled, read_bodies, read_headers, read_pooled, read_transactions, receipts, HeaderQuestion, Start, BODIES, GET_BODIES, GET_HEADERS, GET_RECEIPTS, HEADERS, MOST_HEADERS, RECEIPTS};
-use eth_wire::eth::{ask, asked, kind, news, read_news, read_range, read_status, status, Named, Range, GET_POOLED, MOST_HASHES, NEWS, POOLED, RANGE, STATUS, TRANSACTIONS};
+use eth_wire::blocks::{access_lists, ask_headers, asked_headers, bodies, headers, pooled, read_bodies, read_headers, read_pooled, read_transactions, receipts, HeaderQuestion, Start, ACCESS_LISTS, BODIES, GET_ACCESS_LISTS, GET_BODIES, GET_HEADERS, GET_RECEIPTS, HEADERS, MOST_HEADERS, RECEIPTS};
+use eth_wire::eth::{ask, asked, asked_receipts, kind, news, read_news, read_range, read_status, status, Named, Range, GET_POOLED, MOST_HASHES, NEWS, POOLED, RANGE, STATUS, TRANSACTIONS};
 use eth_wire::fork::{Chain, Fork};
 use eth_wire::frame::{Receiver, Sender};
 use eth_wire::handshake::{connect, length, read_ack, read_auth, write_ack, write_auth, Once, Own};
@@ -27,7 +27,8 @@ use profile::Hash;
 use secp::{PublicKey, SecretKey};
 use stream::link::random;
 
-const VERSION: u64 = 69;
+/// Of `eth`. The highest one that the other side has too is spoken.
+pub(crate) const VERSIONS: [u64; 3] = [69, 70, 71];
 const NAME: &str = "n42-ra/eth_el";
 /// How many may connect to this program at once, and how many nodes it calls.
 pub(crate) const MOST_CALLERS: usize = 16;
@@ -151,7 +152,7 @@ impl Network {
 /// `to` is the key of the node if this side has called it.
 fn talk(network: &Network, socket: TcpStream, to: Option<PublicKey>) -> Result<(), Refused> {
     let until = Instant::now() + START;
-    let mut peer = meet(network, socket, to, until)?;
+    let mut peer = meet(network, socket, to, &VERSIONS, until)?;
     let end = peer.speak(until);
     // The other side may be gone, or may not read, and isn't waited for.
     if peer.socket.set_write_timeout(Some(TICK)).is_ok() {
@@ -161,7 +162,7 @@ fn talk(network: &Network, socket: TcpStream, to: Option<PublicKey>) -> Result<(
 }
 
 /// All until both have said Hello.
-pub(crate) fn meet(network: &Network, mut socket: TcpStream, to: Option<PublicKey>, until: Instant) -> Result<Peer<'_>, Refused> {
+pub(crate) fn meet<'a>(network: &'a Network, mut socket: TcpStream, to: Option<PublicKey>, versions: &[u64], until: Instant) -> Result<Peer<'a>, Refused> {
     socket.set_read_timeout(Some(TICK)).map_err(|_| Refused)?;
     socket.set_write_timeout(Some(START)).map_err(|_| Refused)?;
     socket.set_nodelay(true).map_err(|_| Refused)?;
@@ -183,9 +184,10 @@ pub(crate) fn meet(network: &Network, mut socket: TcpStream, to: Option<PublicKe
         }
     };
     let (sender, receiver) = connect(&own, &other, to.is_some(), &sent, &received, MOST);
-    let mut peer = Peer { network, is_node: to.is_some(), socket, bytes, sender, receiver };
-    peer.send(&hello(NAME, &[VERSION], &network.key.public()))?;
-    let Message::Hello { eth: Some(VERSION), .. } = read_first(&peer.next(until)?, &[VERSION], &other.key)? else { return Err(Refused) };
+    let mut peer = Peer { network, version: 0, is_node: to.is_some(), socket, bytes, sender, receiver };
+    peer.send(&hello(NAME, versions, &network.key.public()))?;
+    let Message::Hello { eth: Some(version), .. } = read_first(&peer.next(until)?, versions, &other.key)? else { return Err(Refused) };
+    peer.version = version;
     Ok(peer)
 }
 
@@ -219,6 +221,8 @@ fn fill(socket: &mut TcpStream, bytes: &mut Vec<u8>, until: Instant) -> Result<(
 
 pub(crate) struct Peer<'a> {
     network: &'a Network,
+    /// Of `eth`.
+    pub(crate) version: u64,
     /// Whether this side has called it.
     is_node: bool,
     pub(crate) socket: TcpStream,
@@ -291,12 +295,12 @@ impl<'a> Peer<'a> {
             let (hash, good) = engine.chain(engine.head).next().ok_or(Refused)?;
             (Range { earliest: 0, latest: good.block.header.number, hash }, good.block.header.time)
         };
-        self.send_eth(STATUS, &status(VERSION, &network.chain, &range, time))?;
+        self.send_eth(STATUS, &status(self.version, &network.chain, &range, time))?;
         loop {
             match read(&self.next(until)?)? {
                 Message::Ping => self.send(&pong())?,
                 Message::Eth(STATUS, data) => {
-                    read_status(&data, VERSION, &network.chain, &range, time)?;
+                    read_status(&data, self.version, &network.chain, &range, time)?;
                     network.count.fetch_add(1, Ordering::SeqCst);
                     let end = self.follow();
                     network.count.fetch_sub(1, Ordering::SeqCst);
@@ -429,9 +433,15 @@ impl<'a> Peer<'a> {
                 self.send_eth(POOLED, &pooled(id, &found))
             }
             GET_RECEIPTS => {
+                let (id, first, hashes) = asked_receipts(self.version, data)?;
+                let may_cut = self.version >= 70;
+                let (found, is_cut) = receipts_for(&self.network.engine(), &hashes, first as usize, may_cut);
+                self.send_eth(RECEIPTS, &receipts(id, Some(is_cut).filter(|_| may_cut), &found))
+            }
+            GET_ACCESS_LISTS if self.version >= 71 => {
                 let (id, hashes) = asked(data)?;
-                let found = receipts_for(&self.network.engine(), &hashes);
-                self.send_eth(RECEIPTS, &receipts(id, &found))
+                let found = lists_for(&self.network.engine(), &hashes);
+                self.send_eth(ACCESS_LISTS, &access_lists(id, &found))
             }
             RANGE => read_range(data).map(drop),
             STATUS => Err(Refused),
@@ -569,18 +579,42 @@ pub(crate) fn blocks_for(engine: &Engine, hashes: &[Hash]) -> Vec<Block> {
     found
 }
 
-/// Those of the blocks up to the first one that isn't here.
-pub(crate) fn receipts_for(engine: &Engine, hashes: &[Hash]) -> Vec<Vec<Vec<u8>>> {
+/// Those of the blocks up to the first one that isn't here, without the first ones of the first block, and whether the last block has more.
+pub(crate) fn receipts_for(engine: &Engine, hashes: &[Hash], mut first: usize, may_cut: bool) -> (Vec<Vec<Vec<u8>>>, bool) {
     let (mut found, mut size) = (Vec::new(), 0);
     for (_, good) in hashes.iter().map_while(|hash| engine.chain(*hash).next()) {
-        let its = good.ran.list_receipts(&good.block.transactions);
-        size += its.iter().map(|receipt| receipt.len()).sum::<usize>();
-        // The first one may be longer, but has to fit into a message.
-        let most = if found.is_empty() { MOST - 64 } else { ENOUGH };
-        if size > most {
-            break;
+        let mut its = good.ran.list_receipts(&good.block.transactions);
+        its.drain(..std::mem::take(&mut first).min(its.len()));
+        let before = size;
+        let count = its.iter().take_while(|receipt| {
+            // What comes first may be longer, but has to fit into a message: a receipt, or a whole block if it can't be cut.
+            let is_first = size == 0 || before == 0 && !may_cut;
+            size += receipt.len();
+            size <= if is_first { MOST - 64 } else { ENOUGH }
+        }).count();
+        if count < its.len() {
+            let is_cut = may_cut && count > 0;
+            if is_cut {
+                its.truncate(count);
+                found.push(its);
+            }
+            return (found, is_cut);
         }
         found.push(its);
+    }
+    (found, false)
+}
+
+/// Those of all blocks as far as there is room, and nothing for a block that isn't here or is from before Amsterdam.
+pub(crate) fn lists_for(engine: &Engine, hashes: &[Hash]) -> Vec<Vec<u8>> {
+    let (mut found, mut size) = (Vec::new(), 0);
+    for hash in hashes {
+        let list = engine.chain(*hash).next().map_or(&[][..], |(_, good)| &good.ran.access_list[..]);
+        size += list.len();
+        if size > ENOUGH && !found.is_empty() {
+            break;
+        }
+        found.push(list.to_vec());
     }
     found
 }

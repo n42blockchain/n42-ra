@@ -13,7 +13,7 @@ use eth_block::run::{make, read_withdrawal, BUILDER_DEPOSITS, BUILDER_EXITS};
 use eth_block::state::State;
 use execute::block::{CONSOLIDATIONS, WITHDRAWALS};
 use execute::transaction::Transaction;
-use eth_wire::blocks::{ask_headers, bodies, pooled, receipts, HeaderQuestion, Start, BODIES, GET_BODIES, GET_HEADERS};
+use eth_wire::blocks::{access_lists, ask_headers, bodies, pooled, receipts, HeaderQuestion, Start, ACCESS_LISTS, BODIES, GET_ACCESS_LISTS, GET_BODIES, GET_HEADERS, GET_RECEIPTS, RECEIPTS};
 use eth_wire::eth::{ask, asked, news, status, Range, GET_POOLED, NEWS, POOLED, RANGE, STATUS, TRANSACTIONS};
 use eth_wire::message::{read, Message};
 use eth_wire::fork::{Chain, ForkId};
@@ -27,7 +27,7 @@ use rpc::shape::data;
 use secp::SecretKey;
 
 use crate::answer::Answers;
-use crate::peer::{blocks_for, chain, headers_for, meet, node, receipts_for, run, start, unknown, Peer, MOST_BLOCKS, MOST_CALLERS};
+use crate::peer::{blocks_for, chain, headers_for, meet, node, lists_for, receipts_for, run, start, unknown, Peer, MOST_BLOCKS, MOST_CALLERS, VERSIONS};
 use crate::{genesis, token};
 
 #[test]
@@ -199,10 +199,14 @@ fn address(byte: u8) -> [u8; 20] {
 
 /// A transfer as a block has it. It pays so much per unit of gas, and may name blobs and what it pays for them.
 fn transfer(key: &SecretKey, nonce: u64, tip: u64, fee: u64, blobs: Option<(u64, Vec<Hash>)>) -> Vec<u8> {
+    with_gas(100_000, key, nonce, tip, fee, blobs)
+}
+
+fn with_gas(gas: u64, key: &SecretKey, nonce: u64, tip: u64, fee: u64, blobs: Option<(u64, Vec<Hash>)>) -> Vec<u8> {
     let kind = if blobs.is_some() { 3 } else { 2 };
     let write = |signature: Option<(u64, [u8; 64])>| {
         let mut fields = Writer::new();
-        [7, nonce, tip, fee, 100_000].iter().for_each(|number| fields.u64(*number));
+        [7, nonce, tip, fee, gas].iter().for_each(|number| fields.u64(*number));
         fields.string(&[0x11; 20]);
         fields.u64(0);
         fields.string(&[]);
@@ -282,7 +286,7 @@ fn grow(engine: &mut Engine, count: u64, withdrawals: u64) -> Vec<Block> {
         let number = |from: usize| u64::from_be_bytes(hash[from..from + 8].try_into().unwrap());
         let mut withdrawal = Writer::new();
         [number(0), number(8)].iter().for_each(|number| withdrawal.u64(*number));
-        withdrawal.string(&[0xbb; 20]);
+        withdrawal.string(&hash[12..]);
         withdrawal.u64(number(16));
         let mut one = Writer::new();
         one.list(withdrawal);
@@ -519,12 +523,17 @@ fn what_peers_send_has_to_follow_and_to_be_paid() {
 
 /// A connection to an engine, after Status. The answers are what the engine sends until it ends the connection.
 fn after(engine: &Arc<Mutex<Engine>>, act: impl FnOnce(&mut Peer<'_>)) -> Vec<Message> {
+    after_with(engine, &VERSIONS, act)
+}
+
+/// The same where this side has only these versions of `eth`.
+fn after_with(engine: &Arc<Mutex<Engine>>, versions: &[u64], act: impl FnOnce(&mut Peer<'_>)) -> Vec<Message> {
     let own = start(engine.clone(), anywhere(), Vec::new()).unwrap();
     let (key, at) = node(&own.enode).unwrap();
     let (chain, until) = (chain(&engine.lock().unwrap()), Instant::now() + Duration::from_secs(20));
     let range = Range { earliest: 0, latest: 0, hash: chain.genesis };
-    let mut peer = meet(&own, TcpStream::connect(at).unwrap(), Some(key), until).ok().unwrap();
-    peer.send_eth(STATUS, &status(69, &chain, &range, 0)).ok().unwrap();
+    let mut peer = meet(&own, TcpStream::connect(at).unwrap(), Some(key), versions, until).ok().unwrap();
+    peer.send_eth(STATUS, &status(*versions.last().unwrap(), &chain, &range, 0)).ok().unwrap();
     act(&mut peer);
     let mut answers = Vec::new();
     while let Ok(message) = peer.next(until) {
@@ -532,6 +541,72 @@ fn after(engine: &Arc<Mutex<Engine>>, act: impl FnOnce(&mut Peer<'_>)) -> Vec<Me
     }
     assert!(Instant::now() < until);
     answers
+}
+
+/// Only eth/71 has the access lists, and only since eth/70 a question for receipts says how many there are already.
+#[test]
+fn each_peer_has_the_answers_of_its_version() {
+    let accounts = [WITHDRAWALS, CONSOLIDATIONS, BUILDER_DEPOSITS, BUILDER_EXITS].map(|address| format!(r#"{}:{{"balance":"0x0","code":"0x00"}}"#, data(&address))).join(",");
+    let (rules, header, state) = genesis::read(&format!(r#"{{"config":{{"chainId":7,"amsterdamTime":0,"bpo2Time":0,"blobSchedule":{{"bpo2":{{"target":14,"max":21,"baseFeeUpdateFraction":11684671}}}}}},"gasLimit":"0x07270e00","baseFeePerGas":"0x7","alloc":{{{accounts}}}}}"#)).unwrap();
+    let mut engine = Engine::new(rules, header, state);
+    let first = engine.head;
+    let blocks = grow(&mut engine, 2, 20_000);
+    engine.head = blocks[1].header.hash();
+    let hashes = [first, blocks[0].header.hash(), [1; 32], engine.head];
+    // The first block didn't run, and another one isn't here. All are in the order of the question.
+    let lists = lists_for(&engine, &hashes);
+    assert_eq!(lists.iter().map(|list| if list.is_empty() { [0; 32] } else { keccak256(list) }).collect::<Vec<Hash>>(), [[0; 32], blocks[0].header.access_list_hash, [0; 32], blocks[1].header.access_list_hash]);
+    assert_eq!(access_lists(7, &[vec![], vec![0xc1, 5]]), [0xc5, 7, 0xc3, 0x80, 0xc1, 5]);
+    let room = (2 << 20) / lists[1].len();
+    assert!(room > 1 && room < 20 && lists_for(&engine, &[hashes[1]; 20]).len() == room, "{room}");
+
+    let engine = Arc::new(Mutex::new(engine));
+    let receipts_of = |first: &[u64]| {
+        let (mut all, mut asked) = (Writer::new(), Writer::new());
+        asked.string(&hashes[1]);
+        all.u64(5);
+        first.iter().for_each(|first| all.u64(*first));
+        all.list(asked);
+        let mut whole = Writer::new();
+        whole.list(all);
+        whole.finish()
+    };
+    for (version, first, answer) in [(69, &[][..], receipts(5, None, &[vec![]])), (70, &[0], receipts(5, Some(false), &[vec![]])), (71, &[9], receipts(5, Some(false), &[vec![]]))] {
+        let answers = after_with(&engine, &VERSIONS[..version as usize - 68], |peer| {
+            peer.send_eth(GET_ACCESS_LISTS, &ask(4, &hashes)).unwrap();
+            peer.send_eth(GET_RECEIPTS, &receipts_of(first)).unwrap();
+            // That ends it.
+            peer.send_eth(STATUS, &[]).unwrap();
+        });
+        let mut expected = vec![Message::Eth(RECEIPTS, answer), Message::Disconnect(Some(2))];
+        if version == 71 {
+            expected.insert(0, Message::Eth(ACCESS_LISTS, access_lists(4, &lists)));
+        }
+        assert_eq!(answers[1..], expected);
+        // The form of the other versions isn't read.
+        let other = if version == 69 { &[0][..] } else { &[] };
+        let answers = after_with(&engine, &VERSIONS[..version as usize - 68], |peer| peer.send_eth(GET_RECEIPTS, &receipts_of(other)).unwrap());
+        assert_eq!(answers[1..], [Message::Disconnect(Some(2))]);
+    }
+}
+
+/// It has an answer of its own, also behind a block without any.
+#[test]
+fn a_receipt_may_be_longer_than_an_answer() {
+    // PUSH3 0x220000 PUSH0 LOG0
+    let (rules, header, state) = genesis::read(&format!(r#"{{"config":{{"chainId":7,"shanghaiTime":0}},"gasLimit":"0x07270e00","baseFeePerGas":"0x7","alloc":{{{}:{{"balance":"0","code":"0x622200005fa0"}},{}:{{"balance":"0xde0b6b3a7640000"}}}}}}"#, data(&[0x11; 20]), data(&address(5)))).unwrap();
+    let mut engine = Engine::new(rules, header, state);
+    let empty = grow(&mut engine, 1, 0).remove(0).header;
+    let transactions = [0, 1].map(|nonce| with_gas(30_000_000, &SecretKey::from_bytes(&[5; 32]).unwrap(), nonce, 10, 100, None)).to_vec();
+    let block = Block { header: empty.next(&engine.rules, 9, 120_000_000).unwrap(), transactions, ommers: Vec::new(), withdrawals: Vec::new() };
+    let (block, _) = make(&mut State::clone(&engine.state(empty.hash())), block, &engine.rules).unwrap();
+    assert!(matches!(engine.take(block.clone()), Ok(Status::Valid(_))));
+    let hashes = [empty.hash(), block.header.hash()];
+    let counts = |first: usize, from: usize, may_cut: bool| {
+        let (found, is_cut) = receipts_for(&engine, &hashes[from..], first, may_cut);
+        (found.iter().map(|its| its.iter().filter(|receipt| receipt.len() > 2 << 20).count()).collect::<Vec<usize>>(), is_cut)
+    };
+    assert_eq!([counts(0, 0, true), counts(1, 1, true), counts(2, 1, true), counts(0, 0, false)], [(vec![0, 1], true), (vec![1], false), (vec![0], false), (vec![0, 2], false)]);
 }
 
 /// The transactions that it asks for next.
@@ -605,8 +680,8 @@ fn a_transaction_is_named_asked_for_and_given() {
     let own = start(Arc::new(Mutex::new(first)), anywhere(), Vec::new()).unwrap();
     let (key, at) = node(&start(engine.clone(), anywhere(), Vec::new()).unwrap().enode).unwrap();
     let until = Instant::now() + Duration::from_secs(20);
-    let mut peer = meet(&own, TcpStream::connect(at).unwrap(), Some(key), until).ok().unwrap();
-    peer.send_eth(STATUS, &status(69, &chain, &range, 0)).unwrap();
+    let mut peer = meet(&own, TcpStream::connect(at).unwrap(), Some(key), &VERSIONS, until).ok().unwrap();
+    peer.send_eth(STATUS, &status(71, &chain, &range, 0)).unwrap();
     let mut next = |peer: &mut Peer<'_>, wanted: u8| match read(&peer.next(until).unwrap()).unwrap() {
         Message::Eth(id, data) if id == wanted => data,
         other => panic!("{other:?}"),
@@ -720,8 +795,8 @@ fn is_refused(most: u64, withdrawals: u64, act: impl Fn(&mut Peer<'_>, &[Block],
     let range = Range { earliest: 0, latest: 0, hash: chain.genesis };
     let own = start(Arc::new(Mutex::new(full)), anywhere(), Vec::new()).unwrap();
     let (key, at) = node(&start(engine, anywhere(), Vec::new()).unwrap().enode).unwrap();
-    let mut peer = meet(&own, TcpStream::connect(at).unwrap(), Some(key), Instant::now() + Duration::from_secs(5)).ok().unwrap();
-    act(&mut peer, &blocks, &|network| status(69, &Chain { network, genesis: chain.genesis, forks: Vec::new() }, &range, 0));
+    let mut peer = meet(&own, TcpStream::connect(at).unwrap(), Some(key), &VERSIONS, Instant::now() + Duration::from_secs(5)).ok().unwrap();
+    act(&mut peer, &blocks, &|network| status(71, &Chain { network, genesis: chain.genesis, forks: Vec::new() }, &range, 0));
     let until = Instant::now() + Duration::from_secs(most);
     while peer.next(until).is_ok() {}
     Instant::now() < until
@@ -771,12 +846,12 @@ fn an_answer_has_to_be_taken_in_time() {
     let soon = || Instant::now() + Duration::from_secs(60);
     std::thread::scope(|scope| {
         let sending = scope.spawn(|| {
-            let mut peer = meet(&network, listener.accept().unwrap().0, None, soon()).ok().unwrap();
+            let mut peer = meet(&network, listener.accept().unwrap().0, None, &VERSIONS, soon()).ok().unwrap();
             // 8 MiB that can't be packed, more than the buffers between the two hold.
             let answer: Vec<u8> = (0..1u32 << 18).flat_map(|at| keccak256(&at.to_be_bytes())).collect();
             peer.send_eth(BODIES, &answer).is_err()
         });
-        let mut peer = meet(&network, TcpStream::connect(at).unwrap(), Some(key), soon()).ok().unwrap();
+        let mut peer = meet(&network, TcpStream::connect(at).unwrap(), Some(key), &VERSIONS, soon()).ok().unwrap();
         while !sending.is_finished() {
             let _ = peer.socket.read(&mut [0; 1 << 14]);
             std::thread::sleep(Duration::from_millis(60));
@@ -880,7 +955,7 @@ fn a_chain_goes_through_all_forks() {
     // The receipts for other nodes say what those of the header's root do, without the bloom and with the type inside. Some are from before Byzantium.
     let hashes = blocks.iter().map(|block| block.header.hash()).collect::<Vec<Hash>>();
     // Those of block 2 have 10 MiB, so they get an answer of their own.
-    let parts = [0..2, 1..3, 2..60].map(|part| receipts_for(&engine, &hashes[part]));
+    let parts = [0..2, 1..3, 2..60].map(|part| receipts_for(&engine, &hashes[part], 0, false).0);
     assert_eq!([0, 1, 2].map(|at| parts[at].len()), [1, 1, 58]);
     let found = parts.concat();
     for (hash, listed) in hashes.iter().zip(&found) {
@@ -898,8 +973,28 @@ fn a_chain_goes_through_all_forks() {
         assert_eq!(*listed, good.ran.encode_receipts(&good.block.transactions).into_iter().map(without_bloom).collect::<Vec<Vec<u8>>>());
     }
     // Nothing is given after a block that isn't here.
-    assert_eq!(receipts_for(&engine, &[hashes[3], [1; 32], hashes[4]]), found[3..4]);
-    assert_eq!(receipts(7, &[vec![vec![0xc1, 5], vec![0xc0]], vec![]]), [0xc7, 7, 0xc5, 0xc3, 0xc1, 5, 0xc0, 0xc0]);
+    assert_eq!(receipts_for(&engine, &[hashes[3], [1; 32], hashes[4]], 0, false).0, found[3..4]);
+    let some = [vec![vec![0xc1, 5], vec![0xc0]], vec![]];
+    assert_eq!(receipts(7, None, &some), [0xc7, 7, 0xc5, 0xc3, 0xc1, 5, 0xc0, 0xc0]);
+    assert_eq!(receipts(7, Some(true), &some), [0xc8, 7, 1, 0xc5, 0xc3, 0xc1, 5, 0xc0, 0xc0]);
+
+    // Since eth/70 an answer may end within a block, and the next question goes on there. Each has 2 MiB at most, or one receipt.
+    let (mut all, mut answers) = (vec![Vec::new()], 0);
+    loop {
+        let (some, is_cut) = receipts_for(&engine, &hashes[all.len() - 1..], all.last().unwrap().len(), true);
+        assert!(some.iter().flatten().count() == 1 || some.iter().flatten().map(|receipt| receipt.len()).sum::<usize>() <= 2 << 20);
+        answers += 1;
+        for (at, its) in some.into_iter().enumerate() {
+            if at > 0 {
+                all.push(Vec::new());
+            }
+            all.last_mut().unwrap().extend(its);
+        }
+        if !is_cut && all.len() == 60 {
+            break;
+        }
+    }
+    assert!(all == found && answers > 5, "{answers}");
 
     // Block 4 with other ommers. Each is refused for them, and with its own one it isn't.
     let (own, third) = (blocks[3].ommers[0].clone(), blocks[2].ommers[0].clone());
