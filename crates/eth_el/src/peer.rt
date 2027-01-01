@@ -15,11 +15,11 @@ use eth_block::body::Block;
 use eth_block::engine::{array, Engine};
 use eth_block::header::Header;
 use eth_wire::blocks::{ask_headers, asked_headers, bodies, headers, pooled, read_bodies, read_headers, read_pooled, HeaderQuestion, Start, BODIES, GET_BODIES, GET_HEADERS, HEADERS, MOST_HEADERS};
-use eth_wire::eth::{ask, asked, news, read_news, read_status, status, Range, GET_POOLED, MOST_HASHES, NEWS, POOLED, STATUS};
+use eth_wire::eth::{ask, asked, news, read_news, read_range, read_status, status, Range, GET_POOLED, MOST_HASHES, NEWS, POOLED, RANGE, STATUS};
 use eth_wire::fork::{Chain, Fork};
 use eth_wire::frame::{Receiver, Sender};
 use eth_wire::handshake::{connect, length, read_ack, read_auth, write_ack, write_auth, Once, Own};
-use eth_wire::message::{eth, hello, ping, pong, read, read_first, Message, MOST};
+use eth_wire::message::{disconnect, eth, hello, ping, pong, read, read_first, Message, MOST};
 use eth_wire::Refused;
 use profile::json::Json;
 use profile::Hash;
@@ -38,6 +38,8 @@ pub(crate) const MOST_BLOCKS: usize = 4 * MOST_HEADERS as usize;
 const MOST_POOLED: usize = 512;
 /// A question of eth/69 whose answer is always empty here.
 const GET_RECEIPTS: u8 = 15;
+/// The reason of a Disconnect for all that ends a connection here: a breach of the protocol. The other side isn't told more.
+const BREACH: u64 = 2;
 
 /// How long a connection waits for bytes before it looks what else there is to do.
 const TICK: Duration = Duration::from_millis(50);
@@ -88,7 +90,6 @@ pub fn start(engine: Arc<Mutex<Engine>>, at: SocketAddr, nodes: Vec<(PublicKey, 
         }
         let (network, its_callers) = (listening.clone(), callers.clone());
         let thread = std::thread::Builder::new().name("peer".to_string()).spawn(move || {
-            // The other side isn't told what was wrong.
             let _ = talk(&network, socket, None);
             its_callers.fetch_sub(1, Ordering::SeqCst);
         });
@@ -152,25 +153,12 @@ impl Network {
 fn talk(network: &Network, socket: TcpStream, to: Option<PublicKey>) -> Result<(), Refused> {
     let until = Instant::now() + START;
     let mut peer = meet(network, socket, to, until)?;
-    let (range, time) = {
-        let engine = network.engine();
-        let (hash, good) = engine.chain(engine.head).next().ok_or(Refused)?;
-        (Range { earliest: 0, latest: good.block.header.number, hash }, good.block.header.time)
-    };
-    peer.send_eth(STATUS, &status(VERSION, &network.chain, &range, time))?;
-    loop {
-        match read(&peer.next(until)?)? {
-            Message::Ping => peer.send(&pong())?,
-            Message::Eth(STATUS, data) => {
-                read_status(&data, VERSION, &network.chain, &range, time)?;
-                network.count.fetch_add(1, Ordering::SeqCst);
-                let end = peer.follow();
-                network.count.fetch_sub(1, Ordering::SeqCst);
-                return end;
-            }
-            _ => return Err(Refused),
-        }
+    let end = peer.speak(until);
+    // The other side may be gone, or may not read, and isn't waited for.
+    if peer.socket.set_write_timeout(Some(TICK)).is_ok() {
+        let _ = peer.send(&disconnect(BREACH));
     }
+    end
 }
 
 /// All until both have said Hello.
@@ -296,6 +284,30 @@ impl<'a> Peer<'a> {
         }
     }
 
+    /// From the Status of both sides to the end.
+    fn speak(&mut self, until: Instant) -> Result<(), Refused> {
+        let network = self.network;
+        let (range, time) = {
+            let engine = network.engine();
+            let (hash, good) = engine.chain(engine.head).next().ok_or(Refused)?;
+            (Range { earliest: 0, latest: good.block.header.number, hash }, good.block.header.time)
+        };
+        self.send_eth(STATUS, &status(VERSION, &network.chain, &range, time))?;
+        loop {
+            match read(&self.next(until)?)? {
+                Message::Ping => self.send(&pong())?,
+                Message::Eth(STATUS, data) => {
+                    read_status(&data, VERSION, &network.chain, &range, time)?;
+                    network.count.fetch_add(1, Ordering::SeqCst);
+                    let end = self.follow();
+                    network.count.fetch_sub(1, Ordering::SeqCst);
+                    return end;
+                }
+                _ => return Err(Refused),
+            }
+        }
+    }
+
     /// All after the first messages, until one side ends it.
     fn follow(&mut self) -> Result<(), Refused> {
         let (mut heard, mut is_asked) = (Instant::now(), false);
@@ -384,6 +396,7 @@ impl<'a> Peer<'a> {
                 self.send_eth(POOLED, &pooled(id, &found))
             }
             GET_RECEIPTS => self.send_eth(id + 1, &ask(asked(data)?.0, &[])),
+            RANGE => read_range(data).map(drop),
             STATUS => Err(Refused),
             _ => Ok(()),
         }
