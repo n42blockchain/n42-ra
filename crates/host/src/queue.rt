@@ -36,7 +36,8 @@ const QUESTION: u8 = 2;
 
 struct Lane<T> {
     is_named: bool,
-    waiting: VecDeque<T>,
+    /// Each with the peer whose it is, as one with a name can come as several.
+    waiting: VecDeque<(u64, T)>,
     /// Microseconds of the engine's time.
     used: u64,
     /// When its turn was, so that equal ones take turns.
@@ -48,14 +49,14 @@ pub struct Order<T> {
     own: VecDeque<T>,
     notices: VecDeque<T>,
     lanes: HashMap<(u8, u64), Lane<T>>,
-    /// Whose message came out last.
-    served: Option<(u8, u64)>,
+    /// The lane of the message that came out last, and its peer.
+    served: Option<((u8, u64), u64)>,
     turns: u64,
     halved: u64,
     /// How many of each peer may wait.
     most: usize,
-    /// Peers whom the operator knows, until they are gone.
-    named: HashSet<u64>,
+    /// Peers whom the operator knows, until they are gone, each with the number of its lanes.
+    named: HashMap<u64, u64>,
     /// Peers that were sent away, until they are gone.
     barred: HashSet<u64>,
 }
@@ -63,7 +64,7 @@ pub struct Order<T> {
 impl<T> Order<T> {
     pub fn new(most: usize) -> Order<T> {
         let (own, notices, lanes) = (VecDeque::new(), VecDeque::new(), HashMap::new());
-        Order { own, notices, lanes, served: None, turns: 0, halved: 0, most, named: HashSet::new(), barred: HashSet::new() }
+        Order { own, notices, lanes, served: None, turns: 0, halved: 0, most, named: HashMap::new(), barred: HashSet::new() }
     }
 
     pub fn own(&mut self, item: T) {
@@ -76,7 +77,16 @@ impl<T> Order<T> {
 
     /// The operator knows this peer. This has to be said before its first message.
     pub fn know(&mut self, peer: u64) {
-        self.named.insert(peer);
+        self.know_as(peer, peer);
+    }
+
+    /// The same, and what it takes counts for this name, also after it came again as another peer. The number of a name is none of a peer.
+    pub fn know_as(&mut self, peer: u64, name: u64) {
+        self.named.insert(peer, name);
+    }
+
+    fn lane(&self, peer: u64) -> u64 {
+        self.named.get(&peer).copied().unwrap_or(peer)
     }
 
     /// Gives the message back if too many of this peer wait, or if it was sent away.
@@ -99,12 +109,12 @@ impl<T> Order<T> {
             return Err(item);
         }
         // A new peer stands behind equal ones that wait already.
-        let (turns, is_named) = (self.turns, self.named.contains(&peer));
-        let lane = self.lanes.entry((rank, peer)).or_insert_with(|| Lane { is_named, waiting: VecDeque::new(), used: 0, last: turns });
+        let (turns, is_named, lane) = (self.turns, self.named.contains_key(&peer), self.lane(peer));
+        let lane = self.lanes.entry((rank, lane)).or_insert_with(|| Lane { is_named, waiting: VecDeque::new(), used: 0, last: turns });
         if lane.waiting.len() >= self.most {
             return Err(item);
         }
-        lane.waiting.push_back(item);
+        lane.waiting.push_back((peer, item));
         Ok(())
     }
 
@@ -116,10 +126,12 @@ impl<T> Order<T> {
 
     /// Takes back what waits of this peer.
     pub fn empty(&mut self, peer: u64) -> Vec<T> {
-        let mut items = Vec::new();
+        let (mut items, its) = (Vec::new(), self.lane(peer));
         for rank in [URGENT, USUAL, QUESTION] {
-            if let Some(lane) = self.lanes.get_mut(&(rank, peer)) {
-                items.extend(lane.waiting.drain(..));
+            if let Some(lane) = self.lanes.get_mut(&(rank, its)) {
+                let (taken, left): (VecDeque<(u64, T)>, _) = lane.waiting.drain(..).partition(|(of, _)| *of == peer);
+                lane.waiting = left;
+                items.extend(taken.into_iter().map(|(_, item)| item));
             }
         }
         items
@@ -151,16 +163,16 @@ impl<T> Order<T> {
         let is_turn_of_others = [URGENT, USUAL, QUESTION].map(|rank| used(rank, false).saturating_mul(OTHERS - 1) < used(rank, true));
         let waiting = self.lanes.iter().filter(|(_, lane)| hears && !lane.waiting.is_empty());
         // What came while one was answered doesn't wait for a second one.
-        let is_turn_of_questions = self.turns % 2 == 0 && !matches!(self.served, Some((QUESTION, _)));
+        let is_turn_of_questions = self.turns % 2 == 0 && !matches!(self.served, Some(((QUESTION, _), _)));
         let first = waiting.map(|((rank, peer), lane)| {
             let is_later = is_turn_of_questions && *rank != QUESTION;
             (is_later, *rank, lane.is_named == is_turn_of_others[*rank as usize], lane.used, lane.last, *peer)
         }).min();
-        if let Some((_, rank, _, _, _, peer)) = first {
-            self.served = Some((rank, peer));
-            if let Some(lane) = self.lanes.get_mut(&(rank, peer)) {
+        if let Some((_, rank, _, _, _, of)) = first {
+            if let Some(lane) = self.lanes.get_mut(&(rank, of)) {
                 lane.last = self.turns;
-                if let Some(item) = lane.waiting.pop_front() {
+                if let Some((peer, item)) = lane.waiting.pop_front() {
+                    self.served = Some(((rank, of), peer));
                     return Some((Some(peer), item));
                 }
             }
@@ -170,7 +182,7 @@ impl<T> Order<T> {
 
     /// The message of this peer that came out last took so many microseconds.
     pub fn took(&mut self, peer: u64, time: u64) {
-        let place = self.served.filter(|(_, served)| *served == peer).unwrap_or((USUAL, peer));
+        let place = self.served.filter(|(_, served)| *served == peer).map_or((USUAL, self.lane(peer)), |(place, _)| place);
         if let Some(lane) = self.lanes.get_mut(&place) {
             lane.used = lane.used.saturating_add(time);
         }
@@ -213,6 +225,10 @@ impl<T> Queue<T> {
 
     pub fn know(&self, peer: u64) {
         self.order.lock().unwrap().know(peer);
+    }
+
+    pub fn know_as(&self, peer: u64, name: u64) {
+        self.order.lock().unwrap().know_as(peer, name);
     }
 
     pub fn message(&self, peer: u64, item: T) -> Result<(), T> {
