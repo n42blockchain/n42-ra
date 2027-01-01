@@ -3,6 +3,7 @@ use std::sync::{Arc, OnceLock};
 
 use secp::SecretKey;
 use stream::identity::PeerId;
+use stream::protobuf::{put_bytes, Fields, Value};
 use stream::varint::{put_message, read_message};
 use wire::gossip::{message_id, Topic, LONGEST, TOPICS};
 use wire::snappy::longest;
@@ -1059,4 +1060,67 @@ fn what_nobody_could_get_does_not_count_as_sent() {
     one.say(0, Rpc { subscriptions: vec![(true, TOPIC.name(&GENESIS))], ..Rpc::default() });
     assert_eq!(publish(&mut one), (true, 1));
     assert_eq!(publish(&mut one), (false, 0));
+}
+
+/// RPCs changed at random, in each depth inside of right lengths. What is read is the same when it is written and read again, and a length that is only
+/// claimed takes no memory.
+#[test]
+fn changed_rpcs_are_refused_or_read_the_same_again() {
+    let peak = || std::fs::read_to_string("/proc/self/status").unwrap().lines().find_map(|line| line.strip_prefix("VmPeak:")?.trim().trim_end_matches(" kB").parse::<usize>().ok()).unwrap();
+    let parts = |bytes: &[u8]| {
+        let (mut fields, mut parts) = (Fields::new(bytes), Vec::new());
+        while let Some((field, value)) = fields.next().unwrap() {
+            let Value::Bytes(part) = value else { panic!("{field}") };
+            parts.push((field as u32, part.to_vec()));
+        }
+        parts
+    };
+    let topic = TOPIC.name(&GENESIS);
+    let rpc = Rpc {
+        subscriptions: vec![(true, topic.clone()), (false, "x".to_string())],
+        messages: vec![message(b"one"), message(&[7; 150])],
+        have: vec![(topic.clone(), vec![[1; 20], [2; 20]])],
+        want: vec![[3; 20]],
+        graft: vec![topic.clone()],
+        prune: vec![(topic.clone(), Some(60)), (topic, None)],
+        unwanted: vec![[4; 20], [5; 20]],
+    };
+    let whole = rpc.encode();
+    let outer = parts(&whole);
+    let inner = parts(&outer.last().unwrap().1);
+    let (mut state, mut good, before) = (3u64, 0, peak());
+    let mut below = |limit: usize| {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 33) as usize % limit
+    };
+    for round in 0..30_000 {
+        let [(outer_field, part), (inner_field, control)] = [&outer[below(outer.len())], &inner[below(inner.len())]];
+        let mut bytes = [&whole, part, control][round % 3].clone();
+        for _ in 0..1 + below(3) {
+            let at = below(bytes.len() + 1);
+            let part = at..bytes.len().min(at + 1 + below(40));
+            match below(8) {
+                0 => drop(bytes.drain(part)),
+                1 => drop(bytes.splice(at..at, bytes[part].to_vec())),
+                2 => bytes.truncate(at),
+                // Lengths of 127, of 128, of 4 GiB and of 2^63.
+                3 | 4 => drop(bytes.splice(part, [&[127][..], &[128, 1], &[255, 255, 255, 255, 15], &[128, 128, 128, 128, 128, 128, 128, 128, 128, 1]][below(4)].iter().copied())),
+                5 => bytes = (0..below(300)).map(|_| below(256) as u8).collect(),
+                _ => bytes[part].iter_mut().take(1).for_each(|byte| *byte ^= 1 << below(8)),
+            }
+        }
+        for field in [&[][..], &[*outer_field], &[*inner_field, 3]][round % 3] {
+            let mut around = Vec::new();
+            put_bytes(*field, &bytes, &mut around);
+            bytes = around;
+        }
+        let Ok(mut read) = Rpc::decode(&bytes) else { continue };
+        good += 1;
+        // Nobody writes an author or a signature.
+        read.messages.iter_mut().for_each(|message| message.is_signed = false);
+        assert!(Rpc::decode(&read.encode()).as_ref() == Ok(&read), "{bytes:02x?}");
+        let held = read.messages.iter().map(|message| message.data.len() + message.topic.len()).sum::<usize>() + 20 * (read.want.len() + read.unwanted.len());
+        assert!(held <= bytes.len(), "{bytes:02x?}");
+    }
+    assert!(good > 1000 && good < 29_000 && peak() < before + (32 << 10), "{good} good, {before} and then {} KiB", peak());
 }
