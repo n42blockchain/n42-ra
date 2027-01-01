@@ -19,6 +19,8 @@ pub(crate) const SLOTS: usize = 2048;
 const LATELY: usize = 1 << 16;
 /// So many of them that a block writes one after the other are under one lock.
 const TOGETHER: usize = 64;
+/// If more than one of so many twigs has changed, several threads hash all of the tree above them sooner.
+const MANY: usize = 32;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Change {
@@ -221,6 +223,8 @@ impl<K: Ord + Copy, V: Clone> Clone for Shared<K, V> {
 #[derive(Clone)]
 pub struct Twigs {
     twigs: Vec<Twig>,
+    /// The tree over their roots, as `root_of` left it.
+    levels: Vec<Vec<Hash>>,
     /// The first 8 bytes of each live key, and its slot. The entry has the whole key, as others may begin with the same bytes.
     table: BTreeSet<(u64, u64)>,
     next: usize,
@@ -236,7 +240,7 @@ fn short(key: &Hash) -> u64 {
 
 impl Twigs {
     pub fn new() -> Twigs {
-        Twigs { twigs: Vec::new(), table: BTreeSet::new(), next: 0, fresh: Fresh::default(), lately: Shared::new(16, LATELY), kept: None }
+        Twigs { twigs: Vec::new(), levels: Vec::new(), table: BTreeSet::new(), next: 0, fresh: Fresh::default(), lately: Shared::new(16, LATELY), kept: None }
     }
 
     /// A tree that took so many twigs of slots, all dead now.
@@ -385,7 +389,7 @@ impl Twigs {
     }
 
     /// `hash` is `root_of`, but in a test with too many twigs for that.
-    pub(crate) fn change(&mut self, changes: &[Change], hash: fn(&mut [Twig], usize) -> (Hash, Vec<(usize, Vec<Hash>)>)) -> (Hash, Back) {
+    pub(crate) fn change(&mut self, changes: &[Change], hash: fn(&mut [Twig], &mut Vec<Vec<Hash>>, usize) -> (Hash, Vec<(usize, Vec<Hash>)>)) -> (Hash, Back) {
         let last = if self.next % SLOTS == 0 { None } else { self.twigs.last().cloned() };
         let mut back = Back { next: self.next, last, old: Vec::new() };
         let mut changes: Vec<&Change> = changes.iter().collect();
@@ -424,7 +428,7 @@ impl Twigs {
             }
         };
         let is_worth = changes.len() >= 512;
-        let ((root, filled), _) = both(is_worth, || hash(&mut self.twigs, self.next), || both(is_worth, find_again, keep));
+        let ((root, filled), _) = both(is_worth, || hash(&mut self.twigs, &mut self.levels, self.next), || both(is_worth, find_again, keep));
         self.fresh.filled.extend(filled);
         back.old = changes.iter().map(|change| change.key).zip(found.into_iter().map(|(old, _)| old)).collect();
         (root, back)
@@ -456,7 +460,7 @@ impl Twigs {
     }
 
     pub fn root(&mut self) -> Hash {
-        let (root, filled) = root_of(&mut self.twigs, self.next);
+        let (root, filled) = root_of(&mut self.twigs, &mut self.levels, self.next);
         self.fresh.filled.extend(filled);
         root
     }
@@ -615,12 +619,33 @@ fn levels(mut level: Vec<Hash>) -> Vec<Vec<Hash>> {
     all
 }
 
+/// The same as `levels`, from what it gave for other ones. Only what is above those that differ is hashed.
+fn renew(all: &mut Vec<Vec<Hash>>, mut level: Vec<Hash>) {
+    level.resize(level.len().next_power_of_two(), [0; 32]);
+    let mut changed: Vec<usize> = match all.first() {
+        Some(old) if old.len() == level.len() => (0..level.len()).filter(|at| old[*at] != level[*at]).collect(),
+        _ => (0..level.len()).collect(),
+    };
+    if changed.len() > level.len() / MANY {
+        *all = levels(level);
+        return;
+    }
+    all[0] = level;
+    for above in 1..all.len() {
+        changed.iter_mut().for_each(|at| *at /= 2);
+        changed.dedup();
+        for at in &changed {
+            all[above][*at] = node(&all[above - 1][2 * at], &all[above - 1][2 * at + 1]);
+        }
+    }
+}
+
 fn top(levels: &[Vec<Hash>]) -> Hash {
     levels[levels.len() - 1][0]
 }
 
 /// Hashes what has changed. The second is the leaves of each twig that became full.
-fn root_of(twigs: &mut [Twig], next: usize) -> (Hash, Vec<(usize, Vec<Hash>)>) {
+fn root_of(twigs: &mut [Twig], all: &mut Vec<Vec<Hash>>, next: usize) -> (Hash, Vec<(usize, Vec<Hash>)>) {
     let changed: Vec<(usize, Mutex<&mut Twig>)> =
         twigs.iter_mut().enumerate().filter(|(_, twig)| twig.is_changed).map(|(at, twig)| (at, Mutex::new(twig))).collect();
     let leaves: usize = changed.iter().map(|(at, twig)| twig.lock().unwrap().wait_for(next - at * SLOTS)).sum();
@@ -632,7 +657,8 @@ fn root_of(twigs: &mut [Twig], next: usize) -> (Hash, Vec<(usize, Vec<Hash>)>) {
         leaves.map(|leaves| (*at, leaves))
     });
     drop(changed);
-    (top(&levels(twigs.iter().map(|twig| twig.root).collect())), filled.into_iter().flatten().collect())
+    renew(all, twigs.iter().map(|twig| twig.root).collect());
+    (top(all), filled.into_iter().flatten().collect())
 }
 
 /// The tree over these leaves, with zeros in the slots that aren't taken: 1 is its root, and the leaves start at `SLOTS`.
