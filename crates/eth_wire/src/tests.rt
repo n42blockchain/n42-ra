@@ -642,3 +642,169 @@ fn a_body_has_a_most_number_of_items() {
     };
     assert!(read(1 << 16, false) && read(1 << 16, true) && !read((1 << 16) + 1, false) && !read((1 << 16) + 1, true));
 }
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % limit as u64) as usize
+    }
+}
+
+/// Up to three changes: a bit, a number, a piece less, twice or from the front of another.
+fn changed(random: &mut Random, one: &[u8], other: &[u8]) -> Vec<u8> {
+    let mut bytes = one.to_vec();
+    for _ in 0..1 + random.below(3) {
+        let at = random.below(bytes.len() + 1);
+        let part = at..bytes.len().min(at + 1 + random.below(40));
+        match random.below(8) {
+            0 => drop(bytes.drain(part)),
+            1 => drop(bytes.splice(at..at, bytes[part].to_vec())),
+            2 => bytes.truncate(at),
+            3 => drop(bytes.splice(part, other.iter().copied().take(random.below(40)))),
+            4 => bytes[part].iter_mut().take(1).for_each(|byte| *byte = byte.wrapping_add([1, 4, 252, 255][random.below(4)])),
+            5 => {
+                let number = [0, 1, 127, 128, 255, u64::MAX][random.below(6)].to_le_bytes();
+                bytes[at..].iter_mut().zip(&number[..1 << random.below(4)]).for_each(|(byte, new)| *byte = *new);
+            }
+            _ => bytes[part].iter_mut().take(1).for_each(|byte| *byte ^= 1 << random.below(8)),
+        }
+    }
+    bytes
+}
+
+/// The most KiB of addresses that the test had so far. Room that is only reserved counts too.
+fn peak() -> usize {
+    let status = read_to_string("/proc/self/status").unwrap();
+    status.lines().find_map(|line| line.strip_prefix("VmPeak:")?.trim().trim_end_matches(" kB").parse().ok()).unwrap()
+}
+
+/// RLP as a tree, so that it can be changed in each depth and has right lengths all the same.
+#[derive(Clone)]
+enum Item {
+    Bytes(Vec<u8>),
+    List(Vec<Item>),
+}
+
+impl Item {
+    /// Of good bytes.
+    fn all(mut bytes: &[u8]) -> Vec<Item> {
+        let mut items = Vec::new();
+        while let Some(&head) = bytes.first() {
+            let base = if head < 0xc0 { 0x80 } else { 0xc0 };
+            let (start, length) = match head {
+                0..0x80 => (0, 1),
+                _ if head < base + 56 => (1, (head - base) as usize),
+                _ => {
+                    let start = (head - base - 54) as usize;
+                    (start, bytes[1..start].iter().fold(0, |sum, byte| sum << 8 | *byte as usize))
+                }
+            };
+            let (content, rest) = bytes[start..].split_at(length);
+            items.push(if head < 0xc0 { Item::Bytes(content.to_vec()) } else { Item::List(Item::all(content)) });
+            bytes = rest;
+        }
+        items
+    }
+
+    fn write(&self, to: &mut Writer) {
+        match self {
+            Item::Bytes(bytes) => to.string(bytes),
+            Item::List(items) => {
+                let mut list = Writer::new();
+                items.iter().for_each(|item| item.write(&mut list));
+                to.list(list);
+            }
+        }
+    }
+
+    fn change(&mut self, random: &mut Random, piece: &Item) {
+        match self {
+            Item::List(items) if !items.is_empty() && random.below(8) > 0 => {
+                let at = random.below(items.len());
+                match random.below(12) {
+                    0 => drop(items.remove(at)),
+                    1 => items.insert(at, piece.clone()),
+                    2 => items.insert(at, items[at].clone()),
+                    _ => items[at].change(random, piece),
+                }
+            }
+            Item::Bytes(bytes) if random.below(3) > 0 => *bytes = changed(random, bytes, &[0; 40]),
+            _ => {
+                let plain = [&[][..], &[0], &[1], &[0x7f], &[0x80], &[0xff; 8], &[1, 0, 0, 0, 0, 0, 0, 0, 0], &[0xc0], &[7; 32]];
+                *self = match random.below(plain.len() + 2) {
+                    0 => piece.clone(),
+                    1 => Item::List(Vec::new()),
+                    at => Item::Bytes(plain[at - 2].to_vec()),
+                }
+            }
+        }
+    }
+}
+
+/// Packets changed at random, half of them with right lengths. Each is refused, or says what is in it and no more.
+#[test]
+fn changed_packets_of_blocks_are_refused_or_read_as_they_are() {
+    let (found, blocks) = known_blocks();
+    let whole: Vec<Vec<u8>> = blocks.iter().map(Block::encode).collect();
+    let (chain, public) = (chain("mainnet"), key(1).public());
+    let range = Range { earliest: 3, latest: 25_000_000, hash: [1; 32] };
+    let headers_as_they_are = |data: &[u8]| read_headers(data, 7).map(|(id, read)| assert!(read.len() <= 7 && data.starts_with(&headers(id, &read))));
+    // Only known ones have the roots that the headers name.
+    let known_bodies = |data: &[u8]| read_bodies(data, &found).map(|(id, read)| assert!(bodies(id, &read) == data && read.iter().all(|block| whole.contains(&block.encode()))));
+    let one_block = |data: &[u8]| Block::read(data).map(|block| assert!(block.encode() == data)).map_err(|_| Refused);
+    let question = |data: &[u8]| asked_headers(data).map(|(id, asked)| assert!(asked.most == MOST_HEADERS || asked.most < MOST_HEADERS && data.starts_with(&ask_headers(id, &asked))));
+    let hashes = |data: &[u8]| asked(data).map(|(id, hashes)| assert!(data.starts_with(&ask(id, &hashes))));
+    let named = |data: &[u8]| read_news(data).map(|hashes| assert!(hashes.iter().all(|hash| data.windows(33).any(|part| part[0] == 0xa0 && part[1..] == hash[..]))));
+    let transactions = |data: &[u8]| read_pooled(data, 3).map(|all| assert!(all.len() <= 3 && all.iter().map(Vec::len).sum::<usize>() < data.len()));
+    let its_status = |data: &[u8]| read_status(data, 69, &chain, &range, 1_765_000_000).map(|other| assert!(other.earliest <= other.latest));
+    let first = |data: &[u8]| read_first(&[&[0x80], data].concat(), &[69, 71], &public).map(|read| assert!(matches!(read, Message::Hello { eth: None | Some(69 | 71), .. })));
+    let (hello, last) = (hello("n42", &[68, 69, 71], &public)[1..].to_vec(), |data: &[u8]| read_first(&[&[1], data].concat(), &[], &public).map(drop));
+    let kinds: [(&str, Vec<Vec<u8>>, &dyn Fn(&[u8]) -> Result<(), Refused>); 11] = [
+        ("headers", vec![packet_of("headers"), headers(3, &found[..1]), headers(3, &found[6..])], &headers_as_they_are),
+        ("bodies", vec![packet_of("bodies"), bodies(7, &blocks[1..3]), bodies(1, &blocks[6..])], &known_bodies),
+        ("a block", whole.clone(), &one_block),
+        ("a question for headers", ["by-number", "by-hash", "from-genesis"].map(packet_of).to_vec(), &question),
+        ("a question for bodies", vec![ask(1, &[[2; 32], [3; 32]]), ask(u64::MAX, &[])], &hashes),
+        ("news", vec![news(3, 200, &[1; 32])], &named),
+        ("transactions", vec![pooled(7, &blocks[0].transactions), pooled(8, &blocks[4].transactions[..1])], &transactions),
+        ("a status", vec![status(69, &chain, &range, 1_765_000_000)], &its_status),
+        ("the first message", vec![hello], &first),
+        ("the last message", vec![vec![0xc1, 4], vec![0xc0]], &last),
+        ("any", vec![packet_of("headers"), packet_of("bodies"), pooled(7, &blocks[0].transactions)], &|data| {
+            let _ = (headers_as_they_are(data), known_bodies(data), one_block(data), question(data), hashes(data), named(data), transactions(data), its_status(data), first(data), last(data));
+            Ok(())
+        }),
+    ];
+    let pieces = Item::all(&packet_of("bodies"));
+    let (mut random, mut good, before) = (Random(1), [0; 11], peak());
+    for (_, seeds, read) in &kinds {
+        assert!(seeds.iter().all(|seed| read(seed).is_ok()));
+    }
+    for round in 0..22_000 {
+        let (_, seeds, read) = &kinds[round % 11];
+        let mut bytes = seeds[random.below(seeds.len())].clone();
+        if random.below(2) == 0 {
+            let mut items = Item::List(Item::all(&bytes));
+            let mut piece = &pieces[0];
+            while let Item::List(all) = piece && !all.is_empty() && random.below(4) > 0 {
+                piece = &all[random.below(all.len())];
+            }
+            (0..1 + random.below(2)).for_each(|_| items.change(&mut random, piece));
+            let mut all = Writer::new();
+            match &items {
+                Item::List(items) => items.iter().for_each(|item| item.write(&mut all)),
+                item => item.write(&mut all),
+            }
+            bytes = all.finish();
+        } else {
+            bytes = changed(&mut random, &bytes, &seeds[0]);
+        }
+        good[round % 11] += read(&bytes).is_ok() as u32;
+    }
+    let names: Vec<(&str, u32)> = kinds.iter().map(|(name, ..)| *name).zip(good).collect();
+    assert!(good[..10].iter().all(|good| *good > 10 && *good < 1950) && peak() < before + (32 << 10), "{names:?}, {before} and then {} KiB", peak());
+}
