@@ -98,8 +98,8 @@ enum Task {
     Job { job: Job, time: Time },
     /// This block of its own is out, so the next one may be made.
     Ahead { after: [u8; 32] },
-    /// A block that nobody asked for, as it came.
-    Block { peer: Peer, id: Id, data: Arc<Vec<u8>> },
+    /// A block that nobody asked for, as it came. Without an id it comes again with it, if it is new to the router.
+    Block { peer: Peer, id: Option<Id>, data: Arc<Vec<u8>> },
     Serve { peer: Peer, ticket: u64, request: Request },
     /// A message with transactions.
     Transactions { id: Id, message: Vec<u8> },
@@ -528,13 +528,17 @@ fn is_whole(topic: Topic, data: &[u8], message: &Message, committee: &Committee)
 
 /// A block goes to the worker at once, and not through the engine's queue, as votes there cost signatures. Gives all else back.
 fn pass_block(event: peers::Event, tasks: &Queue<Task>, leave_out: impl Fn(&Id, Peer)) -> Option<peers::Event> {
-    let peers::Event::Check { topic: Topic::Block, id, data, peer } = event else { return Some(event) };
-    if prim::clock::is_on() {
+    let (id, data, peer) = match event {
+        peers::Event::Check { topic: Topic::Block, id, data, peer } => (Some(id), data, peer),
+        peers::Event::Early { data, peer } => (None, data, peer),
+        _ => return Some(event),
+    };
+    if prim::clock::is_on() && (id.is_none() || data.len() < 1 << 20) {
         if let Some(header) = unpack_start(Topic::Block, &data, body::START).ok().and_then(|start| body::header(&start).ok()) {
             prim::clock::mark("came", text(&header.hash()));
         }
     }
-    if tasks.urgent(peer, Task::Block { peer, id, data }).is_err() {
+    if let (Err(_), Some(id)) = (tasks.urgent(peer, Task::Block { peer, id, data }), id) {
         leave_out(&id, peer);
     }
     None
@@ -563,18 +567,57 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// Within this time all peers that got a block from its leader have said so.
+const SAY: Duration = Duration::from_millis(300);
+
+/// The verdict on the last block that came before it had its id, which waits for that. Then it waits for `SAY`, as an accepted block goes on to all who
+/// haven't said that they have it.
+#[derive(Default)]
+struct Early {
+    judged: Option<(Arc<Vec<u8>>, Verdict)>,
+    named: Option<(Id, Verdict, Instant)>,
+}
+
+impl Early {
+    /// Whether these are the bytes that have their verdict. Gives the one that still waited, if there is any.
+    fn name(&mut self, id: Id, data: &Arc<Vec<u8>>, now: Instant) -> (bool, Option<(Id, Verdict)>) {
+        let Some((_, verdict)) = self.judged.take_if(|(bytes, _)| Arc::ptr_eq(bytes, data)) else { return (false, None) };
+        (true, self.named.replace((id, verdict, now)).map(|(id, verdict, _)| (id, verdict)))
+    }
+
+    /// The one that has waited long enough.
+    fn due(&mut self, now: Instant) -> Option<(Id, Verdict)> {
+        self.named.take_if(|(_, _, since)| now.duration_since(*since) >= SAY).map(|(id, verdict, _)| (id, verdict))
+    }
+
+    /// How long until there may be one.
+    fn wait(&self) -> Duration {
+        if self.named.is_some() { SAY } else { Duration::from_secs(3600) }
+    }
+}
+
 /// Does what has to be done with blocks, one after the other. The engine's jobs come first, and the most that one of them waits
 /// for is one block of a peer, one message with transactions, or one answer of up to `RANGE_BYTES` from the disk. Then come
 /// blocks that peers send, and then transactions. Each peer gets its share of the time that is left.
 fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine: &Queue<Input>, key: Option<&bls::SecretKey>, view: &AtomicU64) {
     let (mut passed, mut free) = (Passed::new(), Instant::now());
+    let mut early = Early::default();
     loop {
-        let Some((peer, task)) = tasks.next(Duration::from_secs(3600), true) else { continue };
+        if let Some((id, verdict)) = early.due(Instant::now()) {
+            node.judge(&id, verdict);
+        }
+        let Some((peer, task)) = tasks.next(early.wait(), true) else { continue };
         let began = Instant::now();
         let mut from = None;
         let (job, time) = match task {
             Task::Job { job, time } => (job, time),
             Task::Block { peer, id, data } => {
+                if let Some((true, before)) = id.map(|id| early.name(id, &data, began)) {
+                    if let Some((id, verdict)) = before {
+                        node.judge(&id, verdict);
+                    }
+                    continue;
+                }
                 // Anybody can put a false body of any length behind an old header.
                 let start = unpack_start(Topic::Block, &data, body::START);
                 let named = start.as_ref().ok().and_then(|start| body::header(start).ok());
@@ -582,11 +625,19 @@ fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine:
                 let is_left_out = named.is_some_and(|(of, hash)| !passed.may_pass(of, &hash, worker.last_final().view, view.load(Ordering::SeqCst)));
                 // Whoever needs one that is left out here asks for it by its hash.
                 if start.as_ref().is_ok_and(|start| worker.is_final(start)) || is_left_out {
-                    node.judge(&id, Verdict::Ignore);
+                    match id {
+                        Some(id) => drop(node.judge(&id, Verdict::Ignore)),
+                        None => early.judged = Some((data, Verdict::Ignore)),
+                    }
                     tasks.took(peer, began.elapsed());
                     continue;
                 }
-                from = Some((peer, id, start.is_ok_and(|start| worker.is_known(&start)), named));
+                let was_known = start.is_ok_and(|start| worker.is_known(&start));
+                // Only its name can say more, if it gets one.
+                if was_known && id.is_none() {
+                    continue;
+                }
+                from = Some((peer, id, data.clone(), was_known, named));
                 // What can't be unpacked is no block either.
                 let block = expand(&data, worker.longest_block()).unwrap_or_default();
                 if let Some((_, hash)) = &named {
@@ -623,13 +674,18 @@ fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine:
         let published = if let Job::Publish { block } = &job { Some(*block) } else { None };
         // The engine's time never goes back, and the computer's may, by a little.
         let done = work(&mut worker, job, now().max(time), &|hash| key.expect("only a member seals").sign(hash));
-        if let Some((peer, id, was_known, named)) = from {
+        let by = from.as_ref().map(|(peer, ..)| *peer);
+        if let Some((peer, id, data, was_known, named)) = from {
             tasks.took(peer, began.elapsed());
             if let (None, Some((of, hash))) = (&done.wrong, named) {
                 passed.add(of, hash);
             }
             // It may go on before it ran, as its leader has sealed it.
-            node.judge(&id, if void_of(&done.wrong).is_some() { Verdict::Ignore } else if done.wrong.is_some() { Verdict::Reject } else if was_known { Verdict::Ignore } else { Verdict::Accept });
+            let verdict = if void_of(&done.wrong).is_some() { Verdict::Ignore } else if done.wrong.is_some() { Verdict::Reject } else if was_known { Verdict::Ignore } else { Verdict::Accept };
+            match id {
+                Some(id) => drop(node.judge(&id, verdict)),
+                None => early.judged = Some((data, verdict)),
+            }
         }
         if let Some(Event::Built { view, block }) = &done.event {
             println!("own signature kind=seal view={view} block=0x{}", text(&block.hash));
@@ -639,9 +695,9 @@ fn work_on(mut worker: Worker<Folder>, tasks: &Queue<Task>, node: &Node, engine:
         }
         node.set_height(worker.last_final().number);
         // Nothing that comes of a disk that failed may count.
-        let answer = match (worker.problem(), from) {
+        let answer = match (worker.problem(), by) {
             (Some(problem), _) => Input::Broken(problem.to_string()),
-            (None, Some((peer, ..))) => Input::Brought { peer, done },
+            (None, Some(peer)) => Input::Brought { peer, done },
             (None, None) => Input::Done(done),
         };
         engine.own(answer);
@@ -1005,7 +1061,7 @@ impl Engine {
         let rest = if self.here.contains(&peer) { self.input.bar(peer) } else { self.input.empty(peer) };
         rest.into_iter().for_each(|message| pass_by(&self.node, message));
         for task in self.to_worker.empty(peer) {
-            if let Task::Block { id, .. } | Task::Transactions { id, .. } = task {
+            if let Task::Block { id: Some(id), .. } | Task::Transactions { id, .. } = task {
                 self.node.leave_out(&id, peer);
             }
         }
@@ -1320,6 +1376,8 @@ impl Engine {
                 }
             }
             peers::Event::Height { peer, height } => self.fetcher.height(peer, height),
+            // The worker gets all of these.
+            peers::Event::Early { .. } => {}
             peers::Event::Check { topic: Topic::Transactions, id, data, peer } => match Topic::Transactions.unpack(&data) {
                 Ok(message) if message.len() > LONGEST_MESSAGE => self.judge(&id, Verdict::Reject),
                 Ok(message) => {
@@ -1390,7 +1448,33 @@ mod tests {
         // Only one has room.
         assert!(pass(Topic::Block, 2).is_none() && pass(Topic::Block, 3).is_none());
         assert!(*left_out.borrow() == [(3, 7)]);
-        assert!(matches!(tasks.next(Duration::ZERO, true), Some((Some(7), Task::Block { peer: 7, id, .. })) if id[0] == 2));
+        assert!(matches!(tasks.next(Duration::ZERO, true), Some((Some(7), Task::Block { peer: 7, id: Some(id), .. })) if id[0] == 2));
+    }
+
+    #[test]
+    fn a_block_without_its_id_goes_to_the_worker_too() {
+        let (tasks, data) = (Queue::new(1), Arc::new(vec![1u8]));
+        let early = |peer| pass_block(peers::Event::Early { data: data.clone(), peer }, &tasks, |_, _| panic!("it has no id"));
+        // Without room it's forgotten, as it comes again with its id.
+        assert!(early(7).is_none() && early(7).is_none());
+        assert!(matches!(tasks.next(Duration::ZERO, true), Some((Some(7), Task::Block { peer: 7, id: None, .. }))));
+        assert!(tasks.next(Duration::ZERO, true).is_none());
+    }
+
+    #[test]
+    fn a_verdict_waits_for_the_id_of_the_same_bytes() {
+        let (first, same, second) = (Arc::new(vec![1u8]), Arc::new(vec![1u8]), Arc::new(vec![2u8]));
+        let (mut early, now) = (Early::default(), Instant::now());
+        assert!(early.name([1; 20], &first, now) == (false, None) && early.due(now + SAY).is_none());
+        early.judged = Some((first.clone(), Verdict::Reject));
+        // Others have to be looked at, also equal ones, as nobody has compared them.
+        assert!(early.name([2; 20], &second, now) == (false, None) && early.name([1; 20], &same, now) == (false, None));
+        assert!(early.name([1; 20], &first, now) == (true, None) && early.name([1; 20], &first, now) == (false, None));
+        assert!(early.wait() == SAY && early.due(now).is_none());
+        // The next one doesn't push it out without a verdict.
+        early.judged = Some((second.clone(), Verdict::Accept));
+        assert!(early.name([2; 20], &second, now) == (true, Some(([1; 20], Verdict::Reject))));
+        assert!(early.due(now + SAY) == Some(([2; 20], Verdict::Accept)) && early.due(now + SAY).is_none());
     }
 
     /// Those that carry one are taken out before anything else sees them, and nobody is at fault.
