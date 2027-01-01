@@ -687,3 +687,107 @@ fn messages_are_named_by_what_is_in_them() {
     let (id, message) = open(&name, &[200, 1, 2]);
     assert_eq!((hex(id), message), ("9753ac2b203694f7a38528515daeee1224fec977".to_string(), None));
 }
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % limit as u64) as usize
+    }
+}
+
+/// Up to three changes: a bit, a number, a piece less, twice or from the front of another.
+fn changed(random: &mut Random, one: &[u8], other: &[u8]) -> Vec<u8> {
+    let mut bytes = one.to_vec();
+    for _ in 0..1 + random.below(3) {
+        let at = random.below(bytes.len() + 1);
+        let part = at..bytes.len().min(at + 1 + random.below(40));
+        match random.below(8) {
+            0 => drop(bytes.drain(part)),
+            1 => drop(bytes.splice(at..at, bytes[part].to_vec())),
+            2 => bytes.truncate(at),
+            3 => drop(bytes.splice(part, other.iter().copied().take(random.below(40)))),
+            4 => bytes[part].iter_mut().take(1).for_each(|byte| *byte = byte.wrapping_add([1, 4, 252, 255][random.below(4)])),
+            5 => {
+                let number = [0, 1, 127, 128, 255, u64::MAX][random.below(6)].to_le_bytes();
+                bytes[at..].iter_mut().zip(&number[..1 << random.below(4)]).for_each(|(byte, new)| *byte = *new);
+            }
+            _ => bytes[part].iter_mut().take(1).for_each(|byte| *byte ^= 1 << random.below(8)),
+        }
+    }
+    bytes
+}
+
+/// The most KiB of addresses that the test had so far. Room that is only reserved counts too.
+fn peak() -> usize {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    status.lines().find_map(|line| line.strip_prefix("VmPeak:")?.trim().trim_end_matches(" kB").parse().ok()).unwrap()
+}
+
+/// One of a fixed length, with zeros alone.
+fn zero<T: Ssz>(rules: &Rules) -> T {
+    T::read(&vec![0; T::size(&[], rules).unwrap()], &[], rules).unwrap()
+}
+
+/// What nodes send each other, changed at random. Each is refused, or is what its value is written as.
+#[test]
+fn changed_values_are_refused_or_have_one_form() {
+    fn same<T: Ssz>(bytes: &[u8], rules: &Rules) -> bool {
+        let Some(value) = T::read(bytes, &[], rules) else { return false };
+        assert!(written(&value, rules) == bytes, "{bytes:02x?}");
+        value.root(&[], rules);
+        true
+    }
+    fn written<T: Ssz>(value: &T, rules: &Rules) -> Vec<u8> {
+        let mut out = Vec::new();
+        value.write(&[], rules, &mut out);
+        out
+    }
+    let (mut random, mut good, before) = (Random(1), 0, peak());
+    for rules in [(MINIMAL, false), (MINIMAL, true), (MAINNET, false), (MAINNET, true)].map(|(rules, is_gloas)| Rules { is_electra: false, is_gloas, ..rules }) {
+        let rules = &rules;
+        let attestation = Attestation { aggregation_bits: Bits(vec![true, false, true]), data: zero(rules), signature: [1; 96], committee_bits: Bits(vec![false; rules.max_committees_per_slot]) };
+        let voters = IndexedAttestation { attesting_indices: vec![1, 2, 3], data: zero(rules), signature: [2; 96] };
+        let slashing = AttesterSlashing { attestation_1: voters.clone(), attestation_2: IndexedAttestation { attesting_indices: Vec::new(), ..voters } };
+        let requests = ExecutionRequests { deposits: vec![zero(rules)], withdrawals: vec![zero(rules); 2], consolidations: vec![zero(rules)], builder_deposits: Vec::new(), builder_exits: Vec::new() };
+        let payload = ExecutionPayload { extra_data: vec![7; 5], transactions: vec![vec![1, 2, 3], Vec::new(), vec![4; 40]], withdrawals: vec![zero(rules)], block_access_list: if rules.is_gloas { vec![0xc0] } else { Vec::new() }, ..ExecutionPayload::blank() };
+        let bid = SignedExecutionPayloadBid { message: ExecutionPayloadBid { blob_kzg_commitments: vec![[3; 48]; 2], ..ExecutionPayloadBid::blank() }, signature: [4; 96] };
+        let body = BeaconBlockBody {
+            proposer_slashings: vec![zero(rules)], attester_slashings: vec![slashing.clone()], attestations: vec![attestation.clone(); 2], deposits: if rules.is_gloas { Vec::new() } else { vec![zero(rules)] },
+            voluntary_exits: vec![zero(rules)], sync_aggregate: zero(rules), execution_payload: if rules.is_gloas { ExecutionPayload::blank() } else { payload.clone() },
+            bls_to_execution_changes: vec![zero(rules)], signed_execution_payload_bid: bid.clone(), payload_attestations: if rules.is_gloas { vec![zero(rules)] } else { Vec::new() },
+            execution_requests: if rules.is_gloas { ExecutionRequests::blank() } else { requests.clone() }, parent_execution_requests: if rules.is_gloas { requests.clone() } else { ExecutionRequests::blank() },
+            ..BeaconBlockBody::blank()
+        };
+        let block = SignedBeaconBlock { message: BeaconBlock { slot: 5, proposer_index: 6, parent_root: [7; 32], state_root: [8; 32], body }, signature: [9; 96] };
+        let envelope = SignedExecutionPayloadEnvelope { message: ExecutionPayloadEnvelope { payload, execution_requests: requests, ..ExecutionPayloadEnvelope::blank() }, signature: [1; 96] };
+        let aggregate = SignedAggregateAndProof { message: AggregateAndProof { aggregator_index: 1, aggregate: attestation.clone(), selection_proof: [2; 96] }, signature: [3; 96] };
+        let column = DataColumnSidecar {
+            index: 1, column: vec![[2; 2048]], kzg_commitments: if rules.is_gloas { Vec::new() } else { vec![[3; 48]] }, kzg_proofs: vec![[4; 48]], signed_block_header: zero(rules),
+            kzg_commitments_inclusion_proof: if rules.is_gloas { Vec::new() } else { vec![[5; 32]; 4] }, slot: 0, beacon_block_root: [0; 32],
+        };
+        let kinds: [(Vec<u8>, fn(&[u8], &Rules) -> bool); 10] = [
+            (written(&block, rules), same::<SignedBeaconBlock>),
+            (written(&envelope, rules), same::<SignedExecutionPayloadEnvelope>),
+            (written(&bid, rules), same::<SignedExecutionPayloadBid>),
+            (written(&attestation, rules), same::<Attestation>),
+            (written(&aggregate, rules), same::<SignedAggregateAndProof>),
+            (written(&slashing, rules), same::<AttesterSlashing>),
+            (written(&column, rules), same::<DataColumnSidecar>),
+            (written(&DataColumnsByRootIdentifier { block_root: [1; 32], columns: vec![1, 2, 3] }, rules), same::<DataColumnsByRootIdentifier>),
+            (written(&zero::<PayloadAttestationMessage>(rules), rules), same::<PayloadAttestationMessage>),
+            (written(&zero::<SignedContributionAndProof>(rules), rules), same::<SignedContributionAndProof>),
+        ];
+        assert!(kinds.iter().all(|(seed, read)| read(seed, rules)));
+        for round in 0..5000 {
+            let (seed, read) = &kinds[round % 10];
+            let other = random.below(10);
+            let bytes = changed(&mut random, seed, &kinds[other].0);
+            good += read(&bytes, rules) as u32;
+        }
+    }
+    assert!(good > 1000 && good < 19_000 && peak() < before + (64 << 10), "{good} good, {before} and then {} KiB", peak());
+}
