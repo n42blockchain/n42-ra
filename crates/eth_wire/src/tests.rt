@@ -2,13 +2,16 @@
 
 use std::collections::BTreeMap;
 use std::fs::read_to_string;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 use eth_block::body::Block;
 use eth_block::header::Header;
-use profile::rlp::Writer;
+use crypto::keccak256;
+use profile::rlp::{Reader, Writer};
 use secp::{PublicKey, SecretKey};
 
 use crate::blocks::{ask_headers, asked_headers, bodies, headers, pooled, read_bodies, read_headers, read_pooled, HeaderQuestion, Start, MOST_HEADERS};
+use crate::discovery::{sign, Discovery, MOST_PACKET};
 use crate::ecies::{open, seal, MORE};
 use crate::eth::{ask, asked, news, read_news, read_range, read_status, status, Named, Range, MOST_HASHES};
 use crate::fork::{Chain, Fork, ForkId};
@@ -112,6 +115,239 @@ fn the_handshake_of_eip_8() {
     }
     // The form from before EIP-8.
     assert!(read_auth(&b, &all["auth1"]).is_err() && read_ack(&a, b.key.public(), &all["ack1"]).is_err());
+}
+
+/// They have items and bytes that are to be ignored, and are good until 2006-01-02.
+#[test]
+fn discovery_packets_of_eip_8() {
+    let all: BTreeMap<String, Vec<u8>> = lines("testdata/rlpx-eip8.txt").iter().map(|line| (line[0].clone(), hex(&line[1]))).collect();
+    let sender = SecretKey::from_bytes(&all["discovery-key"].clone().try_into().unwrap()).unwrap();
+    let (from, now) = (SocketAddrV4::new(Ipv4Addr::new(9, 9, 9, 9), 30303), 1_136_239_444);
+    let new = || Discovery::new(key(7), SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 30303));
+    for name in ["ping-4", "ping-555"] {
+        assert_eq!((new().answer(&all[name], from, now).len(), new().answer(&all[name], from, now + 1).len()), (2, 0));
+    }
+    let typed = |name: &str| (all[name][97], all[name][98..].to_vec());
+    let hash = |bytes: &[u8]| -> [u8; 32] { bytes.try_into().unwrap() };
+    let pong = crate::discovery::read(typed("pong").0, &typed("pong").1).unwrap();
+    assert_eq!(pong, (crate::discovery::Packet::Pong(hash(&hex("fbc914b16819237dcd8801d7e53f69e9719adecb3cc0e790c57e91ca4461c954"))), now + 1));
+    let find = crate::discovery::read(typed("findnode").0, &typed("findnode").1).unwrap();
+    assert!(matches!(find.0, crate::discovery::Packet::Find(target) if target[..4] == [0xca, 0x63, 0x4c, 0xae]) && find.1 == now + 1);
+    // Nobody asked for these.
+    assert!(new().answer(&all["neighbours"], from, now).is_empty());
+    let signers = recover_all(&["ping-4", "ping-555", "pong", "findnode", "neighbours"].map(|name| all[name].clone()));
+    assert!(signers.iter().all(|signer| *signer == sender.public().to_x_y()));
+}
+
+/// A node that asks, each of its packets good for 20 seconds.
+struct Asking {
+    key: SecretKey,
+    from: SocketAddrV4,
+}
+
+impl Asking {
+    fn new(key: u32, address: [u8; 4], port: u16) -> Asking {
+        let mut bytes = [1; 32];
+        bytes[28..].copy_from_slice(&key.to_be_bytes());
+        Asking { key: SecretKey::from_bytes(&bytes).unwrap(), from: SocketAddrV4::new(Ipv4Addr::from(address), port) }
+    }
+
+    fn packet(&self, kind: u8, before: impl Fn(&mut Writer), until: u64) -> Vec<u8> {
+        let mut items = Writer::new();
+        before(&mut items);
+        items.u64(until);
+        sign(&self.key, &[&[kind], &list(items)[..]].concat())
+    }
+
+    fn ping(&self, until: u64) -> Vec<u8> {
+        let endpoint = || {
+            let mut all = Writer::new();
+            all.string(&[192, 0, 2, 0]);
+            all.u64(0);
+            all.u64(7);
+            all
+        };
+        self.packet(1, |items| {
+            items.u64(4);
+            (0..2).for_each(|_| items.list(endpoint()));
+        }, until)
+    }
+
+    fn pong(&self, named: &[u8], until: u64) -> Vec<u8> {
+        self.packet(2, |items| {
+            let mut endpoint = Writer::new();
+            endpoint.string(&[0; 16]);
+            (0..2).for_each(|_| endpoint.u64(0));
+            items.list(endpoint);
+            items.string(named);
+        }, until)
+    }
+
+    fn find(&self, target: [u8; 64], until: u64) -> Vec<u8> {
+        self.packet(3, |items| items.string(&target), until)
+    }
+
+    /// Ping, its answers, and the Pong.
+    fn prove(&self, to: &mut Discovery, now: u64) {
+        let answers = to.answer(&self.ping(now + 20), self.from, now);
+        assert_eq!(answers.iter().map(|one| one[97]).collect::<Vec<u8>>(), [2, 1]);
+        assert!(to.answer(&self.pong(&answers[1][..32], now + 20), self.from, now).is_empty());
+    }
+
+    /// The keys that it gets to know, or nothing if there is no answer.
+    fn nodes(&self, to: &mut Discovery, target: [u8; 64], now: u64) -> Option<Vec<[u8; 64]>> {
+        let answers = to.answer(&self.find(target, now + 20), self.from, now);
+        let answer = answers.first()?;
+        assert!(answers.len() == 1 && answer.len() <= MOST_PACKET && answer[97] == 4);
+        let (mut all, mut nodes) = (Reader::new(&answer[98..]).list().unwrap(), Vec::new());
+        let mut those = all.list().unwrap();
+        assert_eq!((all.u64(), all.finish()), (Ok(now + 20), Ok(())));
+        while !those.is_at_end() {
+            let mut one = those.list().unwrap();
+            assert!(one.string().unwrap().len() == 4 && one.u64().unwrap() > 0 && one.u64() == Ok(7));
+            nodes.push(one.array().unwrap());
+        }
+        Some(nodes)
+    }
+}
+
+const NOW: u64 = 1_900_000_000;
+
+fn discovery() -> Discovery {
+    Discovery::new(key(7), SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 30303))
+}
+
+/// An address gets no more than a Pong and a Ping before it has given the hash of that Ping back.
+#[test]
+fn an_address_proves_itself() {
+    let (mut own, one) = (discovery(), Asking::new(1, [9, 9, 9, 9], 30303));
+    assert_eq!(one.nodes(&mut own, [1; 64], NOW), None);
+    let ping = one.ping(NOW + 1);
+    let answers = own.answer(&ping, one.from, NOW);
+    let mut pong = Reader::new(&answers[0][98..]).list().unwrap();
+    let mut to = pong.list().unwrap();
+    assert_eq!((to.array(), to.u64(), to.u64(), pong.array(), pong.u64()), (Ok([9, 9, 9, 9]), Ok(30303), Ok(0), Ok(*ping.first_chunk::<32>().unwrap()), Ok(NOW + 20)));
+    assert!(recover_all(&answers).iter().all(|id| *id == key(7).public().to_x_y()));
+    // While that Ping waits, no other one goes out.
+    assert_eq!(own.answer(&ping, one.from, NOW).len(), 1);
+    // Another hash, another address, another port, another key, and too late.
+    let elsewhere = [([9, 9, 9, 8], 30303), ([9, 9, 9, 9], 30304)].map(|(address, port)| Asking::new(1, address, port));
+    let pong = one.pong(&answers[1][..32], NOW + 20);
+    own.answer(&one.pong(&[0; 32], NOW + 20), one.from, NOW);
+    elsewhere.iter().for_each(|other| drop(own.answer(&pong, other.from, NOW)));
+    own.answer(&Asking::new(2, [9, 9, 9, 9], 30303).pong(&answers[1][..32], NOW + 20), one.from, NOW);
+    own.answer(&one.pong(&answers[1][..32], NOW + 40), one.from, NOW + 20);
+    assert_eq!(one.nodes(&mut own, [1; 64], NOW), None);
+    own.answer(&pong, one.from, NOW);
+    assert_eq!(one.nodes(&mut own, [1; 64], NOW), Some(vec![]));
+    assert!(elsewhere.iter().all(|other| other.nodes(&mut own, [1; 64], NOW).is_none()));
+    // It is known now, so there is only the Pong, and after twelve hours it isn't any more.
+    assert_eq!(own.answer(&ping, one.from, NOW).len(), 1);
+    assert!(one.nodes(&mut own, [1; 64], NOW + 12 * 3600 - 1).is_some() && one.nodes(&mut own, [1; 64], NOW + 12 * 3600).is_none());
+}
+
+fn recover_all(packets: &[Vec<u8>]) -> Vec<[u8; 64]> {
+    let part = |packet: &Vec<u8>, at: usize| *packet[at..].first_chunk::<32>().unwrap();
+    packets.iter().map(|one| secp::recover(&keccak256(&one[97..]), &part(one, 32), &part(one, 64), one[96] == 1).unwrap()).collect()
+}
+
+/// Signed, ordered by the names, and with the key of this node.
+#[test]
+fn a_record_is_given() {
+    let (mut own, one) = (discovery(), Asking::new(1, [9, 9, 9, 9], 30303));
+    let question = one.packet(5, |_| {}, NOW + 20);
+    assert!(own.answer(&question, one.from, NOW).is_empty());
+    one.prove(&mut own, NOW);
+    let answers = own.answer(&question, one.from, NOW);
+    assert!(answers.len() == 1 && answers[0][97] == 6);
+    let mut all = Reader::new(&answers[0][98..]).list().unwrap();
+    assert_eq!(all.string().unwrap(), &question[..32]);
+    let mut record = all.list().unwrap();
+    let signature: [u8; 64] = record.array().unwrap();
+    let (mut content, mut items) = (Writer::new(), Vec::new());
+    while !record.is_at_end() {
+        items.push(record.string().unwrap().to_vec());
+        content.string(items.last().unwrap());
+    }
+    let port = vec![0x76, 0x5f];
+    let expected: [Vec<u8>; 11] = [vec![1], b"id".to_vec(), b"v4".to_vec(), b"ip".to_vec(), vec![8; 4], b"secp256k1".to_vec(), key(7).public().to_bytes().to_vec(), b"tcp".to_vec(), port.clone(), b"udp".to_vec(), port];
+    assert_eq!(items, expected);
+    assert!(key(7).public().verify(&keccak256(&list(content)), &signature));
+}
+
+#[test]
+fn bad_discovery_packets_have_no_answer() {
+    let (mut own, one) = (discovery(), Asking::new(1, [9, 9, 9, 9], 30303));
+    one.prove(&mut own, NOW);
+    let good = one.ping(NOW + 1);
+    assert_eq!(own.answer(&good, one.from, NOW).len(), 1);
+    // Too late, and from before 1970 as others count.
+    for until in [NOW, 0, 1 << 63, u64::MAX] {
+        assert!(own.answer(&one.ping(until), one.from, NOW).is_empty());
+    }
+    assert!((0..good.len()).all(|end| own.answer(&good[..end], one.from, NOW).is_empty()));
+    assert!((0..good.len()).all(|at| {
+        let mut bad = good.clone();
+        bad[at] ^= 1;
+        own.answer(&bad, one.from, NOW).is_empty()
+    }));
+    // The longest one, and one byte more. What follows the list is ignored.
+    for (length, count) in [(MOST_PACKET, 1), (MOST_PACKET + 1, 0)] {
+        let long = sign(&one.key, &[&good[97..], &vec![0; length - good.len()]].concat());
+        assert_eq!((long.len(), own.answer(&long, one.from, NOW).len()), (length, count));
+    }
+    assert!([0, 4, 6, 7, 66, 255].iter().all(|kind| own.answer(&one.packet(*kind, |_| {}, NOW + 20), one.from, NOW).is_empty()));
+}
+
+/// 12 near ones of 256 are named, by the distance of their hashes. One address has 16 places.
+#[test]
+fn nodes_have_a_most_number() {
+    let mut own = discovery();
+    let (mut now, mut ids) = (NOW, Vec::new());
+    let mut add = |own: &mut Discovery, number: u32, address: [u8; 4]| {
+        now += 1;
+        let one = Asking::new(number, address, 1000 + number as u16);
+        one.prove(own, now);
+        ids.push(one.key.public().to_x_y());
+        (one, now)
+    };
+    let inside = add(&mut own, 1, [10, 0, 0, 1]).0;
+    let first = add(&mut own, 2, [9, 9, 9, 9]).0;
+    (3..19).for_each(|number| drop(add(&mut own, number, [9, 9, 9, 9])));
+    // The seventeenth took the place of the first one of its address, though an older one has another.
+    let (last, now) = add(&mut own, 19, [9, 9, 9, 8]);
+    assert!(first.nodes(&mut own, [1; 64], now).is_none());
+    let near = |own: &mut Discovery, asking: &Asking, target: [u8; 64], now: u64| asking.nodes(own, target, now).unwrap();
+    // Without itself, and without the inner one.
+    let all = near(&mut own, &last, [1; 64], now);
+    assert!(all.len() == 12 && all.iter().all(|id| ![ids[0], ids[1], ids[18]].contains(id)));
+    assert!(ids[2..18].iter().all(|id| near(&mut own, &last, *id, now + 100)[0] == *id));
+    assert!(near(&mut own, &last, ids[0], now + 200).iter().all(|id| *id != ids[0]) && near(&mut own, &inside, ids[17], now + 200)[0] == ids[17]);
+    // 18 are there. The first of 239 others takes the place of the oldest one, the inner one, only when there are 256.
+    let mut later = now + 300;
+    for number in 0..239u32 {
+        assert_eq!(inside.nodes(&mut own, [1; 64], later).is_some(), number < 239);
+        later += 1;
+        Asking::new(1000 + number, [20, 0, 0, number as u8], 2000).prove(&mut own, later);
+    }
+    assert!(inside.nodes(&mut own, [1; 64], later).is_none() && last.nodes(&mut own, [1; 64], later).is_some());
+}
+
+#[test]
+fn answers_have_a_most_number() {
+    let now = NOW / 10 * 10;
+    let (mut own, one) = (discovery(), Asking::new(1, [9, 9, 9, 9], 30303));
+    one.prove(&mut own, now);
+    let count = |own: &mut Discovery, one: &Asking, now: u64| (0..50).filter(|_| !own.answer(&one.ping(now + 20), one.from, now).is_empty()).count();
+    // The Pong and the Ping before count too, and another port is the same address.
+    assert_eq!(count(&mut own, &one, now), 38);
+    assert_eq!((count(&mut own, &Asking::new(2, [9, 9, 9, 9], 1), now + 9), count(&mut own, &one, now + 10)), (0, 40));
+    // 280 more go to all, of which each address that isn't known gets one Ping too.
+    let to_all = (0..300u32).map(|number| {
+        let other = Asking::new(1000 + number, [20, 0, (number >> 8) as u8, number as u8], 1);
+        own.answer(&other.ping(now + 30), other.from, now + 10).len()
+    }).collect::<Vec<usize>>();
+    assert!(to_all[..280].iter().all(|count| *count == 2) && to_all[280..].iter().all(|count| *count == 0));
 }
 
 /// Our side of each connection makes the same bytes again, which go-ethereum has read, and reads what go-ethereum sent.
