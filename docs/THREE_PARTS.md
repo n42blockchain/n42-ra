@@ -47,7 +47,7 @@
 
 - 以太坊下一次升级是 Glamsterdam（EL 叫 Amsterdam，CL 叫 Gloas）。共识规范的主网配置写着 epoch 505600，即 2027-01-26 14:40:23 UTC；
   Sepolia 和 Hoodi 已经激活。EIP-7773 里主网那一行还空着，状态是 Last Call，截止 2026-12-31。
-- `evm` 有以太坊全部分叉的规则。自研链编译时就定为 Amsterdam，不在运行时判断分叉。`execute` 每次 CI 都按自研链的规则跑以太坊的 Osaka 和 Amsterdam 状态测试（blob 交易除外），共 30,027 个，连同每个之后的 QMDB 状态根。有 49 个结果和以太坊不同：13 个因为 slot 就是高度，36 个因为 `PREVRANDAO` 是 0。
+- `evm` 有以太坊全部分叉的规则。自研链编译时就定为 Amsterdam，不在运行时判断分叉。`execute` 每次 CI 都按自研链的规则跑以太坊的 Osaka 和 Amsterdam 状态测试（blob 交易除外），共 30,027 个，连同每个之后的 QMDB 状态根。有 49 个结果和以太坊不同：13 个因为 slot 就是高度，36 个因为 `PREVRANDAO` 是 0。另有 1,364 个区块测试，共 1,783 个区块，每个都先逐笔、再并行各执行一次：两次的 gas、收据和 QMDB 状态根都相同，gas 和收据也和以太坊相同。
 - EIP-7773 排定的 EL 部分里，gas、日志、操作码和代码长度那些已经有了。区块访问列表（7928）、建造者请求（8282）、
   blob 交易和它的费用、存款请求、提款也有了，在 `eth_block` 里核对；预置工厂合约（7997）待核对。
 - 新的 Engine API：`engine_newPayloadV5`、`engine_forkchoiceUpdatedV4`、`engine_getPayloadV6`。payload 多了 `blockAccessList` 和 `slotNumber`。

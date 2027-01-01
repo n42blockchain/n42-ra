@@ -1,5 +1,5 @@
 //! Ethereum's tests of single transactions by the rules of the own chain, which are Osaka's and then Amsterdam's. They run only if `ETHEREUM_TESTS`
-//! names what `tools/make-ethereum-tests.sh` wrote. If `OWN_RESULTS` names a folder, each result goes there as a line, to compare it with other clients:
+//! names what `tools/make-ethereum-tests.sh` wrote, and those of blocks if `ETHEREUM_BLOCKS` names what `tools/make-ethereum-blocks.sh` wrote. If `OWN_RESULTS` names a folder, each result goes there as a line, to compare it with other clients:
 //! `LC_ALL=C sort` of all files there has to be the same.
 
 use std::collections::BTreeMap;
@@ -8,12 +8,16 @@ use std::fs::read_to_string;
 use std::sync::Arc;
 
 use crypto::keccak256;
+use prim::parts::in_parts;
 use evm::Log;
 use profile::account::Account;
 use profile::number::{hex_digit, U256};
+use profile::rlp::Reader;
+use profile::trie::list_root;
 use profile::{Address, Hash};
 
 use crate::block::{head_of, rules_of, transact, Block, BlockGas, Places, Refusal};
+use crate::receipt::receipts_root;
 use crate::transaction::Transaction;
 use crate::world::{to_word, World};
 
@@ -175,6 +179,107 @@ fn run(part: usize) {
         std::fs::write(&format!("{folder}/{part}.txt"), out).unwrap();
     }
     assert!(bad == 0, "{bad} are bad");
+}
+
+/// Blocks of two transactions and more, as an import of the own chain runs them, once in turn and once side by side.
+#[test]
+fn blocks() {
+    let Ok(folder) = std::env::var("ETHEREUM_BLOCKS") else { return };
+    let parts: Vec<usize> = (0..48).collect();
+    let all = in_parts(&parts, 1, |part| {
+        let text = read_to_string(&format!("{folder}/{part}.txt")).unwrap();
+        text.split("test ").filter_map(|test| run_blocks(&test.lines().map(|line| line.split(' ').collect()).collect::<Vec<Vec<&str>>>())).collect::<Vec<String>>()
+    });
+    let all = all.concat();
+    println!("ethereum {} own tests of blocks", all.len());
+    let sum: u64 = all.iter().flat_map(|lines| lines.lines()).map(|line| {
+        let digest = keccak256(line.as_bytes());
+        u64::from(u16::from_be_bytes([digest[0], digest[1]]) >> 1)
+    }).sum();
+    println!("ethereum {sum} own is the sum of 15 bits of each block");
+    if let Ok(folder) = std::env::var("OWN_RESULTS") {
+        std::fs::write(&format!("{folder}/blocks.txt"), all.concat()).unwrap();
+    }
+}
+
+/// The header, the transactions and how many withdrawals there are.
+fn read_block(bytes: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, usize) {
+    let mut all = Reader::new(bytes).list().unwrap();
+    let mut lists = [(); 4].map(|_| {
+        let (mut items, mut list) = (Vec::new(), all.list().unwrap());
+        while !list.is_at_end() {
+            items.push(list.string_or_list().unwrap().to_vec());
+        }
+        items
+    }).into_iter();
+    let (header, transactions, _) = (lists.next().unwrap(), lists.next().unwrap(), lists.next());
+    (header, transactions, lists.next().unwrap().len())
+}
+
+/// A line for each block of a test, or nothing if it isn't for this.
+fn run_blocks(lines: &[Vec<&str>]) -> Option<String> {
+    let name = lines.first()?[0];
+    let rules = lines.get(1).filter(|rules| rules.len() == 6 && ["Osaka", "Amsterdam"].contains(&rules[2]))?;
+    if name.contains("state_test") || lines.iter().any(|words| words[0] == "wrong") {
+        return None;
+    }
+    let blocks: Vec<_> = lines.iter().filter(|words| words[0] == "block").map(|words| read_block(&hex(words[2]))).collect();
+    let is_plain = |transactions: &[Vec<u8>], withdrawals: usize| withdrawals == 0 && transactions.iter().all(|one| one[0] != 3);
+    if !blocks.iter().any(|(_, transactions, _)| transactions.len() > 1) || !blocks.iter().all(|(_, transactions, withdrawals)| is_plain(transactions, *withdrawals)) {
+        return None;
+    }
+    let mut world = World::empty();
+    lines.iter().filter(|words| words[0] == "before").for_each(|words| add(&mut world, &words[1..]));
+    world.finish();
+    let mut out = String::new();
+    for (at, (header, transactions, _)) in blocks.iter().enumerate() {
+        let small = |field: usize| U256::from_bytes(&header[field]).unwrap().to_u64().unwrap();
+        let block = Block {
+            chain: 1,
+            has_falcon: false,
+            has_amsterdam: rules[2] == "Amsterdam",
+            parent: header[0][..].try_into().unwrap(),
+            number: small(8),
+            time: small(11),
+            maker: header[2][..].try_into().unwrap(),
+            gas_limit: small(9),
+            base_fee: U256::from_bytes(&header[15]).unwrap(),
+            evidence_root: [0; 32],
+            random: [0; 32],
+            transactions,
+            rewards: &[],
+        };
+        // The second one does what it can side by side, and the block goes on from there.
+        let (mut beside, mut as_there) = ((0, 0), [0; 32]);
+        let ends = [1, 8].map(|threads| {
+            let mut own = world.clone();
+            let end = crate::block::run(threads, 1, &mut own, &block, &[]).map(|ran| {
+                beside = (ran.ahead, ran.receipts.len());
+                as_there = list_root(&ran.receipts.iter().zip(transactions).map(|(receipt, bytes)| receipt.typed(bytes[0])).collect::<Vec<Vec<u8>>>());
+                (ran.gas_used, receipts_root(&ran.receipts), own.finish().0)
+            });
+            (end, own)
+        });
+        let [(one, _), (two, after)] = ends;
+        assert_eq!(one, two, "{name} {at}");
+        let text = |hash: &Hash| hash.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let Ok((gas, receipts, root)) = one else {
+            println!("ethereum 1 own refused: {:?}", one.unwrap_err());
+            out += &format!("tests/{name} {at} refused\n");
+            return Some(out);
+        };
+        world = after;
+        out += &format!("tests/{name} {at} ok {gas} 0x{} 0x{}\n", text(&receipts), text(&root));
+        let is_same = gas == small(10) && as_there[..] == header[5][..];
+        println!("ethereum 1 own block {}", if is_same { "as on Ethereum" } else { "otherwise" });
+        if !is_same {
+            println!("otherwise {name} {at} gas {} {gas}", small(10));
+        }
+        println!("ethereum 1 own block of {}, {} beside others", if beside.1 > 1 { "more transactions" } else { "one or none" }, if beside.0 > 0 { "some" } else { "none" });
+        println!("ethereum {} own transactions of blocks", beside.1);
+        println!("ethereum {} own transactions beside others", beside.0);
+    }
+    Some(out)
 }
 
 /// What a peer sends is read, or refused, as the tests say.
