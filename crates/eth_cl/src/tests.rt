@@ -1155,3 +1155,105 @@ fn a_config_is_read() {
         assert_eq!(format!("{read:?}"), format!("{:?}", Rules { blob_schedule: blobs, ..preset }));
     }
 }
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % limit as u64) as usize
+    }
+}
+
+/// Up to three changes: a bit, a number, a piece less, twice or from the front of another.
+fn changed(random: &mut Random, one: &[u8], other: &[u8]) -> Vec<u8> {
+    let mut bytes = one.to_vec();
+    for _ in 0..1 + random.below(3) {
+        let at = random.below(bytes.len() + 1);
+        let part = at..bytes.len().min(at + 1 + random.below(40));
+        match random.below(8) {
+            0 => drop(bytes.drain(part)),
+            1 => drop(bytes.splice(at..at, bytes[part].to_vec())),
+            2 => bytes.truncate(at),
+            3 => drop(bytes.splice(part, other.iter().copied().take(random.below(40)))),
+            4 => bytes[part].iter_mut().take(1).for_each(|byte| *byte = byte.wrapping_add([1, 4, 252, 255][random.below(4)])),
+            5 => {
+                let number = [0, 1, 127, 128, 255, u64::MAX][random.below(6)].to_le_bytes();
+                bytes[at..].iter_mut().zip(&number[..1 << random.below(4)]).for_each(|(byte, new)| *byte = *new);
+            }
+            _ => bytes[part].iter_mut().take(1).for_each(|byte| *byte ^= 1 << random.below(8)),
+        }
+    }
+    bytes
+}
+
+/// The most KiB of addresses that the test had so far. Room that is only reserved counts too.
+fn peak() -> usize {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    status.lines().find_map(|line| line.strip_prefix("VmPeak:")?.trim().trim_end_matches(" kB").parse().ok()).unwrap()
+}
+
+/// Answers changed at random. In pieces they say the same as at once, and never more than was asked for.
+#[test]
+fn changed_answers_are_read_the_same_in_pieces() {
+    let digest = [1, 2, 3, 4];
+    let answers = [true, false].map(|has_digest| {
+        let digest = has_digest.then_some(digest);
+        [chunk(digest, &noise(1, 200)), chunk(digest, &[]), chunk(digest, &[7; 300]), refusal(UNAVAILABLE, "no more")].concat()
+    });
+    let (mut random, mut good, before) = (Random(1), 0, peak());
+    for round in 0..20_000 {
+        let has_digest = round % 2 == 0;
+        let bytes = changed(&mut random, &answers[round % 2], &answers[1 - round % 2]);
+        let mut whole = Chunks::answer(has_digest, 300, 4);
+        let at_once = whole.read(&bytes);
+        let (mut pieces, mut rest, mut came, mut fault) = (Chunks::answer(has_digest, 300, 4), &bytes[..], Vec::new(), None);
+        while !rest.is_empty() && fault.is_none() {
+            let (piece, later) = rest.split_at(rest.len().min(1 + random.below(60)));
+            match pieces.read(piece) {
+                Ok(chunks) => came.extend(chunks),
+                Err(what) => fault = Some(what),
+            }
+            rest = later;
+        }
+        assert!(came.len() <= 4 && came.iter().all(|chunk| chunk.content.len() <= 300), "{bytes:02x?}");
+        match at_once {
+            Ok(chunks) => assert!(fault.is_none() && chunks == came && whole.is_whole() == pieces.is_whole(), "{bytes:02x?}"),
+            Err(what) => assert_eq!(fault, Some(what), "{bytes:02x?}"),
+        }
+        good += fault.is_none() as u32;
+    }
+    assert!(good > 1000 && good < 19_000 && peak() < before + (32 << 10), "{good} good, {before} and then {} KiB", peak());
+}
+
+/// RPCs changed at random. What the router sends can be read and goes to those that are there, and what it gives out is of a topic that it wants.
+#[test]
+fn changed_rpcs_do_the_router_no_harm() {
+    let mut router = router();
+    let id = open(&topic([1, 2, 3, 4], "blocks"), &compress(b"one")).0;
+    let control = Rpc { have: vec![(topic([1, 2, 3, 4], "blocks"), vec![id, [1; 20]])], want: vec![id], graft: names(&["blocks", "x"]).into_iter().collect(), prune: vec![(topic([1, 2, 3, 4], "votes"), Some(60))], ..Rpc::default() };
+    let wanted = names(&["blocks", "votes"]);
+    let (mut random, mut faults, mut came, before) = (Random(1), 0, 0, peak());
+    for round in 0..20_000u64 {
+        let seeds = [said("blocks", &round.to_le_bytes()), said("votes", &[round as u8; 300]), wants(&["blocks", "votes", "others"]), control.encode()];
+        let [one, other] = [0; 2].map(|_| &seeds[random.below(4)]);
+        let bytes = changed(&mut random, one, other);
+        match router.receive(round * 100, 1 + random.below(4) as u64, &bytes) {
+            Ok(arrived) => {
+                came += arrived.len();
+                for one in arrived {
+                    assert!(wanted.contains(&one.topic) && one.message.len() <= LONGEST, "{bytes:02x?}");
+                    router.judge(&one.id, [Ok(()), Err(Refusal::Ignore), Err(Refusal::Reject)][random.below(3)]);
+                }
+            }
+            Err(_) => faults += 1,
+        }
+        if random.below(10) == 0 {
+            router.tick();
+        }
+        assert!(sent(&mut router).iter().all(|(peer, _)| (1..=3).contains(peer)));
+    }
+    assert!(faults > 1000 && faults < 19_000 && came > 20 && peak() < before + (32 << 10), "{faults} faults, {came} came, {before} and then {} KiB", peak());
+}
