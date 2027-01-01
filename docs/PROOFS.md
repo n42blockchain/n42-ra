@@ -22,7 +22,7 @@ then has these bytes is trusted.
 
 **Proved** of some decoders, for any bytes: they always end and never panic, unless memory or stack run out. These are `Reader` in `prim`, a certificate, a certificate of Timeouts and a member's message (`Message::decode`) in `profile`, and
 a member's record in `keep`, with the SHA-256 of its checksum. Also the reader of RLP in `profile`, which
-transactions and all that other clients of Ethereum send go through, and the packets of Discovery v4 in `eth_wire`, but not what is done with them.
+transactions and all that other clients of Ethereum send go through, and the packets and records of Discovery v4 and v5 in `eth_wire`, but not what is done with them.
 
 **Proved** of the view, the four marks and the count of Timeouts in that record: `write_numbers` and `read_numbers` keep to one description of the bytes, `written` in
 `keep/specs/Lib.antt`. The rest of the record, and that no two lists of numbers have the same bytes, only the tests show.

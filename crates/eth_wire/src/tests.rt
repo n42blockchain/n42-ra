@@ -6,11 +6,13 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 use eth_block::body::Block;
 use eth_block::header::Header;
-use crypto::keccak256;
+use crypto::{hkdf_expand, hkdf_extract, keccak256, Sha256};
 use profile::rlp::{Reader, Writer};
 use secp::{PublicKey, SecretKey};
 
 use crate::blocks::{ask_headers, asked_headers, bodies, headers, pooled, read_bodies, read_headers, read_pooled, HeaderQuestion, Start, MOST_HEADERS};
+use crate::aes::{open as open_gcm, seal as seal_gcm};
+use crate::discovery5::read_record;
 use crate::discovery::{sign, Discovery, MOST_PACKET};
 use crate::ecies::{open, seal, MORE};
 use crate::eth::{ask, asked, news, read_news, read_range, read_status, status, Named, Range, MOST_HASHES};
@@ -1060,4 +1062,286 @@ fn changed_packets_of_blocks_are_refused_or_read_as_they_are() {
     }
     let names: Vec<(&str, u32)> = kinds.iter().map(|(name, ..)| *name).zip(good).collect();
     assert!(good[..10].iter().all(|good| *good > 10 && *good < 1950) && peak() < before + (32 << 10), "{names:?}, {before} and then {} KiB", peak());
+}
+
+fn packets() -> BTreeMap<String, Vec<u8>> {
+    lines("testdata/rlpx-eip8.txt").iter().map(|line| (line[0].clone(), hex(&line[1]))).collect()
+}
+
+/// Both keys, and the names of both.
+fn two() -> (SecretKey, SecretKey, [u8; 32], [u8; 32]) {
+    let [a, b] = ["eef77acb6c6a6eebc5b363a475ac583ec7eccdb42b6481424c60f59aa326547f", "66fb62bfbd66b9177a138c1e5cddbe4f7c30c343e94e68df8769459cb1cde628"]
+        .map(|key| SecretKey::from_bytes(&hex(key).try_into().unwrap()).unwrap());
+    let [of_a, of_b] = [&a, &b].map(|key| keccak256(&key.public().to_x_y()));
+    (a, b, of_a, of_b)
+}
+
+/// Those of the specification, whose masks and nonces are fixed.
+#[test]
+fn discovery_5_as_specified() {
+    let (key, value) = (hex("9f2d77db7004bf8a1a85107ac686990b").try_into().unwrap(), hex("a5d12a2d94b8ccb3ba55558229867dc13bfa3648"));
+    let (nonce, added) = (hex("27b5af763c446acd2749fe8e").try_into().unwrap(), hex("93a7400fa0d6a694ebc24d5cf570f65d04215b6ac00757875e3f3a5f42107903"));
+    assert_eq!((seal_gcm(&key, &nonce, &added, &[1, 0xc2, 1, 1]), open_gcm(&key, &nonce, &added, &value)), (value.clone(), Some(vec![1, 0xc2, 1, 1])));
+    assert!((0..20).all(|at| open_gcm(&key, &nonce, &added, &value[..at]).is_none()) && open_gcm(&key, &nonce, &[], &value).is_none());
+    let secret = SecretKey::from_bytes(&hex("fb757dc581730490a1d7a00deea65e9b1936924caaea8f44d476014856b68736").try_into().unwrap()).unwrap();
+    let point = PublicKey::from_bytes(&hex("039961e4c2356d61bedb83052c115d311acb3a96f5777296dcf297351130266231").try_into().unwrap()).unwrap();
+    assert_eq!(secret.shared_point(&point).to_bytes().to_vec(), hex("033b11a2a1f214567e1537ce5e509ffd9b21373247f2a3ff6841f4976f53165e7e"));
+
+    let (all, (_, own, a, b)) = (packets(), two());
+    assert_eq!((a[..4].to_vec(), b[..4].to_vec()), (hex("aaaa8419"), hex("bbbb9d04")));
+    let from = SocketAddrV4::new(Ipv4Addr::new(9, 9, 9, 9), 9000);
+    let mut discovery = Discovery::new(own, SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 30303));
+    // Without a session there is the challenge. These random bytes give that of the specification, but for its nonce.
+    let random = || Some(*hex("000000000000000000000000000000000102030405060708090a0b0c0d0e0f10").first_chunk::<32>().unwrap());
+    let challenge = discovery.answer_five(&all["five-ping"], from, NOW, random);
+    assert!(challenge.len() == 1 && challenge[0].len() == 63);
+    let waiting = discovery.five.waiting.get_mut(&(from, a)).unwrap();
+    waiting.1[25..37].copy_from_slice(&hex("0102030405060708090a0b0c"));
+    let (mut masked, b_name) = (waiting.1.clone(), b);
+    Ctr::new(Aes::new(&b_name[..16]).unwrap(), [0; 16]).apply(&mut masked[16..]);
+    assert_eq!(masked, all["five-challenge"]);
+    // A Pong, and no Ping of ours, as the record there has another address.
+    let answers = discovery.answer_five(&all["five-handshake"], from, NOW, random);
+    assert_eq!(answers.len(), 1);
+    // The challenge is used up.
+    assert!(discovery.answer_five(&all["five-handshake"], from, NOW, random).is_empty());
+}
+
+/// A node that asks by v5.
+struct Five {
+    key: SecretKey,
+    /// Of the proof that it has that key.
+    signer: SecretKey,
+    from: SocketAddrV4,
+    name: [u8; 32],
+    /// Its own and the other side's.
+    keys: [[u8; 16]; 2],
+    count: u32,
+}
+
+const SEEDS: &str = "no two calls of random are alike";
+
+impl Five {
+    fn new(number: u32, address: [u8; 4], port: u16) -> Five {
+        let Asking { key, from } = Asking::new(number, address, port);
+        Five { name: keccak256(&key.public().to_x_y()), signer: key.clone(), key, from, keys: [[0; 16]; 2], count: 0 }
+    }
+
+    fn start(&mut self, kind: u8, rest: &[u8]) -> Vec<u8> {
+        self.count += 1;
+        let size = (32 + rest.len() as u16).to_be_bytes();
+        [&[7; 16], &b"discv5\0\x01"[..], &[kind], &[0; 8], &self.count.to_be_bytes(), &size, &self.name, rest].concat()
+    }
+
+    fn sealed(&self, mut start: Vec<u8>, message: &[u8]) -> Vec<u8> {
+        let sealed = seal_gcm(&self.keys[0], start[25..37].try_into().unwrap(), &start, message);
+        Ctr::new(Aes::new(&keccak256(&key(7).public().to_x_y())[..16]).unwrap(), [7; 16]).apply(&mut start[16..]);
+        [start, sealed].concat()
+    }
+
+    /// What it sends by its session, if it has one.
+    fn send(&mut self, to: &mut Discovery, message: &[u8], now: u64) -> Vec<Vec<u8>> {
+        let start = self.start(0, &[]);
+        let packet = self.sealed(start, message);
+        self.give(to, &packet, now)
+    }
+
+    fn give(&self, to: &mut Discovery, packet: &[u8], now: u64) -> Vec<Vec<u8>> {
+        let mut seed = keccak256(&[SEEDS.as_bytes(), packet].concat());
+        to.answer_five(packet, self.from, now, || {
+            seed = keccak256(&seed);
+            Some(seed)
+        })
+    }
+
+    fn unmasked(&self, packet: &[u8], length: usize) -> Vec<u8> {
+        let mut start = packet[..length].to_vec();
+        Ctr::new(Aes::new(&self.name[..16]).unwrap(), packet[..16].try_into().unwrap()).apply(&mut start[16..]);
+        start
+    }
+
+    /// Answers a challenge with a message. `record` is what it says of itself.
+    fn handshake(&mut self, challenge: &[u8], record: &[u8], message: &[u8]) -> Vec<u8> {
+        let (challenge, ephemeral, other) = (self.unmasked(challenge, 63), key(9), key(7).public());
+        let (theirs, public) = (keccak256(&other.to_x_y()), ephemeral.public().to_bytes());
+        let mut proof = Sha256::new();
+        proof.update(&[b"discovery v5 identity proof", &challenge[..], &public, &theirs].concat());
+        let secret = hkdf_extract(&challenge, &ephemeral.shared_point(&other).to_bytes());
+        let keys = hkdf_expand(&secret, &[b"discovery v5 key agreement", &keccak256(&self.key.public().to_x_y())[..], &theirs].concat(), 32).unwrap();
+        self.keys = [*keys.first_chunk().unwrap(), *keys.last_chunk().unwrap()];
+        let start = self.start(2, &[&[64, 33], &self.signer.sign(&proof.finish())[..], &public, record].concat());
+        self.sealed(start, message)
+    }
+
+    fn record(&self, at: SocketAddrV4) -> Vec<u8> {
+        Discovery::new(self.key.clone(), at).record
+    }
+
+    /// The type and the items of an answer.
+    fn read(&self, packet: &[u8]) -> (u8, Vec<u8>) {
+        let start = self.unmasked(packet, 71);
+        let message = open_gcm(&self.keys[1], start[25..37].try_into().unwrap(), &start, &packet[71..]).unwrap();
+        (message[0], message[1..].to_vec())
+    }
+
+    /// All until this side has answered our Ping.
+    fn join(&mut self, to: &mut Discovery, now: u64) {
+        let challenge = self.send(to, PING_7, now);
+        let packet = self.handshake(&challenge[0], &self.record(self.from), PING_7);
+        let answers = self.give(to, &packet, now);
+        assert_eq!(answers.len(), 2);
+        let (kind, ping) = self.read(&answers[1]);
+        assert!(kind == 1 && ping.len() == 11);
+        let pong = [&[2, 0xd0], &ping[1..10], &[1, 0x84, 8, 8, 8, 8, 0x80]].concat();
+        assert!(self.send(to, &pong, now).is_empty());
+    }
+
+    /// The names at these distances.
+    fn find(&mut self, to: &mut Discovery, distances: &[u64], now: u64) -> Option<Vec<[u8; 32]>> {
+        let (mut items, mut all) = (Writer::new(), Writer::new());
+        distances.iter().for_each(|one| items.u64(*one));
+        all.string(&[7]);
+        all.list(items);
+        let answers = self.send(to, &[&[3], &list(all)[..]].concat(), now);
+        let answer = answers.first().filter(|answer| answer.len() > 63)?;
+        assert!(answers.len() == 1 && answer.len() <= MOST_PACKET);
+        let (kind, items) = self.read(answer);
+        let mut items = Reader::new(&items).list().unwrap();
+        assert_eq!((kind, items.string(), items.u64()), (4, Ok(&[7][..]), Ok(1)));
+        let (mut records, mut names) = (items.list().unwrap(), Vec::new());
+        while !records.is_at_end() {
+            let record = read_record(records.string_or_list().unwrap()).unwrap();
+            names.push(keccak256(&PublicKey::from_bytes(&record.key).unwrap().to_x_y()));
+        }
+        Some(names)
+    }
+}
+
+/// [7, 1]
+const PING_7: &[u8] = &[1, 0xc2, 7, 1];
+
+#[test]
+fn a_session_of_discovery_5() {
+    let (mut own, mut one) = (discovery(), Five::new(1, [9, 9, 9, 9], 30303));
+    let challenge = one.send(&mut own, PING_7, NOW);
+    // The same one again while it waits, for two seconds.
+    assert!(one.send(&mut own, PING_7, NOW + 1) == challenge && one.send(&mut own, PING_7, NOW + 2) != challenge);
+    let challenge = one.send(&mut own, PING_7, NOW + 2);
+    let good = one.handshake(&challenge[0], &one.record(one.from), PING_7);
+    // Anything wrong in it costs the challenge, also from that address alone.
+    let mut bad = good.clone();
+    bad[90] ^= 1;
+    assert!(one.give(&mut own, &bad, NOW + 2).is_empty() && one.give(&mut own, &good, NOW + 2).is_empty());
+    assert!(one.send(&mut own, PING_7, NOW + 2) != challenge);
+    // A record with another key, and one whose signature is wrong.
+    let other = Five::new(2, [9, 9, 9, 9], 30303);
+    let mut wrong = one.record(one.from);
+    wrong[10] ^= 1;
+    for record in [other.record(one.from), wrong, Vec::new()] {
+        let challenge = one.send(&mut own, PING_7, NOW + 2);
+        let packet = one.handshake(&challenge[0], &record, PING_7);
+        assert!(one.give(&mut own, &packet, NOW + 2).is_empty());
+    }
+    // All is right but the key behind the proof, or the name.
+    let (signer, name) = (one.signer.clone(), one.name);
+    for (signer, name) in [(other.key.clone(), name), (signer.clone(), other.name)] {
+        (one.signer, one.name) = (signer, name);
+        let challenge = one.send(&mut own, PING_7, NOW + 2);
+        let packet = one.handshake(&challenge[0], &one.record(one.from), PING_7);
+        assert!(one.give(&mut own, &packet, NOW + 2).is_empty());
+    }
+    (one.signer, one.name) = (signer, name);
+    one.join(&mut own, NOW + 2);
+    let answers = one.send(&mut own, PING_7, NOW + 2);
+    // [7, 1, 9.9.9.9, 30303]
+    assert_eq!((answers.len(), one.read(&answers[0])), (1, (2, vec![0xca, 7, 1, 0x84, 9, 9, 9, 9, 0x82, 0x76, 0x5f])));
+    let answers = one.send(&mut own, &[5, 0xc6, 7, 0x81, 0x99, 0x82, 1, 2], NOW + 2);
+    assert_eq!(one.read(&answers[0]), (6, vec![0xc2, 7, 0x80]));
+    // Nine bytes of an id, answers that nobody asked for, more items, and another type.
+    for bad in [&[1, 0xcb, 0x89, 1, 2, 3, 4, 5, 6, 7, 8, 9, 1][..], &[4, 0xc3, 7, 1, 0xc0], &[6, 0xc2, 7, 7], &[1, 0xc3, 7, 1, 1], &[1, 0xc2, 7, 1, 1], &[9, 0xc2, 7, 1], &[1]] {
+        assert!(one.send(&mut own, bad, NOW + 2).is_empty());
+    }
+    // From elsewhere the same session gets a challenge, and here too when it is over.
+    let here = one.from;
+    one.from = SocketAddrV4::new(Ipv4Addr::new(9, 9, 9, 8), 30303);
+    assert_eq!(one.send(&mut own, PING_7, NOW + 2)[0].len(), 63);
+    one.from = here;
+    assert!(one.send(&mut own, PING_7, NOW + 601)[0].len() > 63 && one.send(&mut own, PING_7, NOW + 602)[0].len() == 63);
+    // No packet of v4, and none that isn't masked for this node.
+    assert!(one.give(&mut own, &[0; 100], NOW).is_empty() && one.give(&mut own, &vec![0; MOST_PACKET + 1], NOW).is_empty());
+}
+
+/// A node is named once it has answered from where its record says that it is.
+#[test]
+fn nodes_of_discovery_5() {
+    let (mut own, ours) = (discovery(), keccak256(&key(7).public().to_x_y()));
+    let mut asking = Five::new(1, [9, 9, 9, 1], 30303);
+    let challenge = asking.send(&mut own, PING_7, NOW);
+    // Its record has another port, so it gets no Ping and isn't named.
+    let packet = asking.handshake(&challenge[0], &asking.record(SocketAddrV4::new(*asking.from.ip(), 1)), PING_7);
+    assert_eq!(asking.give(&mut own, &packet, NOW).len(), 1);
+    let all: Vec<u64> = (0..=256).collect();
+    assert_eq!(asking.find(&mut own, &all, NOW), Some(vec![ours]));
+    assert_eq!((asking.find(&mut own, &[1, 300], NOW), asking.find(&mut own, &[], NOW)), (Some(vec![]), Some(vec![])));
+    let mut silent = Five::new(2, [9, 9, 9, 2], 30303);
+    let challenge = silent.send(&mut own, PING_7, NOW);
+    let packet = silent.handshake(&challenge[0], &silent.record(silent.from), PING_7);
+    assert_eq!(silent.give(&mut own, &packet, NOW).len(), 2);
+    // An answer to another Ping is none.
+    assert!(silent.send(&mut own, &[2, 0xd0, 0x88, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x84, 8, 8, 8, 8, 7], NOW).is_empty());
+    assert_eq!(asking.find(&mut own, &all[1..], NOW), Some(vec![]));
+    let mut others: Vec<Five> = (3..20).map(|number| Five::new(number, [9, 9, 9, 3], number as u16)).collect();
+    others.iter_mut().enumerate().for_each(|(at, one)| one.join(&mut own, NOW + 10 * at as u64));
+    let now = NOW + 170;
+    // Each at its distance, which halves the nodes from 256 down. The first of 17 from one address is gone.
+    for (at, one) in others.iter().enumerate() {
+        let bits = (0..256).position(|bit| (one.name[bit / 8] ^ ours[bit / 8]) >> (7 - bit % 8) & 1 == 1).unwrap();
+        let found = asking.find(&mut own, &[256 - bits as u64], now + at as u64).unwrap();
+        assert!(found.contains(&one.name) == (at > 0) || found.len() > 7, "{at}");
+    }
+    // As many as fit.
+    assert!(asking.find(&mut own, &all, now + 20).unwrap().len() > 7);
+    assert!(others[1].send(&mut own, PING_7, now + 20)[0].len() > 63 && others[0].send(&mut own, PING_7, now + 20)[0].len() == 63);
+}
+
+/// Each name once and in order, and a value of any kind behind one that isn't known.
+#[test]
+fn records_are_read() {
+    let record = |names: &[&[u8]], scheme: &[u8]| {
+        let mut items = Writer::new();
+        items.string(&[1; 64]);
+        items.u64(1);
+        for name in names {
+            items.string(name);
+            match *name {
+                b"id" => items.string(scheme),
+                b"ip" => items.string(&[9; 4]),
+                b"secp256k1" => items.string(&[2; 33]),
+                b"udp" => items.u64(7),
+                _ => items.list(Writer::new()),
+            }
+        }
+        list(items)
+    };
+    let all: [&[u8]; 5] = [b"id", b"ip", b"more", b"secp256k1", b"udp"];
+    assert!(read_record(&record(&all, b"v4")).is_ok() && read_record(&record(&all[..4], b"v4")).is_ok());
+    assert!([record(&all, b"v5"), record(&all[..3], b"v4"), record(&all[1..], b"v4")].iter().all(|bad| read_record(bad).is_err()));
+    assert!([[0, 0, 3], [1, 0, 3]].iter().all(|order| read_record(&record(&order.map(|at| all[at]), b"v4")).is_err()));
+    let good = record(&all, b"v4");
+    assert!((0..good.len()).all(|end| read_record(&good[..end]).is_err()) && read_record(&[&good[..], &[0]].concat()).is_err());
+}
+
+#[test]
+fn challenges_have_a_most_number() {
+    let mut own = discovery();
+    for number in 1..=65u32 {
+        let mut one = Five::new(number, [9, 9, 9, number as u8], 30303);
+        assert_eq!(one.send(&mut own, PING_7, NOW).len(), 1);
+        assert_eq!(own.five.waiting.len(), number.min(64) as usize);
+    }
+    // 40 to one address, and 320 to all, with those of v4.
+    let mut one = Five::new(1, [8, 8, 8, 8], 30303);
+    assert_eq!((0..50).filter(|_| !one.send(&mut own, PING_7, NOW + 10).is_empty()).count(), 40);
+    let count = (0..300).filter(|number| !Five::new(1, [7, 7, (number / 200) as u8, (number % 200) as u8], 30303).send(&mut own, PING_7, NOW + 10).is_empty()).count();
+    assert_eq!(count, 280);
 }

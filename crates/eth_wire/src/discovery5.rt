@@ -1,0 +1,326 @@
+//! Node Discovery v5.1 as functions without input or output, for IPv4, on the socket of v4. It only answers, and looks for nobody. Written from the
+//! devp2p specification.
+//!
+//! Who has no session gets a challenge and nothing else. An attempt to answer that takes the challenge away before anything is checked, so each costs the
+//! other side a new one. Only a node that has answered our own Ping where its record says that it is gets named to others.
+
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, SocketAddrV4};
+
+use crypto::{hkdf_expand, hkdf_extract, keccak256, Sha256};
+use profile::rlp::{Reader, RlpError, Writer};
+use profile::Hash;
+use secp::PublicKey;
+
+use crate::aes::{open, seal};
+use crate::discovery::{make_room, Discovery, MOST_NODES, MOST_PACKET};
+use crate::message::list;
+use crate::{Aes, Ctr};
+
+const VERSION: &[u8; 8] = b"discv5\0\x01";
+/// The start of the counter, and then the kind, the nonce and the length of what follows: a node's name, and more in a handshake.
+const START: usize = 16;
+const KIND: usize = START + 8;
+const NONCE: usize = KIND + 1;
+const LENGTH: usize = NONCE + 12;
+const NAME: usize = LENGTH + 2;
+const NAMED: usize = NAME + 32;
+/// Two lengths of a byte each, the signature, the key and the record.
+const SIGNED: usize = NAMED + 2;
+const KEY: usize = SIGNED + 64;
+const RECORD: usize = KEY + 33;
+
+const MESSAGE: u8 = 0;
+const CHALLENGE: u8 = 1;
+const HANDSHAKE: u8 = 2;
+
+const PING: u8 = 1;
+const PONG: u8 = 2;
+const FIND: u8 = 3;
+const NODES: u8 = 4;
+const TALK: u8 = 5;
+const TALKED: u8 = 6;
+
+/// EIP-778.
+const MOST_RECORD: usize = 300;
+/// How many bytes of records fit into one packet with all else.
+const MOST_RECORDS: usize = 1170;
+/// How many challenges wait, and how many seconds for.
+const MOST_WAITING: usize = 64;
+const WAIT: u64 = 2;
+/// How many seconds a session lasts.
+const SESSION: u64 = 600;
+
+/// From where, and the name.
+type Place = (SocketAddrV4, Hash);
+
+struct Session {
+    until: u64,
+    /// Theirs and ours.
+    keys: [[u8; 16]; 2],
+    /// Nothing if it says another address.
+    record: Vec<u8>,
+    /// Our Ping, until it is answered.
+    ping: Option<[u8; 8]>,
+}
+
+#[derive(Default)]
+pub(crate) struct Five {
+    /// Each with what was sent, before it was masked.
+    pub(crate) waiting: BTreeMap<Place, (u64, Vec<u8>)>,
+    sessions: BTreeMap<Place, Session>,
+}
+
+/// What a request or an answer says behind its id.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum Said {
+    Ping,
+    Pong,
+    /// At which distances.
+    Find(Vec<u64>),
+    Talk,
+}
+
+/// A record as it was signed: the signature, and the rest as a list.
+pub(crate) struct Record<'a> {
+    signature: [u8; 64],
+    content: &'a [u8],
+    pub(crate) key: [u8; 33],
+    at: Option<(Ipv4Addr, u16)>,
+}
+
+/// Where the message begins, if the start is that of a message or a handshake. It was unmasked.
+#[total]
+pub(crate) fn message_at(packet: &[u8]) -> Option<usize> {
+    if packet.len() < NAMED || packet.len() > MOST_PACKET || packet[START..KIND] != VERSION[..] {
+        return None;
+    }
+    let length = packet[LENGTH] as usize * 256 + packet[LENGTH + 1] as usize;
+    let end = NAME + length;
+    let is_good = match packet[KIND] {
+        MESSAGE => end == NAMED,
+        HANDSHAKE => end > RECORD && end <= RECORD + MOST_RECORD && end <= packet.len() && packet[NAMED] == 64 && packet[NAMED + 1] == 33,
+        _ => false,
+    };
+    is_good.then_some(end)
+}
+
+#[total]
+pub(crate) fn read(message: &[u8]) -> Result<(Vec<u8>, Said), RlpError> {
+    if message.is_empty() {
+        return Err(RlpError::Truncated);
+    }
+    let mut all = Reader::new(&message[1..]);
+    let mut items = all.list()?;
+    all.finish()?;
+    let id = items.string()?;
+    if id.len() > 8 {
+        return Err(RlpError::Size);
+    }
+    let said = match message[0] {
+        PING => {
+            items.u64()?;
+            Said::Ping
+        }
+        PONG => {
+            items.u64()?;
+            items.string()?;
+            items.u64()?;
+            Said::Pong
+        }
+        FIND => {
+            let (mut those, mut distances) = (items.list()?, Vec::new());
+            while !those.is_at_end() {
+                distances.push(those.u64()?);
+            }
+            Said::Find(distances)
+        }
+        TALK => {
+            items.string()?;
+            items.string()?;
+            Said::Talk
+        }
+        _ => return Err(RlpError::Kind),
+    };
+    items.finish()?;
+    Ok((id.to_vec(), said))
+}
+
+/// The names have to rise. Those that aren't known here may have any value.
+#[total]
+pub(crate) fn read_record(bytes: &[u8]) -> Result<Record<'_>, RlpError> {
+    let mut all = Reader::new(bytes);
+    let mut items = all.list()?;
+    all.finish()?;
+    let signature = items.array()?;
+    let content = items.rest();
+    items.u64()?;
+    let (mut last, mut is_v4, mut key, mut ip, mut port): (&[u8], bool, Option<[u8; 33]>, Option<[u8; 4]>, Option<u16>) = (&[], false, None, None, None);
+    while !items.is_at_end() {
+        let name = items.string()?;
+        if name <= last {
+            return Err(RlpError::NotShortest);
+        }
+        last = name;
+        match name {
+            b"id" => is_v4 = items.string()? == b"v4",
+            b"ip" => ip = Some(items.array()?),
+            b"secp256k1" => key = Some(items.array()?),
+            b"udp" => port = Some(u16::try_from(items.u64()?).map_err(|_| RlpError::Size)?),
+            _ => drop(items.string_or_list()?),
+        }
+    }
+    let key = key.filter(|_| is_v4).ok_or(RlpError::Kind)?;
+    Ok(Record { signature, content, key, at: ip.zip(port).map(|(ip, port)| (Ipv4Addr::from(ip), port)) })
+}
+
+/// The name of a node with this key.
+fn name_of(key: &PublicKey) -> Hash {
+    keccak256(&key.to_x_y())
+}
+
+/// Masks the start of a packet to this node, or takes that away, which is the same.
+fn mask(start: &mut [u8], to: &Hash) {
+    let (counter, rest) = start.split_at_mut(START);
+    Ctr::new(Aes::new(&to[..16]).unwrap(), (&*counter).try_into().unwrap()).apply(rest);
+}
+
+/// The logarithm of the distance, which is 0 from a node to itself.
+fn distance(one: &Hash, other: &Hash) -> u64 {
+    let same = one.iter().zip(other).take_while(|(one, other)| one == other).count();
+    if same == 32 { 0 } else { (8 * (32 - same)) as u64 - (one[same] ^ other[same]).leading_zeros() as u64 }
+}
+
+/// The session of someone that has answered this challenge with its signature.
+fn agree(own: &Discovery, challenge: &[u8], start: &[u8], from: &SocketAddrV4, until: u64, ping: [u8; 8]) -> Option<Session> {
+    let (ephemeral, bytes) = (&start[KEY..RECORD], &start[RECORD..]);
+    let record = read_record(bytes).ok()?;
+    let (key, other) = (PublicKey::from_bytes(&record.key)?, PublicKey::from_bytes(ephemeral.try_into().ok()?)?);
+    let (theirs, ours) = (name_of(&key), name_of(&own.key.public()));
+    let mut content = Writer::new();
+    content.encoded(record.content);
+    let mut proof = Sha256::new();
+    [b"discovery v5 identity proof", challenge, ephemeral, &ours].iter().for_each(|part| proof.update(part));
+    if theirs != start[NAME..NAMED] || !key.verify(&keccak256(&list(content)), &record.signature) || !key.verify(&proof.finish(), start[SIGNED..KEY].try_into().ok()?) {
+        return None;
+    }
+    let secret = hkdf_extract(challenge, &own.key.shared_point(&other).to_bytes());
+    let keys = hkdf_expand(&secret, &[b"discovery v5 key agreement", &theirs[..], &ours].concat(), 32)?;
+    let is_there = record.at == Some((*from.ip(), from.port()));
+    Some(Session { until, keys: [*keys.first_chunk()?, *keys.last_chunk()?], record: if is_there { bytes.to_vec() } else { Vec::new() }, ping: Some(ping) })
+}
+
+impl Discovery {
+    /// The same as `answer` for a packet of v5. Each call of `random` gives other bytes, or nothing if there are none.
+    pub fn answer_five(&mut self, packet: &[u8], from: SocketAddrV4, now: u64, random: impl FnMut() -> Option<[u8; 32]>) -> Vec<Vec<u8>> {
+        self.try_five(packet, from, now, random).unwrap_or_default()
+    }
+
+    fn try_five(&mut self, packet: &[u8], from: SocketAddrV4, now: u64, mut random: impl FnMut() -> Option<[u8; 32]>) -> Option<Vec<Vec<u8>>> {
+        if packet.len() < NAMED || packet.len() > MOST_PACKET {
+            return None;
+        }
+        let ours = name_of(&self.key.public());
+        let mut start = packet.to_vec();
+        mask(&mut start, &ours);
+        let end = message_at(&start)?;
+        start.truncate(end);
+        let (nonce, sealed) = (*start[NONCE..].first_chunk::<12>()?, &packet[end..]);
+        let place = (from, *start[NAME..].first_chunk::<32>()?);
+        self.five.sessions.retain(|_, session| now < session.until);
+        self.five.waiting.retain(|_, (until, _)| now < *until);
+
+        let is_new = start[KIND] == HANDSHAKE;
+        let message = if is_new {
+            let (_, challenge) = self.five.waiting.remove(&place)?;
+            let session = agree(self, &challenge, &start, &from, now + SESSION, *random()?.first_chunk()?)?;
+            let message = open(&session.keys[0], &nonce, &start, sealed)?;
+            make_room(&mut self.five.sessions, &place, MOST_NODES, |session| session.until);
+            self.five.sessions.insert(place, session);
+            message
+        } else {
+            match self.five.sessions.get(&place).and_then(|session| open(&session.keys[0], &nonce, &start, sealed)) {
+                Some(message) => message,
+                None => return self.challenge(place, &nonce, now, random),
+            }
+        };
+        let (id, said) = read(&message).ok()?;
+        if said == Said::Pong {
+            let session = self.five.sessions.get_mut(&place)?;
+            session.ping = session.ping.filter(|ping| ping[..] != id);
+            return None;
+        }
+        if !self.may_send(*from.ip(), 0, now) {
+            return None;
+        }
+        let mut items = Writer::new();
+        items.string(&id);
+        let kind = match said {
+            Said::Find(distances) => {
+                items.u64(1);
+                items.list(self.at_distances(&ours, &distances));
+                NODES
+            }
+            Said::Talk => {
+                items.string(&[]);
+                TALKED
+            }
+            _ => {
+                items.u64(1);
+                items.string(&from.ip().octets());
+                items.u64(from.port() as u64);
+                PONG
+            }
+        };
+        let mut answers = vec![self.sealed(&place, &ours, kind, items, &mut random)?];
+        if is_new && !self.five.sessions[&place].record.is_empty() && self.may_send(*from.ip(), 1, now) {
+            let mut items = Writer::new();
+            items.string(&self.five.sessions[&place].ping?);
+            items.u64(1);
+            answers.push(self.sealed(&place, &ours, PING, items, &mut random)?);
+        }
+        Some(answers)
+    }
+
+    /// The same one again while it waits, as the other side may have sent more than one message.
+    fn challenge(&mut self, place: Place, nonce: &[u8; 12], now: u64, mut random: impl FnMut() -> Option<[u8; 32]>) -> Option<Vec<Vec<u8>>> {
+        if !self.may_send(*place.0.ip(), 1, now) {
+            return None;
+        }
+        if !self.five.waiting.contains_key(&place) {
+            let random = random()?;
+            // The number 0 of a record asks for the whole one.
+            let challenge = [&random[..16], VERSION, &[CHALLENGE], nonce, &[0, 24], &random[16..], &[0; 8]].concat();
+            make_room(&mut self.five.waiting, &place, MOST_WAITING, |(until, _)| *until);
+            self.five.waiting.insert(place, (now + WAIT, challenge));
+        }
+        let mut packet = self.five.waiting[&place].1.clone();
+        mask(&mut packet, &place.1);
+        Some(vec![packet])
+    }
+
+    /// Records as far as there is room, and the own one for the distance 0.
+    fn at_distances(&self, ours: &Hash, distances: &[u64]) -> Writer {
+        let (mut records, mut size) = (Writer::new(), 0);
+        let own = distances.contains(&0).then_some(&self.record);
+        let others = self.five.sessions.iter().filter(|((_, name), session)| session.ping.is_none() && distances.contains(&distance(name, ours)));
+        for record in own.into_iter().chain(others.map(|(_, session)| &session.record)) {
+            size += record.len();
+            if size > MOST_RECORDS {
+                break;
+            }
+            records.encoded(record);
+        }
+        records
+    }
+
+    fn sealed(&self, place: &Place, ours: &Hash, kind: u8, items: Writer, random: &mut impl FnMut() -> Option<[u8; 32]>) -> Option<Vec<u8>> {
+        let random = random()?;
+        let nonce = *random[16..].first_chunk::<12>()?;
+        let mut packet = [&random[..16], VERSION, &[MESSAGE], &nonce, &[0, 32], ours].concat();
+        let sealed = seal(&self.five.sessions.get(place)?.keys[1], &nonce, &packet, &[&[kind], &list(items)[..]].concat());
+        mask(&mut packet, &place.1);
+        packet.extend_from_slice(&sealed);
+        Some(packet)
+    }
+}
