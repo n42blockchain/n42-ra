@@ -1,9 +1,11 @@
-//! Ethereum's own state tests. They run only if `ETHEREUM_TESTS` names what `tools/make-ethereum-tests.sh` wrote.
+//! Ethereum's tests of single transactions by the rules of the own chain, which are Osaka's and then Amsterdam's. They run only if `ETHEREUM_TESTS`
+//! names what `tools/make-ethereum-tests.sh` wrote. If `OWN_RESULTS` names a folder, each result goes there as a line, to compare it with other clients:
+//! `LC_ALL=C sort` of all files there has to be the same.
 
 use std::collections::BTreeMap;
+use std::fmt::Write;
 use std::fs::read_to_string;
 use std::sync::Arc;
-use std::time::Instant;
 
 use crypto::keccak256;
 use evm::Log;
@@ -11,7 +13,7 @@ use profile::account::Account;
 use profile::number::{hex_digit, U256};
 use profile::{Address, Hash};
 
-use crate::block::{transact, Block, BlockGas, Places, Refusal};
+use crate::block::{head_of, rules_of, transact, Block, BlockGas, Places, Refusal};
 use crate::transaction::Transaction;
 use crate::world::{to_word, World};
 
@@ -66,8 +68,9 @@ pub fn add(world: &mut World, words: &[&str]) {
     }
 }
 
-/// What came of a test: "ok", or why it couldn't run, or what is wrong.
-fn check(lines: &[Vec<&str>]) -> Result<String, String> {
+/// What came of a test, its gas, and the root of the state after it. Then what isn't as the test says.
+/// On the own chain the slot is the block's number, and `PREVRANDAO` is 0.
+fn check(lines: &[Vec<&str>], is_amsterdam: bool, slot: Option<u64>, random: Hash) -> (String, Option<String>) {
     let (mut world, mut after) = (World::empty(), World::empty());
     let (mut head, mut bytes) = (Vec::new(), Vec::new());
     let (mut refused, mut result) = (None, None);
@@ -92,7 +95,7 @@ fn check(lines: &[Vec<&str>]) -> Result<String, String> {
     let block = Block {
         chain: small(head[0]),
         has_falcon: false,
-        has_amsterdam: true,
+        has_amsterdam: is_amsterdam,
         parent: [0; 32],
         number: small(head[1]),
         time: small(head[2]),
@@ -100,50 +103,34 @@ fn check(lines: &[Vec<&str>]) -> Result<String, String> {
         gas_limit: small(head[4]),
         base_fee: number(head[5]),
         evidence_root: [0; 32],
-        random: hash(head[6]),
+        random,
         transactions: &[],
         rewards: &[],
     };
-    let head = evm::Block {
-        fork: evm::Amsterdam,
-        chain: block.chain,
-        number: block.number,
-        time: block.time,
-        maker: block.maker,
-        gas_limit: block.gas_limit,
-        base_fee: to_word(block.base_fee),
-        random: block.random,
-        slot: small(head[7]),
-        blob_price: evm::Word::ONE,
+    world.finish();
+    let mut head = head_of(&block);
+    head.slot = slot.unwrap_or(head.slot);
+    let read = Transaction::read_own(&[&bytes], block.chain, false).remove(0);
+    let ran = transact(&mut world, &block, &head, &mut BlockGas::default(), 0, read, &mut Places::new(), &mut None);
+    let what = match &ran {
+        Ok(receipt) => format!("{} {}", if receipt.is_good { "ok" } else { "revert" }, receipt.gas_used),
+        Err(_) => "refused 0".to_string(),
     };
-    let ran = transact(&mut world, &block, &head, &mut BlockGas::default(), 0, Transaction::read(&bytes, block.chain), &mut Places::new(), &mut None);
-    match (ran, refused) {
-        (Err(Refusal::NotSupported(what)), _) => return Ok(format!("not supported: {what}")),
-        (Err(Refusal::Transaction(_, reason)), Some(expected)) => return Ok(format!("{reason:?} for {expected}")),
-        (Err(_), None) if bytes[0] == 3 => return Ok("not supported: blobs".to_string()),
-        (Err(refusal), _) => return Err(format!("{refusal:?}")),
-        (Ok(_), Some(expected)) => return Err(format!("ran instead of {expected}")),
-        (Ok(receipt), None) => {
-            let (is_good, gas) = result.unwrap();
-            if (receipt.is_good, receipt.gas_used) != (is_good, gas) {
-                return Err(format!("{} with gas {}, not {is_good} with {gas}", receipt.is_good, receipt.gas_used));
-            }
-            if receipt.logs != logs {
-                return Err(format!("{} logs, not the {} expected", receipt.logs.len(), logs.len()));
-            }
-        }
-    }
-    match world.difference(&after) {
-        Some(difference) => Err(difference),
-        None => Ok("ok".to_string()),
-    }
+    let wrong = match (ran, refused) {
+        (Err(Refusal::Transaction(..)), Some(_)) => None,
+        (Err(refusal), _) => Some(format!("{refusal:?}")),
+        (Ok(_), Some(expected)) => Some(format!("ran instead of {expected}")),
+        (Ok(receipt), None) if Some((receipt.is_good, receipt.gas_used)) != result => Some(format!("{what}, not {result:?}")),
+        (Ok(receipt), None) => (receipt.logs != logs).then(|| format!("{} logs, not the {} expected", receipt.logs.len(), logs.len())),
+    };
+    let wrong = wrong.or_else(|| world.difference(&after));
+    (format!("{what} 0x{}", world.finish().0.iter().map(|byte| format!("{byte:02x}")).collect::<String>()), wrong)
 }
 
 fn run(part: usize) {
     let Ok(folder) = std::env::var("ETHEREUM_TESTS") else { return };
     let text = read_to_string(&format!("{folder}/{part}.txt")).unwrap();
-    let mut tally: BTreeMap<String, u64> = BTreeMap::new();
-    let mut bad = 0u64;
+    let (mut tally, mut out, mut bad) = (BTreeMap::<&str, u64>::new(), String::new(), 0u64);
     let mut name = "";
     let mut test: Vec<Vec<&str>> = Vec::new();
     for line in text.lines().chain(["test end"]) {
@@ -152,29 +139,55 @@ fn run(part: usize) {
             test.push(words);
             continue;
         }
-        // Those of other forks are for `eth_block`.
-        if test.first().is_some_and(|words| words[10] == "Amsterdam") {
-            let start = Instant::now();
-            let result = check(&test);
-            let took = start.elapsed().as_millis();
-            if took > 2_000 {
-                println!("slow {took} ms {name}");
-            }
-            match result {
-                Ok(what) => *tally.entry(what).or_insert(0) += 1,
-                Err(what) => {
-                    println!("bad {name}: {what}");
+        let fork = test.first().map_or("", |block| block[10]);
+        // The own chain has no blobs.
+        if ["Osaka", "Amsterdam"].contains(&fork) && !test.iter().any(|words| words[0] == "tx" && words[1].starts_with("03")) {
+            let (slot, random) = (Some(small(test[0][8])), hash(test[0][7]));
+            let run = |slot: Option<u64>, random: Hash| check(&test, fork == "Amsterdam", slot, random);
+            // Where only the own chain's slot or its `PREVRANDAO` changes the result, it is right with Ethereum's.
+            let (result, wrong) = run(None, [0; 32]);
+            let what = match wrong {
+                None if result.starts_with("refused") => "refused",
+                None => "ran",
+                Some(_) if run(slot, [0; 32]).1.is_none() => "has another slot",
+                Some(_) if run(None, random).1.is_none() => "has another PREVRANDAO",
+                Some(wrong) => {
+                    println!("bad {name}: {wrong}");
                     bad += 1;
+                    "is bad"
                 }
-            }
+            };
+            *tally.entry(what).or_insert(0) += 1;
+            let (name, at) = name.rsplit_once('/').unwrap();
+            let line = format!("tests/{name} {at} {result}");
+            // Any other result changes this sum.
+            let digest = keccak256(line.as_bytes());
+            *tally.entry("is the sum of 15 bits of each result").or_insert(0) += u64::from(u16::from_be_bytes([digest[0], digest[1]]) >> 1);
+            writeln!(out, "{line}").unwrap();
         }
         test.clear();
         name = words[1];
     }
     for (what, count) in &tally {
-        println!("tally {count} {what}");
+        println!("ethereum {count} own {what}");
     }
-    assert!(bad == 0 && tally["ok"] > 0, "{bad} are bad");
+    if let Ok(folder) = std::env::var("OWN_RESULTS") {
+        std::fs::write(&format!("{folder}/{part}.txt"), out).unwrap();
+    }
+    assert!(bad == 0, "{bad} are bad");
+}
+
+/// What a peer sends is read, or refused, as the tests say.
+#[test]
+fn transactions_alone() {
+    let Ok(folder) = std::env::var("ETHEREUM_TESTS") else { return };
+    let text = read_to_string(&format!("{folder}/alone.txt")).unwrap();
+    for line in text.lines().filter(|line| line.ends_with(" Osaka") || line.ends_with(" Amsterdam")) {
+        let words: Vec<&str> = line.split(' ').collect();
+        let read = Transaction::read_own(&[hex(words[1])], 1, false).remove(0).and_then(|one| one.check_by(rules_of(line.ends_with("Amsterdam")), U256::ZERO, u64::MAX).map(|_| one));
+        assert_eq!(read.as_ref().ok().map(|one| (one.hash, one.sender)), (words[2] == "-").then(|| (hash(words[3]), address(words[4]))), "{line}: {read:?}");
+        println!("ethereum 1 own alone {}", if read.is_ok() { "read" } else { "refused" });
+    }
 }
 
 #[test]
