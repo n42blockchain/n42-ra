@@ -13,7 +13,7 @@ use profile::json::{quoted, Json};
 use profile::number::{hex_digit, U256};
 use profile::rlp::Writer;
 use profile::trie::list_root;
-use profile::Hash;
+use profile::{Address, Hash};
 
 use crate::blobs::{self, Blob, CELLS};
 use crate::body::Block;
@@ -35,6 +35,13 @@ const BAD_PARAMETERS: i64 = -32602;
 const INTERNAL: i64 = -32603;
 /// So many bodies are given at once.
 const MOST_BODIES: usize = 1024;
+/// Nothing more is taken from peers when the pool has so many transactions, or so many bytes of them and their blobs.
+pub const MOST_POOLED: usize = 4096;
+const MOST_POOLED_BYTES: usize = 1 << 28;
+/// How many of one sender are taken from peers.
+const MOST_OF_ONE: u64 = MOST_POOLED as u64 / 2;
+/// A blob with its commitment and its proofs.
+const BLOB: usize = (1 << 17) + 48 + 48 * CELLS;
 /// The methods and their newest versions.
 const METHODS: [(&str, u8); 5] = [("newPayload", 5), ("forkchoiceUpdated", 4), ("getPayload", 6), ("getPayloadBodiesByHash", 2), ("getPayloadBodiesByRange", 2)];
 
@@ -64,6 +71,14 @@ enum Known {
     Bad(Hash, String),
 }
 
+/// Of the pool, so that it isn't counted again for each new one.
+#[derive(Default)]
+pub struct Held {
+    pub bytes: usize,
+    /// The next nonce of each sender, and what all of its transactions cost that can still run.
+    senders: BTreeMap<Address, (u64, U256)>,
+}
+
 pub struct Engine {
     pub rules: Rules,
     blocks: BTreeMap<Hash, Known>,
@@ -74,6 +89,7 @@ pub struct Engine {
     made: Vec<(String, BTreeMap<u8, String>)>,
     /// In the order in which they came, each with its bytes in a block.
     pub pool: Vec<(Transaction, Vec<u8>)>,
+    pub held: Held,
     /// Those of the pool whose nonce is used at the head, each with the first head where that was seen.
     used: BTreeMap<Hash, Hash>,
     /// The hashes of all that ever came into the pool, in this order.
@@ -94,7 +110,7 @@ impl Engine {
         let block = Block { header: first, transactions: Vec::new(), ommers: Vec::new(), withdrawals: Vec::new() };
         let ran = Ran { receipts: Vec::new(), requests: Vec::new(), access_list: Vec::new(), roots: Vec::new() };
         let blocks = BTreeMap::from([(head, Known::Good(Good { block, ran }))]);
-        Engine { rules, blocks, states: vec![(head, Arc::new(state))], head, safe: [0; 32], finalized: [0; 32], made: Vec::new(), pool: Vec::new(), used: BTreeMap::new(), arrived: Vec::new(), missing: None, waiting: None, blobs: BTreeMap::new() }
+        Engine { rules, blocks, states: vec![(head, Arc::new(state))], head, safe: [0; 32], finalized: [0; 32], made: Vec::new(), pool: Vec::new(), held: Held::default(), used: BTreeMap::new(), arrived: Vec::new(), missing: None, waiting: None, blobs: BTreeMap::new() }
     }
 
     /// The result of a method, as JSON.
@@ -167,7 +183,20 @@ impl Engine {
     }
 
     /// Takes a transaction into the pool, one of type 3 with its blobs.
-    pub fn send(&mut self, mut transaction: Vec<u8>) -> Result<Hash, Failure> {
+    pub fn send(&mut self, transaction: Vec<u8>) -> Result<Hash, Failure> {
+        self.add(transaction, false)
+    }
+
+    /// The same for one that anyone may have sent. Those of a sender have to follow each other, and it has to be able to pay them all together.
+    pub fn take_from_peer(&mut self, transaction: Vec<u8>) -> Result<Hash, Failure> {
+        self.add(transaction, true)
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.pool.len() >= MOST_POOLED || self.held.bytes >= MOST_POOLED_BYTES
+    }
+
+    fn add(&mut self, mut transaction: Vec<u8>, is_from_peer: bool) -> Result<Hash, Failure> {
         let (_, good) = self.chain(self.head).next().ok_or((INTERNAL, "no head".to_string()))?;
         let rules = self.rules.blobs_at(good.block.header.number, good.block.header.time);
         let (fork, mut blobs) = (rules.fork, Vec::new());
@@ -180,9 +209,12 @@ impl Engine {
         let read = read.and_then(|read| read.check_by(fork.rules(), U256::ZERO, u64::MAX).map(|_| read)).map_err(|error| (REFUSED, format!("{error:?}")))?;
         let hash = read.hash;
         if !self.pool.iter().any(|(other, _)| other.hash == hash) {
-            if read.nonce < self.state(self.head).world.account(&read.sender).nonce {
+            let account = self.state(self.head).world.account(&read.sender);
+            if read.nonce < account.nonce {
                 return Err((REFUSED, "nonce too low".to_string()));
             }
+            let (next, others) = self.held.senders.get(&read.sender).copied().unwrap_or((account.nonce, U256::ZERO));
+            let (mut others, next, mut place) = (others, next.max(account.nonce), None);
             // One that still waits gives way to another with its nonce that pays more.
             if let Some(at) = self.pool.iter().position(|(other, _)| (other.sender, other.nonce) == (read.sender, read.nonce)) {
                 let old = &self.pool[at].0;
@@ -190,8 +222,24 @@ impl Engine {
                 if !pays_more(read.tip, old.tip) || !pays_more(read.fee, old.fee) || read.blobs.fee.subtract(old.blobs.fee).is_none() {
                     return Err((REFUSED, "replacement transaction underpriced".to_string()));
                 }
-                self.pool.remove(at);
+                others = old.cost().and_then(|cost| others.subtract(cost)).unwrap_or(others);
+                place = Some(at);
             }
+            let cost = read.cost().and_then(|cost| others.add(cost));
+            if is_from_peer {
+                let can_pay = cost.is_some_and(|cost| !cost.is_zero() && account.balance.subtract(cost).is_some());
+                let wrong = [(self.is_full(), "the pool is full"), (!can_pay, "insufficient funds"), (read.nonce > next, "nonce too high"), (read.nonce - account.nonce >= MOST_OF_ONE, "too many of one sender")];
+                if let Some((_, what)) = wrong.into_iter().find(|(is_wrong, _)| *is_wrong) {
+                    return Err((REFUSED, what.to_string()));
+                }
+            }
+            if let Some(at) = place {
+                let (old, bytes) = self.pool.remove(at);
+                self.held.bytes -= size(&old, &bytes);
+                self.drop_blobs();
+            }
+            self.held.senders.insert(read.sender, (next + (read.nonce == next) as u64, cost.unwrap_or(others)));
+            self.held.bytes += size(&read, &transaction);
             self.blobs.extend(blobs);
             self.pool.push((read, transaction));
             self.arrived.push(hash);
@@ -501,6 +549,7 @@ impl Engine {
 
     /// Drops those of the pool whose nonce is used at the finalized block, and the blobs that none names. The state there may not be kept
     /// any more, so it goes by the heads that were seen. A nonce that is used after one block is so after all that follow it.
+    /// Those go too that their senders can't pay any more.
     fn clean(&mut self) {
         if !self.pool.is_empty() {
             let state = self.state(self.head);
@@ -510,8 +559,28 @@ impl Engine {
             let since = |hash: &Hash| self.used.get(hash).copied().filter(|since| open.contains(since) || self.is_before(since, &self.finalized)).unwrap_or(self.head);
             let (used, dropped): (BTreeMap<Hash, Hash>, BTreeMap<Hash, Hash>) = self.pool.iter().filter(is_used).map(|(one, _)| (one.hash, since(&one.hash))).partition(|(_, since)| open.contains(since));
             self.used = used;
-            self.pool.retain(|(one, _)| !dropped.contains_key(&one.hash));
+            let (mut held, mut unpaid, mut order) = (Held::default(), BTreeSet::new(), self.pool.iter().filter(|(one, _)| !dropped.contains_key(&one.hash)).collect::<Vec<_>>());
+            order.sort_by_key(|(one, _)| (one.sender, one.nonce));
+            for (one, bytes) in order {
+                let account = state.world.account(&one.sender);
+                if one.nonce >= account.nonce {
+                    let (next, others) = held.senders.entry(one.sender).or_insert((account.nonce, U256::ZERO));
+                    let Some(cost) = one.cost().and_then(|cost| others.add(cost)).filter(|cost| account.balance.subtract(*cost).is_some()) else {
+                        unpaid.insert(one.hash);
+                        continue;
+                    };
+                    (*next, *others) = (*next + (one.nonce == *next) as u64, cost);
+                }
+                held.bytes += size(one, bytes);
+            }
+            self.held = held;
+            self.pool.retain(|(one, _)| !dropped.contains_key(&one.hash) && !unpaid.contains(&one.hash));
         }
+        self.drop_blobs();
+    }
+
+    /// Those that none of the pool names.
+    fn drop_blobs(&mut self) {
         let named: BTreeSet<Hash> = self.pool.iter().flat_map(|(one, _)| one.blobs.hashes.iter().copied()).collect();
         self.blobs.retain(|hash, _| named.contains(hash));
     }
@@ -520,6 +589,11 @@ impl Engine {
     fn is_before(&self, first: &Hash, second: &Hash) -> bool {
         self.chain(*second).any(|(hash, _)| hash == *first)
     }
+}
+
+/// Of a transaction in the pool, with its blobs.
+fn size(one: &Transaction, bytes: &[u8]) -> usize {
+    bytes.len() + one.blobs.hashes.len() * BLOB
 }
 
 impl Status {

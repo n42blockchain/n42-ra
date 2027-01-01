@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crypto::{keccak256, sha256};
 use eth_block::blobs::{write, Blob};
-use eth_block::body::Block;
+use eth_block::body::{write_transactions, Block};
 use eth_block::engine::{field, list, Engine, Status};
 use eth_block::header::Header;
 use eth_block::run::{make, read_withdrawal, BUILDER_DEPOSITS, BUILDER_EXITS};
@@ -14,7 +14,7 @@ use eth_block::state::State;
 use execute::block::{CONSOLIDATIONS, WITHDRAWALS};
 use execute::transaction::Transaction;
 use eth_wire::blocks::{ask_headers, bodies, pooled, receipts, HeaderQuestion, Start, BODIES, GET_BODIES, GET_HEADERS};
-use eth_wire::eth::{ask, asked, news, status, Range, GET_POOLED, NEWS, POOLED, RANGE, STATUS};
+use eth_wire::eth::{ask, asked, news, status, Range, GET_POOLED, NEWS, POOLED, RANGE, STATUS, TRANSACTIONS};
 use eth_wire::message::{read, Message};
 use eth_wire::fork::{Chain, ForkId};
 use profile::Hash;
@@ -175,8 +175,10 @@ fn a_transaction_with_a_high_s_is_shown() {
 }
 
 /// Its first block is the same whatever the balance is.
+/// The keys 5 and 6 have enough for all tests.
 fn engine_with(balance: u64) -> Engine {
-    let text = r#"{"config":{"chainId":7,"terminalTotalDifficulty":0,"shanghaiTime":0},"gasLimit":"0x07270e00","alloc":{"00000000000000000000000000000000000000aa":{"balance":"BALANCE"}}}"#;
+    let rich = [5, 6].map(|byte| format!(r#"{}:{{"balance":"0xde0b6b3a7640000"}}"#, data(&address(byte)))).join(",");
+    let text = format!(r#"{{"config":{{"chainId":7,"terminalTotalDifficulty":0,"shanghaiTime":0}},"gasLimit":"0x07270e00","alloc":{{{rich},"00000000000000000000000000000000000000aa":{{"balance":"BALANCE"}}}}}}"#);
     let read = |balance: u64| genesis::read(&text.replace("BALANCE", &balance.to_string())).unwrap();
     Engine::new(read(1).0, read(1).1, read(balance).2)
 }
@@ -188,6 +190,11 @@ fn an_estimate_needs_no_more_than_the_gas_costs() {
         let answer = answers.answer(r#"{"jsonrpc":"2.0","id":1,"method":"eth_estimateGas","params":[{"from":"0x00000000000000000000000000000000000000aa","to":"0x00000000000000000000000000000000000000bb","maxFeePerGas":"0x77359400"}]}"#, None);
         assert!(answer.contains(expected), "{answer}");
     }
+}
+
+/// That of the key with these bytes.
+fn address(byte: u8) -> [u8; 20] {
+    *keccak256(&SecretKey::from_bytes(&[byte; 32]).unwrap().public().to_x_y()).last_chunk().unwrap()
 }
 
 /// A transfer as a block has it. It pays so much per unit of gas, and may name blobs and what it pays for them.
@@ -352,7 +359,7 @@ fn transactions_go_on_to_peers() {
     for (fork, proofs) in [(r#""cancunTime":0"#, 1), (r#""cancunTime":0,"pragueTime":0,"osakaTime":0"#, 128)] {
         let engine = || {
             let numbers = r#"{"target":3,"max":6,"baseFeeUpdateFraction":3338477}"#;
-            let (rules, header, state) = genesis::read(&format!(r#"{{"config":{{"chainId":7,"shanghaiTime":0,{fork},"blobSchedule":{{"cancun":{numbers},"prague":{numbers},"osaka":{numbers}}}}},"gasLimit":"0x07270e00","alloc":{{}}}}"#)).unwrap();
+            let (rules, header, state) = genesis::read(&format!(r#"{{"config":{{"chainId":7,"shanghaiTime":0,{fork},"blobSchedule":{{"cancun":{numbers},"prague":{numbers},"osaka":{numbers}}}}},"gasLimit":"0x07270e00","alloc":{{{}:{{"balance":"1000000000"}},{}:{{"balance":"1000000000"}}}}}}"#, data(&address(5)), data(&address(6)))).unwrap();
             Arc::new(Mutex::new(Engine::new(rules, header, state)))
         };
         let blob = Blob { blob: vec![0; 131_072], commitment: nothing.clone(), proof: nothing.repeat(proofs) };
@@ -458,6 +465,80 @@ fn the_pool_loses_what_a_final_block_used() {
     engine.pool.pop();
     assert_eq!(send(&mut engine, &whole), Err("nonce too low".to_string()));
     assert_eq!((engine.pool.len(), engine.arrived.len()), (1, 2));
+}
+
+/// Each of these may cost 10,000,000.
+#[test]
+fn what_peers_send_has_to_follow_and_to_be_paid() {
+    let (rules, header, state) = genesis::read(&format!(r#"{{"config":{{"chainId":7,"shanghaiTime":0}},"gasLimit":"0x07270e00","baseFeePerGas":"0x7","alloc":{{{}:{{"balance":"110000000"}},{}:{{"balance":"0xde0b6b3a7640000"}}}}}}"#, data(&address(5)), data(&address(6)))).unwrap();
+    let mut engine = Engine::new(rules, header, state);
+    let [poor, rich, other] = [5, 6, 7].map(|byte| SecretKey::from_bytes(&[byte; 32]).unwrap());
+    let give = |engine: &mut Engine, key: &SecretKey, nonce: u64, fee: u64| engine.take_from_peer(transfer(key, nonce, fee / 10, fee, None)).map(|_| ()).map_err(|(_, what)| what);
+    let refused = |what: &str| Err(what.to_string());
+    assert_eq!((give(&mut engine, &other, 0, 1), give(&mut engine, &other, 0, 0)), (refused("insufficient funds"), refused("insufficient funds")));
+    assert_eq!(give(&mut engine, &poor, 1, 100), refused("nonce too high"));
+    assert!((0..11).all(|nonce| give(&mut engine, &poor, nonce, 100).is_ok()));
+    assert_eq!(give(&mut engine, &poor, 11, 1), refused("insufficient funds"));
+    // In place of another one it costs only what it has more.
+    assert_eq!((give(&mut engine, &poor, 10, 110), engine.pool.len()), (refused("insufficient funds"), 11));
+
+    // A block with another first one leaves the sender with 89,000,000, which is enough for eight of the other ten.
+    let zero = data(&[0; 32]);
+    let mut call = |method: &str, parameters: String| engine.call(method, list(&parse(&format!("[{parameters}]")).unwrap()).unwrap()).unwrap();
+    call("testing_commitBlockV1", format!(r#"{{"timestamp":"0x1","prevRandao":{zero},"suggestedFeeRecipient":{},"withdrawals":[]}},[{}]"#, data(&[0; 20]), data(&transfer(&poor, 0, 1000, 1000, None))));
+    let head = data(&engine.head);
+    engine.call("engine_forkchoiceUpdatedV2", list(&parse(&format!(r#"[{{"headBlockHash":{head},"safeBlockHash":{zero},"finalizedBlockHash":{zero}}}]"#)).unwrap()).unwrap()).unwrap();
+    assert_eq!(engine.pool.iter().map(|(one, _)| one.nonce).collect::<Vec<u64>>(), (0..9).collect::<Vec<u64>>());
+    assert_eq!((give(&mut engine, &poor, 9, 100), give(&mut engine, &poor, 9, 1)), (refused("insufficient funds"), Ok(())));
+    assert_eq!((give(&mut engine, &poor, 9, 91), give(&mut engine, &poor, 9, 90)), (refused("insufficient funds"), Ok(())));
+    assert_eq!(engine.held.bytes, engine.pool.iter().map(|(_, bytes)| bytes.len()).sum::<usize>());
+
+    // One sender can't have all places.
+    let many = (0..2049).map(|nonce| transfer(&rich, nonce, 10, 100, None)).collect::<Vec<Vec<u8>>>();
+    let start = Instant::now();
+    let results = many.into_iter().map(|one| engine.take_from_peer(one).is_ok()).collect::<Vec<bool>>();
+    println!("2049 in a row took {:?}", start.elapsed());
+    assert!(results[..2048].iter().all(|is_good| *is_good) && !results[2048] && !engine.is_full());
+    // What comes by RPC has no such bound, but it counts.
+    for nonce in 2048..4086 {
+        assert!(!engine.is_full());
+        send(&mut engine, &transfer(&rich, nonce, 10, 100, None)).unwrap();
+    }
+    assert_eq!((engine.pool.len(), give(&mut engine, &poor, 10, 1)), (4096, refused("the pool is full")));
+}
+
+/// A connection to an engine, after Status. The answers are what the engine sends until it ends the connection.
+fn after(engine: &Arc<Mutex<Engine>>, act: impl FnOnce(&mut Peer<'_>)) -> Vec<Message> {
+    let own = start(engine.clone(), anywhere(), Vec::new()).unwrap();
+    let (key, at) = node(&own.enode).unwrap();
+    let (chain, until) = (chain(&engine.lock().unwrap()), Instant::now() + Duration::from_secs(20));
+    let range = Range { earliest: 0, latest: 0, hash: chain.genesis };
+    let mut peer = meet(&own, TcpStream::connect(at).unwrap(), Some(key), until).ok().unwrap();
+    peer.send_eth(STATUS, &status(69, &chain, &range, 0)).ok().unwrap();
+    act(&mut peer);
+    let mut answers = Vec::new();
+    while let Ok(message) = peer.next(until) {
+        answers.push(read(&message).ok().unwrap());
+    }
+    assert!(Instant::now() < until);
+    answers
+}
+
+/// Nobody asked for them. Those with blobs don't come so.
+#[test]
+fn whole_transactions_are_taken() {
+    let key = SecretKey::from_bytes(&[5; 32]).unwrap();
+    let engine = Arc::new(Mutex::new(engine_with(1)));
+    let all = [transfer(&key, 0, 10, 100, None), transfer(&key, 2, 10, 100, None), transfer(&key, 1, 10, 100, None), transfer(&key, 2, 10, 100, Some((9, vec![[1; 32]])))];
+    let end = after(&engine, |peer| peer.send_eth(TRANSACTIONS, &list_of(&all)).ok().unwrap()).pop();
+    assert_eq!(end, Some(Message::Disconnect(Some(2))));
+    assert_eq!(engine.lock().unwrap().pool.iter().map(|(one, _)| one.nonce).collect::<Vec<u64>>(), [0, 1]);
+}
+
+fn list_of(all: &[Vec<u8>]) -> Vec<u8> {
+    let mut whole = Writer::new();
+    whole.list(write_transactions(all));
+    whole.finish()
 }
 
 /// Each transaction is named by itself, and one that wasn't asked for isn't taken.
@@ -613,19 +694,8 @@ fn a_peer_has_to_keep_the_order() {
 /// A Disconnect says so before the connection ends.
 #[test]
 fn a_bad_range_ends_the_connection() {
-    let engine = Arc::new(Mutex::new(engine_with(1)));
-    let own = start(engine.clone(), anywhere(), Vec::new()).unwrap();
-    let (key, at) = node(&own.enode).unwrap();
-    let (chain, until) = (chain(&engine.lock().unwrap()), Instant::now() + Duration::from_secs(20));
-    let range = Range { earliest: 0, latest: 0, hash: chain.genesis };
-    let mut peer = meet(&own, TcpStream::connect(at).unwrap(), Some(key), until).ok().unwrap();
-    peer.send_eth(STATUS, &status(69, &chain, &range, 0)).ok().unwrap();
-    peer.send_eth(RANGE, &[&[0xe3, 9, 8, 0xa0][..], &[1; 32]].concat()).ok().unwrap();
-    let mut last = None;
-    while let Ok(message) = peer.next(until) {
-        last = Some(read(&message));
-    }
-    assert!(last == Some(Ok(Message::Disconnect(Some(2)))) && Instant::now() < until);
+    let end = after(&Arc::new(Mutex::new(engine_with(1))), |peer| peer.send_eth(RANGE, &[&[0xe3, 9, 8, 0xa0][..], &[1; 32]].concat()).ok().unwrap()).pop();
+    assert_eq!(end, Some(Message::Disconnect(Some(2))));
 }
 
 /// It asks something again and again, but doesn't answer.
