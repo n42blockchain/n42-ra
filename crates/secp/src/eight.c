@@ -47,14 +47,14 @@ INLINE F plus(F a, F b) {
     return carried(a);
 }
 
-// At most 1, and less than 2^256 + 2^76.
-INLINE F times(F a, F b) {
-    V t[11];
-    FOR(i, 11) t[i] = _mm512_setzero_si512();
-    FOR(i, 5) FOR(j, 5) {
-        t[i + j] = _mm512_madd52lo_epu64(t[i + j], a.at[i], b.at[j]);
-        t[i + j + 1] = _mm512_madd52hi_epu64(t[i + j + 1], a.at[i], b.at[j]);
-    }
+// Adds the product of two limbs to the ten limbs of a whole product.
+INLINE void add_product(V t[10], int i, V a, int j, V b) {
+    t[i + j] = _mm512_madd52lo_epu64(t[i + j], a, b);
+    t[i + j + 1] = _mm512_madd52hi_epu64(t[i + j + 1], a, b);
+}
+
+// What a whole product is modulo p: at most 1, and less than 2^256 + 2^76.
+INLINE F folded(V t[10]) {
     // 2^260 is 16 C. The upper half is below 2^260, so its limbs take all of it.
     F high, low;
     FOR(i, 5) high.at[i] = t[i + 5];
@@ -73,10 +73,52 @@ INLINE F times(F a, F b) {
     return carried(low);
 }
 
-// a to the power 2^squares, times b.
-IFMA static __attribute__((noinline)) F then(F a, int squares, F b) {
-    FOR(i, squares) a = times(a, a);
-    return times(a, b);
+INLINE F times(F a, F b) {
+    V t[10];
+    FOR(i, 10) t[i] = _mm512_setzero_si512();
+    FOR(i, 5) FOR(j, 5) add_product(t, i, a.at[i], j, b.at[j]);
+    return folded(t);
+}
+
+// The same as times(a, a). Two different limbs meet twice, so these products are made once and doubled, as in Drucker and
+// Gueron, "Fast modular squaring with AVX512IFMA" (ePrint 2018/335).
+INLINE F squared(F a) {
+    V t[10];
+    FOR(i, 10) t[i] = _mm512_setzero_si512();
+    FOR(i, 5) for (int j = i + 1; j < 5; j++) add_product(t, i, a.at[i], j, a.at[j]);
+    FOR(i, 10) t[i] = _mm512_slli_epi64(t[i], 1);
+    FOR(i, 5) add_product(t, i, a.at[i], i, a.at[i]);
+    return folded(t);
+}
+
+#define GROUPS 8 // of eight signatures each, at most, in one call
+
+// For each group a to the power 2^squares, times b. A group's next square has to wait for its last one, so the processor
+// works on the others meanwhile.
+IFMA static __attribute__((noinline)) void then(F *to, const F *a, int squares, const F *b, int groups) {
+    F power[GROUPS];
+    FOR(g, groups) power[g] = a[g];
+    FOR(i, squares) FOR(g, groups) power[g] = squared(power[g]);
+    FOR(g, groups) to[g] = times(power[g], b[g]);
+}
+
+// The power (p + 1) / 4, which is a square root if there is one. Its bits are 223 ones, 0, 22 ones, 0000, 11 and 00.
+IFMA static void roots(F *to, const F *a, const F *one, int groups) {
+    F two[GROUPS], three[GROUPS], of_22[GROUPS], of_44[GROUPS], some[GROUPS];
+    then(two, a, 1, a, groups);
+    then(three, two, 1, a, groups);
+    then(some, three, 3, three, groups);
+    then(some, some, 3, three, groups);
+    then(some, some, 2, two, groups);
+    then(of_22, some, 11, some, groups);
+    then(of_44, of_22, 22, of_22, groups);
+    then(some, of_44, 44, of_44, groups);
+    then(some, some, 88, some, groups);
+    then(some, some, 44, of_44, groups);
+    then(some, some, 3, three, groups);
+    then(some, some, 23, of_22, groups);
+    then(some, some, 6, two, groups);
+    then(to, some, 2, one, groups);
 }
 
 // The one number below p.
@@ -113,10 +155,10 @@ INLINE void to_words(F a, uint64_t out[4][8]) {
 
 // No y is 0, so z only becomes 0 if it was. Of the result, x and y are at most 10, and z 2.
 IFMA static __attribute__((noinline)) P doubled(P a) {
-    F yy = times(a.y, a.y), four = shifted(times(a.x, yy), 2), xx = times(a.x, a.x), slope = plus(xx, shifted(xx, 1));
+    F yy = squared(a.y), four = shifted(times(a.x, yy), 2), xx = squared(a.x), slope = plus(xx, shifted(xx, 1));
     P sum;
-    sum.x = minus(times(slope, slope), shifted(four, 1), 9);
-    sum.y = minus(times(slope, minus(four, sum.x, 11)), shifted(times(yy, yy), 3), 9);
+    sum.x = minus(squared(slope), shifted(four, 1), 9);
+    sum.y = minus(times(slope, minus(four, sum.x, 11)), shifted(squared(yy), 3), 9);
     sum.z = shifted(times(a.y, a.z), 1);
     return sum;
 }
@@ -124,15 +166,15 @@ IFMA static __attribute__((noinline)) P doubled(P a) {
 // z becomes 0 if both have the same x, and stays 0 if it was. Then the sum is wrong, and so is all that follows.
 // Of a and b, x and y are at most 11. Of the sum they are at most 5, and z 1. With `is_plain` the z of b is taken for 1.
 INLINE P added(P a, P b, bool is_plain) {
-    F aa = times(a.z, a.z), x = a.x, y = a.y, z = a.z;
+    F aa = squared(a.z), x = a.x, y = a.y, z = a.z;
     if (!is_plain) {
-        F bb = times(b.z, b.z);
+        F bb = squared(b.z);
         x = times(x, bb), y = times(y, times(bb, b.z)), z = times(z, b.z);
     }
     F across = minus(times(b.x, aa), x, 11), up = minus(times(b.y, times(aa, a.z)), y, 11);
-    F square = times(across, across), cube = times(square, across), middle = times(x, square);
+    F square = squared(across), cube = times(square, across), middle = times(x, square);
     P sum;
-    sum.x = minus(times(up, up), plus(cube, shifted(middle, 1)), 4);
+    sum.x = minus(squared(up), plus(cube, shifted(middle, 1)), 4);
     sum.y = minus(times(up, minus(middle, sum.x, 6)), times(y, cube), 2);
     sum.z = times(z, across);
     return sum;
@@ -179,17 +221,10 @@ INLINE void add_digit(P *sum, __mmask8 *is_empty, P multiple, V digit, bool is_t
 // (a + b L) G + (c + d L) R, where L turns x by the root above. `out` gets its x, y and z as X/Z^2 and Y/Z^3. If z is 0,
 // this says nothing: there is no such R, or the sum came upon two points with the same x. Returns false, and does
 // nothing, on a processor without the instructions.
-IFMA static __attribute__((noinline)) void recover_eight(const uint64_t fixed[FIXED][8], const uint64_t in[17][8], uint64_t out[12][8]) {
-    V words[4];
-    FOR(i, 4) words[i] = _mm512_loadu_si512(in[i]);
-    F x = of_words(words), one = {{ALL(1), ALL(0), ALL(0), ALL(0), ALL(0)}}, seven = {{ALL(7), ALL(0), ALL(0), ALL(0), ALL(0)}};
-    F square = plus(times(times(x, x), x), seven);
-    // The power (p + 1) / 4, whose bits are 223 ones, 0, 22 ones, 0000, 11 and 00.
-    F two = then(square, 1, square), three = then(two, 1, square), six = then(three, 3, three), nine = then(six, 3, three);
-    F of_11 = then(nine, 2, two), of_22 = then(of_11, 11, of_11), of_44 = then(of_22, 22, of_22), of_88 = then(of_44, 44, of_44);
-    F of_220 = then(then(of_88, 88, of_88), 44, of_44), of_223 = then(of_220, 3, three);
-    F y = reduced(then(then(then(of_223, 23, of_22), 6, two), 2, one));
-    F rest = reduced(minus(times(y, y), square, 2));
+IFMA static __attribute__((noinline)) void recover_eight(const uint64_t fixed[FIXED][8], const uint64_t in[17][8], F x, F square, F y, uint64_t out[12][8]) {
+    F one = {{ALL(1), ALL(0), ALL(0), ALL(0), ALL(0)}};
+    y = reduced(y);
+    F rest = reduced(minus(squared(y), square, 2));
     V any = rest.at[0];
     FOR(i, 5) any = _mm512_or_si512(any, rest.at[i]);
     __mmask8 is_wrong = _mm512_test_epi64_mask(any, any);
@@ -231,10 +266,22 @@ IFMA static __attribute__((noinline)) void recover_eight(const uint64_t fixed[FI
     to_words(sum.x, out), to_words(sum.y, out + 4), to_words(sum.z, out + 8);
 }
 
+IFMA static void recover_groups(const uint64_t fixed[FIXED][8], const uint64_t (*in)[17][8], uint64_t (*out)[12][8], int groups) {
+    F x[GROUPS], square[GROUPS], y[GROUPS], one[GROUPS], seven = {{ALL(7), ALL(0), ALL(0), ALL(0), ALL(0)}};
+    FOR(g, groups) {
+        V words[4];
+        FOR(i, 4) words[i] = _mm512_loadu_si512(in[g][i]);
+        x[g] = of_words(words), one[g] = (F){{ALL(1), ALL(0), ALL(0), ALL(0), ALL(0)}};
+        square[g] = plus(times(squared(x[g]), x[g]), seven);
+    }
+    roots(y, square, one, groups);
+    FOR(g, groups) recover_eight(fixed, in[g], x[g], square[g], y[g], out[g]);
+}
+
 // Apart from the rest, as the compiler may use the instructions anywhere in a function that may have them.
-bool n42_recover_eight(const uint64_t fixed[FIXED][8], const uint64_t in[17][8], uint64_t out[12][8]) {
+bool n42_recover_eight(const uint64_t fixed[FIXED][8], const uint64_t (*in)[17][8], uint64_t (*out)[12][8], uint64_t groups) {
     __builtin_cpu_init();
-    if (!__builtin_cpu_supports("avx512f") || !__builtin_cpu_supports("avx512ifma")) return false;
-    recover_eight(fixed, in, out);
+    if (groups > GROUPS || !__builtin_cpu_supports("avx512f") || !__builtin_cpu_supports("avx512ifma")) return false;
+    recover_groups(fixed, in, out, (int)groups);
     return true;
 }
