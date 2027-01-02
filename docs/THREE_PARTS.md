@@ -102,11 +102,11 @@ E2 的树怎样存是最大的未知：先量，再定格式。
 
 | 步 | 做什么 | 验收 |
 |---|---|---|
-| C0 | SSZ、Fulu 和 Gloas 的状态转换、分叉选择和消息转发规则，只在内存里（`eth_cl_state`） | `ethereum/consensus-specs` v1.7.4 的测试向量，见下表 |
+| C0 | SSZ、Fulu 和 Gloas 的状态转换、分叉选择和消息转发规则，只在内存里（`eth_cl_state`） | `ethereum/consensus-specs` v1.7.5 的测试向量，见下表 |
 | C1 | 从检查点开始跟随：请求、GossipSub、discv5、数据列。不签名 | 在 Hoodi 上带着自己的 EL 跟一周，头和最终确认与另一个 CL 相同 |
 | C2 | 验证者职责 | 另行决定。涉及密钥和罚没，不在本计划内 |
 
-C0 的结果，向量 v1.7.4，两种预设加起来，失败 0：
+C0 的结果，向量 v1.7.5，两种预设加起来，失败 0：
 
 | 组 | Fulu | Gloas |
 |---|---|---|
@@ -121,7 +121,7 @@ C0 的结果，向量 v1.7.4，两种预设加起来，失败 0：
 | `transition` | 56 | 66 |
 | `merkle_proof` | 8 | 没有 |
 | `fork_choice` | 117 | 158 |
-| `networking` | 441 | 673 |
+| `networking` | 445 | 683 |
 | `sync` | 2 | 没有 |
 | `light_client/single_merkle_proof` | 8 | 8 |
 
