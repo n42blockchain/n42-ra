@@ -1337,3 +1337,153 @@ fn changed_rpcs_do_the_router_no_harm() {
     }
     assert!(faults > 1000 && faults < 19_000 && came > 20 && peak() < before + (32 << 10), "{faults} faults, {came} came, {before} and then {} KiB", peak());
 }
+
+/// The longest chain from the first block of a case: slot, root and bytes of each, the first one first.
+fn longest_chain(case: &Path, rules: &Rules) -> Vec<(u64, [u8; 32], Vec<u8>)> {
+    let paths = fs::read_dir(case).unwrap().map(|entry| entry.unwrap().path()).filter(|path| path.file_name().unwrap().to_str().unwrap().starts_with("block_"));
+    let mut all: Vec<(u64, [u8; 32], [u8; 32], Vec<u8>)> = paths.map(|path| {
+        let bytes = expand(&fs::read(path).unwrap(), LONGEST).unwrap();
+        let block = SignedBeaconBlock::read(&bytes, &[], rules).unwrap().message;
+        (block.slot, block.root(&[], rules), block.parent_root, bytes)
+    }).collect();
+    all.sort();
+    let anchor: BeaconBlock = load(&case.join("anchor_block.ssz_snappy"), rules);
+    let mut chains: BTreeMap<[u8; 32], Vec<(u64, [u8; 32], Vec<u8>)>> = [(anchor.root(&[], rules), Vec::new())].into_iter().collect();
+    for (slot, root, parent, bytes) in all {
+        let Some(mut chain) = chains.get(&parent).cloned() else { continue };
+        chain.push((slot, root, bytes));
+        chains.insert(root, chain);
+    }
+    chains.into_values().max_by_key(|chain| chain.len()).unwrap()
+}
+
+/// Answers by range that are changed: in their order, twice, cut, of another fork, or any bytes of them. The peer goes or nothing happens, and the node still follows an honest one.
+#[test]
+fn changed_ranges_do_a_node_no_harm() {
+    let Ok(tests) = std::env::var("CONSENSUS_TESTS") else { return };
+    let number = |name: &str, usual: u64| std::env::var(name).ok().and_then(|text| text.parse().ok()).unwrap_or(usual);
+    let (rounds, seed) = (number("FUZZ_ROUNDS", 4), number("FUZZ_SEED", 1));
+    let gloas = Rules { is_gloas: true, gloas_fork_epoch: 0, ..MINIMAL };
+    let sets = [("fulu", &MINIMAL, Name::Osaka), ("gloas", &gloas, Name::Amsterdam)].map(|(name, rules, fork)| {
+        let case = Path::new(&tests).join(format!("minimal/{name}/fork_choice/withholding/pyspec_tests/withholding_attack_unviable_honest_chain"));
+        (longest_chain(&case, rules), case, rules, listen(usize::MAX, [7; 32], fork))
+    });
+    let payloads: Vec<Vec<u8>> = {
+        let case = Path::new(&tests).join("minimal/gloas/fork_choice/on_execution_payload_envelope/pyspec_tests/on_execution_payload_envelope_valid");
+        let all = fs::read_dir(case).unwrap().map(|entry| entry.unwrap().path());
+        all.filter(|path| path.file_name().unwrap().to_str().unwrap().starts_with("execution_payload")).map(|path| expand(&fs::read(path).unwrap(), LONGEST).unwrap()).collect()
+    };
+    assert!(!payloads.is_empty());
+    let (mut gone, mut answered, mut moved) = (0, 0, 0);
+    for round in 0..rounds {
+        let mut random = Random((seed + round).wrapping_mul(0x9e3779b97f4a7c15) | 1);
+        let at = random.below(2);
+        let ((chain, case, rules, client), other) = (&sets[at], &sets[1 - at].0);
+        println!("round {} of {:?}", seed + round, rules.is_gloas);
+        let mut node = Node::new(rules, load(&case.join("anchor_state.ssz_snappy"), rules), load(&case.join("anchor_block.ssz_snappy"), rules), net(1, Vec::new()), Engine::new(*client, [7; 32])).unwrap();
+        let (last, last_root) = (chain[chain.len() - 1].0, chain[chain.len() - 1].1);
+        let mut now = node.store.genesis_ms + (last + 1) * rules.seconds_per_slot * 1000;
+        node.turn(now, Duration::ZERO);
+        let digest = digest(rules, node.chain, rules.epoch(last + 1));
+        let first_head = node.store.head().unwrap().0;
+        let bad = net(2, vec![node.net.address]);
+        let (mut left, mut quiet) = (12, Instant::now());
+        let end = Instant::now() + Duration::from_secs(60);
+        while left > 0 && Instant::now() < end {
+            node.turn(now, Duration::from_millis(1));
+            if quiet.elapsed() > Duration::from_millis(60) {
+                now += rules.seconds_per_slot * 1000;
+                quiet = Instant::now();
+            }
+            let (peer, stream, protocol, content) = match bad.next(Duration::ZERO) {
+                Some(Event::Asked { peer, stream, protocol, content }) => (peer, stream, protocol, content),
+                Some(Event::Gone { .. }) => {
+                    gone += 1;
+                    continue;
+                }
+                _ => continue,
+            };
+            quiet = Instant::now();
+            if protocol == STATUS {
+                let theirs = Status { head_slot: last + random.below(40) as u64, head_root: [9; 32], ..Status::read(&content, &[], rules).unwrap() };
+                let mut answer = Vec::new();
+                theirs.write(&[], rules, &mut answer);
+                bad.answer(peer, stream, chunk(None, &answer));
+                continue;
+            }
+            if protocol != BLOCKS_BY_RANGE && protocol != PAYLOADS_BY_RANGE {
+                bad.answer(peer, stream, refusal(UNAVAILABLE, "not now"));
+                continue;
+            }
+            let start = u64::from_le_bytes(*content.first_chunk().unwrap());
+            let mut pieces: Vec<Vec<u8>> = if protocol == PAYLOADS_BY_RANGE {
+                payloads.clone()
+            } else {
+                chain.iter().filter(|one| (start..start + 32).contains(&one.0)).map(|one| one.2.clone()).collect()
+            };
+            pieces.truncate(1 + random.below(10));
+            let mut digests = vec![digest; pieces.len()];
+            for _ in 0..random.below(4) {
+                let Some(length) = Some(pieces.len()).filter(|length| *length > 0) else { break };
+                let one = random.below(length);
+                match random.below(8) {
+                    0 => drop(pieces.remove(one)),
+                    1 => pieces.insert(one, pieces[one].clone()),
+                    2 => pieces.reverse(),
+                    3 => pieces.swap(one, 0),
+                    4 => pieces[one] = other[random.below(other.len())].2.clone(),
+                    5 => pieces[one] = payloads[random.below(payloads.len())].clone(),
+                    6 => pieces[one] = changed(&mut random, &pieces[one], &other[0].2),
+                    _ => pieces[one] = chain[random.below(chain.len())].2.clone(),
+                }
+                digests.resize(pieces.len(), digest);
+                if random.below(8) == 0 && !digests.is_empty() {
+                    let at = random.below(digests.len());
+                    digests[at][random.below(4)] ^= 1;
+                }
+            }
+            let mut answer: Vec<u8> = pieces.iter().zip(&digests).flat_map(|(one, digest)| chunk(Some(*digest), one)).collect();
+            if random.below(4) == 0 {
+                answer = changed(&mut random, &answer, &pieces.concat());
+            }
+            bad.answer(peer, stream, answer);
+            (left, answered) = (left - 1, answered + 1);
+        }
+        moved += (node.store.head().unwrap().0 != first_head) as u32;
+        // Half of the times the bad one stays and goes on saying that it is ahead.
+        let bad = Some(bad).filter(|_| random.below(2) == 0);
+        let honest = net(3, vec![node.net.address]);
+        let (end, mut quiet, mut slots) = (Instant::now() + Duration::from_secs(120), Instant::now(), 0);
+        while node.store.head().unwrap().0 != last_root {
+            assert!(Instant::now() < end && slots < 200, "round {}: the node doesn't follow, its head is at {:?} of {last}, {slots} slots", seed + round, node.store.slot_of(&node.store.head().unwrap().0));
+            node.turn(now, Duration::from_millis(1));
+            if quiet.elapsed() > Duration::from_millis(60) {
+                (now, slots, quiet) = (now + rules.seconds_per_slot * 1000, slots + 1, Instant::now());
+            }
+            if let Some(Event::Asked { peer, stream, protocol, content }) = bad.as_ref().and_then(|bad| bad.next(Duration::ZERO)) {
+                let mut answer = Vec::new();
+                if protocol == STATUS {
+                    Status { head_slot: last + 30, head_root: [9; 32], ..Status::read(&content, &[], rules).unwrap() }.write(&[], rules, &mut answer);
+                }
+                bad.as_ref().unwrap().answer(peer, stream, if protocol == STATUS { chunk(None, &answer) } else { chunk(Some(digest), &noise(now, 300)) });
+            }
+            let Some(Event::Asked { peer, stream, protocol, content }) = honest.next(Duration::ZERO) else { continue };
+            quiet = Instant::now();
+            let answer = match &protocol[..] {
+                STATUS => {
+                    let mut answer = Vec::new();
+                    Status { head_slot: last, head_root: last_root, ..Status::read(&content, &[], rules).unwrap() }.write(&[], rules, &mut answer);
+                    chunk(None, &answer)
+                }
+                BLOCKS_BY_RANGE => {
+                    let start = u64::from_le_bytes(*content.first_chunk().unwrap());
+                    chain.iter().filter(|one| (start..start + 32).contains(&one.0)).flat_map(|one| chunk(Some(digest), &one.2)).collect()
+                }
+                BLOCKS_BY_ROOT => chain.iter().filter(|one| content.chunks(32).any(|root| root == one.1)).flat_map(|one| chunk(Some(digest), &one.2)).collect(),
+                _ => Vec::new(),
+            };
+            honest.answer(peer, stream, answer);
+        }
+    }
+    println!("{rounds} rounds, {answered} answers, the bad one had to go {gone} times, {moved} times its answers moved the head");
+}
