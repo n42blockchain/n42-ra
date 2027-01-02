@@ -1,6 +1,6 @@
 //! The root of Ethereum's state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crypto::keccak256;
@@ -9,6 +9,7 @@ use profile::number::U256;
 use profile::rlp::Writer;
 use profile::{trie, Address, Hash};
 
+use crate::tree::Tree;
 use evm::{Name, Word, EXISTS};
 use execute::block::Places;
 use execute::world::{from_word, no_account, World};
@@ -16,11 +17,14 @@ use execute::world::{from_word, no_account, World};
 /// An account and all its slots that aren't zero.
 pub type Whole = (Account, BTreeMap<Hash, U256>);
 
-/// The state for blocks that run one after the other. The root is made anew for each block, so this is for tests and not for a node.
+/// The state for blocks that run one after the other. All of it is in memory, so this is for tests and not for a node.
 #[derive(Clone)]
 pub struct State {
     pub world: World,
     accounts: BTreeMap<Address, Whole>,
+    /// Over `accounts`, and over the slots of each that has some.
+    tree: Tree,
+    trees: BTreeMap<Address, Tree>,
 }
 
 impl State {
@@ -30,6 +34,7 @@ impl State {
         for (hash, code) in codes {
             world.add_code(hash, code);
         }
+        let mut trees: BTreeMap<Address, Tree> = BTreeMap::new();
         for (address, (account, slots)) in &mut accounts {
             if fork < Name::Spurious && account.is_empty() {
                 account.code_hash = EXISTS;
@@ -40,10 +45,14 @@ impl State {
             }
             for (slot, value) in slots {
                 world.set_slot(*address, *slot, *value);
+                trees.entry(*address).or_default().set(&keccak256(slot), Some(encoded_slot(*value)));
             }
         }
         world.finish();
-        State { world, accounts }
+        let touched: Vec<Address> = accounts.keys().copied().collect();
+        let mut state = State { world, accounts, tree: Tree::default(), trees };
+        state.hang(touched.into_iter());
+        state
     }
 
     /// Takes the marks away, before the first block with EIP-161. An empty account is then none for the machine, and it stays in the
@@ -70,6 +79,7 @@ impl State {
         for address in touched {
             if self.accounts.get(&address).is_some_and(|(account, _)| account.is_empty()) && self.world.account(&address).is_empty() {
                 self.accounts.remove(&address);
+                self.hang(std::iter::once(address));
             }
         }
     }
@@ -116,15 +126,29 @@ impl State {
         (proof(&all(&self.accounts), address), if own.is_some() { of(&tree) } else { [0; 32] }, slots.iter().map(of_slot).collect())
     }
 
+    /// Brings the tree to what `accounts` has of these.
+    fn hang(&mut self, touched: impl Iterator<Item = Address>) {
+        for address in touched {
+            let account = self.accounts.get(&address);
+            if account.is_none_or(|(_, slots)| slots.is_empty()) {
+                self.trees.remove(&address);
+            }
+            let slots = self.trees.get(&address).map_or(Tree::default().root(), Tree::root);
+            self.tree.set(&keccak256(&address), account.map(|(account, _)| encoded(account, &slots)));
+        }
+    }
+
     /// Ends the block that ran, and gives the root after it.
     pub fn finish(&mut self) -> Hash {
         let (_, changes) = self.world.finish();
         // An account that is gone takes its slots along, so the accounts come last.
         for change in changes.iter().filter(|change| change.name.len() > 20) {
-            let (address, slot) = (change.name[..20].try_into().unwrap(), change.name[20..].try_into().unwrap());
+            let (address, slot): (Address, Hash) = (change.name[..20].try_into().unwrap(), change.name[20..].try_into().unwrap());
             let (_, slots) = self.accounts.entry(address).or_insert_with(|| (no_account(), BTreeMap::new()));
-            match &change.value {
-                Some(value) => slots.insert(slot, U256::from_bytes(value).unwrap()),
+            let value = change.value.as_ref().map(|value| U256::from_bytes(value).unwrap());
+            self.trees.entry(address).or_default().set(&keccak256(&slot[..]), value.map(encoded_slot));
+            match value {
+                Some(value) => slots.insert(slot, value),
                 None => slots.remove(&slot),
             };
         }
@@ -137,8 +161,27 @@ impl State {
                 }
             }
         }
-        root(&self.accounts)
+        let touched: BTreeSet<Address> = changes.iter().map(|change| change.name[..20].try_into().unwrap()).collect();
+        self.hang(touched.into_iter());
+        self.tree.root()
     }
+}
+
+fn encoded(account: &Account, slots: &Hash) -> Vec<u8> {
+    let mut fields = Writer::new();
+    fields.u64(account.nonce);
+    fields.u256(account.balance);
+    fields.string(slots);
+    fields.string(if account.code_hash == EXISTS { &crypto::NO_CODE } else { &account.code_hash });
+    let mut whole = Writer::new();
+    whole.list(fields);
+    whole.finish()
+}
+
+fn encoded_slot(value: U256) -> Vec<u8> {
+    let mut bytes = Writer::new();
+    bytes.u256(value);
+    bytes.finish()
 }
 
 /// Of all accounts, each from the beginning.
@@ -150,25 +193,13 @@ pub fn root(accounts: &BTreeMap<Address, Whole>) -> Hash {
 fn all(accounts: &BTreeMap<Address, Whole>) -> BTreeMap<Vec<u8>, Vec<u8>> {
     let mut items = BTreeMap::new();
     for (address, (account, slots)) in accounts {
-        let mut fields = Writer::new();
-        fields.u64(account.nonce);
-        fields.u256(account.balance);
-        fields.string(&of(&values(slots)));
-        fields.string(if account.code_hash == EXISTS { &crypto::NO_CODE } else { &account.code_hash });
-        let mut whole = Writer::new();
-        whole.list(fields);
-        items.insert(keccak256(address).to_vec(), whole.finish());
+        items.insert(keccak256(address).to_vec(), encoded(account, &of(&values(slots))));
     }
     items
 }
 
 fn values(slots: &BTreeMap<Hash, U256>) -> BTreeMap<Vec<u8>, Vec<u8>> {
-    let encoded = slots.iter().map(|(slot, value)| {
-        let mut bytes = Writer::new();
-        bytes.u256(*value);
-        (keccak256(slot).to_vec(), bytes.finish())
-    });
-    encoded.collect()
+    slots.iter().map(|(slot, value)| (keccak256(slot).to_vec(), encoded_slot(*value))).collect()
 }
 
 fn of(items: &BTreeMap<Vec<u8>, Vec<u8>>) -> Hash {

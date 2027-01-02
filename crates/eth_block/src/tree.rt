@@ -1,0 +1,106 @@
+//! Ethereum's tree over hashed keys, which keeps what it has hashed. One that comes out of another shares with it all that hasn't changed.
+
+use std::sync::{Arc, OnceLock};
+
+use crypto::keccak256;
+use profile::rlp::Writer;
+use profile::trie::{link, path};
+use profile::Hash;
+
+#[derive(Clone, Default)]
+pub struct Tree(Option<Arc<Node>>);
+
+/// A leaf, or a branch with what leads to it.
+struct Node {
+    /// The half bytes after those of the parent: up to the key's end, or to where the keys below part.
+    path: Vec<u8>,
+    below: Below,
+    /// What the parent has of it, once that was asked for.
+    link: OnceLock<Vec<u8>>,
+}
+
+#[derive(Clone)]
+enum Below {
+    Item(Vec<u8>),
+    /// Sixteen, and two of them at least are there.
+    Parts(Vec<Option<Arc<Node>>>),
+}
+
+impl Tree {
+    /// Puts an item at a key, in the place of an older one, or takes the one there away.
+    pub fn set(&mut self, key: &Hash, item: Option<Vec<u8>>) {
+        let halves: Vec<u8> = key.iter().flat_map(|byte| [*byte >> 4, *byte & 15]).collect();
+        self.0 = changed(self.0.take(), &halves, item);
+    }
+
+    pub fn root(&self) -> Hash {
+        self.0.as_ref().map_or(keccak256(&[0x80]), |node| keccak256(&node.encode()))
+    }
+}
+
+fn new(path: &[u8], below: Below) -> Option<Arc<Node>> {
+    Some(Arc::new(Node { path: path.to_vec(), below, link: OnceLock::new() }))
+}
+
+/// What `node` becomes with this item, or without one, at the rest of a key.
+fn changed(node: Option<Arc<Node>>, key: &[u8], item: Option<Vec<u8>>) -> Option<Arc<Node>> {
+    let Some(old) = &node else { return item.and_then(|item| new(key, Below::Item(item))) };
+    let common = old.path.iter().zip(key).take_while(|(one, other)| one == other).count();
+    let mut parts = match &old.below {
+        _ if common < old.path.len() => {
+            let mut parts = vec![None; 16];
+            parts[old.path[common] as usize] = new(&old.path[common + 1..], old.below.clone());
+            parts
+        }
+        Below::Item(_) => return item.and_then(|item| new(key, Below::Item(item))),
+        Below::Parts(parts) => parts.clone(),
+    };
+    let half = key[common] as usize;
+    parts[half] = changed(parts[half].take(), &key[common + 1..], item);
+    // A branch with one part is none, and that part takes its place.
+    let mut left = parts.iter().enumerate().filter_map(|(half, part)| part.as_ref().map(|part| (half, part)));
+    if let (Some((half, only)), None) = (left.next(), left.next()) {
+        return new(&[&key[..common], &[half as u8], &only.path[..]].concat(), only.below.clone());
+    }
+    new(&key[..common], Below::Parts(parts))
+}
+
+impl Node {
+    fn link(&self) -> &[u8] {
+        self.link.get_or_init(|| {
+            let mut out = Writer::new();
+            link(&self.encode(), &mut out);
+            out.finish()
+        })
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let list = |fields: Writer| {
+            let mut whole = Writer::new();
+            whole.list(fields);
+            whole.finish()
+        };
+        let mut fields = Writer::new();
+        let parts = match &self.below {
+            Below::Item(item) => {
+                fields.string(&path(&self.path, true));
+                fields.string(item);
+                return list(fields);
+            }
+            Below::Parts(parts) => parts,
+        };
+        for part in parts {
+            fields.encoded(part.as_ref().map_or(&[0x80], |part| part.link()));
+        }
+        // No key ends here.
+        fields.string(&[]);
+        let branch = list(fields);
+        if self.path.is_empty() {
+            return branch;
+        }
+        let mut fields = Writer::new();
+        fields.string(&path(&self.path, false));
+        link(&branch, &mut fields);
+        list(fields)
+    }
+}
