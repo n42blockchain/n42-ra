@@ -9,10 +9,10 @@ use crate::transition::{apply, slots, to_fulu, to_gloas};
 use crate::{block, epoch};
 use crate::choice::{Store, PENDING};
 use crate::columns::is_of_block;
-use crate::gossip::{custody_groups, domain_at, has_all, kept, sync_members, Gossip, Refusal};
+use crate::gossip::{custody_groups, domain_at, has_all, is_chosen, kept, sync_members, Gossip, Refusal};
 use crate::rules::{Rules, MAINNET, MINIMAL};
 use crate::ssz::{count_kept, branch_root, Bits, Shape, Ssz};
-use crate::state::queue;
+use crate::state::{queue, signing_root, AGGREGATE_AND_PROOF, ATTESTER, CONTRIBUTION_AND_PROOF, PROPOSER, SELECTION_PROOF, SYNC_COMMITTEE, SYNC_SELECTION_PROOF};
 use crate::topics::{digest, open, topic};
 use crate::types::*;
 
@@ -427,6 +427,22 @@ fn bytes(hex: &str) -> crate::ssz::Root {
     std::array::from_fn(|at| u8::from_str_radix(&hex[2 * at + 2..2 * at + 4], 16).unwrap())
 }
 
+/// The validators of the vectors have the numbers from 1 on as their keys.
+fn signature(validator: u64, object: &impl Ssz, domain: crate::ssz::Root, rules: &Rules) -> [u8; 96] {
+    let mut secret = [0; 32];
+    secret[24..].copy_from_slice(&(validator + 1).to_be_bytes());
+    bls::SecretKey::from_bytes(&secret).unwrap().sign(&signing_root(object, domain, rules))
+}
+
+/// The state after the block of a vote, moved on to the epoch of the vote.
+fn at_epoch_of(store: &Store, data: &AttestationData, rules: &Rules) -> BeaconState {
+    let mut state = store.blocks[&data.beacon_block_root].state.clone();
+    if state.slot < rules.start(data.target.epoch) {
+        slots(&mut state, rules.start(data.target.epoch), rules).unwrap();
+    }
+    state
+}
+
 fn check_network(kind: &str, case: &Path, rules: &Rules) {
     // Each entry of a list on one line.
     let text = fs::read_to_string(case.join("meta.yaml")).unwrap();
@@ -571,14 +587,99 @@ fn check_network(kind: &str, case: &Path, rules: &Rules) {
         // No verdict depends on what goes then.
         gossip.prune(store);
     }
+    let first = entries("messages:").into_iter().find(|entry| entry.contains("expected: valid"));
+    let fresh = || {
+        let mut fresh = Gossip::default();
+        (fresh.payloads, fresh.stateless) = (gossip.payloads.clone(), gossip.stateless.clone());
+        fresh
+    };
+    if let (Some(entry), "gossip_beacon_aggregate_and_proof") = (&first, kind) {
+        // In the vectors a wrong proof of the selection makes the signature beside it wrong too. And none has votes that only the first of two joined ones has.
+        let (one, now): (SignedAggregateAndProof, u64) = (input!(value(entry, "message").unwrap()), number(entry, "current_time_ms").unwrap_or(0) + later);
+        let data = one.message.aggregate.data.clone();
+        let state = &at_epoch_of(&whole, &data, rules);
+        let index = one.message.aggregate.committee_bits.0.iter().position(|bit| *bit).unwrap();
+        let committee = &state.committees(data.slot, rules)[index];
+        let joined = |by: usize, voter: usize, proof_slot: u64| {
+            let mut one = one.clone();
+            one.message.aggregator_index = committee[by];
+            one.message.aggregate.aggregation_bits = Bits((0..committee.len()).map(|at| at == voter).collect());
+            one.message.aggregate.signature = signature(committee[voter], &data, domain_at(state, ATTESTER, rules), rules);
+            one.message.selection_proof = signature(committee[by], &proof_slot, domain_at(state, SELECTION_PROOF, rules), rules);
+            one.signature = signature(committee[by], &one.message, domain_at(state, AGGREGATE_AND_PROOF, rules), rules);
+            one
+        };
+        let mut gossip = fresh();
+        for (by, voter, slot, wanted) in [(0, 0, data.slot + 1, Err(Refusal::Reject)), (0, 0, data.slot, Ok(())), (1, 1, data.slot, Ok(())), (2, 0, data.slot, Err(Refusal::Ignore))] {
+            assert_eq!(gossip.aggregate(&whole, &joined(by, voter, slot), now), wanted, "{case:?}: {by} joins {voter}");
+        }
+    }
+    if let (Some(entry), "gossip_beacon_attestation") = (&first, kind) {
+        // All votes of the vectors are of the first committee of a slot.
+        let (one, now): (SingleAttestation, u64) = (input!(value(entry, "message").unwrap()), number(entry, "current_time_ms").unwrap_or(0) + later);
+        let state = &at_epoch_of(&whole, &one.data, rules);
+        let committees = state.committees(one.data.slot, rules);
+        for (index, committee) in committees.iter().enumerate() {
+            let voter = committee[0];
+            let vote = SingleAttestation { committee_index: index as u64, attester_index: voter, data: one.data.clone(), signature: signature(voter, &one.data, domain_at(state, ATTESTER, rules), rules) };
+            let subnet = (committees.len() as u64 * (one.data.slot % rules.slots_per_epoch as u64) + index as u64) % 64;
+            let mut gossip = fresh();
+            assert_eq!([(subnet + 1) % 64, subnet].map(|subnet| gossip.attestation(&whole, &vote, subnet, now)), [Err(Refusal::Reject), Ok(())], "{case:?}: committee {index}");
+        }
+    }
+    if let (Some(entry), "gossip_sync_committee_contribution_and_proof") = (&first, kind) {
+        // No vector has the votes of all, and a wrong proof of the selection or an aggregator from outside makes the signature beside it wrong too.
+        let (mut one, now): (SignedContributionAndProof, u64) = (input!(value(entry, "message").unwrap()), number(entry, "current_time_ms").unwrap_or(0) + later);
+        let state = &whole.blocks[&whole.head().unwrap().0].state;
+        let (slot, part) = (one.message.contribution.slot, one.message.contribution.subcommittee_index);
+        let members: Vec<u64> = sync_members(state, slot, part as usize, rules).unwrap().iter().map(|key| state.validators.iter().position(|one| one.pubkey == *key).unwrap() as u64).collect();
+        let root = one.message.contribution.beacon_block_root;
+        let votes: Vec<[u8; 96]> = members.iter().map(|member| signature(*member, &root, domain_at(state, SYNC_COMMITTEE, rules), rules)).collect();
+        one.message.contribution.aggregation_bits.0 = vec![true; members.len()];
+        one.message.contribution.signature = bls::join(&votes).unwrap();
+        let others: Vec<u64> = (0..state.validators.len() as u64).filter(|one| !members.contains(one)).collect();
+        for (from, proof_slot, wanted) in [(&others, slot, Err(Refusal::Reject)), (&members, slot + 1, Err(Refusal::Reject)), (&members, slot, Ok(()))] {
+            let selection = SyncAggregatorSelectionData { slot: proof_slot, subcommittee_index: part };
+            let proofs = from.iter().map(|member| (*member, signature(*member, &selection, domain_at(state, SYNC_SELECTION_PROOF, rules), rules)));
+            let Some((by, proof)) = proofs.into_iter().find(|(_, proof)| is_chosen(proof, members.len())) else { continue };
+            (one.message.aggregator_index, one.message.selection_proof) = (by, proof);
+            one.signature = signature(by, &one.message, domain_at(state, CONTRIBUTION_AND_PROOF, rules), rules);
+            assert_eq!(fresh().sync_contribution(&whole, &one, now), wanted, "{case:?}: the proof is of slot {proof_slot}");
+        }
+        let end = whole.genesis_ms + (slot + 1) * rules.slot_ms() + 500;
+        let at_end = [end, end + 1].map(|now| fresh().sync_contribution(&whole, &one, now));
+        assert_eq!(at_end, [Ok(()), Err(Refusal::Ignore)], "{case:?}: at the end of its slot");
+    }
+    if let (Some(entry), "gossip_sync_committee_message") = (&first, kind) {
+        // All in the vectors come at the start of their slot.
+        let (one, subnet): (SyncCommitteeMessage, u64) = (input!(value(entry, "message").unwrap()), number(entry, "subnet_id").unwrap());
+        let end = whole.genesis_ms + (one.slot + 1) * rules.slot_ms() + 500;
+        let at_end = [end, end + 1].map(|now| fresh().sync_message(&whole, &one, subnet, now));
+        assert_eq!(at_end, [Ok(()), Err(Refusal::Ignore)], "{case:?}: at the end of its slot");
+    }
+    if let (Some(entry), "gossip_beacon_block", false) = (&first, kind, rules.is_gloas) {
+        // The same block on a chain that began later has another time in it.
+        const LATER: u64 = 1_700_000_000;
+        let mut signed: SignedBeaconBlock = input!(value(entry, "message").unwrap());
+        signed.message.body.execution_payload.timestamp += LATER;
+        let domain = domain_at(&whole.blocks[&signed.message.parent_root].state, PROPOSER, rules);
+        signed.signature = signature(signed.message.proposer_index, &signed.message, domain, rules);
+        let mut gossip = fresh();
+        (whole.genesis_ms, whole.time_ms) = (whole.genesis_ms + LATER * 1000, whole.time_ms + LATER * 1000);
+        assert_eq!(gossip.block(&whole, &signed, number(entry, "current_time_ms").unwrap_or(0) + LATER * 1000), Ok(()), "{case:?}: begun later");
+        (whole.genesis_ms, whole.time_ms) = (whole.genesis_ms - LATER * 1000, whole.time_ms - LATER * 1000);
+    }
     // With a head that is more than an epoch back nobody is at fault whom its state doesn't know.
-    whole.time_ms += (1 + rules.slots_per_epoch as u64) * rules.slot_ms();
-    for entry in entries("messages:").iter().filter(|entry| entry.contains("expected: reject")) {
-        if ["_slashing", "_exit", "_change"].iter().any(|end| kind.ends_with(end)) {
-            let (topic, file) = (value(&text, "topic").unwrap(), format!("{}.ssz_snappy", value(entry, "message").unwrap()));
-            let message = open(topic, &fs::read(case.join(file)).unwrap()).1.unwrap();
-            let now = number(entry, "current_time_ms").unwrap_or(0) + later;
-            assert_eq!(gossip.take(&whole, topic, &message, rules, now), Err(Refusal::Ignore), "{case:?}: a head far back");
+    let head = whole.blocks[&whole.head().unwrap().0].state.slot;
+    for (behind, wanted) in [(0, Refusal::Reject), (1, Refusal::Ignore)] {
+        whole.time_ms = whole.genesis_ms + (head + rules.slots_per_epoch as u64 + behind) * rules.slot_ms();
+        for entry in entries("messages:").iter().filter(|entry| entry.contains("expected: reject")) {
+            if ["_slashing", "_exit", "_change"].iter().any(|end| kind.ends_with(end)) {
+                let (topic, file) = (value(&text, "topic").unwrap(), format!("{}.ssz_snappy", value(entry, "message").unwrap()));
+                let message = open(topic, &fs::read(case.join(file)).unwrap()).1.unwrap();
+                let now = number(entry, "current_time_ms").unwrap_or(0) + later;
+                assert_eq!(gossip.take(&whole, topic, &message, rules, now), Err(wanted), "{case:?}: a head {behind} slots more than an epoch back");
+            }
         }
     }
     // And all goes once it is old, but the blocks of the store.
