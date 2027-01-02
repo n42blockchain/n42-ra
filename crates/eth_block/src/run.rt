@@ -2,7 +2,7 @@
 
 use crypto::keccak256;
 use evm::{End, Fork, Name, Trace};
-use execute::block::{begin, collect, deposits, head_in, transact, BlockGas, Places, Read, Refusal, CONSOLIDATIONS, WITHDRAWALS};
+use execute::block::{deposits, head_in, BlockGas, Places, Read, Refusal, CONSOLIDATIONS, WITHDRAWALS};
 use execute::receipt::{bloom, requests_hash, Receipt};
 use execute::transaction::Transaction;
 use execute::world::{from_word, to_word};
@@ -14,6 +14,7 @@ use profile::{Address, Hash};
 use crate::access::AccessList;
 use crate::body::Block;
 use crate::header::{Blobs, Header, Rules, BLOB_GAS};
+use crate::machine::{begin, collect, transact};
 use crate::state::State;
 
 /// EIP-7934 and EIP-7594, both since Osaka.
@@ -69,26 +70,24 @@ pub fn run(state: &mut State, block: &Block, rules: &Rules) -> Result<Ran, Wrong
     if rules.blobs_at(header.number, header.time).fork >= Name::Osaka && block.encode().len() > MOST_BYTES {
         return Err(Wrong::Header("block size"));
     }
-    let result = run_it(state, block, rules, &mut Vec::new()).and_then(|(found, ran)| {
-        let rules = [
-            (found.gas_used == header.gas_used, "gas used"),
-            (found.blob_gas_used == header.blob_gas_used, "blob gas used"),
-            (found.receipts_root == header.receipts_root, "receipts root"),
-            (found.bloom == header.bloom, "bloom"),
-            (found.requests_hash == header.requests_hash, "requests hash"),
-            (found.access_list_hash == header.access_list_hash, "access list hash"),
-        ];
-        rules.iter().find(|(holds, _)| !holds).map_or(Ok(ran), |(_, what)| Err(Wrong::Header(what)))
-    });
-    if result.is_err() {
-        state.world.undo();
-        return result;
+    let (found, ran) = run_it(state, block, rules, &mut Vec::new())?;
+    let rules = [
+        (found.gas_used == header.gas_used, "gas used"),
+        (found.blob_gas_used == header.blob_gas_used, "blob gas used"),
+        (found.receipts_root == header.receipts_root, "receipts root"),
+        (found.bloom == header.bloom, "bloom"),
+        (found.requests_hash == header.requests_hash, "requests hash"),
+        (found.access_list_hash == header.access_list_hash, "access list hash"),
+    ];
+    if let Some((_, what)) = rules.iter().find(|(holds, _)| !holds) {
+        return Err(Wrong::Header(what));
     }
-    if state.finish() == header.state_root { result } else { Err(Wrong::Header("state root")) }
+    if state.finish() == header.state_root { Ok(ran) } else { Err(Wrong::Header("state root")) }
 }
 
 /// Leaves out the transactions that can't run, and puts into the header what the run of the others gives. It starts again for each one left out.
 pub fn make(state: &mut State, mut block: Block, rules: &Rules) -> Result<(Block, Ran), Wrong> {
+    let before = state.clone();
     loop {
         match run_it(state, &block, rules, &mut Vec::new()) {
             Ok((found, ran)) => {
@@ -96,7 +95,7 @@ pub fn make(state: &mut State, mut block: Block, rules: &Rules) -> Result<(Block
                 return Ok((block, ran));
             }
             Err(wrong) => {
-                state.world.undo();
+                *state = before.clone();
                 let at = match &wrong {
                     Wrong::Refused(Refusal::Transaction(at, _)) | Wrong::Blobs(at, _) => *at,
                     Wrong::Refused(Refusal::Deposits(all)) => all[0],
@@ -179,7 +178,7 @@ impl Running {
     /// After a transaction that reached these places.
     pub fn add(&mut self, state: &mut State, fork: Name, receipt: Receipt, read: Places) {
         self.receipts.push(receipt);
-        self.list.end(self.receipts.len() as u64, read, &state.world);
+        self.list.end(self.receipts.len() as u64, read, state);
         if fork < Name::Byzantium {
             self.roots.push(state.finish());
         }
@@ -188,48 +187,47 @@ impl Running {
 
 /// What comes before the transactions.
 pub fn start<F: Fork>(state: &mut State, known: &execute::block::Block<'_>, head: &evm::Block<F>) -> Result<Running, Wrong> {
-    state.world.follow(known.number - 1, known.parent);
+    state.follow(known.number - 1, known.parent);
     let (mut list, mut read) = (AccessList::default(), Places::new());
-    begin(&mut state.world, known, head, &mut read)?;
-    list.end(0, read, &state.world);
+    begin(state, known, head, &mut read)?;
+    list.end(0, read, state);
     Ok(Running { list, receipts: Vec::new(), roots: Vec::new(), gas: BlockGas::default(), blobs: 0 })
 }
 
 /// What comes after them. The block has them all, and the header that comes has all but the root of the state.
 pub fn end<F: Fork>(state: &mut State, block: &Block, rules: &Rules, head: &evm::Block<F>, running: &mut Running) -> Result<(Header, Ran), Wrong> {
-    let (header, fork, world) = (&block.header, head.fork.rules().name, &mut state.world);
+    let (header, fork) = (&block.header, head.fork.rules().name);
     if fork < Name::Paris {
         let reward = U256::from_u64(if fork < Name::Byzantium { 5 } else if fork < Name::Constantinople { 3 } else { 2 });
-        let mut maker = world.account(&header.maker);
+        let mut maker = state.account(&header.maker);
         let reward = reward.multiply(1_000_000_000_000_000_000).ok_or(Wrong::Header("maker"))?;
         let part = |times: u64, of: u64| reward.multiply(times).and_then(|all| all.divide(of)).map(|(part, _)| part).ok_or(Wrong::Header("ommers"));
         maker.balance = maker.balance.add(part(32 + block.ommers.len() as u64, 32)?).ok_or(Wrong::Header("maker"))?;
-        world.set_account(header.maker, maker);
+        state.set_account(header.maker, maker);
         for ommer in &block.ommers {
-            let mut maker = world.account(&ommer.maker);
+            let mut maker = state.account(&ommer.maker);
             maker.balance = maker.balance.add(part((ommer.number + 8).saturating_sub(header.number), 8)?).ok_or(Wrong::Header("ommers"))?;
-            world.set_account(ommer.maker, maker);
+            state.set_account(ommer.maker, maker);
         }
     }
     let mut read = Places::new();
     for withdrawal in &block.withdrawals {
         let (_, _, address, amount) = read_withdrawal(withdrawal).map_err(|_| Wrong::Withdrawal)?;
-        let mut account = world.account(&address);
+        let mut account = state.account(&address);
         account.balance = U256::from_u64(amount).multiply(1_000_000_000).and_then(|amount| account.balance.add(amount)).ok_or(Wrong::Withdrawal)?;
-        world.set_account(address, account);
+        state.set_account(address, account);
         read.insert((address, None));
     }
     state.clear_empty(read.iter().map(|(address, _)| *address));
-    let world = &mut state.world;
     let contracts = [(1, WITHDRAWALS), (2, CONSOLIDATIONS), (3, BUILDER_DEPOSITS), (4, BUILDER_EXITS)];
     let is_old = fork < Name::Amsterdam;
     let mut requests = Vec::new();
     if fork >= Name::Prague {
         requests = if rules.has_deposits { deposits(&running.receipts)? } else { Vec::new() };
-        requests.extend(collect(world, head, if is_old { &contracts[..2] } else { &contracts }, &mut read)?);
+        requests.extend(collect(state, head, if is_old { &contracts[..2] } else { &contracts }, &mut read)?);
     }
-    running.list.end(block.transactions.len() as u64 + 1, read, world);
-    let access_list = if is_old { Vec::new() } else { running.list.encode(world) };
+    running.list.end(block.transactions.len() as u64 + 1, read, state);
+    let access_list = if is_old { Vec::new() } else { running.list.encode(state) };
     let ran = Ran { receipts: std::mem::take(&mut running.receipts), requests, access_list, roots: std::mem::take(&mut running.roots) };
     let found = Header {
         gas_used: running.gas.regular.max(running.gas.state),
@@ -278,7 +276,7 @@ pub(crate) fn run_one(
     if is_own {
         *trace = Some(Trace::new(usize::MAX));
     }
-    let receipt = transact(&mut state.world, block, head, gas, at, transaction, read, trace)?;
+    let receipt = transact(state, block, head, gas, at, transaction, read, trace)?;
     if let (true, Some(trace)) = (has_empty, &trace) {
         state.clear_empty(touched(trace).into_iter().chain([block.maker]));
     }

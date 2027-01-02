@@ -7,30 +7,69 @@ use profile::rlp::Writer;
 use profile::trie::{link, path};
 use profile::Hash;
 
-#[derive(Clone, Default)]
-pub struct Tree(Option<Arc<Node>>);
+/// Each item has something beside it that its bytes only name.
+#[derive(Clone)]
+pub struct Tree<T>(Option<Arc<Node<T>>>);
+
+impl<T> Default for Tree<T> {
+    fn default() -> Tree<T> {
+        Tree(None)
+    }
+}
 
 /// A leaf, or a branch with what leads to it.
-struct Node {
+struct Node<T> {
     /// The half bytes after those of the parent: up to the key's end, or to where the keys below part.
     path: Vec<u8>,
-    below: Below,
+    below: Below<T>,
     /// What the parent has of it, once that was asked for.
     link: OnceLock<Vec<u8>>,
 }
 
 #[derive(Clone)]
-enum Below {
-    Item(Vec<u8>),
+enum Below<T> {
+    Item(Vec<u8>, T),
     /// Sixteen, and two of them at least are there.
-    Parts(Vec<Option<Arc<Node>>>),
+    Parts(Vec<Option<Arc<Node<T>>>>),
 }
 
-impl Tree {
+impl<T: Clone> Tree<T> {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
     /// Puts an item at a key, in the place of an older one, or takes the one there away.
-    pub fn set(&mut self, key: &Hash, item: Option<Vec<u8>>) {
-        let halves: Vec<u8> = key.iter().flat_map(|byte| [*byte >> 4, *byte & 15]).collect();
-        self.0 = changed(self.0.take(), &halves, item);
+    pub fn set(&mut self, key: &Hash, item: Option<(Vec<u8>, T)>) {
+        self.0 = changed(self.0.take(), &halves(key), item);
+    }
+
+    pub fn get(&self, key: &Hash) -> Option<(&[u8], &T)> {
+        let (key, mut node) = (halves(key), self.0.as_deref()?);
+        let mut rest = &key[..];
+        loop {
+            rest = rest.strip_prefix(&node.path[..])?;
+            match &node.below {
+                Below::Item(item, more) => return Some((item, more)),
+                Below::Parts(parts) => (node, rest) = (parts[rest[0] as usize].as_deref()?, &rest[1..]),
+            }
+        }
+    }
+
+    /// As `trie::proof` gives it.
+    pub fn proof(&self, key: &Hash) -> Vec<Vec<u8>> {
+        let (key, mut next, mut nodes) = (halves(key), self.0.as_deref(), Vec::new());
+        let mut rest = &key[..];
+        while let Some(node) = next {
+            nodes.push(node.encode());
+            let (Some(after), Below::Parts(parts)) = (rest.strip_prefix(&node.path[..]), &node.below) else { break };
+            if !node.path.is_empty() {
+                nodes.push(branch(parts));
+            }
+            (next, rest) = (parts[after[0] as usize].as_deref(), &after[1..]);
+        }
+        let mut is_first = true;
+        nodes.retain(|node| std::mem::take(&mut is_first) || node.len() >= 32);
+        nodes
     }
 
     pub fn root(&self) -> Hash {
@@ -38,13 +77,17 @@ impl Tree {
     }
 }
 
-fn new(path: &[u8], below: Below) -> Option<Arc<Node>> {
+fn halves(key: &Hash) -> Vec<u8> {
+    key.iter().flat_map(|byte| [*byte >> 4, *byte & 15]).collect()
+}
+
+fn new<T>(path: &[u8], below: Below<T>) -> Option<Arc<Node<T>>> {
     Some(Arc::new(Node { path: path.to_vec(), below, link: OnceLock::new() }))
 }
 
 /// What `node` becomes with this item, or without one, at the rest of a key.
-fn changed(node: Option<Arc<Node>>, key: &[u8], item: Option<Vec<u8>>) -> Option<Arc<Node>> {
-    let Some(old) = &node else { return item.and_then(|item| new(key, Below::Item(item))) };
+fn changed<T: Clone>(node: Option<Arc<Node<T>>>, key: &[u8], item: Option<(Vec<u8>, T)>) -> Option<Arc<Node<T>>> {
+    let Some(old) = &node else { return item.and_then(|(item, more)| new(key, Below::Item(item, more))) };
     let common = old.path.iter().zip(key).take_while(|(one, other)| one == other).count();
     let mut parts = match &old.below {
         _ if common < old.path.len() => {
@@ -52,7 +95,7 @@ fn changed(node: Option<Arc<Node>>, key: &[u8], item: Option<Vec<u8>>) -> Option
             parts[old.path[common] as usize] = new(&old.path[common + 1..], old.below.clone());
             parts
         }
-        Below::Item(_) => return item.and_then(|item| new(key, Below::Item(item))),
+        Below::Item(..) => return item.and_then(|(item, more)| new(key, Below::Item(item, more))),
         Below::Parts(parts) => parts.clone(),
     };
     let half = key[common] as usize;
@@ -65,7 +108,23 @@ fn changed(node: Option<Arc<Node>>, key: &[u8], item: Option<Vec<u8>>) -> Option
     new(&key[..common], Below::Parts(parts))
 }
 
-impl Node {
+fn list(fields: Writer) -> Vec<u8> {
+    let mut whole = Writer::new();
+    whole.list(fields);
+    whole.finish()
+}
+
+fn branch<T>(parts: &[Option<Arc<Node<T>>>]) -> Vec<u8> {
+    let mut fields = Writer::new();
+    for part in parts {
+        fields.encoded(part.as_ref().map_or(&[0x80], |part| part.link()));
+    }
+    // No key ends here.
+    fields.string(&[]);
+    list(fields)
+}
+
+impl<T> Node<T> {
     fn link(&self) -> &[u8] {
         self.link.get_or_init(|| {
             let mut out = Writer::new();
@@ -75,32 +134,18 @@ impl Node {
     }
 
     fn encode(&self) -> Vec<u8> {
-        let list = |fields: Writer| {
-            let mut whole = Writer::new();
-            whole.list(fields);
-            whole.finish()
-        };
         let mut fields = Writer::new();
-        let parts = match &self.below {
-            Below::Item(item) => {
+        match &self.below {
+            Below::Item(item, _) => {
                 fields.string(&path(&self.path, true));
                 fields.string(item);
-                return list(fields);
             }
-            Below::Parts(parts) => parts,
-        };
-        for part in parts {
-            fields.encoded(part.as_ref().map_or(&[0x80], |part| part.link()));
+            Below::Parts(parts) if self.path.is_empty() => return branch(parts),
+            Below::Parts(parts) => {
+                fields.string(&path(&self.path, false));
+                link(&branch(parts), &mut fields);
+            }
         }
-        // No key ends here.
-        fields.string(&[]);
-        let branch = list(fields);
-        if self.path.is_empty() {
-            return branch;
-        }
-        let mut fields = Writer::new();
-        fields.string(&path(&self.path, false));
-        link(&branch, &mut fields);
         list(fields)
     }
 }

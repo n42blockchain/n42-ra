@@ -1,0 +1,146 @@
+//! Runs single transactions and the calls of the block itself on Ethereum's state. `execute::block` does the same on the own chain's.
+
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use evm::{run_system, Code, Done, End, Fork, Name, Source, Trace, Word, EXISTS};
+use execute::block::{call, Block, BlockGas, Invalid, Places, Read, Refusal, BEACON_ROOTS, HISTORY};
+use execute::receipt::Receipt;
+use execute::transaction::Transaction;
+use execute::world::{from_word, no_account, to_word};
+use profile::number::U256;
+use profile::{Address, Hash};
+
+use crate::state::State;
+
+/// The state, and what was read of it.
+pub struct Reads<'a> {
+    state: &'a State,
+    read: RefCell<Places>,
+}
+
+impl Reads<'_> {
+    pub fn of(state: &State) -> Reads<'_> {
+        Reads { state, read: RefCell::new(Places::new()) }
+    }
+}
+
+impl Source for Reads<'_> {
+    fn account(&self, address: &Address) -> evm::Account {
+        self.read.borrow_mut().insert((*address, None));
+        let account = self.state.account(address);
+        evm::Account { nonce: account.nonce, balance: to_word(account.balance), code_hash: account.code_hash }
+    }
+
+    fn code(&self, hash: &Hash) -> Arc<Code> {
+        self.state.code(hash)
+    }
+
+    fn slot(&self, address: &Address, slot: &Hash) -> Word {
+        self.read.borrow_mut().insert((*address, Some(*slot)));
+        to_word(self.state.slot(address, slot))
+    }
+
+    fn has_only_storage(&self, address: &Address) -> bool {
+        self.state.has_only_storage(address)
+    }
+
+    fn block_hash(&self, number: u64) -> Option<Hash> {
+        self.state.block_hash(number)
+    }
+}
+
+/// Runs something on the state, and adds what it read.
+fn watch<T>(state: &State, read: &mut Places, run: impl FnOnce(&Reads<'_>) -> T) -> T {
+    let reads = Reads::of(state);
+    let result = run(&reads);
+    read.extend(reads.read.into_inner());
+    result
+}
+
+/// EIP-4788 and EIP-2935. It doesn't matter whether these two succeed.
+pub fn begin<F: Fork>(state: &mut State, block: &Block<'_>, head: &evm::Block<F>, read: &mut Places) -> Result<(), Refusal> {
+    for (fork, address, value) in [(Name::Cancun, BEACON_ROOTS, block.evidence_root), (Name::Prague, HISTORY, block.parent)] {
+        if head.fork.rules().name >= fork {
+            let (_, _, changes) = watch(state, read, |state| run_system(state, head, address, value.to_vec()))?;
+            state.apply(changes);
+        }
+    }
+    Ok(())
+}
+
+/// The requests that these contracts give at the end of a block, each behind its kind.
+pub fn collect<F: Fork>(state: &mut State, head: &evm::Block<F>, contracts: &[(u8, Address)], read: &mut Places) -> Result<Vec<Vec<u8>>, Refusal> {
+    let mut requests = Vec::new();
+    for (kind, address) in contracts {
+        if state.account(address).code_hash == no_account().code_hash {
+            return Err(Refusal::NoCollector);
+        }
+        let (end, output, changes) = watch(state, read, |state| run_system(state, head, *address, Vec::new()))?;
+        if end != End::Good {
+            return Err(Refusal::Requests);
+        }
+        state.apply(changes);
+        if !output.is_empty() {
+            requests.push([&[*kind][..], &output].concat());
+        }
+    }
+    Ok(requests)
+}
+
+/// The same as `call`, and adds what it read.
+pub fn call_on<F: Fork>(state: &State, head: &evm::Block<F>, transaction: Transaction, read: &mut Places, trace: Option<Trace>) -> Result<Done, Refusal> {
+    watch(state, read, |state| call(state, head, transaction, trace))
+}
+
+/// Checks the transaction at `at` and runs it, with a trace if there is one.
+pub fn transact<F: Fork>(
+    state: &mut State,
+    block: &Block<'_>,
+    head: &evm::Block<F>,
+    gas: &mut BlockGas,
+    at: usize,
+    transaction: Read,
+    read: &mut Places,
+    trace: &mut Option<Trace>,
+) -> Result<Receipt, Refusal> {
+    let (rules, wrong) = (head.fork.rules(), |reason| Refusal::Transaction(at, reason));
+    let transaction = transaction.map_err(|error| wrong(Invalid::Alone(error)))?;
+    transaction.check_by(rules, block.base_fee, block.gas_limit).map_err(|error| wrong(Invalid::Alone(error)))?;
+    let (regular, fresh) = (block.gas_limit.saturating_sub(gas.regular), block.gas_limit.saturating_sub(gas.state));
+    if transaction.gas.min(rules.most_regular) > regular || transaction.gas > fresh {
+        return Err(wrong(Invalid::BlockGas));
+    }
+    let sender = state.account(&transaction.sender);
+    if ![no_account().code_hash, EXISTS].contains(&sender.code_hash) {
+        // EIP-7702: one that only names the account whose code runs instead is none.
+        let code = state.code(&sender.code_hash);
+        if rules.name < Name::Prague || code.bytes.len() != 23 || code.bytes[..3] != [0xef, 0x01, 0x00] {
+            return Err(wrong(Invalid::Contract));
+        }
+    }
+    if sender.nonce != transaction.nonce {
+        return Err(wrong(Invalid::Nonce(transaction.nonce.cmp(&sender.nonce))));
+    }
+    let mut done = call_on(state, head, transaction, read, trace.take()).map_err(|refusal| match refusal {
+        Refusal::Transaction(_, reason) => wrong(reason),
+        other => other,
+    })?;
+    *trace = done.trace.take();
+    Ok(settle(state, block, gas, done))
+}
+
+/// Writes what a transaction did.
+pub fn settle(state: &mut State, block: &Block<'_>, gas: &mut BlockGas, mut done: Done) -> Receipt {
+    gas.paid += done.paid;
+    gas.regular += done.regular;
+    gas.state += done.state;
+    let logs = std::mem::take(&mut done.changes.logs);
+    state.apply(done.changes);
+    if !done.reward.is_zero() {
+        let mut maker = state.account(&block.maker);
+        maker.balance = maker.balance.add(from_word(done.reward)).unwrap_or(U256::MOST);
+        state.set_account(block.maker, maker);
+    }
+    Receipt { is_good: done.end == End::Good, gas_used: gas.paid, logs }
+}
