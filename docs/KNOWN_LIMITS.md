@@ -174,3 +174,4 @@
   - Since EIP-161 an empty account from before goes when something touches it. RIPEMD-160's address goes only if the call isn't taken back, while mainnet has a case where it went all the same.
   - Its peers are the ones that it is told of. It gives them blocks, receipts and access lists, and takes only blocks. Both sides name their new transactions. AES runs in a time that depends on the key, so its connections aren't hardened for a public network.
   - `testing_*` is there on the port without a secret, so whoever reaches that port can change the chain.
+- **`eth_cl` gives no block from before its last start.** If it starts again from its own final state while a peer is one final block behind, that peer may ask for an older one and not get it. Teku 26.12.1 then refuses this node for 12 hours, as read in its program. It never does so with a peer that its own settings name as a static one.
