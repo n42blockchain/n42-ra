@@ -118,7 +118,7 @@
   So look at the length of the files in `state` with `ls -l` before an upgrade, which is what they will take, and have that much room.
 - **A member that catches up gives no votes for blocks.** It votes only for what it ran itself. So it counts as one of the t members that may fail.
 - **`n42` and `follow` are for small states.** In memory are the hash of each contract code, and the place of each account and each storage slot, about 25 bytes for
-  each, as measured with 700,000 of them. A start reads all of them from the disk, and a member doesn't vote until then: 7 seconds with these after 10 million writes, on a busy machine, and on another one 63 s with 51 million, 131 s with 100 million and 300 s with 201 million. If an entry turns out
+  each, as measured with 700,000 of them. A start reads all of them from the disk, and a member doesn't vote until then: 7 seconds with these after 10 million writes, on a busy machine, and on another one 200 s with 201 million. If an entry turns out
   to be damaged later, the program ends and says which folder has to go. On disk each write of an account or a slot keeps 32 bytes for good. The 128 bytes of its entry go two snapshots after a later write, once the 31 beside it are dead too; so `ls` shows more than `du`. A start
   reads all blocks that are there. If a fault of this program made a wrong state, it stays in the snapshots after the
   fault is mended, so the folder has to go then.
