@@ -169,6 +169,7 @@
 - **`eth_el` is for test chains only.** It checks Ethereum's blocks from Frontier to Amsterdam, but not all that a public network needs:
   - Everything is in memory. Without `--folder` it is lost at the end. With it each start runs all blocks since the first one again, so a start takes longer with each block. Blocks and receipts are never dropped, and a sent transaction only when a final block has used its nonce. The state is kept after the first block and after the last 32 that ran. An older one is made again by running
     the blocks since the last kept one, each time that somebody asks, and the engine takes no block meanwhile. On a chain of 3,000 blocks that took 8 s.
+  - With `--folder` it refuses a block of more than 8 MiB, as that doesn't fit into one record. Since Osaka no block may be longer, but before it one may.
   - The seal of a proof of work isn't checked, total difficulty isn't added up, a difficulty that rises by the number of the block isn't known, and the fork of the DAO is refused.
   - Before Byzantium the whole root is made again for each transaction, so long blocks of that time are slow.
   - Since EIP-161 an empty account from before goes when something touches it. RIPEMD-160's address goes only if the call isn't taken back, while mainnet has a case where it went all the same.
