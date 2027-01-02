@@ -8,7 +8,7 @@ use crypto::keccak256;
 use evm::{Fork, Name};
 use execute::block::Refusal;
 use execute::receipt::requests_hash;
-use execute::transaction::Transaction;
+use execute::transaction::{Transaction, TransactionError};
 use profile::json::{quoted, Json};
 use profile::number::{hex_digit, U256};
 use profile::rlp::Writer;
@@ -71,8 +71,8 @@ pub const MOST_BAD: usize = 512;
 
 enum Known {
     Good(Good),
-    /// The last good block before it, and what is wrong.
-    Bad(Hash, String),
+    /// The last good block before it, and the answer for it.
+    Bad(Hash, Status),
 }
 
 /// Of the pool, so that it isn't counted again for each new one.
@@ -483,12 +483,12 @@ impl Engine {
         let parent = block.header.parent;
         let result = match (self.blocks.get(&hash), self.blocks.get(&parent)) {
             (Some(Known::Good(..)), _) => return Ok(Status::Valid(hash)),
-            (Some(Known::Bad(last, what)), _) => return Ok(Status::Invalid(Some(*last), what.clone())),
+            (Some(Known::Bad(_, status)), _) => return Ok(status.clone()),
             (None, None) => {
                 self.missing = Some(parent);
                 return Ok(Status::Syncing);
             }
-            (None, Some(Known::Bad(last, _))) => Err((*last, "a bad block before it".to_string())),
+            (None, Some(Known::Bad(last, _))) => Err((*last, Status::Invalid(Some(*last), "a bad block before it".to_string()))),
             (None, Some(Known::Good(before))) => {
                 let mut state = State::clone(&self.state(parent));
                 // The whole block has a largest size, so it is read as it would be sent.
@@ -502,7 +502,22 @@ impl Engine {
                     Ok(Err(failure)) => return Err(failure),
                     Ok(Ok(ran)) => Ok((Good { block, ran }, state)),
                     // Paris has it that no block with proof of work is named as the last good one.
-                    Err(what) => Err((if before.block.header.difficulty.is_zero() { parent } else { [0; 32] }, what)),
+                    Err(what) => {
+                        let last = if before.block.header.difficulty.is_zero() { parent } else { [0; 32] };
+                        // The Engine API names none if a transaction can't be decoded, whatever else is wrong.
+                        let is_read = |read: &Result<Transaction, TransactionError>| !matches!(read, Err(TransactionError::Rlp(_) | TransactionError::Price | TransactionError::Type(_) | TransactionError::Recipient));
+                        let reads = Transaction::read_with_blobs(&block.transactions, self.rules.chain);
+                        let are_read = block.transactions.iter().zip(&reads).all(|(bytes, read)| match read {
+                            // The reader stops at the number of another chain, and the rest is read by that one.
+                            Err(TransactionError::Chain) if bytes[0] < 0xc0 => {
+                                let of = profile::rlp::Reader::new(&bytes[1..]).list().and_then(|mut fields| fields.u64());
+                                of.is_ok_and(|chain| is_read(&Transaction::read_with_blobs(&[bytes], chain)[0]))
+                            }
+                            read => is_read(read),
+                        });
+                        let named = are_read.then_some(last);
+                        Err((last, Status::Invalid(named, what)))
+                    }
                 }
             }
         };
@@ -516,13 +531,13 @@ impl Engine {
                 }
                 Status::Valid(hash)
             }
-            Err((last, what)) => {
-                self.blocks.insert(hash, Known::Bad(last, what.clone()));
+            Err((last, status)) => {
+                self.blocks.insert(hash, Known::Bad(last, status.clone()));
                 self.bad.push_back(hash);
                 if self.bad.len() > MOST_BAD {
                     self.bad.pop_front().map(|old| self.blocks.remove(&old));
                 }
-                Status::Invalid(Some(last), what)
+                status
             }
         })
     }
@@ -558,7 +573,7 @@ impl Engine {
                 self.waiting = Some([head, safe, finalized]);
                 return Ok(Status::Syncing);
             }
-            Some(Known::Bad(last, what)) => return Ok(Status::Invalid(Some(*last), what.clone())),
+            Some(Known::Bad(_, status)) => return Ok(status.clone()),
             Some(Known::Good(..)) => {}
         }
         if head != self.finalized && self.is_before(&head, &self.finalized) {
