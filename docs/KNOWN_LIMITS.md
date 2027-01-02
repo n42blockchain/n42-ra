@@ -23,6 +23,7 @@
 - **A snapshot has at most 1 GiB.** It takes 288 bytes for each 2048 writes ever made, so with 100 writes a block it comes to that after about 19 years of 8 s blocks, or 5 of 2 s, but with 10,000
   after 70 days or 18. From three quarters of it on the node says so every 500 blocks. After that it goes on, but a start runs all blocks since the last snapshot again, and nothing old goes from the disk any more.
 - **A long snapshot holds up blocks.** The thread that runs them writes it, which took 0.5 s for 128 MiB, 0.9 s for 256 MiB and 4.8 s for 1 GiB when measured, with three times that in memory.
+- **A start doesn't read the blocks before the last snapshot again.** If the disk has damaged one, nobody hears of it until a peer or a program asks for it, and then it counts as not here.
 - **The list of all blocks has one copy**, in `blocks` beside the state, with a check for each line. If one is damaged, all blocks run again. With `--keep` they can't, and the folder is of no use.
 - **The room of old entries comes back only in part.** Old twigs with few live entries are packed into `packed` beside the state, 8 after each commit, and lose their old room after the next snapshot.
   - One that was packed when a crash or an error came before that snapshot may keep its old room for ever, if some of its entries die before the next start.
