@@ -180,6 +180,16 @@ fn numbered(name: &str, prefix: &str) -> Option<u64> {
 impl<D: Disk> Log<D> {
     /// Opens the log, or starts one in an empty folder. A segment is closed when it exceeds `segment_bytes`.
     pub fn open(disk: D, segment_bytes: u64) -> Result<(Log<D>, Recovered), LogError> {
+        Log::open_as(disk, segment_bytes, false)
+    }
+
+    /// The same, but of the closed segments it only reads the heads of the records. So it takes much less time for a long
+    /// log. What is missing, cut or in the wrong place is still refused, but damage to a payload only shows in `read`.
+    pub fn open_by_heads(disk: D, segment_bytes: u64) -> Result<(Log<D>, Recovered), LogError> {
+        Log::open_as(disk, segment_bytes, true)
+    }
+
+    fn open_as(disk: D, segment_bytes: u64, by_heads: bool) -> Result<(Log<D>, Recovered), LogError> {
         let mut log = Log {
             disk,
             segments: Vec::new(),
@@ -190,11 +200,11 @@ impl<D: Disk> Log<D> {
             segment_bytes,
             stopped: false,
         };
-        let recovered = log.recover()?;
+        let recovered = log.recover(by_heads)?;
         Ok((log, recovered))
     }
 
-    fn recover(&mut self) -> Result<Recovered, LogError> {
+    fn recover(&mut self, by_heads: bool) -> Result<Recovered, LogError> {
         let mut firsts: Vec<u64> = Vec::new();
         for name in self.disk.list().map_err(LogError::Disk)? {
             if name == TEMPORARY || name == TEMPORARY_SEGMENT {
@@ -222,7 +232,11 @@ impl<D: Disk> Log<D> {
                 return Err(LogError::Corrupt(format!("records are missing before {first}")));
             }
             self.last = first - 1;
-            (cut, is_suspicious) = self.read_segment(first, at + 1 == count)?;
+            if by_heads && at + 1 < count {
+                self.read_heads(first)?;
+            } else {
+                (cut, is_suspicious) = self.read_segment(first, at + 1 == count)?;
+            }
         }
         self.durable = self.last;
         // A segment is durable before any file is here.
@@ -313,6 +327,31 @@ impl<D: Disk> Log<D> {
         }
         self.segments.push(Segment { name, first, salt, starts, length: at as u64 });
         Ok(((bytes.len() - at) as u64, is_suspicious))
+    }
+
+    /// Finds the records of a closed segment, all of which were durable before it got a successor.
+    fn read_heads(&mut self, first: u64) -> Result<(), LogError> {
+        let name = format!("log-{first:016x}");
+        let length = self.disk.length(&name).map_err(LogError::Disk)?;
+        let head_at = |at: u64, size: usize| self.disk.read_at(&name, at, (length - at).min(size as u64) as usize).map_err(LogError::Disk);
+        let Some(salt) = decode_segment_header(&head_at(0, SEGMENT_HEADER_BYTES)?, first) else {
+            return Err(LogError::Corrupt(format!("the header of {name} is damaged")));
+        };
+        let (mut starts, mut at, mut number) = (Vec::new(), SEGMENT_HEADER_BYTES as u64, first);
+        while at < length {
+            let end = decode_header(&salt, &head_at(at, HEADER_BYTES)?)
+                .filter(|header| header.number == number)
+                .map(|header| at + (HEADER_BYTES + header.length) as u64)
+                .filter(|end| *end <= length);
+            let Some(end) = end else {
+                return Err(LogError::Corrupt(format!("record {number} was durable, and is damaged")));
+            };
+            starts.push(at);
+            (at, number) = (end, number + 1);
+        }
+        self.last = number - 1;
+        self.segments.push(Segment { name, first, salt, starts, length });
+        Ok(())
     }
 
     /// Makes a segment with these contents durable, and only then gives it its name.
