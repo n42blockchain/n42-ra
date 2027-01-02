@@ -675,6 +675,13 @@ fn a_header_follows_its_parent() {
     // The base fee is above what the blobs cost, so the excess grows by a third of the blob gas, by EIP-7918.
     let good = Header { parent: parent.hash(), number: 7, time: 101, excess_blob_gas: 7 << 17, ..parent.clone() };
     assert_eq!(good.check_after(&parent, &rules), Ok(()));
+    // The gas limit changes by less than a 1024th part, and there is place for 32 bytes.
+    let most = 60_000_000 / 1024 - 1;
+    for change in [|limit: u64, most: u64| limit + most, |limit: u64, most: u64| limit - most] {
+        let edge = Header { gas_limit: change(60_000_000, most), extra: vec![0; 32], ..good.clone() };
+        assert_eq!(edge.check_after(&parent, &rules), Ok(()));
+    }
+    assert_eq!([0, u64::MAX].map(|wanted| parent.next(&rules, 101, wanted).unwrap().gas_limit), [60_000_000 - most, 60_000_000 + most]);
     let low = Header { base_fee: U256::from_u64(16), ..parent.clone() };
     assert_eq!((BLOBS.excess_after(&low), BLOBS.price(low.excess_blob_gas)), (Some(7 << 17), Some(U256::from_u64(1))));
     let fewer = Header { blob_gas_used: 18 << 17, ..low };
@@ -758,6 +765,11 @@ fn a_block_has_one_encoding() {
     };
     let good = Block { header: header(&[hex(GOOD)]), transactions: vec![hex(GOOD)], ommers: Vec::new(), withdrawals: Vec::new() };
     assert!(Block::read(&good.encode()).is_ok());
+    // A body of another block comes from a peer that says so.
+    let other = Block { header: good.header.clone(), transactions: Vec::new(), ommers: Vec::new(), withdrawals: Vec::new() };
+    assert_eq!(Block::read(&other.encode()).err(), Some("transactions root"));
+    let other = Block { ommers: vec![good.header.clone()], transactions: good.transactions.clone(), ..other };
+    assert_eq!(Block::read(&other.encode()).err(), Some("ommers"));
     let (mut block, mut transactions, mut whole) = (Writer::new(), Writer::new(), Writer::new());
     transactions.string(&hex(GOOD));
     block.encoded(&good.header.encode());
@@ -836,6 +848,12 @@ fn makes_a_block_and_remembers_a_bad_one() {
     // Those in the chain aren't tried again, but stay for a chain without them.
     let fitting = |engine: &Engine, block| engine.fitting(evm::Name::Amsterdam, &engine.state(block)).iter().map(|one| show(one)).collect::<Vec<String>>();
     assert_eq!((fitting(&engine, start), fitting(&engine, hash)), (vec![late.to_string(), good.to_string()], vec![late.to_string()]));
+    // A block has at most 8 MiB of them.
+    let (large, pool) = (vec![0; 3 << 20], engine.pool.clone());
+    let read = || Transaction::read_with_blobs(&[&hex(good)], 1).remove(0).unwrap();
+    engine.pool = (0..3).map(|_| (read(), large.clone())).collect();
+    assert_eq!(engine.fitting(evm::Name::Amsterdam, &engine.state(start)).len(), 2);
+    engine.pool = pool;
     engine.head = hash;
     let mut ask = |method: &str, parameters: String| engine.call(method, list(&parse(&parameters).unwrap()).unwrap());
     let body = format!(r#"{{"transactions":["0x{good}"],"withdrawals":[]}}"#);
@@ -852,6 +870,30 @@ fn makes_a_block_and_remembers_a_bad_one() {
     assert_eq!(ask("engine_getPayloadBodiesByRangeV1", r#"["0x1","0x401"]"#.to_string()).unwrap_err().0, -38004);
     let able = ask("engine_exchangeCapabilities", "[[]]".to_string()).unwrap();
     assert!(able.contains(r#""engine_newPayloadV5""#) && able.contains(r#""engine_getPayloadBodiesByRangeV2""#) && !able.contains("V0"));
+}
+
+/// The consensus client may choose a block before it is here, and not say it again.
+#[test]
+fn a_forkchoice_waits_for_its_block() {
+    let (mut engine, start) = engine_on("-", "-");
+    let mut call = |method: &str, parameters: &[Json]| parse(&engine.call(method, parameters).unwrap()).unwrap();
+    let id = call("engine_forkchoiceUpdatedV4", list(&parse(&choice(&start)).unwrap()).unwrap());
+    let built = call("engine_getPayloadV6", &[Json::Text(text(&id, "payloadId").unwrap().to_string())]);
+    let payload = field(&built, "executionPayload").unwrap();
+    let hash: Hash = hex(&text(payload, "blockHash").unwrap()[2..]).try_into().unwrap();
+    let wait = |engine: &mut Engine| {
+        assert_eq!(engine.choose([hash, [0; 32], [0; 32]]), Ok(Status::Syncing));
+        assert_eq!((engine.head, engine.wanted()), (start, Some(hash)));
+    };
+    wait(&mut engine);
+    // A later choice takes its place.
+    assert_eq!(engine.choose([start, [0; 32], [0; 32]]), Ok(Status::Valid(start)));
+    assert_eq!(engine.wanted(), None);
+    wait(&mut engine);
+    let block = [payload.clone(), Json::List(Vec::new()), Json::Text(format!("0x{}", show(&[0; 32]))), Json::List(Vec::new())];
+    assert_eq!(engine.new_payload(5, &block), Ok(Status::Valid(hash)));
+    engine.settle();
+    assert_eq!((engine.head, engine.wanted()), (hash, None));
 }
 
 /// One that is asked for again counts as new.
@@ -1580,6 +1622,21 @@ fn a_blob_has_a_proof() {
     assert!(read_blobs(&inner, 7, false, 1).is_err());
     for wrong in [sent(hash(&good), &[], false), sent(hash(&good), &[&good, &good], false), sent(hash(&good), &[&zero], false), sent(hash(&zero), &[&good], false)] {
         assert!(read_blobs(&wrong, 7, false, 1).is_err());
+    }
+    // A commitment or a whole part too many.
+    for (twice, more) in [(false, false), (true, false), (false, true)] {
+        let (mut whole, mut all) = (Writer::new(), Writer::new());
+        whole.encoded(&inner[1..]);
+        for (part, count) in [(&good.blob, 1), (&good.commitment, 1 + twice as usize), (&good.proof, 1)] {
+            let mut list = Writer::new();
+            (0..count).for_each(|_| list.string(part));
+            whole.list(list);
+        }
+        if more {
+            whole.list(Writer::new());
+        }
+        all.list(whole);
+        assert_eq!(read_blobs(&[vec![3], all.finish()].concat(), 7, false, 1).is_ok(), !twice && !more);
     }
     let with_cells = sent(hash(&good), &[&cells], true);
     assert!(read_blobs(&with_cells, 7, true, 1).unwrap().1[0].1.proof == cells.proof && read_blobs(&with_cells, 7, false, 1).is_err());
